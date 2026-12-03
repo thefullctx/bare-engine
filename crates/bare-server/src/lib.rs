@@ -339,7 +339,7 @@ fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(Generate
             refusal_guard: parsed.refusal_guard,
             choice_index: 0,
             choice_count: parsed.n,
-            retain_prompt: parsed.stream,
+            retain_prompt: true,
         },
         parsed.stream,
     ))
@@ -858,7 +858,7 @@ fn handle_connection<B: BatchInferenceBackend>(
                 refusal_guard: true,
                 choice_index: 0,
                 choice_count: parsed.n,
-                retain_prompt: parsed.stream,
+                retain_prompt: true,
             };
             deliver(&mut stream, tx, metrics, model_id, params, Protocol::OpenAi, parsed.stream);
         }
@@ -1314,6 +1314,44 @@ mod tests {
                 .response_format,
             ResponseFormat::Text
         );
+    }
+
+    #[test]
+    fn non_streaming_openai_requests_retain_prompt() {
+        for (path, body) in [
+            ("/v1/completions", json!({"prompt": "Hi", "stream": false})),
+            (
+                "/v1/chat/completions",
+                json!({"messages": [{"role": "user", "content": "Hi"}], "stream": false}),
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (socket, _) = listener.accept().unwrap();
+            let body = body.to_string();
+            write!(
+                client,
+                "POST {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+
+            let (tx, rx) = mpsc::sync_channel(1);
+            let handler = std::thread::spawn(move || {
+                handle_connection::<StructuredFixture>(
+                    socket,
+                    &tx,
+                    &Arc::new(ServerMetrics::new()),
+                    &ServeConfig::default(),
+                    "fixture",
+                );
+            });
+            let job = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let retain_prompt = job.params.retain_prompt;
+            drop(job);
+            handler.join().unwrap();
+            assert!(retain_prompt, "{path} should retain the prompt");
+        }
     }
 
     fn fixture_http_response(body: Value, fail: bool) -> String {
