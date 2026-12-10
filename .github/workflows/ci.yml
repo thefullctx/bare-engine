@@ -64,5 +64,9 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Release build
         run: cargo build --release --locked
-      - name: Build tests (not run; needs a GB10)
+      - name: Run workspace unit tests with CUDA stubs
+        env:
+          LD_LIBRARY_PATH: /usr/local/cuda/lib64/stubs:/usr/local/cuda/targets/sbsa-linux/lib/stubs
+        run: cargo test --workspace --lib --bins --locked
+      - name: Build tests (integration tests require a GB10)
         run: cargo test --workspace --no-run --locked
