@@ -3029,6 +3029,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut prefix_slots: Option<usize> = None;
     let mut api_key: Option<String> = env::var("BARE_API_KEY").ok().filter(|s| !s.is_empty());
     let mut max_queue: usize = 32;
+    let mut max_connections = bare_server::DEFAULT_MAX_CONNECTIONS;
     let mut batch_lanes: usize = 1;
 
     let mut engine_options = EngineOptions::default();
@@ -3052,6 +3053,13 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             "--api-key" => api_key = Some(parse_str_flag(args, &mut i, "--api-key")?),
             "--cors-origin" => cors_origin = Some(parse_str_flag(args, &mut i, "--cors-origin")?),
             "--max-queue" => max_queue = parse_u64_flag(args, &mut i, "--max-queue")? as usize,
+            "--max-connections" => {
+                let limit = parse_u64_flag(args, &mut i, "--max-connections")?;
+                max_connections = usize::try_from(limit)
+                    .ok()
+                    .filter(|&limit| limit > 0)
+                    .ok_or("--max-connections must be a positive integer")?;
+            }
             "--batch-lanes" => {
                 batch_lanes = parse_u64_flag(args, &mut i, "--batch-lanes")? as usize;
                 if !(1..=MAX_LANES).contains(&batch_lanes) {
@@ -3062,7 +3070,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare serve <model_dir_or_hf_repo> [--host 127.0.0.1] [--port 8080] [--spec | --drafter <dflash2|dspark|path>] [--draft-steps auto|1..=7] [--fp8-dense] [--shortlist-len <N>] [--no-shortlist] [--batch-lanes 1..=8] [--max-seq-len <auto>] [--prefix-slots <auto|N>] [--exact-prefill] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--api-key <key>] [--cors-origin <origin>] [--max-queue 32]"
+                    "USAGE: bare serve <model_dir_or_hf_repo> [--host 127.0.0.1] [--port 8080] [--spec | --drafter <dflash2|dspark|path>] [--draft-steps auto|1..=7] [--fp8-dense] [--shortlist-len <N>] [--no-shortlist] [--batch-lanes 1..=8] [--max-seq-len <auto>] [--prefix-slots <auto|N>] [--exact-prefill] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--api-key <key>] [--cors-origin <origin>] [--max-queue 32] [--max-connections 256]"
                 );
                 println!("--host defaults to BARE_HOST, else 127.0.0.1; --api-key to BARE_API_KEY; --cors-origin to BARE_CORS_ORIGIN (unset: no CORS headers).");
                 println!("SSD capacity defaults to 32.0 GiB. Flags override BARE_SSD_CACHE_DIR and BARE_SSD_CACHE_GB.");
@@ -3080,6 +3088,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let serve_config = ServeConfig {
         api_key,
         max_queue,
+        max_connections,
         cors_origin,
         ..Default::default()
     };
