@@ -98,8 +98,43 @@ pub struct GpuWeightStore {
     pub loop_queries_scaled: Vec<[u64; 4]>,
 }
 
-fn view_to_f32_slice(v: TensorView<'_>) -> &[f32] {
-    unsafe { std::slice::from_raw_parts(v.data.as_ptr() as *const f32, v.data.len() / 4) }
+fn decode_f32_view(view: TensorView<'_>) -> Vec<f32> {
+    view.data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&chunk| f32::from_le_bytes(chunk))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_misaligned_f32_safetensors_payload() {
+        let path = std::env::temp_dir().join(format!(
+            "bare-misaligned-f32-{}.safetensors",
+            std::process::id()
+        ));
+        let mut header = br#"{"bf16":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]},"f32":{"dtype":"F32","shape":[2],"data_offsets":[2,10]}}"#.to_vec();
+        header.resize(header.len().next_multiple_of(8), b' ');
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend(header);
+        file.extend(0x3f80u16.to_le_bytes());
+        let expected = [1.25f32, -3.5];
+        for value in expected {
+            file.extend(value.to_le_bytes());
+        }
+        std::fs::write(&path, file).unwrap();
+        let archive = SafetensorsArchive::open(&path);
+        std::fs::remove_file(&path).unwrap();
+
+        let archive = archive.unwrap();
+        let view = archive.get("f32").unwrap();
+        assert_eq!(view.data.as_ptr().align_offset(4), 2);
+        assert_eq!(decode_f32_view(view), expected);
+    }
 }
 
 fn read_exact_at(file: &File, mut dst: &mut [u8], mut offset: u64) -> Result<(), String> {
@@ -341,16 +376,16 @@ impl GpuWeightStore {
 
         let mut attn_queries_scaled = Vec::with_capacity(weights.attn_res.attn_queries.len());
         for q in &weights.attn_res.attn_queries {
-            attn_queries_scaled.push(push_scaled(view_to_f32_slice(*q)));
+            attn_queries_scaled.push(push_scaled(&decode_f32_view(*q)));
         }
         let mut mlp_queries_scaled = Vec::with_capacity(weights.attn_res.mlp_queries.len());
         for q in &weights.attn_res.mlp_queries {
-            mlp_queries_scaled.push(push_scaled(view_to_f32_slice(*q)));
+            mlp_queries_scaled.push(push_scaled(&decode_f32_view(*q)));
         }
-        let output_query_scaled = push_scaled(view_to_f32_slice(weights.attn_res.output_query));
+        let output_query_scaled = push_scaled(&decode_f32_view(weights.attn_res.output_query));
 
-        let loop_q = view_to_f32_slice(weights.middle_cycle_cross_pass_queries);
-        let loop_kv_q = view_to_f32_slice(weights.middle_cycle_cross_pass_kv_queries);
+        let loop_q = decode_f32_view(weights.middle_cycle_cross_pass_queries);
+        let loop_kv_q = decode_f32_view(weights.middle_cycle_cross_pass_kv_queries);
         let mut loop_queries_scaled = Vec::with_capacity(core_len);
         for c in 0..core_len {
             let p_attn = push_scaled(&loop_q[(2 * c) * h..(2 * c + 1) * h]);
