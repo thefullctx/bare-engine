@@ -1956,6 +1956,20 @@ mod tests {
         )).is_ok());
     }
 
+    fn load_or_skip_for_headroom<T>(result: Result<T, String>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(error)
+                if error.contains("insufficient unified memory headroom")
+                    || error.contains("exceed Anti-Zombie hard ceiling") =>
+            {
+                eprintln!("skipping: {error}");
+                None
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+
     #[test]
     fn synth_bench_plain_and_spec_greedy_hashes_match() {
         let dir = Path::new("/tmp/qwen4-synth");
@@ -1973,7 +1987,9 @@ mod tests {
             ..Qwen4CliOptions::new()
         };
         let text = Qwen4Text::from_dir(dir, Qwen4Config::from_dir(dir).unwrap().vocab_size);
-        let mut rt = load_qwen4_engine(dir, &opts).unwrap();
+        let Some(mut rt) = load_or_skip_for_headroom(load_qwen4_engine(dir, &opts)) else {
+            return;
+        };
         let prompt = render_prompt(&text, &req.prompt, true, &opts).unwrap();
         let run = |rt: &mut Qwen4Runtime, output: &mut Vec<u32>| {
             rt.engine.reset_caches().unwrap();

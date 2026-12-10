@@ -585,7 +585,7 @@ fn nvfp4_head_shape(n: i32, k: i32, m: i32) -> Result<(), CudaError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CudaContext, CudaDevice, DeviceBuffer};
+    use crate::{CudaContext, DeviceBuffer};
 
     fn f32_to_bf16(v: f32) -> u16 {
         let bits = v.to_bits();
@@ -616,8 +616,7 @@ mod tests {
 
     #[test]
     fn dflash2_dyn_conv_matches_cpu() {
-        crate::init().expect("init");
-        let dev = CudaDevice::get(0).expect("dev");
+        let Some(dev) = crate::test_device() else { return };
         let _ctx = CudaContext::primary(&dev).expect("cuda init");
         let stream = CudaStream::new().expect("stream");
         let kernels = Dflash2Kernels::load().expect("load dflash2 cubin");
@@ -700,8 +699,7 @@ mod tests {
 
     #[test]
     fn dflash2_topk16_and_selector_match_cpu() {
-        crate::init().expect("init");
-        let dev = CudaDevice::get(0).expect("dev");
+        let Some(dev) = crate::test_device() else { return };
         let _ctx = CudaContext::primary(&dev).expect("cuda init");
         let stream = CudaStream::new().expect("stream");
         let kernels = Dflash2Kernels::load().expect("load dflash2 cubin");
@@ -826,9 +824,9 @@ mod tests {
 
     #[test]
     fn dflash2_position_graph_replays_with_bit_exact_rope_and_attention() {
-        let dev = CudaDevice::get(0).unwrap();
+        let Some(dev) = crate::test_device() else { return };
         let _ctx = CudaContext::primary(&dev).unwrap();
-        let stream = CudaStream::new().unwrap();
+        let stream = CudaStream::new_non_blocking().unwrap();
         let position_kernels = Dflash2Kernels::load().unwrap();
         let reference = crate::dspark_kernels::DsparkKernels::load().unwrap();
         let (blk, q_heads, kv_heads, dim, splits, window) = (4, 4, 2, 128, 8, 33);
@@ -891,7 +889,7 @@ mod tests {
     /// positions that wrapped the ring several times.
     #[test]
     fn dflash2_ring_kv_matches_linear_bit_exact() {
-        let dev = CudaDevice::get(0).unwrap();
+        let Some(dev) = crate::test_device() else { return };
         let _ctx = CudaContext::primary(&dev).unwrap();
         let stream = CudaStream::new().unwrap();
         let kernels = Dflash2Kernels::load().unwrap();
@@ -951,7 +949,7 @@ mod tests {
     /// launches as token groups along grid z and matches a CPU softmax reference.
     #[test]
     fn dflash2_attention_supports_wide_gqa_groups() {
-        let dev = CudaDevice::get(0).unwrap();
+        let Some(dev) = crate::test_device() else { return };
         let _ctx = CudaContext::primary(&dev).unwrap();
         let stream = CudaStream::new().unwrap();
         let kernels = Dflash2Kernels::load().unwrap();
@@ -1018,7 +1016,7 @@ mod tests {
 
     #[test]
     fn dflash2_embed_gather_copies_rows() {
-        let dev = CudaDevice::get(0).unwrap();
+        let Some(dev) = crate::test_device() else { return };
         let _ctx = CudaContext::primary(&dev).unwrap();
         let stream = CudaStream::new().unwrap();
         let kernels = Dflash2Kernels::load().unwrap();
@@ -1054,7 +1052,7 @@ mod tests {
             (value - quantized).abs()
         }
 
-        let dev = CudaDevice::get(0).unwrap();
+        let Some(dev) = crate::test_device() else { return };
         let _ctx = CudaContext::primary(&dev).unwrap();
         let kernels = Dflash2Kernels::load().unwrap();
         let stream = CudaStream::new().unwrap();

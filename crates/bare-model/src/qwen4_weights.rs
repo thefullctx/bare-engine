@@ -1655,8 +1655,9 @@ mod tests {
         let device = CudaDevice::get(0).ok()?;
         let ctx = CudaContext::primary(&device).ok()?;
         let guard = MemoryGuard::new(MemoryGuardConfig::default());
-        let weights =
-            Qwen4Weights::from_dir(&dir, &ctx, &guard, fp8_dense).expect("synthetic checkpoint upload");
+        let weights = crate::load_or_skip_for_headroom(Qwen4Weights::from_dir(
+            &dir, &ctx, &guard, fp8_dense,
+        ))?;
         Some((weights, ctx))
     }
 

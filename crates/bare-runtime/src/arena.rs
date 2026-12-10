@@ -132,9 +132,16 @@ mod tests {
 
     #[test]
     fn arena_alignment_reset_and_oom() {
+        if CudaDevice::count().unwrap_or(0) <= 0 {
+            eprintln!("skipping: no CUDA device");
+            return;
+        }
         let dev = CudaDevice::get(0).expect("CUDA device 0");
         let _ctx = CudaContext::primary(&dev).expect("primary ctx");
-        let guard = MemoryGuard::new(MemoryGuardConfig::default());
+        let guard = MemoryGuard::new(MemoryGuardConfig {
+            os_reserve_bytes: Some(crate::mem_guard::MIB),
+            ..Default::default()
+        });
 
         let mut arena = UnifiedArena::allocate(4096, &guard).expect("arena alloc");
         let s1 = arena.alloc_aligned(100, DEFAULT_ARENA_ALIGN).unwrap();

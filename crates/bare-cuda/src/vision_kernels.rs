@@ -266,11 +266,11 @@ impl VisionKernels {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CudaContext, CudaDevice, DeviceBuffer};
+    use crate::{CudaContext, DeviceBuffer};
 
     #[test]
     fn vision_kernels_match_cpu() {
-        let dev = CudaDevice::get(0).unwrap();
+        let Some(dev) = crate::test_device() else { return };
         let _ctx = CudaContext::primary(&dev).unwrap();
         let vk = VisionKernels::load().unwrap();
         let stream = CudaStream::new().unwrap();

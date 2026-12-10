@@ -76,3 +76,18 @@ pub use vision::{
     VisionEngine,
 };
 pub use weights::{DsparkWeights, InklingTextWeights};
+
+#[cfg(test)]
+pub(crate) fn load_or_skip_for_headroom<T>(result: Result<T, String>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error)
+            if error.contains("insufficient unified memory headroom")
+                || error.contains("exceed Anti-Zombie hard ceiling") =>
+        {
+            eprintln!("skipping: {error}");
+            None
+        }
+        Err(error) => panic!("{error}"),
+    }
+}

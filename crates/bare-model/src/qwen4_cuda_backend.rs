@@ -2455,7 +2455,7 @@ mod lora_tests {
     use crate::model_engine::{BareModelEngine, SpecTargetEngine};
     use crate::qwen4_engine::{ExpertMode, Qwen4Engine, Qwen4TapMode};
     use crate::qwen4_spec::{generate_dflash2_greedy, SpecOptions};
-    use crate::{DFlash2Config, DFlash2Engine};
+    use crate::{load_or_skip_for_headroom, DFlash2Config, DFlash2Engine};
 
     static GPU: Mutex<()> = Mutex::new(());
 
@@ -2748,11 +2748,11 @@ mod lora_tests {
         )
     }
 
-    fn engine(dir: &std::path::Path, fp8: bool) -> Qwen4Engine {
+    fn engine(dir: &std::path::Path, fp8: bool) -> Option<Qwen4Engine> {
         let taps = DFlash2Config::from_dir(&dir.join("Dflash2"))
             .unwrap()
             .target_layer_ids;
-        let mut e = Qwen4Engine::load_cuda_on_device(
+        let mut e = load_or_skip_for_headroom(Qwen4Engine::load_cuda_on_device(
             dir,
             0,
             512,
@@ -2761,10 +2761,9 @@ mod lora_tests {
             taps,
             Qwen4TapMode::AttnHcMixInput,
             &MemoryGuard::new(Default::default()),
-        )
-        .unwrap();
+        ))?;
         e.set_full_prefill_logits(true);
-        e
+        Some(e)
     }
 
     fn prompt() -> Vec<u32> {
@@ -2809,10 +2808,10 @@ mod lora_tests {
         let cfg = Qwen4Config::from_dir(&dir).unwrap();
         let (a, b) = adapters(&cfg);
         for fp8 in [false, true] {
-            let mut base = engine(&dir, fp8);
+            let Some(mut base) = engine(&dir, fp8) else { return };
             let (base_pre, base_dec) = run(&mut base);
             drop(base);
-            let mut dynamic = engine(&dir, fp8);
+            let Some(mut dynamic) = engine(&dir, fp8) else { return };
             let infos = dynamic
                 .load_lora_adapters(&[a.clone(), b.clone()], false)
                 .unwrap();
@@ -2821,7 +2820,7 @@ mod lora_tests {
             dynamic.select_lora(Some("a")).unwrap();
             let (dyn_pre, dyn_dec) = run(&mut dynamic);
             drop(dynamic);
-            let mut merged = engine(&dir, fp8);
+            let Some(mut merged) = engine(&dir, fp8) else { return };
             let info = merged
                 .load_lora_adapters(std::slice::from_ref(&a), true)
                 .unwrap();
@@ -2850,12 +2849,12 @@ mod lora_tests {
         let Some(dir) = synthetic() else { return };
         let cfg = Qwen4Config::from_dir(&dir).unwrap();
         let (a, b) = adapters(&cfg);
-        let mut plain = engine(&dir, false);
+        let Some(mut plain) = engine(&dir, false) else { return };
         let base_ref = run(&mut plain);
         drop(plain);
         // "c": routed-expert LoRA (shared-A 3D gate_up + per-expert w2) on layer 2
         let (c, ..) = expert_adapter(&cfg, 2, "c");
-        let mut e = engine(&dir, false);
+        let Some(mut e) = engine(&dir, false) else { return };
         e.load_lora_adapters(&[a.clone(), b.clone(), c.clone()], false)
             .unwrap();
         assert!(e
@@ -2939,13 +2938,14 @@ mod lora_tests {
         );
 
         // DFlash2 speculative greedy == plain greedy under an adapter, across switches
-        let mut draft = DFlash2Engine::load(
+        let Some(mut draft) = load_or_skip_for_headroom(DFlash2Engine::load(
             &dir.join("Dflash2"),
             &e,
             &MemoryGuard::new(Default::default()),
             512,
-        )
-        .unwrap();
+        )) else {
+            return;
+        };
         let options = SpecOptions {
             max_new_tokens: 12,
             draft_steps: 4,
@@ -3135,7 +3135,11 @@ mod lora_tests {
         for mode in [ExpertMode::W4A16, ExpertMode::W4A4] {
             let device = bare_cuda::CudaDevice::get(0).unwrap();
             let ctx = CudaContext::primary(&device).unwrap();
-            let mut be = CudaQwen4Backend::load(&dir, ctx, 512, false, mode, &guard).unwrap();
+            let Some(mut be) = load_or_skip_for_headroom(CudaQwen4Backend::load(
+                &dir, ctx, 512, false, mode, &guard,
+            )) else {
+                return;
+            };
             let infos = be.load_lora(std::slice::from_ref(&spec), false).unwrap();
             assert_eq!(infos[0].num_modules, 3);
             assert!(be.load_lora(std::slice::from_ref(&spec), true).is_err());
@@ -3280,8 +3284,8 @@ mod lora_tests {
 
     const LANE_STEPS: usize = 10;
 
-    fn solo_trace(dir: &std::path::Path, specs: &[LoraAdapterSpec], name: Option<&str>) -> Trace {
-        let mut e = engine(dir, false);
+    fn solo_trace(dir: &std::path::Path, specs: &[LoraAdapterSpec], name: Option<&str>) -> Option<Trace> {
+        let mut e = engine(dir, false)?;
         e.set_full_prefill_logits(false);
         e.load_lora_adapters(specs, false).unwrap();
         e.select_lora(name).unwrap();
@@ -3293,7 +3297,7 @@ mod lora_tests {
             toks.push(t);
             logits.push(bits(e.logits()));
         }
-        (toks, logits)
+        Some((toks, logits))
     }
 
     #[test]
@@ -3305,10 +3309,14 @@ mod lora_tests {
         let (c, ..) = expert_adapter(&cfg, 2, "c");
         let specs = [a, b, c];
         let names = [Some("a"), Some("b"), Some("c"), None];
-        let solo: Vec<Trace> = names.iter().map(|n| solo_trace(&dir, &specs, *n)).collect();
+        let Some(solo): Option<Vec<Trace>> =
+            names.iter().map(|n| solo_trace(&dir, &specs, *n)).collect()
+        else {
+            return;
+        };
         let guard = MemoryGuard::new(Default::default());
         let t0 = std::time::Instant::now();
-        let mut lanes = Qwen4Engine::load_paged_cuda_lanes(
+        let Some(mut lanes) = load_or_skip_for_headroom(Qwen4Engine::load_paged_cuda_lanes(
             &dir,
             0,
             2,
@@ -3320,8 +3328,9 @@ mod lora_tests {
             &specs,
             false,
             &guard,
-        )
-        .unwrap();
+        )) else {
+            return;
+        };
         let load_ms = t0.elapsed().as_secs_f64() * 1e3;
         assert_eq!(lanes.len(), 2);
         assert!(lanes[0]

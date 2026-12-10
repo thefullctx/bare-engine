@@ -891,12 +891,31 @@ pub fn run_smoke_test(ctx: &CudaContext) -> Result<SmokeResult, CudaError> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_device() -> Option<CudaDevice> {
+    const CUDA_ERROR_STUB_LIBRARY: CUresult = 34;
+    const CUDA_ERROR_NO_DEVICE: CUresult = 100;
+
+    match CudaDevice::count() {
+        Ok(count) if count > 0 => Some(CudaDevice::get(0).expect("failed to get CUDA device 0")),
+        Ok(_) => {
+            eprintln!("skipping: no CUDA device");
+            None
+        }
+        Err(error) if matches!(error.code, CUDA_ERROR_STUB_LIBRARY | CUDA_ERROR_NO_DEVICE) => {
+            eprintln!("skipping: {error}");
+            None
+        }
+        Err(error) => panic!("{error}"),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn gpu_smoke_vec_add_and_bandwidth() {
-        let dev = CudaDevice::get(0).expect("failed to get CUDA device 0");
+        let Some(dev) = test_device() else { return };
         let info = dev.info().expect("failed to query device info");
         assert!(info.sm_count > 0);
         let ctx = CudaContext::primary(&dev).expect("failed to retain primary context");

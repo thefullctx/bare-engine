@@ -326,11 +326,11 @@ impl Fp8DenseKernels {
 mod tests {
     use super::*;
     use crate::kernels::InklingKernels;
-    use crate::{CudaContext, CudaDevice, DeviceBuffer};
+    use crate::{CudaContext, DeviceBuffer};
 
     #[test]
     fn fp8_dense_quantize_and_gemm_matches_bf16() {
-        let dev = CudaDevice::get(0).unwrap();
+        let Some(dev) = crate::test_device() else { return };
         let _ctx = CudaContext::primary(&dev).unwrap();
         let fp8k = Fp8DenseKernels::load().unwrap();
         let ik = InklingKernels::load().unwrap();
@@ -582,7 +582,7 @@ mod tests {
 
     #[test]
     fn fp8_dense_rows_are_bit_exact_across_m() {
-        let dev = CudaDevice::get(0).unwrap();
+        let Some(dev) = crate::test_device() else { return };
         let _ctx = CudaContext::primary(&dev).unwrap();
         let fp8k = Fp8DenseKernels::load().unwrap();
         let stream = CudaStream::new().unwrap();
@@ -672,7 +672,7 @@ mod tests {
 
     #[test]
     fn fp8_dense_mma_prefill_matches_exact_fp8() {
-        let dev = CudaDevice::get(0).unwrap();
+        let Some(dev) = crate::test_device() else { return };
         let _ctx = CudaContext::primary(&dev).unwrap();
         let fp8k = Fp8DenseKernels::load().unwrap();
         let stream = CudaStream::new().unwrap();
@@ -790,7 +790,7 @@ mod tests {
     #[ignore]
     fn fp8_dense_bench() {
         use crate::CudaEvent;
-        let dev = CudaDevice::get(0).unwrap();
+        let Some(dev) = crate::test_device() else { return };
         let _ctx = CudaContext::primary(&dev).unwrap();
         let fp8k = Fp8DenseKernels::load().unwrap();
         let ik = InklingKernels::load().unwrap();

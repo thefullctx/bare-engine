@@ -4235,14 +4235,14 @@ impl InklingKernels {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CudaContext, CudaDevice, CudaGraphExec, DeviceBuffer};
+    use crate::{CudaContext, CudaGraphExec, DeviceBuffer};
 
     #[test]
     fn inkling2_cubin_loads_and_graph_exec_works() {
-        let dev = CudaDevice::get(0).unwrap();
+        let Some(dev) = crate::test_device() else { return };
         let _ctx = CudaContext::primary(&dev).unwrap();
         let kernels = InklingKernels::load().unwrap();
-        let stream = CudaStream::new().unwrap();
+        let stream = CudaStream::new_non_blocking().unwrap();
 
         let mut buf = DeviceBuffer::alloc_managed(4 * 4).unwrap();
         unsafe {
@@ -4269,7 +4269,7 @@ mod tests {
 
     #[test]
     fn gpu_argmax_rows_works() {
-        let dev = CudaDevice::get(0).unwrap();
+        let Some(dev) = crate::test_device() else { return };
         let _ctx = CudaContext::primary(&dev).unwrap();
         let kernels = InklingKernels::load().unwrap();
         let stream = CudaStream::new().unwrap();
@@ -4303,7 +4303,7 @@ mod tests {
 
     #[test]
     fn tensor_core_mma_batched_gemm_matches_cpu() {
-        let dev = CudaDevice::get(0).unwrap();
+        let Some(dev) = crate::test_device() else { return };
         let _ctx = CudaContext::primary(&dev).unwrap();
         let kernels = InklingKernels::load().unwrap();
         let stream = CudaStream::new().unwrap();
@@ -4394,7 +4394,7 @@ mod tests {
 
     #[test]
     fn swa_ring_buffer_kv_matches_linear() {
-        let dev = CudaDevice::get(0).unwrap();
+        let Some(dev) = crate::test_device() else { return };
         let _ctx = CudaContext::primary(&dev).unwrap();
         let kernels = InklingKernels::load().unwrap();
         let stream = CudaStream::new().unwrap();
@@ -4508,7 +4508,7 @@ mod tests {
 
     #[test]
     fn flash_splitk_attention_matches_reference() {
-        let dev = CudaDevice::get(0).unwrap();
+        let Some(dev) = crate::test_device() else { return };
         let _ctx = CudaContext::primary(&dev).unwrap();
         let kernels = InklingKernels::load().unwrap();
         let stream = CudaStream::new().unwrap();
