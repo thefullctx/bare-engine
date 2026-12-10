@@ -627,8 +627,7 @@ struct CompletionReq {
     #[serde(default)]
     model: Option<String>,
     prompt: String,
-    #[serde(default = "default_max_tokens")]
-    max_tokens: usize,
+    max_tokens: Option<Value>,
     #[serde(default = "one_choice")]
     n: usize,
     #[serde(default)]
@@ -650,8 +649,8 @@ struct ChatCompletionReq {
     messages: Vec<Value>,
     enable_thinking: Option<bool>,
     chat_template_kwargs: Option<ChatTemplateKwargs>,
-    max_completion_tokens: Option<usize>,
-    max_tokens: Option<usize>,
+    max_completion_tokens: Option<Value>,
+    max_tokens: Option<Value>,
     #[serde(default = "one_choice")]
     n: usize,
     #[serde(default)]
@@ -692,11 +691,29 @@ fn validate_choices(n: usize, stream: bool, temperature: f32) -> Result<(), Stri
     Ok(())
 }
 
+fn parse_token_limit(value: Option<&Value>, field: &str) -> Result<usize, String> {
+    let Some(value) = value else {
+        return Ok(default_max_tokens());
+    };
+    value
+        .as_u64()
+        .and_then(|limit| usize::try_from(limit).ok())
+        .filter(|&limit| limit > 0)
+        .ok_or_else(|| format!("{field} must be a positive integer"))
+}
+
+fn parse_completion_request(body: &[u8]) -> Result<(CompletionReq, usize), String> {
+    let parsed: CompletionReq = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    let max_tokens = parse_token_limit(parsed.max_tokens.as_ref(), "max_tokens")?;
+    Ok((parsed, max_tokens))
+}
+
 fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(GenerateParams, bool), String> {
     let mut parsed: ChatCompletionReq = serde_json::from_slice(body).map_err(|e| e.to_string())?;
-    if parsed.max_completion_tokens == Some(0) {
-        return Err("max_completion_tokens must be a positive integer".into());
-    }
+    let max_tokens = match parsed.max_completion_tokens.as_ref() {
+        Some(value) => parse_token_limit(Some(value), "max_completion_tokens")?,
+        None => parse_token_limit(parsed.max_tokens.as_ref(), "max_tokens")?,
+    };
     validate_choices(parsed.n, parsed.stream, parsed.temperature.unwrap_or(0.0))?;
     let thinking = parsed.chat_template_kwargs.unwrap_or_default();
     let reasoning_effort = thinking.resolve(
@@ -733,10 +750,7 @@ fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(Generate
             tools: parsed.tools,
             tool_choice: parsed.tool_choice,
             is_chat: true,
-            max_tokens: parsed
-                .max_completion_tokens
-                .or(parsed.max_tokens)
-                .unwrap_or_else(default_max_tokens),
+            max_tokens,
             temperature: parsed.temperature.unwrap_or(0.0),
             top_p: parsed.top_p.unwrap_or(1.0),
             seed: parsed.seed,
@@ -1395,14 +1409,10 @@ fn handle_connection<B: BatchInferenceBackend>(
             write_json_response(&mut stream, "200 OK", &catalog.models_json().to_string());
         }
         ("POST", "/v1/completions") => {
-            let parsed: CompletionReq = match serde_json::from_slice(&body) {
+            let (parsed, max_tokens) = match parse_completion_request(&body) {
                 Ok(v) => v,
                 Err(e) => {
-                    write_json_response(
-                        &mut stream,
-                        "400 Bad Request",
-                        &json!({"error": e.to_string()}).to_string(),
-                    );
+                    write_openai_error(&mut stream, "400 Bad Request", "invalid_request_error", &e);
                     return;
                 }
             };
@@ -1417,7 +1427,7 @@ fn handle_connection<B: BatchInferenceBackend>(
                 tools: None,
                 tool_choice: None,
                 is_chat: false,
-                max_tokens: parsed.max_tokens,
+                max_tokens,
                 temperature: parsed.temperature.unwrap_or(0.0),
                 top_p: parsed.top_p.unwrap_or(1.0),
                 seed: parsed.seed,
@@ -1936,6 +1946,9 @@ mod tests {
             (json!({"max_tokens": 1024}), 1024),
             (json!({"max_completion_tokens": 4096, "max_tokens": 1024}), 4096),
             (json!({"max_completion_tokens": null, "max_tokens": 1024}), 1024),
+            (json!({"max_completion_tokens": 4096, "max_tokens": 0}), 4096),
+            (json!({"max_completion_tokens": null, "max_tokens": null}), 512),
+            (json!({"max_tokens": null}), 512),
             (json!({}), 512),
         ] {
             body["messages"] = json!([{"role":"user","content":"Hello"}]);
@@ -2679,28 +2692,49 @@ mod routing_tests {
     }
 
     #[test]
-    fn chat_completion_rejects_zero_max_completion_tokens() {
-        for stream in [false, true] {
-            let request = json!({
+    fn openai_routes_reject_invalid_token_limits() {
+        for (path, field, base) in [
+            ("/v1/chat/completions", "max_completion_tokens", json!({
                 "messages": [{"role": "user", "content": "Hello"}],
-                "max_completion_tokens": 0,
                 "max_tokens": 32,
-                "stream": stream,
-            });
-            let (status, body) = exchange(
-                Single,
-                "POST",
-                "/v1/chat/completions",
-                &request.to_string(),
-            );
-            assert_eq!(status, "HTTP/1.1 400 Bad Request", "{body}");
-            let error: Value = serde_json::from_str(&body).unwrap();
-            assert_eq!(error["error"]["type"], "invalid_request_error");
-            assert_eq!(
-                error["error"]["message"],
-                "max_completion_tokens must be a positive integer"
-            );
+            })),
+            ("/v1/chat/completions", "max_tokens", json!({
+                "messages": [{"role": "user", "content": "Hello"}],
+                "max_completion_tokens": null,
+            })),
+            ("/v1/completions", "max_tokens", json!({"prompt": "Hello"})),
+        ] {
+            for value in [json!(0), json!(-1), json!(1.5)] {
+                for stream in [false, true] {
+                    let mut request = base.clone();
+                    request[field] = value.clone();
+                    request["stream"] = json!(stream);
+                    let (status, body) = exchange(Single, "POST", path, &request.to_string());
+                    assert_eq!(status, "HTTP/1.1 400 Bad Request", "{body}");
+                    let error: Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(error["error"]["type"], "invalid_request_error");
+                    assert_eq!(error["error"]["message"], format!("{field} must be a positive integer"));
+                }
+            }
         }
+    }
+
+    #[test]
+    fn completion_accepts_null_token_limit_as_the_default() {
+        let body = r#"{"prompt":"Hello","max_tokens":null}"#;
+        let (_, max_tokens) = parse_completion_request(body.as_bytes()).unwrap();
+        assert_eq!(max_tokens, 512);
+        let (status, response) = exchange(Single, "POST", "/v1/completions", body);
+        assert_eq!(status, "HTTP/1.1 200 OK", "{response}");
+    }
+
+    #[test]
+    fn completion_parse_errors_use_the_openai_envelope() {
+        let (status, body) = exchange(Single, "POST", "/v1/completions", "{}");
+        assert_eq!(status, "HTTP/1.1 400 Bad Request", "{body}");
+        let error: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(error["error"]["type"], "invalid_request_error");
+        assert!(error["error"]["message"].as_str().unwrap().contains("prompt"));
     }
 
     #[test]
