@@ -132,9 +132,20 @@ mod tests {
 
     #[test]
     fn arena_alignment_reset_and_oom() {
-        if CudaDevice::count().unwrap_or(0) <= 0 {
-            eprintln!("skipping: no CUDA device");
-            return;
+        const CUDA_ERROR_STUB_LIBRARY: i32 = 34;
+        const CUDA_ERROR_NO_DEVICE: i32 = 100;
+
+        match CudaDevice::count() {
+            Ok(count) if count > 0 => {}
+            Ok(_) => {
+                eprintln!("skipping: no CUDA device");
+                return;
+            }
+            Err(error) if matches!(error.code, CUDA_ERROR_STUB_LIBRARY | CUDA_ERROR_NO_DEVICE) => {
+                eprintln!("skipping: {error}");
+                return;
+            }
+            Err(error) => panic!("{error}"),
         }
         let dev = CudaDevice::get(0).expect("CUDA device 0");
         let _ctx = CudaContext::primary(&dev).expect("primary ctx");
