@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 
 use bare_cuda::{copy_from_device_sync, copy_to_device_sync};
+use bare_runtime::mem_guard::{HostMemInfo, MemoryGuard};
 
 use crate::dflash2::SpecSnapshot;
 use crate::lora::{AdapterFingerprint, BASE_ADAPTER_FP};
@@ -115,8 +116,10 @@ impl Qwen4DeviceStateView {
         let block_keys = blocks * self.indexer_head_dim * 2;
         let tail = (pos % self.indexer_compress_ratio.max(1)) * self.indexer_head_dim * 2;
         for i in 0..self.num_qsa {
-            out.push((self.qsa_k_bf16[i], kv));
-            out.push((self.qsa_v_bf16[i], kv));
+            // Paged lanes size the payload before allocating contiguous K/V staging.
+            // Device transfers validate the pointer counts before using these addresses.
+            out.push((self.qsa_k_bf16.get(i).copied().unwrap_or(0), kv));
+            out.push((self.qsa_v_bf16.get(i).copied().unwrap_or(0), kv));
             out.push((self.qsa_indexer_block_keys_bf16[i], block_keys));
             out.push((self.qsa_indexer_raw_tail_bf16[i], tail));
         }
@@ -136,7 +139,7 @@ impl Qwen4DeviceStateView {
         out
     }
 
-    fn payload_bytes(&self, pos: usize) -> usize {
+    pub(crate) fn payload_bytes(&self, pos: usize) -> usize {
         self.segments(pos).iter().map(|(_, n)| n).sum()
     }
 }
@@ -468,6 +471,7 @@ pub struct Qwen4PrefixCache {
     entries: VecDeque<Qwen4Snapshot>,
     max_bytes: usize,
     used_bytes: usize,
+    host_memory_floor: Option<u64>,
     metadata: Qwen4CacheMetadata,
     l2: Option<SsdPrefixTier>,
     stats: Qwen4CacheStats,
@@ -476,6 +480,29 @@ pub struct Qwen4PrefixCache {
 }
 
 impl Qwen4PrefixCache {
+    pub fn for_paged_serving(
+        guard: &MemoryGuard,
+        host: &HostMemInfo,
+        percent: u8,
+        metadata: Qwen4CacheMetadata,
+        l2: Option<SsdPrefixTier>,
+    ) -> Result<Self, String> {
+        if percent > 95 {
+            return Err("Qwen4 RAM prefix cache percentage must be 0..=95".into());
+        }
+        let budget = guard.compute_budget_from_info(host, 0).map_err(|error| error.to_string())?;
+        // Keep RAM outside an explicit --max-mem-gb cap available for co-resident
+        // workloads. MemAvailable does not distinguish their allocations from BARE's.
+        let outside_limit = host.mem_total_bytes.saturating_sub(budget.effective_total_bytes);
+        let available = host.mem_available_bytes.min(host.mem_total_bytes)
+            .saturating_sub(outside_limit);
+        let max_bytes = (u128::from(available) * u128::from(percent) / 100) as u64;
+        let max_bytes = max_bytes.min(available.saturating_sub(budget.os_reserve_bytes));
+        let mut cache = Self::new(max_bytes as usize, metadata, l2)?;
+        cache.host_memory_floor = Some(outside_limit.saturating_add(budget.os_reserve_bytes));
+        Ok(cache)
+    }
+
     pub fn new(
         max_bytes: usize,
         metadata: Qwen4CacheMetadata,
@@ -490,6 +517,7 @@ impl Qwen4PrefixCache {
             entries: VecDeque::new(),
             max_bytes,
             used_bytes: 0,
+            host_memory_floor: None,
             metadata,
             l2,
             stats: Qwen4CacheStats::default(),
@@ -508,6 +536,10 @@ impl Qwen4PrefixCache {
 
     pub fn used_bytes(&self) -> usize {
         self.used_bytes
+    }
+
+    pub fn capacity_bytes(&self) -> usize {
+        self.max_bytes
     }
 
     pub fn metadata(&self) -> &Qwen4CacheMetadata {
@@ -546,21 +578,78 @@ impl Qwen4PrefixCache {
             ));
         }
         let bytes = snapshot.host_bytes();
-        while self.used_bytes + bytes > self.max_bytes && !self.entries.is_empty() {
-            let old = self.entries.pop_front().expect("non-empty LRU");
-            self.used_bytes = self.used_bytes.saturating_sub(old.host_bytes());
-            self.stats.l1_evictions += 1;
-        }
         if bytes > self.max_bytes {
             return Err(format!(
                 "Qwen4 snapshot {bytes} bytes exceeds L1 budget {}",
                 self.max_bytes
             ));
         }
+        self.evict_to_fit(bytes);
         self.used_bytes += bytes;
         self.entries.push_back(snapshot);
         self.stats.stores += 1;
         Ok(())
+    }
+
+    fn evict_oldest(&mut self) {
+        let old = self.entries.pop_front().expect("non-empty LRU");
+        self.used_bytes -= old.host_bytes();
+        self.stats.l1_evictions += 1;
+    }
+
+    fn evict_to_fit(&mut self, bytes: usize) {
+        while self.used_bytes > self.max_bytes - bytes {
+            self.evict_oldest();
+        }
+    }
+
+    /// Make space before allocating the snapshot and any temporary copies.
+    pub(crate) fn prepare_memory(&mut self, retained: usize, temporary: usize) -> bool {
+        self.prepare_memory_with(retained, temporary, false, read_available)
+    }
+
+    /// Optional SSD I/O can use free headroom without displacing RAM snapshots.
+    pub(crate) fn has_headroom(&self, temporary: usize) -> bool {
+        self.host_memory_floor.is_none_or(|floor| {
+            read_available().is_some_and(|available| {
+                available >= floor.saturating_add(temporary as u64)
+            })
+        })
+    }
+
+    fn prepare_memory_with(
+        &mut self,
+        retained: usize,
+        temporary: usize,
+        keep_latest: bool,
+        mut available: impl FnMut() -> Option<u64>,
+    ) -> bool {
+        if retained > self.max_bytes {
+            return false;
+        }
+        self.evict_to_fit(retained);
+        if let Some(floor) = self.host_memory_floor {
+            let needed = floor.saturating_add(retained as u64).saturating_add(temporary as u64);
+            while let Some(bytes) = available() {
+                if bytes >= needed {
+                    return true;
+                }
+                if self.entries.len() <= usize::from(keep_latest) {
+                    break;
+                }
+                self.evict_oldest();
+            }
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn prepare_restore(&mut self, index: Option<usize>, temporary: usize) -> bool {
+        if let Some(index) = index {
+            let snapshot = self.entries.remove(index).expect("selected L1 snapshot");
+            self.entries.push_back(snapshot);
+        }
+        self.prepare_memory_with(0, temporary, index.is_some(), read_available)
     }
 
     /// `(entry index, reusable tokens)` for the longest strict token prefix among the
@@ -593,6 +682,23 @@ impl Qwen4PrefixCache {
         index: usize,
         view: &mut Qwen4DeviceStateView,
     ) -> Result<(Vec<u32>, usize), String> {
+        self.restore_entry(index, view, false)
+    }
+
+    /// Restore the entry selected by `prepare_restore` without recapturing it.
+    pub(crate) fn restore_latest(
+        &mut self,
+        view: &mut Qwen4DeviceStateView,
+    ) -> Result<(Vec<u32>, usize), String> {
+        self.restore_entry(self.entries.len().saturating_sub(1), view, true)
+    }
+
+    fn restore_entry(
+        &mut self,
+        index: usize,
+        view: &mut Qwen4DeviceStateView,
+        retain: bool,
+    ) -> Result<(Vec<u32>, usize), String> {
         if self.entries.get(index).is_some_and(|e| e.adapter_fp != self.active_adapter_fp) {
             self.stats.rejected += 1;
             return Err(format!("L1 Qwen4 snapshot {index} belongs to a different LoRA adapter"));
@@ -605,6 +711,10 @@ impl Qwen4PrefixCache {
         let tokens = snapshot.tokens.clone();
         let pos = snapshot.pos;
         snapshot.restore_to_device(view)?;
+        if retain {
+            self.used_bytes += snapshot.host_bytes();
+            self.entries.push_back(snapshot);
+        }
         self.stats.l1_restores += 1;
         Ok((tokens, pos))
     }
@@ -673,6 +783,11 @@ impl Qwen4PrefixCache {
     pub fn ssd_tier(&self) -> Option<&SsdPrefixTier> {
         self.l2.as_ref()
     }
+}
+
+fn read_available() -> Option<u64> {
+    let host = HostMemInfo::read_proc_meminfo().ok()?;
+    Some(host.mem_available_bytes.min(host.mem_total_bytes))
 }
 
 // Small extension trait so `new` can verify the on-disk tier identity without exposing
@@ -761,6 +876,54 @@ mod tests {
     use bare_cuda::{CudaContext, CudaDevice, DeviceBuffer};
     use crate::prefix_cache::ssd_cache::SsdCacheConfig;
     use std::collections::HashMap;
+    use bare_runtime::mem_guard::{MemoryGuardConfig, GIB};
+
+    #[test]
+    fn paged_ram_budget_respects_percentage_and_os_reserve() {
+        let host = HostMemInfo {
+            mem_total_bytes: 128 * GIB,
+            mem_available_bytes: 20 * GIB,
+            swap_total_bytes: 0,
+            swap_free_bytes: 0,
+        };
+        let guard = MemoryGuard::new(MemoryGuardConfig::default());
+        for (percent, cap_gib) in [(95, 8), (25, 5), (0, 0)] {
+            let cache = Qwen4PrefixCache::for_paged_serving(
+                &guard, &host, percent, metadata(false), None,
+            )
+            .unwrap();
+            assert_eq!(cache.capacity_bytes() as u64, cap_gib * GIB, "{percent}%");
+        }
+        let guard = MemoryGuard::new(MemoryGuardConfig {
+            os_reserve_bytes: Some(0),
+            ..Default::default()
+        });
+        let cache =
+            Qwen4PrefixCache::for_paged_serving(&guard, &host, 95, metadata(false), None).unwrap();
+        assert_eq!(cache.capacity_bytes() as u64, 19 * GIB);
+    }
+
+    #[test]
+    fn paged_ram_cache_evicts_before_a_capture_when_live_headroom_drops() {
+        let mut cache = Qwen4PrefixCache::new(32, metadata(false), None).unwrap();
+        cache.host_memory_floor = Some(100);
+        let view = Qwen4DeviceStateView { pos: 1, ..Default::default() };
+        for token in [1, 2] {
+            let snapshot =
+                Qwen4Snapshot::capture_from_device(&view, &[token], cache.metadata(), None)
+                    .unwrap();
+            cache.put(snapshot).unwrap();
+        }
+
+        let mut available = [108, 112].into_iter();
+        assert!(cache.prepare_memory_with(4, 8, false, || available.next()));
+        assert_eq!(cache.stored_slots(), 1);
+        let policy = Qwen4CacheUse { min_trailing: 1, has_visual: false };
+        assert_eq!(cache.best(&[1, 3], policy), None);
+        assert_eq!(cache.best(&[2, 3], policy), Some((0, 1)));
+        assert!(!cache.prepare_memory_with(0, 12, true, || Some(108)));
+        assert_eq!(cache.stored_slots(), 1);
+    }
 
     fn metadata(fp8: bool) -> Qwen4CacheMetadata {
         Qwen4CacheMetadata {

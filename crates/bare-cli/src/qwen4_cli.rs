@@ -26,12 +26,14 @@ use bare_model::{
     Qwen4StreamEvent, Qwen4StreamParser, Qwen4Tokenizer, SamplingParams, SpecTargetEngine,
     SuffixLookup,
 };
-use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig, GIB, MIB};
+use bare_runtime::mem_guard::{HostMemInfo, MemoryGuard, MemoryGuardConfig, GIB};
 use bare_server::{
     BatchInferenceBackend, BatchRequest, GenerateParams, GenerateStats, InferenceBackend,
     ResponseFormat, ServedModelInfo, StreamEvent, WireChat, MODEL_NOT_FOUND_PREFIX,
 };
 use serde_json::Value;
+
+pub(crate) const DEFAULT_PREFIX_CACHE_RAM_PERCENT: u8 = 95;
 
 /// Default advertised context for a Qwen4 lane.
 pub const DEFAULT_QWEN4_CONTEXT: usize = 262_144;
@@ -1611,6 +1613,7 @@ impl Qwen4MultiLaneServeBackend {
         model_dir: &Path,
         model_id: String,
         opts: &Qwen4CliOptions,
+        prefix_cache_ram_percent: u8,
     ) -> Result<Option<Self>, String> {
         if opts.lanes <= 1 {
             return Ok(None);
@@ -1671,7 +1674,18 @@ impl Qwen4MultiLaneServeBackend {
                 .map(|cfg| SsdPrefixTier::open(cfg, meta.fingerprint()))
                 .transpose()?,
         };
-        let cache = Qwen4PrefixCache::new(512 * MIB as usize, meta, l2)?;
+        let host = HostMemInfo::read_proc_meminfo().map_err(|error| error.to_string())?;
+        let cache = Qwen4PrefixCache::for_paged_serving(
+            &guard,
+            &host,
+            prefix_cache_ram_percent,
+            meta,
+            l2,
+        )?;
+        eprintln!(
+            "Qwen4 RAM prefix cache: {:.2} GiB budget (--prefix-cache-ram-percent {prefix_cache_ram_percent})",
+            cache.capacity_bytes() as f64 / GIB as f64,
+        );
         let mut factory_lanes = lanes.into_iter();
         let inner = Qwen4ServingBackend::from_factory(model_dir, opts.lanes, Some(cache), |_| {
             factory_lanes

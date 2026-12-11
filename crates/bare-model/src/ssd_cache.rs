@@ -302,6 +302,39 @@ impl SsdPrefixTier {
         Ok(self.staging.as_mut().unwrap())
     }
 
+    fn staging_growth(&self, bytes: usize) -> usize {
+        // A larger transfer releases the existing buffer before allocating its replacement.
+        bytes.saturating_sub(self.staging.as_ref().map_or(0, RegisteredStagingBuffer::len))
+    }
+
+    fn spill_file_size(
+        &self,
+        tokens: usize,
+        payload: usize,
+        adapter: AdapterFingerprint,
+    ) -> Option<(usize, usize)> {
+        let header = header_block_bytes(tokens, &adapter);
+        let file_bytes = header + align_up(payload, STAGING_ALIGN);
+        (tokens > 0 && file_bytes as u64 <= self.cfg.max_bytes).then_some((header, file_bytes))
+    }
+
+    /// Additional registered memory for an eligible spill.
+    pub(crate) fn spill_staging_growth(
+        &self,
+        tokens: usize,
+        payload: usize,
+        adapter: AdapterFingerprint,
+    ) -> Option<usize> {
+        let (_, file_bytes) = self.spill_file_size(tokens, payload, adapter)?;
+        Some(self.staging_growth(file_bytes))
+    }
+
+    /// Reused tokens and additional registered memory for the best disk hit.
+    pub(crate) fn restore_staging_growth(&self, prompt: &[u32], has_visual: bool) -> Option<(usize, usize)> {
+        let (index, rows) = self.best(prompt, has_visual)?;
+        Some((rows, self.staging_growth(self.entries[index].file_bytes as usize)))
+    }
+
     /// Writes the live conversation of `src` to disk under the active adapter (replacing
     /// an entry of that adapter with the same token history). Returns `Ok(false)` when
     /// there is nothing storable or it does not fit the budget.
@@ -318,11 +351,11 @@ impl SsdPrefixTier {
             return Ok(false);
         }
         let payload = src.ssd_payload_bytes(pos);
-        let header = header_block_bytes(tokens.len(), &adapter);
-        let file_bytes = (header + align_up(payload, STAGING_ALIGN)) as u64;
-        if file_bytes > self.cfg.max_bytes {
+        let Some((header, file_bytes)) = self.spill_file_size(tokens.len(), payload, adapter)
+        else {
             return Ok(false);
-        }
+        };
+        let file_bytes = file_bytes as u64;
         let fp = self.fp;
         let buf = self.staging(file_bytes as usize)?;
         let dev = buf.device_ptr();
@@ -849,6 +882,16 @@ mod tests {
     }
 
     #[test]
+    fn spill_preflight_rejects_an_entry_larger_than_the_disk_cap() {
+        let dir = tmpdir("spill-preflight");
+        let src = FakeSource::new(vec![1], 4096);
+        let tier = SsdPrefixTier::open(SsdCacheConfig::new(&dir, 8192), src.fp).unwrap();
+        assert_eq!(tier.spill_staging_growth(1, 4096, BASE_ADAPTER_FP), Some(8192));
+        assert_eq!(tier.spill_staging_growth(1, 4097, BASE_ADAPTER_FP), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn checksum_detects_changes_and_lengths() {
         let a = vec![7u8; 1000];
         let mut b = a.clone();
@@ -889,6 +932,7 @@ mod tests {
         let mut blank = FakeSource::new(vec![9], row);
         let mut prompt: Vec<u32> = (1..=40).collect();
         prompt.push(41);
+        assert_eq!(tier.restore_staging_growth(&prompt, false), Some((40, 0)));
         // Touch A so B becomes least recently used.
         assert_eq!(tier.restore(&mut blank, &prompt, false).unwrap(), 40);
         assert_eq!((blank.pos, &blank.tokens, &blank.state), (a.pos, &a.tokens, &a.state));

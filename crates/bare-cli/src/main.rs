@@ -3031,6 +3031,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         ..Default::default()
     };
     let mut prefix_slots: Option<usize> = None;
+    let mut prefix_cache_ram_percent = None;
     let mut batch_lanes: usize = 1;
 
     let mut engine_options = EngineOptions::default();
@@ -3050,6 +3051,13 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                 } else {
                     Some(parse_u64_flag(args, &mut i, "--prefix-slots")? as usize)
                 };
+            }
+            "--prefix-cache-ram-percent" => {
+                let percent = parse_u64_flag(args, &mut i, "--prefix-cache-ram-percent")?;
+                if percent > u64::from(qwen4_cli::DEFAULT_PREFIX_CACHE_RAM_PERCENT) {
+                    return Err("--prefix-cache-ram-percent must be 0..=95".into());
+                }
+                prefix_cache_ram_percent = Some(percent as u8);
             }
             "--api-key" => serve_config.api_key = Some(parse_str_flag(args, &mut i, "--api-key")?),
             "--cors-origin" => serve_config.cors_origin = Some(parse_str_flag(args, &mut i, "--cors-origin")?),
@@ -3087,6 +3095,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                 );
                 println!("--host defaults to BARE_HOST, else 127.0.0.1; --api-key to BARE_API_KEY; --cors-origin to BARE_CORS_ORIGIN (unset: no CORS headers).");
                 println!("SSD capacity defaults to 32.0 GiB. Flags override BARE_SSD_CACHE_DIR and BARE_SSD_CACHE_GB.");
+                println!("--prefix-cache-ram-percent <0..=95> sets the paged Qwen4 RAM cache ceiling (default: 95% of available RAM after loading, subject to the OS reserve).");
                 return Ok(());
             }
             other if !other.starts_with('-') && model_dir.is_none() => {
@@ -3109,7 +3118,11 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let model_spec =
         model_dir.ok_or_else(|| String::from("usage: bare serve <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), engine_options.use_spec)?;
-    if is_qwen4_dir(&dir) {
+    let qwen4 = is_qwen4_dir(&dir);
+    if prefix_cache_ram_percent.is_some() && (!qwen4 || batch_lanes == 1) {
+        return Err("--prefix-cache-ram-percent requires Qwen4 multi-lane serving (--batch-lanes 2..=8)".into());
+    }
+    if qwen4 {
         let mut opts = qwen4_cli_opts(
             engine_options.fp8_dense,
             engine_options.use_spec,
@@ -3133,6 +3146,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                 &dir,
                 model_id.clone(),
                 &opts,
+                prefix_cache_ram_percent.unwrap_or(qwen4_cli::DEFAULT_PREFIX_CACHE_RAM_PERCENT),
             )? {
                 println!(
                     "bare serve listening on http://{bind_addr} (qwen4_moe multi-lane, batch_lanes={batch_lanes}, spec={}, shortlist={}, auth={})",
@@ -3141,6 +3155,9 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                     serve_config.api_key.is_some()
                 );
                 return serve_http_with_config(&bind_addr, multi, serve_config);
+            }
+            if prefix_cache_ram_percent.is_some() {
+                return Err("--prefix-cache-ram-percent requires the Qwen4 paged multi-lane backend".into());
             }
         }
         let (backend, max_seq_len) = qwen4_cli::load_http_serve_backend(&dir, model_id, &opts)?;
@@ -3828,6 +3845,16 @@ mod inkling_cli_tests {
         }
         assert_eq!(options.lora_flags.specs.len(), 2);
         assert!(run_serve(&["--batch-lanes".into(), "9".into()]).is_err());
+    }
+
+    #[test]
+    fn serve_accepts_prefix_cache_ram_percent_from_zero_to_ninety_five() {
+        for percent in ["0", "50", "95"] {
+            let args = ["--prefix-cache-ram-percent", percent, "--help"].map(String::from);
+            assert!(run_serve(&args).is_ok(), "{percent}%");
+        }
+        let args = ["--prefix-cache-ram-percent", "96", "--help"].map(String::from);
+        assert!(run_serve(&args).unwrap_err().contains("0..=95"));
     }
 
     #[test]

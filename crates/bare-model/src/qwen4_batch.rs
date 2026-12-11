@@ -351,14 +351,12 @@ impl Qwen4LaneState {
 
     fn staging(
         &self,
-        rows: usize,
-        drafter: Option<Qwen4DrafterStateView>,
+        mut view: Qwen4DeviceStateView,
     ) -> Result<(Vec<KvPair>, Qwen4DeviceStateView), String> {
-        if rows > self.max_seq_len {
+        if view.pos > self.max_seq_len {
             return Err("checkpoint exceeds lane context".into());
         }
-        let mut view = self.view(rows, drafter);
-        let bytes = rows * KV_ROW_BYTES;
+        let bytes = view.pos * KV_ROW_BYTES;
         let staging: Vec<_> = (0..view.num_qsa)
             .map(|_| KvPair::new(bytes))
             .collect::<Result<_, _>>()?;
@@ -376,15 +374,34 @@ impl Qwen4LaneState {
         tokens: &[u32],
         drafter: Option<Qwen4DrafterStateView>,
     ) -> Result<bool, String> {
-        let (staging, view) = self.staging(tokens.len(), drafter)?;
-        pool.transfer(lane, &staging, tokens.len(), stream, false)?;
-        let spilled = cache.spill_to_l2(&view, tokens, tokens.len())?;
-        let snapshot = Qwen4Snapshot::capture_from_device(&view, tokens, cache.metadata(), None)?;
-        match cache.put(snapshot) {
-            Ok(()) => Ok(spilled),
-            Err(_) if spilled => Ok(true),
-            Err(error) => Err(error),
+        let view = self.view(tokens.len(), drafter);
+        let payload = view.payload_bytes(view.pos);
+        let snapshot_bytes = payload + std::mem::size_of_val(tokens);
+        let staging_bytes = 2 * view.num_qsa * view.pos * KV_ROW_BYTES;
+        // Capture holds a packed payload and a separate logits scratch copy.
+        let capture_bytes = payload + view.vocab_size * size_of::<f32>();
+        let save_in_ram = cache.prepare_memory(snapshot_bytes, staging_bytes + capture_bytes);
+        let spill = cache
+            .ssd_tier()
+            .and_then(|tier| tier.spill_staging_growth(tokens.len(), payload, cache.active_adapter()))
+            .is_some_and(|growth| {
+                // Packing also needs one payload and copies of the token history.
+                let transfer_bytes = growth + payload + 3 * std::mem::size_of_val(tokens);
+                cache.has_headroom(staging_bytes + transfer_bytes)
+            });
+        if !save_in_ram && !spill {
+            return Ok(false);
         }
+
+        let (staging, view) = self.staging(view)?;
+        pool.transfer(lane, &staging, tokens.len(), stream, false)?;
+        let spilled = spill && cache.spill_to_l2(&view, tokens, tokens.len())?;
+        // L2 can grow its registered staging buffer, so recheck host headroom.
+        if save_in_ram && (!spill || cache.prepare_memory(snapshot_bytes, capture_bytes)) {
+            let snapshot = Qwen4Snapshot::capture_from_device(&view, tokens, cache.metadata(), None)?;
+            cache.put(snapshot)?;
+        }
+        Ok(spilled)
     }
 
     pub fn restore(
@@ -401,45 +418,50 @@ impl Qwen4LaneState {
             has_visual: false,
         };
         let l1 = cache.best(prompt, use_);
-        let l2 = cache
+        let ram_rows = l1.map_or(0, |(_, rows)| rows);
+        let disk = cache
             .ssd_tier()
-            .map_or(0, |tier| tier.best_reuse(prompt, false));
-        let from_ssd = l2 > l1.map_or(0, |(_, tokens)| tokens);
-        let rows = if from_ssd {
-            l2
-        } else {
-            l1.map_or(0, |(_, rows)| rows)
-        };
-        if rows == 0 || rows >= prompt.len() {
-            return Ok(None);
+            .and_then(|tier| tier.restore_staging_growth(prompt, false))
+            .filter(|&(rows, _)| rows > ram_rows && rows < prompt.len());
+        let disk = disk.map(|(rows, growth)| (rows, Some(growth)));
+        let ram = l1.map(|(_, rows)| (rows, None));
+        for (rows, disk_growth) in disk.into_iter().chain(ram) {
+            let view = self.view(rows, drafter.clone());
+            let payload = view.payload_bytes(rows);
+            let staging_bytes = 2 * view.num_qsa * rows * KV_ROW_BYTES;
+            let fits = match disk_growth {
+                Some(growth) => cache.has_headroom(
+                    staging_bytes + growth + payload + (prompt.len() + 3 * rows) * size_of::<u32>(),
+                ),
+                None => {
+                    let scratch = payload + view.vocab_size * size_of::<f32>() + rows * size_of::<u32>();
+                    cache.prepare_restore(l1.map(|(index, _)| index), staging_bytes + scratch)
+                }
+            };
+            if !fits {
+                continue;
+            }
+            let (staging, mut view) = self.staging(view)?;
+            pool.reserve(lane, rows, stream)?;
+            let from_ssd = disk_growth.is_some();
+            let restored = if from_ssd {
+                cache.restore_from_l2(&mut view, prompt, use_)?
+            } else {
+                Some(cache.restore_latest(&mut view)?)
+            };
+            let Some((tokens, got)) = restored else {
+                return Ok(None);
+            };
+            if rows != got || tokens.as_slice() != &prompt[..rows] {
+                return Err("cache restored an unexpected Qwen4 prefix".into());
+            }
+            pool.transfer(lane, &staging, rows, stream, true)?;
+            return Ok(Some(CacheReuse {
+                tokens: rows,
+                from_ssd,
+            }));
         }
-        let (staging, mut view) = self.staging(rows, drafter)?;
-        pool.reserve(lane, rows, stream)?;
-        let restored = if from_ssd {
-            cache.restore_from_l2(&mut view, prompt, use_)?
-        } else if let Some((index, _)) = l1 {
-            Some(cache.restore(index, &mut view)?)
-        } else {
-            None
-        };
-        let Some((tokens, got)) = restored else {
-            return Ok(None);
-        };
-        if rows != got || tokens.as_slice() != &prompt[..rows] {
-            return Err("cache restored an unexpected Qwen4 prefix".into());
-        }
-        pool.transfer(lane, &staging, rows, stream, true)?;
-        if !from_ssd {
-            // The cache's restore API takes ownership of the L1 entry. Reinsert
-            // a copy of the restored state so parallel follow-ups can reuse it.
-            let snapshot =
-                Qwen4Snapshot::capture_from_device(&view, &tokens, cache.metadata(), None)?;
-            cache.put(snapshot)?;
-        }
-        Ok(Some(CacheReuse {
-            tokens: rows,
-            from_ssd,
-        }))
+        Ok(None)
     }
 }
 
@@ -1671,7 +1693,7 @@ mod tests {
         }
         let mut state = Qwen4LaneState::new(&config, 192).unwrap();
         state.reset(&stream).unwrap();
-        let (logical, _) = state.staging(65, None).unwrap();
+        let (logical, _) = state.staging(state.view(65, None)).unwrap();
         let wanted: Vec<_> = (0..65 * KV_ROW_BYTES)
             .map(|i| (i / 35 % 251) as u8)
             .collect();
@@ -1731,7 +1753,7 @@ mod tests {
                 from_ssd: true
             }
         );
-        let (buffers, _) = other.staging(65, None).unwrap();
+        let (buffers, _) = other.staging(other.view(65, None)).unwrap();
         pp.transfer(0, &buffers, 65, &stream, false).unwrap();
         for layer in &buffers {
             for pointer in [&layer.k, &layer.v] {
