@@ -3,7 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::Arc;
-use std::time::Instant;
+use std::num::NonZeroUsize;
+use std::time::{Duration, Instant};
 
 use bare_cuda::{CudaContext, CudaDevice, DeviceBuffer};
 use bare_model::prefix_cache::{ssd_cache, ssd_cache::SsdCacheConfig, SSD_LIMIT_FILE};
@@ -3024,12 +3025,12 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| String::from("127.0.0.1"));
     let mut port: u64 = 8080;
-    let mut cors_origin: Option<String> =
-        env::var("BARE_CORS_ORIGIN").ok().filter(|s| !s.is_empty());
+    let mut serve_config = ServeConfig {
+        api_key: env::var("BARE_API_KEY").ok().filter(|s| !s.is_empty()),
+        cors_origin: env::var("BARE_CORS_ORIGIN").ok().filter(|s| !s.is_empty()),
+        ..Default::default()
+    };
     let mut prefix_slots: Option<usize> = None;
-    let mut api_key: Option<String> = env::var("BARE_API_KEY").ok().filter(|s| !s.is_empty());
-    let mut max_queue: usize = 32;
-    let mut max_connections = bare_server::DEFAULT_MAX_CONNECTIONS;
     let mut batch_lanes: usize = 1;
 
     let mut engine_options = EngineOptions::default();
@@ -3050,15 +3051,27 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                     Some(parse_u64_flag(args, &mut i, "--prefix-slots")? as usize)
                 };
             }
-            "--api-key" => api_key = Some(parse_str_flag(args, &mut i, "--api-key")?),
-            "--cors-origin" => cors_origin = Some(parse_str_flag(args, &mut i, "--cors-origin")?),
-            "--max-queue" => max_queue = parse_u64_flag(args, &mut i, "--max-queue")? as usize,
+            "--api-key" => serve_config.api_key = Some(parse_str_flag(args, &mut i, "--api-key")?),
+            "--cors-origin" => serve_config.cors_origin = Some(parse_str_flag(args, &mut i, "--cors-origin")?),
+            "--max-queue" => serve_config.max_queue = parse_u64_flag(args, &mut i, "--max-queue")? as usize,
             "--max-connections" => {
-                let limit = parse_u64_flag(args, &mut i, "--max-connections")?;
-                max_connections = usize::try_from(limit)
-                    .ok()
-                    .filter(|&limit| limit > 0)
-                    .ok_or("--max-connections must be a positive integer")?;
+                serve_config.max_connections = parse_nonzero_usize_flag(args, &mut i, "--max-connections")?.get();
+            }
+            "--max-connections-per-ip" => {
+                serve_config.max_connections_per_ip =
+                    parse_nonzero_usize_flag(args, &mut i, "--max-connections-per-ip")?.get();
+            }
+            "--first-byte-timeout-ms" => {
+                serve_config.first_byte_timeout =
+                    Duration::from_millis(parse_u64_flag(args, &mut i, "--first-byte-timeout-ms")?);
+            }
+            "--body-grace-ms" => {
+                serve_config.body_grace =
+                    Duration::from_millis(parse_u64_flag(args, &mut i, "--body-grace-ms")?);
+            }
+            "--body-min-bytes-per-sec" => {
+                serve_config.body_min_bytes_per_sec =
+                    parse_nonzero_usize_flag(args, &mut i, "--body-min-bytes-per-sec")?;
             }
             "--batch-lanes" => {
                 batch_lanes = parse_u64_flag(args, &mut i, "--batch-lanes")? as usize;
@@ -3070,7 +3083,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare serve <model_dir_or_hf_repo> [--host 127.0.0.1] [--port 8080] [--spec | --drafter <dflash2|dspark|path>] [--draft-steps auto|1..=7] [--fp8-dense] [--shortlist-len <N>] [--no-shortlist] [--batch-lanes 1..=8] [--max-seq-len <auto>] [--prefix-slots <auto|N>] [--exact-prefill] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--api-key <key>] [--cors-origin <origin>] [--max-queue 32] [--max-connections 256]"
+                    "USAGE: bare serve <model_dir_or_hf_repo> [--host 127.0.0.1] [--port 8080] [--spec | --drafter <dflash2|dspark|path>] [--draft-steps auto|1..=7] [--fp8-dense] [--shortlist-len <N>] [--no-shortlist] [--batch-lanes 1..=8] [--max-seq-len <auto>] [--prefix-slots <auto|N>] [--exact-prefill] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--api-key <key>] [--cors-origin <origin>] [--max-queue 32] [--max-connections 256] [--max-connections-per-ip 32] [--first-byte-timeout-ms 5000] [--body-grace-ms 10000] [--body-min-bytes-per-sec 262144]"
                 );
                 println!("--host defaults to BARE_HOST, else 127.0.0.1; --api-key to BARE_API_KEY; --cors-origin to BARE_CORS_ORIGIN (unset: no CORS headers).");
                 println!("SSD capacity defaults to 32.0 GiB. Flags override BARE_SSD_CACHE_DIR and BARE_SSD_CACHE_GB.");
@@ -3085,13 +3098,6 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     }
 
     let port = u16::try_from(port).map_err(|_| format!("--port must be 0..=65535, got {port}"))?;
-    let serve_config = ServeConfig {
-        api_key,
-        max_queue,
-        max_connections,
-        cors_origin,
-        ..Default::default()
-    };
     let bind_addr = bare_server::bind_address(&host, port);
     if let Some(warning) = bare_server::network_auth_warning(&host, port, &serve_config) {
         eprintln!("{warning}");
@@ -3210,6 +3216,12 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     } else {
         serve_http_with_config(&bind_addr, backend, serve_config)
     }
+}
+
+fn parse_nonzero_usize_flag(args: &[String], i: &mut usize, flag: &str) -> Result<NonZeroUsize, String> {
+    parse_str_flag(args, i, flag)?
+        .parse()
+        .map_err(|_| format!("{flag} must be a positive integer"))
 }
 
 fn parse_ssd_gib(value: &str) -> Result<u64, String> {

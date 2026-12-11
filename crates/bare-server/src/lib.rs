@@ -1,9 +1,10 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -29,6 +30,8 @@ pub fn server_banner() -> &'static str {
 /// Default cap on an HTTP request body: large enough for base64 multimodal requests.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
+pub const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 32;
+const MAX_REJECTION_DRAINS: usize = 64;
 /// Longest accepted request line (method, target, version).
 pub const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024;
 /// Most header lines accepted in one request.
@@ -42,6 +45,14 @@ pub struct ServeConfig {
     pub max_queue: usize,
     /// At most this many connections can hold a handler thread.
     pub max_connections: usize,
+    /// At most this many handler threads per non-loopback peer IP.
+    pub max_connections_per_ip: usize,
+    /// Time allowed for the first request byte, within the overall header deadline.
+    pub first_byte_timeout: Duration,
+    /// Extra time allowed for a body, in addition to its transfer budget.
+    pub body_grace: Duration,
+    /// Minimum average body transfer rate in bytes per second.
+    pub body_min_bytes_per_sec: NonZeroUsize,
     /// Total time allowed to receive the request line and headers.
     pub header_timeout: Duration,
     /// Requests whose `Content-Length` exceeds this are answered `413` unread.
@@ -57,10 +68,23 @@ impl Default for ServeConfig {
             api_key: None,
             max_queue: 32,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_connections_per_ip: DEFAULT_MAX_CONNECTIONS_PER_IP,
+            first_byte_timeout: Duration::from_secs(5),
+            body_grace: Duration::from_secs(10),
+            body_min_bytes_per_sec: NonZeroUsize::new(256 * 1024).unwrap(),
             header_timeout: Duration::from_secs(30),
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             cors_origin: None,
         }
+    }
+}
+
+impl ServeConfig {
+    fn body_timeout(&self, content_len: usize) -> Duration {
+        let rate = self.body_min_bytes_per_sec.get() as u128;
+        let nanos = content_len as u128 * 1_000_000_000 / rate;
+        let transfer = Duration::new((nanos / 1_000_000_000) as u64, (nanos % 1_000_000_000) as u32);
+        self.body_grace.saturating_add(transfer)
     }
 }
 
@@ -955,19 +979,22 @@ struct RequestHead {
 
 struct DeadlineReader<'a> {
     stream: &'a TcpStream,
-    deadline: Option<Instant>,
+    deadline: Instant,
+    idle_timeout: Duration,
 }
 
 impl Read for DeadlineReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if let Some(deadline) = self.deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(std::io::ErrorKind::TimedOut.into());
-            }
-            self.stream.set_read_timeout(Some(remaining))?;
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
         }
-        self.stream.read(buf)
+        self.stream.set_read_timeout(Some(remaining.min(self.idle_timeout)))?;
+        let read = self.stream.read(buf)?;
+        if Instant::now() >= self.deadline {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        Ok(read)
     }
 }
 
@@ -988,6 +1015,15 @@ const BAD_REQUEST: &str = "400 Bad Request";
 const REQUEST_TIMEOUT: &str = "408 Request Timeout";
 const HEADERS_TOO_LARGE: &str = "431 Request Header Fields Too Large";
 
+fn request_read_error(error: std::io::Error, stage: &str) -> HttpError {
+    match error.kind() {
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+            HttpError::new(REQUEST_TIMEOUT, format!("{stage} timed out"))
+        }
+        _ => HttpError::new(BAD_REQUEST, format!("failed to read {stage}: {error}")),
+    }
+}
+
 enum Line {
     Complete(Vec<u8>),
     /// The line did not end within `limit` bytes.
@@ -1005,12 +1041,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> Result<Line, H
         .by_ref()
         .take(limit as u64 + 1)
         .read_until(b'\n', &mut buf)
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
-                HttpError::new(REQUEST_TIMEOUT, "request headers timed out")
-            }
-            _ => HttpError::new(BAD_REQUEST, format!("failed to read request: {e}")),
-        })?;
+        .map_err(|error| request_read_error(error, "request headers"))?;
     Ok(if buf.last() == Some(&b'\n') && buf.len() <= limit {
         Line::Complete(buf)
     } else if buf.len() > limit {
@@ -1129,7 +1160,7 @@ fn read_request_body(
     let mut body = vec![0u8; content_len];
     reader
         .read_exact(&mut body)
-        .map_err(|e| HttpError::new(BAD_REQUEST, format!("failed to read body: {e}")))?;
+        .map_err(|error| request_read_error(error, "request body"))?;
     Ok(body)
 }
 
@@ -1281,6 +1312,55 @@ impl Drop for ConnectionSlot {
     }
 }
 
+type PeerCounts = Arc<Mutex<HashMap<IpAddr, usize>>>;
+
+struct PeerConnectionSlot {
+    active: PeerCounts,
+    ip: IpAddr,
+}
+
+impl PeerConnectionSlot {
+    fn acquire(active: &PeerCounts, ip: IpAddr, limit: usize) -> Option<Self> {
+        let mut counts = active.lock().unwrap();
+        let count = counts.get(&ip).copied().unwrap_or(0);
+        if count >= limit {
+            return None;
+        }
+        counts.insert(ip, count + 1);
+        Some(Self { active: Arc::clone(active), ip })
+    }
+}
+
+impl Drop for PeerConnectionSlot {
+    fn drop(&mut self) {
+        let mut counts = self.active.lock().unwrap();
+        let count = counts.get_mut(&self.ip).expect("active peer connection");
+        *count -= 1;
+        if *count == 0 {
+            counts.remove(&self.ip);
+        }
+    }
+}
+
+fn reject_connection(
+    mut stream: TcpStream,
+    drains: &Arc<AtomicUsize>,
+    cors: &str,
+    message: &'static str,
+) {
+    let Some(slot) = ConnectionSlot::acquire(drains, MAX_REJECTION_DRAINS) else {
+        return;
+    };
+    let cors = cors.to_owned();
+    let _ = std::thread::Builder::new().spawn(move || {
+        let _slot = slot;
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+        CORS_HEADERS.with(|headers| headers.replace(cors));
+        write_openai_error(&mut stream, "503 Service Unavailable", "server_error", message);
+        linger_close(&stream);
+    });
+}
+
 /// Serves an externally supplied stream of accepted TCP connections.
 pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
     connections: impl IntoIterator<Item = std::io::Result<TcpStream>>,
@@ -1289,6 +1369,16 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
 ) -> Result<(), String> {
     if let Some(origin) = config.cors_origin.as_deref() {
         validate_cors_origin(origin)?;
+    }
+    let now = Instant::now();
+    for (name, timeout) in [
+        ("header timeout", config.header_timeout),
+        ("first-byte timeout", config.first_byte_timeout),
+        ("body timeout", config.body_timeout(config.max_body_bytes)),
+    ] {
+        if now.checked_add(timeout).is_none() {
+            return Err(format!("{name} is too large"));
+        }
     }
     let catalog = ModelCatalog::new(backend.model_id(), backend.listed_models());
     let multimodal_rejection = backend.multimodal_rejection();
@@ -1300,21 +1390,26 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
 
     let config = Arc::new(config);
     let active = Arc::new(AtomicUsize::new(0));
+    let peers = Arc::new(Mutex::new(HashMap::new()));
+    let drains = Arc::new(AtomicUsize::new(0));
     let cors = cors_header_block(config.cors_origin.as_deref());
-    for mut stream in connections.into_iter().flatten() {
+    for stream in connections.into_iter().flatten() {
         let Some(slot) = ConnectionSlot::acquire(&active, config.max_connections) else {
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
-            CORS_HEADERS.with(|headers| {
-                let previous = headers.replace(cors.clone());
-                write_openai_error(&mut stream, "503 Service Unavailable", "server_error", "connection limit reached");
-                headers.replace(previous);
-            });
-            let _ = stream.shutdown(std::net::Shutdown::Write);
-            // Discard bytes already queued without waiting on the accept loop.
-            if stream.set_nonblocking(true).is_ok() {
-                let _ = stream.read(&mut [0; MAX_REQUEST_LINE_BYTES]);
-            }
+            reject_connection(stream, &drains, &cors, "connection limit reached");
             continue;
+        };
+        let Ok(peer) = stream.peer_addr() else {
+            continue;
+        };
+        let ip = peer.ip().to_canonical();
+        let peer_slot = if ip.is_loopback() {
+            None
+        } else {
+            let Some(peer_slot) = PeerConnectionSlot::acquire(&peers, ip, config.max_connections_per_ip) else {
+                reject_connection(stream, &drains, &cors, "per-IP connection limit reached");
+                continue;
+            };
+            Some(peer_slot)
         };
         let (catalog, config, tx, metrics) = (
             catalog.clone(),
@@ -1322,8 +1417,9 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
             tx.clone(),
             metrics.clone(),
         );
-        std::thread::spawn(move || {
+        let _ = std::thread::Builder::new().spawn(move || {
             let _slot = slot;
+            let _peer_slot = peer_slot;
             handle_connection::<B>(
                 stream,
                 &tx,
@@ -1338,6 +1434,12 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
     Ok(())
 }
 
+enum PostRoute {
+    Completions,
+    Chat,
+    Messages { count_only: bool },
+}
+
 fn handle_connection<B: BatchInferenceBackend>(
     mut stream: TcpStream,
     tx: &mpsc::SyncSender<BatchRequest>,
@@ -1349,9 +1451,23 @@ fn handle_connection<B: BatchInferenceBackend>(
 ) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     CORS_HEADERS.with(|h| *h.borrow_mut() = cors_header_block(config.cors_origin.as_deref()));
-    let deadline = Instant::now() + config.header_timeout;
-    let mut reader = BufReader::new(DeadlineReader { stream: &stream, deadline: Some(deadline) });
-    let head = match read_request_head(&mut reader) {
+    let started = Instant::now();
+    let deadline = started + config.header_timeout;
+    let first_byte_deadline = started + config.first_byte_timeout.min(config.header_timeout);
+    let mut reader = BufReader::new(DeadlineReader {
+        stream: &stream,
+        deadline: first_byte_deadline,
+        idle_timeout: Duration::MAX,
+    });
+    let head = match reader
+        .fill_buf()
+        .map(|_| ())
+        .map_err(|error| request_read_error(error, "first request byte"))
+        .and_then(|_| {
+            reader.get_mut().deadline = deadline;
+            read_request_head(&mut reader)
+        })
+    {
         Ok(head) if Instant::now() < deadline => head,
         result => {
             let error = result.err().unwrap_or_else(|| {
@@ -1377,38 +1493,54 @@ fn handle_connection<B: BatchInferenceBackend>(
         return;
     }
 
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    // Keep the same buffer for the body, using the regular socket timeout.
-    reader.get_mut().deadline = None;
+    let route = match (head.method.as_str(), head.path.as_str()) {
+        ("POST", "/v1/completions") => PostRoute::Completions,
+        ("POST", "/v1/chat/completions") => PostRoute::Chat,
+        ("POST", "/v1/messages" | "/v1/messages/count_tokens") => PostRoute::Messages {
+            count_only: head.path.ends_with("/count_tokens"),
+        },
+        (method, path) => {
+            match (method, path) {
+                ("OPTIONS", _) if config.cors_origin.is_some() => write_cors_preflight(&mut stream),
+                ("OPTIONS", _) => write_openai_error(
+                    &mut stream,
+                    "405 Method Not Allowed",
+                    "invalid_request_error",
+                    "CORS is not enabled on this server",
+                ),
+                ("GET", "/health") => write_json_response(&mut stream, "200 OK", r#"{"status":"ok"}"#),
+                ("GET", "/metrics") => write_text_response(
+                    &mut stream, "200 OK", metrics::METRICS_CONTENT_TYPE, &metrics.render(),
+                ),
+                ("GET", "/v1/models") => write_json_response(
+                    &mut stream, "200 OK", &catalog.models_json().to_string(),
+                ),
+                _ => write_json_response(&mut stream, "404 Not Found", r#"{"error":"not found"}"#),
+            }
+            linger_close(&stream);
+            return;
+        }
+    };
+
+    // Keep any body bytes already buffered with the headers.
+    let body_deadline = Instant::now() + config.body_timeout(head.content_len.min(config.max_body_bytes));
+    let socket_reader = reader.get_mut();
+    socket_reader.deadline = body_deadline;
+    socket_reader.idle_timeout = Duration::from_secs(30);
     let body = match read_request_body(&mut reader, head.content_len, config.max_body_bytes) {
-        Ok(body) => body,
-        Err(error) => {
+        Ok(body) if body.is_empty() || Instant::now() < body_deadline => body,
+        result => {
+            let error = result.err().unwrap_or_else(|| {
+                HttpError::new(REQUEST_TIMEOUT, "request body timed out")
+            });
             write_openai_error(&mut stream, error.status, "invalid_request_error", &error.message);
             linger_close(&stream);
             return;
         }
     };
 
-    if head.method == "OPTIONS" {
-        if config.cors_origin.is_some() {
-            write_cors_preflight(&mut stream);
-        } else {
-            write_openai_error(&mut stream, "405 Method Not Allowed", "invalid_request_error", "CORS is not enabled on this server");
-        }
-        return;
-    }
-
-    match (head.method.as_str(), head.path.as_str()) {
-        ("GET", "/health") => {
-            write_json_response(&mut stream, "200 OK", r#"{"status":"ok"}"#);
-        }
-        ("GET", "/metrics") => {
-            write_text_response(&mut stream, "200 OK", metrics::METRICS_CONTENT_TYPE, &metrics.render());
-        }
-        ("GET", "/v1/models") => {
-            write_json_response(&mut stream, "200 OK", &catalog.models_json().to_string());
-        }
-        ("POST", "/v1/completions") => {
+    match route {
+        PostRoute::Completions => {
             let (parsed, max_tokens) = match parse_completion_request(&body) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1452,7 +1584,7 @@ fn handle_connection<B: BatchInferenceBackend>(
                 parsed.stream,
             );
         }
-        ("POST", "/v1/chat/completions") => {
+        PostRoute::Chat => {
             let parsed = reject_visual_request(&body, multimodal_rejection)
                 .and_then(|()| parse_chat_request::<B>(&body))
                 .and_then(|(params, streaming)| {
@@ -1484,8 +1616,7 @@ fn handle_connection<B: BatchInferenceBackend>(
                 streaming,
             );
         }
-        ("POST", "/v1/messages" | "/v1/messages/count_tokens") => {
-            let count_only = head.path.ends_with("/count_tokens");
+        PostRoute::Messages { count_only } => {
             let parsed = match reject_visual_request(&body, multimodal_rejection)
                 .and_then(|()| anthropic::parse(&body, count_only))
                 .and_then(|parsed| {
@@ -1522,13 +1653,6 @@ fn handle_connection<B: BatchInferenceBackend>(
                 parsed.stream,
             );
         }
-        _ => {
-            write_json_response(
-                &mut stream,
-                "404 Not Found",
-                r#"{"error":"not found"}"#,
-            );
-        }
     }
 }
 
@@ -1537,8 +1661,8 @@ fn handle_connection<B: BatchInferenceBackend>(
 /// the connection and destroy the error response before the client reads it.
 fn linger_close(stream: &TcpStream) {
     let _ = stream.shutdown(std::net::Shutdown::Write);
-    let deadline = Some(Instant::now() + Duration::from_millis(250));
-    let mut drain = DeadlineReader { stream, deadline }.take(1 << 20);
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let mut drain = DeadlineReader { stream, deadline, idle_timeout: Duration::MAX }.take(1 << 20);
     let _ = std::io::copy(&mut drain, &mut std::io::sink());
 }
 
@@ -2418,16 +2542,19 @@ mod tests {
     }
 
     #[test]
-    fn connection_cap_returns_503() {
+    fn connection_cap_delivers_503_to_late_request() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let held = TcpStream::connect(addr).unwrap();
         let mut rejected = TcpStream::connect(addr).unwrap();
         rejected.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        rejected.write_all(get("/health", "").as_bytes()).unwrap();
         let config = ServeConfig { max_connections: 1, ..Default::default() };
         serve_connections(listener.incoming().take(2), PanicFixture { panics: 0 }, config).unwrap();
 
+        // Both sockets were accepted before any of the second request was sent.
+        rejected.write_all(b"GET /health HTTP/1.1\r\n").unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        rejected.write_all(b"Host: localhost\r\n\r\n").unwrap();
         let mut response = String::new();
         rejected.read_to_string(&mut response).unwrap();
         let (head, body) = response.split_once("\r\n\r\n").unwrap();
@@ -2463,6 +2590,105 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 408 Request Timeout"), "{response}");
         assert!(start.elapsed() < Duration::from_millis(800));
         trickle.join().unwrap();
+    }
+
+    #[test]
+    fn routes_without_a_body_respond_without_waiting_for_one() {
+        let config = ServeConfig {
+            api_key: Some("secret".into()),
+            cors_origin: Some("*".into()),
+            ..Default::default()
+        };
+        let cases = [
+            ("OPTIONS /v1/chat/completions", "", "204 No Content"),
+            ("GET /health", "", "200 OK"),
+            ("GET /metrics", "Authorization: Bearer secret\r\n", "200 OK"),
+            ("GET /v1/models", "Authorization: Bearer secret\r\n", "200 OK"),
+            ("POST /health", "", "404 Not Found"),
+            ("POST /nope", "", "404 Not Found"),
+            ("POST /v1/unknown", "Authorization: Bearer secret\r\n", "404 Not Found"),
+        ];
+        let requests: Vec<_> = cases
+            .iter()
+            .map(|(route, auth, _)| format!(
+                "{route} HTTP/1.1\r\n{auth}Content-Length: 33554432\r\n\r\n"
+            ))
+            .collect();
+        let responses = serve_raw(config, PanicFixture { panics: 0 }, &requests);
+        for ((route, _, status), response) in cases.into_iter().zip(responses) {
+            assert!(response.starts_with(&format!("HTTP/1.1 {status}")), "{route}: {response}");
+        }
+    }
+
+    #[test]
+    fn trickled_body_exceeds_the_total_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let config = ServeConfig {
+            body_grace: Duration::from_millis(100),
+            body_min_bytes_per_sec: NonZeroUsize::new(1_000).unwrap(),
+            ..Default::default()
+        };
+        assert_eq!(config.body_timeout(100), Duration::from_millis(200));
+        serve_connections(listener.incoming().take(1), PanicFixture { panics: 0 }, config).unwrap();
+
+        client.write_all(b"POST /v1/completions HTTP/1.1\r\nContent-Length: 100\r\n\r\n{").unwrap();
+        let start = Instant::now();
+        let mut writer = client.try_clone().unwrap();
+        let trickle = std::thread::spawn(move || {
+            for _ in 0..40 {
+                std::thread::sleep(Duration::from_millis(25));
+                if writer.write_all(b" ").is_err() {
+                    break;
+                }
+            }
+        });
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 408 Request Timeout"), "{response}");
+        assert!(response.contains("request body timed out"), "{response}");
+        assert!(start.elapsed() < Duration::from_millis(800));
+        trickle.join().unwrap();
+    }
+
+    #[test]
+    fn peer_ips_have_independent_connection_limits() {
+        let counts = Arc::new(Mutex::new(HashMap::new()));
+        let first = "192.0.2.1".parse().unwrap();
+        let second = "192.0.2.2".parse().unwrap();
+        let held = PeerConnectionSlot::acquire(&counts, first, 1).unwrap();
+        assert!(PeerConnectionSlot::acquire(&counts, first, 1).is_none());
+        let other = PeerConnectionSlot::acquire(&counts, second, 1).unwrap();
+        drop(held);
+        assert!(PeerConnectionSlot::acquire(&counts, first, 1).is_some());
+        drop(other);
+        assert!(counts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn loopback_connections_are_exempt_from_the_peer_limit() {
+        let config = ServeConfig { max_connections_per_ip: 0, ..Default::default() };
+        let responses = serve_raw(config, PanicFixture { panics: 0 }, &[get("/health", "")]);
+        assert!(responses[0].starts_with("HTTP/1.1 200 OK"), "{}", responses[0]);
+    }
+
+    #[test]
+    fn idle_connection_closes_on_first_byte_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut idle = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        idle.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let config = ServeConfig {
+            first_byte_timeout: Duration::from_millis(100),
+            ..Default::default()
+        };
+        serve_connections(listener.incoming().take(1), PanicFixture { panics: 0 }, config).unwrap();
+
+        let mut response = String::new();
+        idle.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 408 Request Timeout"), "{response}");
+        assert!(response.contains("first request byte timed out"), "{response}");
     }
 
     #[test]
