@@ -711,9 +711,12 @@ mod tests {
     fn bf2f(v: u16) -> f32 {
         f32::from_bits((v as u32) << 16)
     }
-    fn up(bytes: &[u8]) -> Result<DeviceBuffer, CudaError> {
-        let buffer = DeviceBuffer::alloc(bytes.len().max(16))?;
-        crate::copy_to_device_sync(buffer.as_device_ptr(), bytes).unwrap();
+    fn up(stream: &CudaStream, bytes: &[u8]) -> Result<DeviceBuffer, CudaError> {
+        let mut buffer = DeviceBuffer::alloc(bytes.len().max(16))?;
+        // A pageable upload on the legacy stream can still be pending after the API
+        // returns. Order it on the kernel stream and keep the source alive until it finishes.
+        buffer.copy_from_host(bytes, stream).unwrap();
+        stream.synchronize().unwrap();
         Ok(buffer)
     }
 
@@ -763,7 +766,9 @@ mod tests {
         slot: GpuLoraLinearSlot,
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn adapter(
+        stream: &CudaStream,
         rng: &mut Rng,
         rank: usize,
         k: usize,
@@ -787,8 +792,8 @@ mod tests {
             }
         }
         let bias_v = bias.then(|| (0..n).map(|_| f2bf(rng.f() * 0.05)).collect::<Vec<_>>());
-        let (da, db) = (up(&bf_bytes(&a))?, up(&bf_bytes(&b))?);
-        let dbias = bias_v.as_ref().map(|v| up(&bf_bytes(v))).transpose()?;
+        let (da, db) = (up(stream, &bf_bytes(&a))?, up(stream, &bf_bytes(&b))?);
+        let dbias = bias_v.as_ref().map(|v| up(stream, &bf_bytes(v))).transpose()?;
         let slot = GpuLoraLinearSlot {
             a_ptr: da.as_device_ptr(),
             b_ptr: db.as_device_ptr(),
@@ -885,7 +890,7 @@ mod tests {
             n_max: usize,
             out: LoraOut,
         ) -> Vec<u8> {
-            let y = up(y0).unwrap();
+            let y = up(&self.s, y0).unwrap();
             self.k
                 .apply(
                     &self.s,
@@ -918,10 +923,10 @@ mod tests {
             (128, 2304, 1024, 0, 1024, 0.25, true),
         ];
         for (ci, &(rank, k, n, off, ld, scale, bias)) in cases.iter().enumerate() {
-            let ad = adapter(&mut rng, rank, k, n, off, ld, scale, bias).unwrap();
+            let ad = adapter(&f.s, &mut rng, rank, k, n, off, ld, scale, bias).unwrap();
             f.set(&ad.slot);
             let xs: Vec<u16> = (0..8 * k).map(|_| f2bf(rng.f())).collect();
-            let x = up(&bf_bytes(&xs)).unwrap();
+            let x = up(&f.s, &bf_bytes(&xs)).unwrap();
             for out in [LoraOut::Bf16Add, LoraOut::F32Add, LoraOut::Bf16Write] {
                 let esz = if out == LoraOut::F32Add { 4 } else { 2 };
                 let y0: Vec<u8> = (0..8 * ld)
@@ -1003,10 +1008,10 @@ mod tests {
             (513, 32, 2304, 3072, 0, 3072),
             (100, 7, 333, 70, 5, 90),
         ] {
-            let ad = adapter(&mut rng, rank, k, n, off, ld, 0.5, true).unwrap();
+            let ad = adapter(&f.s, &mut rng, rank, k, n, off, ld, 0.5, true).unwrap();
             f.set(&ad.slot);
             let xs: Vec<u16> = (0..m * k).map(|_| f2bf(rng.f())).collect();
-            let x = up(&bf_bytes(&xs)).unwrap();
+            let x = up(&f.s, &bf_bytes(&xs)).unwrap();
             let y0: Vec<u8> = (0..m * ld).flat_map(|_| rng.f().to_le_bytes()).collect();
             let y = f.run(x.as_device_ptr(), k, &y0, m, rank, n, LoraOut::F32Add);
             let mut got = Vec::new();
@@ -1033,14 +1038,14 @@ mod tests {
         let mut f = fixture(64).unwrap();
         let mut rng = Rng(0xabcdef);
         let (k, n) = (2048usize, 1024usize);
-        let a1 = adapter(&mut rng, 16, k, n, 0, n, 1.0, false).unwrap();
-        let a2 = adapter(&mut rng, 32, k, n, 0, n, 0.5, true).unwrap();
+        let a1 = adapter(&f.s, &mut rng, 16, k, n, 0, n, 1.0, false).unwrap();
+        let a2 = adapter(&f.s, &mut rng, 32, k, n, 0, n, 0.5, true).unwrap();
         let base = GpuLoraLinearSlot::inactive(k, 0, n, n);
         for m in [1usize, 8, 37] {
             let xs: Vec<u16> = (0..m * k).map(|_| f2bf(rng.f())).collect();
-            let x = up(&bf_bytes(&xs)).unwrap();
+            let x = up(&f.s, &bf_bytes(&xs)).unwrap();
             let y0 = bf_bytes(&(0..m * n).map(|_| f2bf(rng.f())).collect::<Vec<_>>());
-            let mut y = up(&y0).unwrap();
+            let mut y = up(&f.s, &y0).unwrap();
             let yp = y.as_device_ptr();
             let graph = CudaGraphExec::capture(&f.s, || {
                 f.k.apply(
@@ -1096,13 +1101,13 @@ mod tests {
             (2304, 3072, 16),
             (2304, 3072, 64),
         ] {
-            let ad = adapter(&mut rng, rank, k, n, 0, n, 1.0, false)?;
+            let ad = adapter(&f.s, &mut rng, rank, k, n, 0, n, 1.0, false)?;
             f.set(&ad.slot);
             let mut line = format!("lora K={k} N={n} r={rank}:");
             for m in [1usize, 8, 512] {
                 let xs: Vec<u16> = (0..m * k).map(|_| f2bf(rng.f())).collect();
-                let x = up(&bf_bytes(&xs))?;
-                let y = up(&vec![0u8; m * n * 2])?;
+                let x = up(&f.s, &bf_bytes(&xs))?;
+                let y = up(&f.s, &vec![0u8; m * n * 2])?;
                 let graph = CudaGraphExec::capture(&f.s, || {
                     for _ in 0..100 {
                         f.k.apply(
@@ -1146,9 +1151,9 @@ mod tests {
         let f = fixture(8).unwrap();
         let mut rng = Rng(77);
         let (k, n_total, n, off, rank) = (512usize, 96usize, 64usize, 16usize, 8usize);
-        let ad = adapter(&mut rng, rank, k, n, off, n_total, 0.75, false).unwrap();
+        let ad = adapter(&f.s, &mut rng, rank, k, n, off, n_total, 0.75, false).unwrap();
         let w: Vec<u16> = (0..n_total * k).map(|_| f2bf(rng.f() * 0.2)).collect();
-        let dw = up(&bf_bytes(&w)).unwrap();
+        let dw = up(&f.s, &bf_bytes(&w)).unwrap();
         f.k.merge_bf16(
             &f.s,
             dw.as_device_ptr(),
@@ -1194,14 +1199,14 @@ mod tests {
         let mut f = fixture(8).unwrap();
         let mut rng = Rng(0x5eed);
         let (k, n) = (2304usize, 1536usize);
-        let a1 = adapter(&mut rng, 16, k, n, 0, n, 0.75, true).unwrap();
-        let a2 = adapter(&mut rng, 40, k, n, 0, n, 1.5, false).unwrap();
+        let a1 = adapter(&f.s, &mut rng, 16, k, n, 0, n, 0.75, true).unwrap();
+        let a2 = adapter(&f.s, &mut rng, 40, k, n, 0, n, 1.5, false).unwrap();
         let base = GpuLoraLinearSlot::inactive(k, 0, n, n);
         // table rows: 0 = base, 1 = a1, 2 = a2 (one hook)
-        let table = up(slots_as_bytes(&[base, a1.slot, a2.slot])).unwrap();
+        let table = up(&f.s, slots_as_bytes(&[base, a1.slot, a2.slot])).unwrap();
         let rows: Vec<u32> = vec![1, 0, 2, 1, 2, 0, 0, 1];
         for m in [4usize, 8] {
-            let d_rows = up(&rows[..m]
+            let d_rows = up(&f.s, &rows[..m]
                 .iter()
                 .flat_map(|r| r.to_le_bytes())
                 .collect::<Vec<_>>())
@@ -1213,10 +1218,10 @@ mod tests {
                 hook: 0,
             };
             let xs: Vec<u16> = (0..m * k).map(|_| f2bf(rng.f())).collect();
-            let x = up(&bf_bytes(&xs)).unwrap();
+            let x = up(&f.s, &bf_bytes(&xs)).unwrap();
             for out in [LoraOut::Bf16Add, LoraOut::Bf16Write] {
                 let y0 = bf_bytes(&(0..m * n).map(|_| f2bf(rng.f())).collect::<Vec<_>>());
-                let y = up(&y0).unwrap();
+                let y = up(&f.s, &y0).unwrap();
                 f.k.apply_rows(
                     &f.s,
                     &sel,
@@ -1274,6 +1279,7 @@ mod tests {
 
     #[allow(clippy::too_many_arguments)]
     fn moe_adapter(
+        stream: &CudaStream,
         rng: &mut Rng,
         e: usize,
         shared_a: bool,
@@ -1303,7 +1309,7 @@ mod tests {
                 }
             }
         }
-        let (da, db) = (up(&bf_bytes(&a))?, up(&bf_bytes(&b))?);
+        let (da, db) = (up(stream, &bf_bytes(&a))?, up(stream, &bf_bytes(&b))?);
         let slot = GpuLoraMoeSlot {
             a_ptr: da.as_device_ptr(),
             b_ptr: db.as_device_ptr(),
@@ -1334,7 +1340,7 @@ mod tests {
 
     impl MoeAdapter {
         /// The same adapter with every shared slice replicated to `[E, ...]`.
-        fn replicated(&self, e: usize) -> Result<MoeAdapter, CudaError> {
+        fn replicated(&self, stream: &CudaStream, e: usize) -> Result<MoeAdapter, CudaError> {
             let rp = pad_rank(self.rank);
             let a: Vec<u16> = (0..e)
                 .flat_map(|x| {
@@ -1348,7 +1354,7 @@ mod tests {
                     self.b[s * self.n * rp..(s + 1) * self.n * rp].to_vec()
                 })
                 .collect();
-            let (da, db) = (up(&bf_bytes(&a))?, up(&bf_bytes(&b))?);
+            let (da, db) = (up(stream, &bf_bytes(&a))?, up(stream, &bf_bytes(&b))?);
             let slot = GpuLoraMoeSlot {
                 a_ptr: da.as_device_ptr(),
                 b_ptr: db.as_device_ptr(),
@@ -1406,8 +1412,9 @@ mod tests {
         let (e, topk, h, inter) = (64usize, 8usize, 1024usize, 256usize);
         let tmp = DeviceBuffer::alloc(64 * 8 * LORA_MAX_RANK * 4)?;
         // gate (off 0) / up (off I) into delta_gu [M * 8, 2 I]; down over per-slot rows into y [M, H]
-        let gate = moe_adapter(&mut rng, e, true, false, 16, h, inter, 0, 2 * inter, 0.5)?;
+        let gate = moe_adapter(&f.s, &mut rng, e, true, false, 16, h, inter, 0, 2 * inter, 0.5)?;
         let up_ = moe_adapter(
+            &f.s,
             &mut rng,
             e,
             false,
@@ -1419,17 +1426,17 @@ mod tests {
             2 * inter,
             0.5,
         )?;
-        let down = moe_adapter(&mut rng, e, false, false, 24, inter, h, 0, h, 1.25)?;
+        let down = moe_adapter(&f.s, &mut rng, e, false, false, 24, inter, h, 0, h, 1.25)?;
         let m_max = 8usize;
         let ids: Vec<i32> = (0..m_max * topk)
             .map(|i| ((i * 37 + i / 8 * 11) % e) as i32)
             .collect();
-        let d_ids = up(&ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+        let d_ids = up(&f.s, &ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
         let xs: Vec<u16> = (0..m_max * h).map(|_| f2bf(rng.f())).collect();
         let acts: Vec<u16> = (0..m_max * topk * inter).map(|_| f2bf(rng.f())).collect();
-        let (x, act) = (up(&bf_bytes(&xs))?, up(&bf_bytes(&acts))?);
+        let (x, act) = (up(&f.s, &bf_bytes(&xs))?, up(&f.s, &bf_bytes(&acts))?);
         let y0: Vec<u16> = (0..m_max * h).map(|_| f2bf(rng.f())).collect();
-        let slot_buf = |ad: &MoeAdapter| up(moe_slots_as_bytes(std::slice::from_ref(&ad.slot)));
+        let slot_buf = |ad: &MoeAdapter| up(&f.s, moe_slots_as_bytes(std::slice::from_ref(&ad.slot)));
         let run = |m: usize,
                    g: &MoeAdapter,
                    u: &MoeAdapter,
@@ -1438,7 +1445,7 @@ mod tests {
                    hooks: [usize; 3]|
          -> Result<_, CudaError> {
             let dgu = DeviceBuffer::alloc(m * topk * 2 * inter * 2)?;
-            let y = up(&bf_bytes(&y0[..m * h]))?;
+            let y = up(&f.s, &bf_bytes(&y0[..m * h]))?;
             let (sg, su, sd) = (slot_buf(g)?, slot_buf(u)?, slot_buf(d)?);
             for (ad, slot, hook) in [(g, &sg, hooks[0]), (u, &su, hooks[1])] {
                 let sel = sel.map(|s| RowAdapters { hook, ..*s });
@@ -1492,7 +1499,7 @@ mod tests {
         assert_eq!(&g8[..g1.len()], &g1[..], "w13 delta: M=1 != row 0 of M=8");
         assert_eq!(&y8[..y1.len()], &y1[..], "w2 delta: M=1 != row 0 of M=8");
         // stride-0 broadcast == replicated slices
-        let (gr, ur) = (gate.replicated(e)?, up_.replicated(e)?);
+        let (gr, ur) = (gate.replicated(&f.s, e)?, up_.replicated(&f.s, e)?);
         let (g8r, y8r) = run(8, &gr, &ur, &down, None, [0, 0, 0])?;
         assert_eq!(
             g8, g8r,
@@ -1542,8 +1549,9 @@ mod tests {
         println!("lora MoE w13 delta cos {c13:.8}, w2 top-k sum cos {c2:.8} (fp64 reference)");
         assert!(c13 >= 0.9999 && c2 >= 0.9999, "{c13} {c2}");
         // per-row adapters: rows [1, 0, 2, 1] -> table rows 0 = base, 1 = this, 2 = other
-        let gate2 = moe_adapter(&mut rng, e, false, false, 8, h, inter, 0, 2 * inter, 2.0)?;
+        let gate2 = moe_adapter(&f.s, &mut rng, e, false, false, 8, h, inter, 0, 2 * inter, 2.0)?;
         let up2 = moe_adapter(
+            &f.s,
             &mut rng,
             e,
             false,
@@ -1555,7 +1563,7 @@ mod tests {
             2 * inter,
             2.0,
         )?;
-        let down2 = moe_adapter(&mut rng, e, true, true, 32, inter, h, 0, h, 0.5)?;
+        let down2 = moe_adapter(&f.s, &mut rng, e, true, true, 32, inter, h, 0, h, 0.5)?;
         let inact = |ad: &MoeAdapter| GpuLoraMoeSlot {
             a_ptr: 0,
             b_ptr: 0,
@@ -1574,9 +1582,9 @@ mod tests {
             up2.slot,
             down2.slot,
         ];
-        let d_table = up(moe_slots_as_bytes(&table))?;
+        let d_table = up(&f.s, moe_slots_as_bytes(&table))?;
         let rows = [1u32, 0, 2, 1];
-        let d_rows = up(&rows
+        let d_rows = up(&f.s, &rows
             .iter()
             .flat_map(|r| r.to_le_bytes())
             .collect::<Vec<_>>())?;
@@ -1587,11 +1595,11 @@ mod tests {
             hook: 0,
         };
         let (gm, ym) = run(4, &gate, &up_, &down, Some(&sel), [0, 1, 2])?;
-        let base_g = moe_adapter(&mut rng, e, false, false, 8, h, inter, 0, 2 * inter, 0.0)?;
+        let base_g = moe_adapter(&f.s, &mut rng, e, false, false, 8, h, inter, 0, 2 * inter, 0.0)?;
         let mut base_ad = |o: &MoeAdapter| -> Result<_, CudaError> {
             Ok(MoeAdapter {
                 slot: inact(o),
-                ..moe_adapter(&mut rng, 1, true, true, 1, o.k, o.n, 0, 1, 0.0)?
+                ..moe_adapter(&f.s, &mut rng, 1, true, true, 1, o.k, o.n, 0, 1, 0.0)?
             })
         };
         let (bg, bu, bd) = (base_ad(&gate)?, base_ad(&up_)?, base_ad(&down)?);
@@ -1604,14 +1612,14 @@ mod tests {
                 _ => [&gate2, &up2, &down2],
             };
             // solo launch of token r alone: shift ids / inputs to row 0
-            let ids_r = up(&ids[r * topk..(r + 1) * topk]
+            let ids_r = up(&f.s, &ids[r * topk..(r + 1) * topk]
                 .iter()
                 .flat_map(|v| v.to_le_bytes())
                 .collect::<Vec<_>>())?;
-            let x_r = up(&bf_bytes(&xs[r * h..(r + 1) * h]))?;
-            let a_r = up(&bf_bytes(&acts[r * topk * inter..(r + 1) * topk * inter]))?;
+            let x_r = up(&f.s, &bf_bytes(&xs[r * h..(r + 1) * h]))?;
+            let a_r = up(&f.s, &bf_bytes(&acts[r * topk * inter..(r + 1) * topk * inter]))?;
             let dgu = DeviceBuffer::alloc(row_g)?;
-            let y = up(&bf_bytes(&y0[r * h..(r + 1) * h]))?;
+            let y = up(&f.s, &bf_bytes(&y0[r * h..(r + 1) * h]))?;
             for (i, adp) in solo[..2].iter().enumerate() {
                 let sb = slot_buf(adp)?;
                 let _ = i;
