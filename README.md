@@ -103,6 +103,11 @@ See turnkey model playbooks in [recipes/qwen4-35b-a3b.md](recipes/qwen4-35b-a3b.
 | `--api-key <key>` | `BARE_API_KEY` | `serve` | Require `Authorization: Bearer <key>` or `x-api-key: <key>` on `/v1/*` and `/metrics` (`/health` stays open) |
 | `--cors-origin <origin>` | `BARE_CORS_ORIGIN`, else off | `serve` | Send CORS headers for this origin (`'*'` or e.g. `http://localhost:3000`); off: no CORS headers and `OPTIONS` returns `405` |
 | `--max-queue <N>` | `32` | `serve` | Max queued HTTP requests before returning `429 Too Many Requests` |
+| `--max-connections <N>` | `256` | `serve` | Max live HTTP connections. At capacity, the server returns `503 Service Unavailable` where possible. |
+| `--max-connections-per-ip <N>` | `32` | `serve` | Max live HTTP connections per non-loopback peer IP. At capacity, the server returns `503 Service Unavailable` where possible. |
+| `--first-byte-timeout-ms <MS>` | `5000` | `serve` | Time to receive the first request byte. The full request line and headers have a 30-second deadline. |
+| `--body-grace-ms <MS>` | `10000` | `serve` | Fixed time added to the body transfer budget. |
+| `--body-min-bytes-per-sec <N>` | `262144` | `serve` | Body size divided by this rate, plus the grace period, sets the total body deadline. |
 | `--lora <[name=]path_or_hf_repo>` | off | Qwen4, Inkling | Load one or more PEFT / Unsloth / Tinker LoRA adapters (repeatable; auto-downloads HF repos into `~/.cache/bare/loras/`) |
 | `--default-lora <name>` | off (`serve`), 1st (`run`/`bench`/`chat`) | Qwen4, Inkling | Route requests naming the base model ID to `<name>` (`"base"` or `<base_id>:base` still routes to unadapted base unless `--lora-merge`) |
 | `--lora-scale <f32>` | `1.0` | Qwen4, Inkling | Global multiplier applied on top of each adapter's `lora_alpha / r` (or `lora_alpha / sqrt(r)` for `use_rslora`) |
