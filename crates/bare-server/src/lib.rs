@@ -734,10 +734,13 @@ fn parse_completion_request(body: &[u8]) -> Result<(CompletionReq, usize), Strin
 
 fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(GenerateParams, bool), String> {
     let mut parsed: ChatCompletionReq = serde_json::from_slice(body).map_err(|e| e.to_string())?;
-    let max_tokens = match parsed.max_completion_tokens.as_ref() {
-        Some(value) => parse_token_limit(Some(value), "max_completion_tokens")?,
-        None => parse_token_limit(parsed.max_tokens.as_ref(), "max_tokens")?,
-    };
+    let max_completion_tokens = parsed
+        .max_completion_tokens
+        .as_ref()
+        .map(|value| parse_token_limit(Some(value), "max_completion_tokens"))
+        .transpose()?;
+    let legacy_max_tokens = parse_token_limit(parsed.max_tokens.as_ref(), "max_tokens")?;
+    let max_tokens = max_completion_tokens.unwrap_or(legacy_max_tokens);
     validate_choices(parsed.n, parsed.stream, parsed.temperature.unwrap_or(0.0))?;
     let thinking = parsed.chat_template_kwargs.unwrap_or_default();
     let reasoning_effort = thinking.resolve(
@@ -2070,7 +2073,7 @@ mod tests {
             (json!({"max_tokens": 1024}), 1024),
             (json!({"max_completion_tokens": 4096, "max_tokens": 1024}), 4096),
             (json!({"max_completion_tokens": null, "max_tokens": 1024}), 1024),
-            (json!({"max_completion_tokens": 4096, "max_tokens": 0}), 4096),
+            (json!({"max_completion_tokens": 4096, "max_tokens": null}), 4096),
             (json!({"max_completion_tokens": null, "max_tokens": null}), 512),
             (json!({"max_tokens": null}), 512),
             (json!({}), 512),
@@ -2928,9 +2931,13 @@ mod routing_tests {
                 "messages": [{"role": "user", "content": "Hello"}],
                 "max_completion_tokens": null,
             })),
+            ("/v1/chat/completions", "max_tokens", json!({
+                "messages": [{"role": "user", "content": "Hello"}],
+                "max_completion_tokens": 100,
+            })),
             ("/v1/completions", "max_tokens", json!({"prompt": "Hello"})),
         ] {
-            for value in [json!(0), json!(-1), json!(1.5)] {
+            for value in [json!(0), json!(-5), json!(1.5), json!("lots")] {
                 for stream in [false, true] {
                     let mut request = base.clone();
                     request[field] = value.clone();
