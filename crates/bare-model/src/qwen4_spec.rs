@@ -176,6 +176,38 @@ fn prefill(
     })
 }
 
+fn draft_length(
+    lengths: &DraftLenController,
+    model: &str,
+    needs_logits: bool,
+    accepted: usize,
+    examined: usize,
+) -> usize {
+    let k = lengths.current();
+    if !lengths.is_adaptive() || model != "qwen4_moe" {
+        return k;
+    }
+    // Keep the existing low-acceptance fallback for every Qwen4 policy.
+    if k <= 4 {
+        return 2;
+    }
+    // With per-token acceptance p, five drafts yield roughly (1 + p^3)
+    // times as many tokens as two. On GB10 a five-draft step costs about
+    // 20% more. Only shorten greedy, unconstrained steps near break-even.
+    // Wait for 16 comparisons and require low acceptance across the request
+    // as well as the recent draft window. Successful suffix matches count
+    // toward request predictability, but never train the draft window.
+    if !needs_logits
+        && k == 5
+        && examined >= 16
+        && accepted * 5 <= examined * 3
+        && lengths.rolling_accept().is_some_and(|p| p < 0.70)
+    {
+        return 2;
+    }
+    k
+}
+
 fn generate(
     target: &mut dyn SpecTargetEngine,
     drafter: &mut DFlash2Engine,
@@ -249,15 +281,13 @@ fn generate(
         let base = target.pos();
         let remaining = limit - output.generation.token_ids.len();
         let max_draft = MAX_VERIFY_B.min(target.max_seq_len() - base).min(remaining) - 1;
-        let raw_k = lengths.current();
-        let adapted_k = if options.draft_steps == 0
-            && raw_k <= 4
-            && target.model_type() == "qwen4_moe"
-        {
-            2
-        } else {
-            raw_k
-        };
+        let adapted_k = draft_length(
+            &lengths,
+            target.model_type(),
+            policy.needs_logits(),
+            output.accepted,
+            output.examined,
+        );
         let k = adapted_k
             .min(drafter.cfg.block_size - 1)
             .min(max_draft);
@@ -376,4 +406,51 @@ fn generate(
             (output.generation.token_ids.len() - 1) as f64 * 1_000.0 / output.generation.decode_ms;
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod draft_length_tests {
+    use super::*;
+
+    #[test]
+    fn only_auto_greedy_qwen4_uses_shorter_drafts() {
+        let mut lengths = DraftLenController::new(0);
+        for _ in 0..4 {
+            lengths.observe(3, 5);
+        }
+        assert_eq!(lengths.current(), 5);
+        assert_eq!(draft_length(&lengths, "qwen4_moe", false, 12, 20), 2);
+        assert_eq!(draft_length(&lengths, "qwen4_moe", true, 12, 20), 5);
+        assert_eq!(draft_length(&lengths, "other", false, 12, 20), 5);
+        // A short dip on an otherwise predictable stream should not cut K.
+        assert_eq!(draft_length(&lengths, "qwen4_moe", false, 85, 100), 5);
+        assert_eq!(draft_length(&lengths, "qwen4_moe", false, 5, 9), 5);
+        for k in 1..=7 {
+            let mut fixed = DraftLenController::new(k);
+            for _ in 0..8 {
+                fixed.observe(0, 1);
+            }
+            assert_eq!(draft_length(&fixed, "qwen4_moe", false, 0, 8), k);
+        }
+    }
+
+    #[test]
+    fn preserves_warmup_low_acceptance_and_recovery() {
+        let mut lengths = DraftLenController::new(0);
+        for _ in 0..3 {
+            lengths.observe(0, 1);
+            assert_eq!(draft_length(&lengths, "qwen4_moe", false, 12, 20), 5);
+        }
+        lengths.observe(0, 1);
+        assert_eq!(draft_length(&lengths, "qwen4_moe", true, 0, 4), 2);
+        assert_eq!(draft_length(&lengths, "other", false, 0, 4), 4);
+        for _ in 0..8 {
+            lengths.observe(3, 4);
+        }
+        assert_eq!(draft_length(&lengths, "qwen4_moe", false, 12, 20), 5);
+        for _ in 0..8 {
+            lengths.observe(7, 7);
+        }
+        assert_eq!(draft_length(&lengths, "qwen4_moe", false, 40, 60), 7);
+    }
 }
