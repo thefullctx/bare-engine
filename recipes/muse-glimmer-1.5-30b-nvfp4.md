@@ -196,11 +196,23 @@ bare serve "$MODEL" --max-mem-gb 64 --port 8080 \
   `128.8 tok/s` NVFP4 `FAST`, `51.3 tok/s` `EXACT`, `0` drift vs 1 lane; `+~0.5
   GiB`/lane BF16 or `+~0.35 GiB`/lane NVFP4 at 16K context). Free lanes accept
   incoming requests while active lanes decode.
-- With two or more lanes, `bare serve` cuts prompt chunks to 256 tokens while
-  another lane decodes, so a long cold prompt pauses that reply for shorter
-  times. The new prompt itself takes longer to process during the overlap.
-  Prompts with no decoding neighbor keep the default chunk size. Setting
-  `BARE_MUSE_PREFILL_CHUNK` (for example to `1024`) fixes the size in both cases.
+- With two or more lanes, `bare serve` puts prompt chunks through the same weight
+  pass as the verification tiles of the lanes that decode meanwhile, so that an
+  overlap reads the target weights once rather than twice. Such a pass has 384
+  rows in FAST and 256 in EXACT: the tiles (one lane: 64 rows FAST BF16, 32 FAST
+  NVFP4, 16 EXACT) and prompt tokens in the rest. It needs no extra memory.
+  On GB10, with a 7.1K-token prompt arriving while another reply streams, its time
+  to first token drops from `6.14` to `4.22 s` in FAST BF16, `6.02` to `3.90 s` in
+  FAST NVFP4 and `15.83` to `14.63 s` in EXACT. The longest pause in the reply
+  drops from `220` to `184 ms`, `224` to `189 ms` and `662` to `524 ms`.
+  EXACT replies stay bit-identical to `--batch-lanes 1`. FAST text can depend on
+  chunk sizes and on which passes were shared, so a greedy FAST reply may change
+  when another prompt arrives during it. Prompts with no decoding neighbor keep
+  the default chunk size.
+- `BARE_MUSE_FUSED_PREFILL=0` turns shared passes off; prompt chunks of at most
+  256 tokens then alternate with rounds of the decoding lanes. Setting
+  `BARE_MUSE_PREFILL_CHUNK` fixes the chunk size in every case. A size that does
+  not fit next to the tiles in 1,024 rows (for example `1024`) also alternates.
 - `v0.11.1` lossless speedups and feature capture: striped target BF16
   projections (`qkvg`, `o_proj`, `lm_head`: `+3.93%` `FAST`+DFlash-2 decode,
   `+4.53%` BF16 / `+5.77%` NVFP4 4-lane `FAST`, `0` extra VRAM, `0` drift),

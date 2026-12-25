@@ -5,6 +5,10 @@
 //! tiles through each matrix together, so that the weights are read from memory once, and
 //! only attention and the KV updates run per lane. A row has the same bits at every width,
 //! so a lane's output does not depend on its neighbors.
+//!
+//! A prompt chunk of another lane can join a round as further rows of the same pass. That pass
+//! uses the kernels of wide prompt tiles, so in FAST mode its tiles may differ in the last
+//! bits from those of other rounds. In EXACT mode they do not.
 use super::gate::{LaneEngine, LaneRequest};
 use super::*;
 use crate::muse_glimmer::cache::{MuseCacheIdentity, MusePrefixCache};
@@ -124,6 +128,10 @@ pub struct LaneRounds {
     pub shared: usize,
     /// Tiles verified by shared rounds.
     pub tiles: usize,
+    /// Rounds that also ran a prompt chunk.
+    pub fused: usize,
+    /// Prompt tokens of those rounds.
+    pub fused_prompt: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -133,6 +141,18 @@ enum Work {
     Verify,
 }
 
+/// Prompt tokens of `lane` that join a round. `predict` asks for the logits of the last one.
+struct Chunk<'a> {
+    lane: usize,
+    tokens: &'a [u32],
+    predict: bool,
+}
+
+/// Offset in `device_logits` of a prompt's raw head row in a fused round. `read_logits` only
+/// uses the FP32 row before it.
+const PROMPT_HEAD: usize = 4 * V;
+const _: () = assert!(PROMPT_HEAD + 2 * V <= 4 * DRAFT_B * V && PROMPT_HEAD.is_multiple_of(256));
+
 /// Lanes with a prefix cache each, on one engine.
 pub struct MuseLanes {
     lanes: Vec<Lane>,
@@ -141,7 +161,8 @@ pub struct MuseLanes {
     ssd: Option<SsdPrefixTier>,
     /// Captured work for a set of lanes and a number of rows per lane.
     shared: HashMap<(Work, u32, usize), CudaGraphExec>,
-    /// Target features of a prompt tile, and the start of each lane's own.
+    /// Target features of a prompt tile, and the start of each lane's own. A round first uses
+    /// the former to settle, then for the prompt chunk that it runs.
     prompt_taps: u64,
     lane_taps: Vec<u64>,
     rounds: LaneRounds,
@@ -175,6 +196,9 @@ fn padded(mode: ExecMode, rows: usize) -> usize {
 }
 
 impl MuseLanes {
+    /// Rows of the widest pass over the weights, for tiles and a prompt chunk together.
+    pub const PASS_ROWS: usize = PREFILL;
+
     /// Split a configured engine into `lanes` lanes. Clears its KV cache.
     pub fn new(
         mut engine: MuseGlimmerEngine,
@@ -299,10 +323,15 @@ impl MuseLanes {
 
     /// Run `f` with the state of lane `i` in the engine.
     fn enter<R>(&mut self, i: usize, f: impl FnOnce(&mut MuseGlimmerEngine) -> R) -> R {
-        let (engine, lane) = (&mut self.engine, &mut self.lanes[i]);
-        engine.exchange(lane);
-        let result = catch_unwind(AssertUnwindSafe(|| f(engine)));
-        engine.exchange(lane);
+        self.enter_beside(i, |e, _| f(e))
+    }
+
+    /// `enter` with a view of the lanes, of which only lane `i` is not in place.
+    fn enter_beside<R>(&mut self, i: usize, f: impl FnOnce(&mut MuseGlimmerEngine, &[Lane]) -> R) -> R {
+        let (engine, lanes) = (&mut self.engine, &mut self.lanes);
+        engine.exchange(&mut lanes[i]);
+        let result = catch_unwind(AssertUnwindSafe(|| f(engine, lanes)));
+        engine.exchange(&mut lanes[i]);
         result.unwrap_or_else(|panic| resume_unwind(panic))
     }
 
@@ -378,8 +407,12 @@ impl MuseLanes {
         self.shared[&key].launch(&e.stream)
     }
 
-    /// One tile per request in a single pass over the weights.
-    fn verify_shared(&mut self, requests: &[LaneRequest]) -> Result<Vec<u32>, CudaError> {
+    /// One tile per request in a single pass over the weights, which also runs `chunk`.
+    fn verify_shared(
+        &mut self,
+        requests: &[LaneRequest],
+        chunk: Option<Chunk>,
+    ) -> Result<Vec<u32>, CudaError> {
         let width = shared_width(self.engine.verify_width(), requests.len());
         let plans: Vec<_> = requests
             .iter()
@@ -413,7 +446,10 @@ impl MuseLanes {
                 }
             }
         }
-        self.replay(Work::Verify, &active, rows)?;
+        match chunk {
+            Some(chunk) => self.verify_fused(&active, rows, chunk)?,
+            None => self.replay(Work::Verify, &active, rows)?,
+        }
         let mut next = Vec::with_capacity(requests.len());
         for (i, (r, (_, draft, lookup))) in requests.iter().zip(&plans).enumerate() {
             let step = Step::read(self.lanes[r.lane].step, &self.engine.stream)?;
@@ -421,6 +457,35 @@ impl MuseLanes {
             next.push(self.enter(r.lane, |e| e.hold(step, *draft, *lookup, grafts, offset)));
         }
         Ok(next)
+    }
+
+    /// Run the tiles of `active` and a prompt chunk of another lane. Not captured, as the
+    /// chunk's position, length and images change every time.
+    fn verify_fused(&mut self, active: &[usize], rows: usize, chunk: Chunk) -> Result<(), CudaError> {
+        let Chunk { lane, tokens, predict } = chunk;
+        self.lanes[lane].taps = self.prompt_taps;
+        let result = self.enter_beside(lane, |e, lanes| {
+            let views: Vec<&Lane> = active.iter().map(|&i| &lanes[i]).collect();
+            let pos = e.pos();
+            e.fused_lanes(&views, rows, tokens, pos as u32, predict)?;
+            // The next round overwrites these features.
+            if let Some(d) = &e.draft {
+                d.context(e, Some(pos), tokens.len())?;
+            }
+            if predict {
+                // The head rows of the tiles stay in place for lanes that sample.
+                e.read_logits_at(e.device_logits + PROMPT_HEAD as u64)?;
+            }
+            e.hold_prompt(tokens);
+            Ok(())
+        });
+        self.lanes[lane].taps = self.lane_taps[lane];
+        result
+    }
+
+    /// Rows that `lanes` tiles can take up in one pass.
+    fn tile_rows(&self, lanes: usize) -> usize {
+        lanes * shared_width(self.engine.verify_width(), lanes)
     }
 }
 
@@ -453,7 +518,7 @@ impl LaneEngine for MuseLanes {
                 self.rounds.shared += 1;
                 self.rounds.tiles += requests.len();
                 let current = self.engine.ctx.set_current();
-                current.and_then(|()| self.verify_shared(requests))
+                current.and_then(|()| self.verify_shared(requests, None))
             }
         };
         if result.is_err() {
@@ -462,6 +527,34 @@ impl LaneEngine for MuseLanes {
             }
         }
         result.map_err(|e| e.to_string())
+    }
+    fn prompt_room(&mut self, lane: usize, tokens: &[u32], decoding: usize) -> Result<usize, String> {
+        self.enter(lane, |e| e.check_prompt(tokens))?;
+        Ok(PREFILL - self.tile_rows(decoding))
+    }
+    fn verify_with_prompt(
+        &mut self,
+        requests: &[LaneRequest],
+        lane: usize,
+        tokens: &[u32],
+        predict: bool,
+    ) -> Result<Vec<u32>, String> {
+        assert!(!requests.is_empty() && requests.iter().all(|r| r.lane != lane));
+        assert!((1..=PREFILL - self.tile_rows(requests.len())).contains(&tokens.len()));
+        self.rounds.fused += 1;
+        self.rounds.fused_prompt += tokens.len();
+        self.engine.ctx.set_current().map_err(|e| e.to_string())?;
+        // Reads the lane's own features and shares scratch with the round.
+        let result = self.enter(lane, MuseGlimmerEngine::flush_pending_settle).and_then(|()| {
+            let chunk = Chunk { lane, tokens, predict };
+            self.verify_shared(requests, Some(chunk)).map_err(|e| e.to_string())
+        });
+        if result.is_err() {
+            for i in requests.iter().map(|r| r.lane).chain([lane]) {
+                self.enter(i, |e| e.reset_caches())?;
+            }
+        }
+        result
     }
     fn read_logits(&mut self, lane: usize, out: &mut [f32]) -> Result<(), String> {
         self.engine.ctx.set_current().map_err(|e| e.to_string())?;
@@ -607,6 +700,114 @@ impl MuseGlimmerEngine {
         for (i, lane) in lanes.iter().enumerate() {
             let (head, preds) = (row(head, V, i * rows), lane.step + Step::PREDS);
             mg.winners(s, head, preds, V as u32, one)?;
+        }
+        Ok(())
+    }
+
+    /// `verify_lanes` with `tokens` of the live sequence, from `pos`, as further rows of the
+    /// pass. Leaves their features in the live `taps`. With `predict`, the raw head row of the
+    /// last one goes to `PROMPT_HEAD`.
+    fn fused_lanes(
+        &self,
+        lanes: &[&Lane],
+        rows: usize,
+        tokens: &[u32],
+        pos: u32,
+        predict: bool,
+    ) -> Result<(), CudaError> {
+        let (s, mg) = (&self.stream, &self.mg);
+        let [x, norm, tmp, q, k, v, gate, attn, ff, up, quant, head] = self.scratch;
+        let exact = self.prefill.mode == ExecMode::Exact;
+        // The tiles, then the prompt, then leftovers that complete an EXACT block.
+        let (one, used, prompt) = (rows as u32, lanes.len() * rows, tokens.len());
+        let total = used + prompt;
+        let all = if exact { total.next_multiple_of(32) } else { total } as u32;
+        assert!(used <= VERIFY_B && all as usize <= PREFILL);
+        let pre = |w: u64, out: u64, centered: f32, tap: u64| NormOut {
+            w,
+            out,
+            tap,
+            centered,
+            ..Default::default()
+        };
+        let io_at = |i: usize| {
+            [(q, Q), (k, KV), (v, KV), (gate, Q), (attn, Q)].map(|(p, width)| row(p, width, i))
+        };
+        let steps = || (0..prompt).step_by(RING_ROWS).map(|i| (i, (prompt - i).min(RING_ROWS) as u32));
+        let first = self.layers[0].norms[0];
+        let e = &self.embed;
+        for (i, lane) in lanes.iter().enumerate() {
+            let [x, norm] = [x, norm].map(|p| row(p, H, i * rows));
+            let ids = lane.step + Step::IDS;
+            mg.embed_norm(s, ids, [0; 32], e.w, e.sc, e.g, x, pre(first, norm, 1., 0), one)?;
+        }
+        self.embed_prompt(tokens, pos, row(x, H, used), row(norm, H, used))?;
+        let (last, shared) = self.layers.split_last().unwrap();
+        for (index, l) in shared.iter().enumerate() {
+            let p = &l.proj;
+            let outs = [(&p[0], q), (&p[1], k), (&p[2], v), (&p[3], gate)];
+            self.wide_linears(norm, &outs, all)?;
+            for (i, lane) in lanes.iter().enumerate() {
+                self.attend_to(l, lane.kv[index], lane.step, io_at(i * rows), None, one)?;
+            }
+            for (i, n) in steps() {
+                self.attend(l, io_at(used + i), Some(pos + i as u32), n)?;
+            }
+            self.wide_linear(&p[4], attn, tmp, all)?;
+            self.residual_norm(l, Branch::Attn, x, pre(l.norms[2], norm, 1., 0), all)?;
+            let io = [norm, quant, ff, up, tmp];
+            if exact {
+                self.exact_wide_mlp(l, io, all)?;
+            } else {
+                self.nvfp4_mlp(l, io, all)?;
+            }
+            let next = self.layers[index + 1].norms[0];
+            let draft = self.draft.as_ref();
+            let Some((d, tap)) = draft.zip(TAPS.iter().position(|&i| i == index)) else {
+                self.residual_norm(l, Branch::Mlp, x, pre(next, norm, 1., 0), all)?;
+                continue;
+            };
+            let tiles = lanes.iter().enumerate().map(|(i, lane)| (i * rows, lane.taps, rows));
+            for (at, taps, n) in tiles.chain([(used, d.taps, prompt)]) {
+                let [tmp, x, norm] = [tmp, x, norm].map(|p| row(p, H, at));
+                let out = pre(next, norm, 1., row(taps, H, tap));
+                self.residual_norm_from(l, Branch::Mlp, tmp, x, out, n as u32)?;
+            }
+        }
+        // Nothing reads what the last layer makes of the prompt except the prediction, so the
+        // other prompt rows stop at their K and V.
+        let p = &last.proj;
+        self.wide_linears(norm, &[(&p[1], k), (&p[2], v)], all)?;
+        for (i, n) in steps() {
+            let kv = [last.keys, last.values];
+            self.append_kv(last, kv, 0, io_at(used + i), Some(pos + i as u32), n)?;
+        }
+        let (tiles, blocks) = (used as u32, padded(self.prefill.mode, used) as u32);
+        self.linear(&p[0], norm, q, blocks)?;
+        self.linear(&p[3], norm, gate, blocks)?;
+        for (i, lane) in lanes.iter().enumerate() {
+            self.attend_to(last, lane.kv[L - 1], lane.step, io_at(i * rows), None, one)?;
+        }
+        self.linear(&p[4], attn, tmp, blocks)?;
+        // From here on, `x` and `norm` rows past the tiles belong to the prompt. Only
+        // projections may cover them, as those write elsewhere.
+        if exact && prefill::is_wide(blocks) {
+            self.residual_norm(last, Branch::Attn, x, pre(last.norms[2], norm, 1., 0), tiles)?;
+            self.exact_wide_mlp(last, [norm, quant, ff, up, tmp], blocks)?;
+        } else {
+            self.residual_norm(last, Branch::Attn, x, self.mlp_input(last), tiles)?;
+            self.mlp(last, tiles)?;
+        }
+        self.residual_norm(last, Branch::Mlp, x, pre(self.norm, norm, 0., 0), tiles)?;
+        self.linear(&self.head, norm, head, blocks)?;
+        for (i, lane) in lanes.iter().enumerate() {
+            let (head, preds) = (row(head, V, i * rows), lane.step + Step::PREDS);
+            mg.winners(s, head, preds, V as u32, one)?;
+        }
+        if predict {
+            self.last_layer_row(pos + prompt as u32 - 1, total as u32 - 1)?;
+            let out = self.device_logits + PROMPT_HEAD as u64;
+            self.linear(&self.head, row(norm, H, total - 1), out, 1)?;
         }
         Ok(())
     }

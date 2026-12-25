@@ -790,7 +790,11 @@ impl MuseGlimmerEngine {
     }
 
     fn read_logits(&mut self, row: usize) -> Result<(), CudaError> {
-        let head = self.scratch[11] + (row * V * 2) as u64;
+        self.read_logits_at(self.scratch[11] + (row * V * 2) as u64)
+    }
+
+    /// Copy one row of raw head outputs at `head` to `logits`.
+    fn read_logits_at(&mut self, head: u64) -> Result<(), CudaError> {
         self.mg
             .logits(&self.stream, head, self.device_logits, V as u32)?;
         // SAFETY: the initialized f32 storage is writable for exactly V * 4 bytes.
@@ -895,7 +899,8 @@ impl MuseGlimmerEngine {
         Ok(())
     }
 
-    fn append(&mut self, tokens: &[u32], logits: bool) -> Result<(), String> {
+    /// Whether `tokens` can follow the resident ones.
+    fn check_prompt(&self, tokens: &[u32]) -> Result<(), String> {
         let start = self.pos();
         if tokens.is_empty() || tokens.len() > self.max_seq_len - start {
             return Err(format!(
@@ -907,11 +912,22 @@ impl MuseGlimmerEngine {
         if let Some((_, id)) = tokens.iter().enumerate().find(invalid) {
             return Err(format!("invalid Muse Glimmer token {id}"));
         }
+        Ok(())
+    }
+
+    fn append(&mut self, tokens: &[u32], logits: bool) -> Result<(), String> {
+        self.check_prompt(tokens)?;
         if let Err(e) = self.run(tokens, logits) {
             // A failed launch may have overwritten local ring entries.
             self.reset_caches()?;
             return Err(e.to_string());
         }
+        self.hold_prompt(tokens);
+        Ok(())
+    }
+
+    /// Record prompt tokens that the KV planes now hold.
+    fn hold_prompt(&mut self, tokens: &[u32]) {
         self.resident.extend_from_slice(tokens);
         if let Some(lookup) = &mut self.lookup {
             lookup.push_tokens(tokens);
@@ -919,7 +935,6 @@ impl MuseGlimmerEngine {
         if let Some(c) = &mut self.codrafter {
             c.push_prompt(tokens);
         }
-        Ok(())
     }
 
     /// Consume `token` and return the target's next token. `cap` bounds useful proposals.
@@ -1133,6 +1148,11 @@ impl MuseGlimmerEngine {
 
     /// Overwrite the hidden states of image rows among `rows` from `pos`.
     fn splice(&self, pos: usize, rows: usize) -> Result<bool, CudaError> {
+        self.splice_at(self.scratch[0], pos, rows)
+    }
+
+    /// `splice` for hidden states at `x`.
+    fn splice_at(&self, x: u64, pos: usize, rows: usize) -> Result<bool, CudaError> {
         let mut any = false;
         for r in &self.visual {
             let (first, end) = (pos.max(r.pos), (pos + rows).min(r.pos + r.rows));
@@ -1141,7 +1161,7 @@ impl MuseGlimmerEngine {
             }
             any = true;
             bare_cuda::copy_device_async(
-                self.scratch[0] + ((first - pos) * H * 2) as u64,
+                x + ((first - pos) * H * 2) as u64,
                 r.features.as_device_ptr() + ((first - r.pos) * H * 2) as u64,
                 (end - first) * H * 2,
                 &self.stream,

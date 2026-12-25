@@ -3,6 +3,7 @@
 //! Requests of a batch run the same code as a single lane, except that a [`LaneGate`] orders
 //! their prompt chunks and lets one pass over the weights verify the tiles of all of them.
 use super::*;
+use bare_model::engine::argmax_f32;
 use bare_model::muse_glimmer::cache::{Finished, LaneEngine, LaneGate, MuseLanes, Prepared};
 use bare_server::{BatchInferenceBackend, BatchRequest};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -76,6 +77,8 @@ pub(crate) struct MultiLaneBackend {
     guard: MemoryGuard,
     model_id: String,
     options: MuseOptions,
+    /// Whether prompt chunks join the rounds of decoding lanes.
+    fused: bool,
     /// Loaded for the first constrained reply.
     vocabulary: OnceLock<Result<TokenVocabulary, String>>,
     decoded: DecodedImages,
@@ -114,6 +117,7 @@ impl MultiLaneBackend {
             guard,
             model_id,
             options,
+            fused: parse_fused_prefill(std::env::var("BARE_MUSE_FUSED_PREFILL").ok().as_deref()),
             vocabulary: OnceLock::new(),
             decoded: DecodedImages::default(),
         })
@@ -217,15 +221,38 @@ impl MultiLaneBackend {
             }))?;
         }
         let mut last = &ids[cached_tokens..];
-        loop {
+        let MuseOptions { prefill_chunk: base, prefill_chunk_explicit: explicit, .. } = self.options;
+        let finish = |e: &mut MuseLanes| {
+            e.with_lane(lane, |e, cache| {
+                e.set_visual_rows(Vec::new())?;
+                cache.checkpoint_prompt(e)
+            })?;
+            Ok(e.draft_counts(lane))
+        };
+        let (before, mut model) = loop {
             if cancelled() {
                 return gone();
             }
             // Another lane may finish between two chunks. None can start, as this turn is first.
-            let MuseOptions { prefill_chunk: base, prefill_chunk_explicit: explicit, .. } = self.options;
+            if self.fused && turn.others_decoding(lane) {
+                let size = |room| choose_fused_chunk(self.options.exec_mode, base, explicit, room);
+                if let Some((n, reply)) = turn.fuse(lane, last, size, finish)? {
+                    if let Some(reply) = reply {
+                        break reply;
+                    }
+                    if !event(StreamEvent::PrefillTokens(n)) {
+                        return gone();
+                    }
+                    last = &last[n..];
+                    continue;
+                }
+            }
             let size = choose_prefill_chunk(base, explicit, turn.others_decoding(lane));
             if last.len() <= size {
-                break;
+                break turn.decode(lane, |e| {
+                    e.with_lane(lane, |e, _| e.prefill(last))?;
+                    finish(e)
+                })?;
             }
             let (chunk, rest) = last.split_at(size);
             turn.run(|e| e.with_lane(lane, |e, _| prefill_chunk(e, chunk)))?;
@@ -233,16 +260,8 @@ impl MultiLaneBackend {
                 return gone();
             }
             last = rest;
-        }
-        let ((first, before), mut model) = turn.decode(lane, |e| {
-            let first = e.with_lane(lane, |e, cache| {
-                let first = e.prefill(last)?;
-                e.set_visual_rows(Vec::new())?;
-                cache.checkpoint_prompt(e)?;
-                Ok(first)
-            })?;
-            Ok((first, e.draft_counts(lane)))
-        })?;
+        };
+        let first = argmax_f32(model.logits()) as u32;
         if !event(StreamEvent::PrefillTokens(last.len())) {
             return gone();
         }
@@ -362,6 +381,32 @@ fn choose_prefill_chunk(base: usize, explicit: bool, others_decoding: bool) -> u
     if others_decoding && !explicit { base.min(OVERLAP_PREFILL_CHUNK) } else { base }
 }
 
+/// Rows of a pass that verifies tiles and runs a prompt chunk. On GB10 these sizes help both
+/// the prompt and the replies. EXACT passes spend more time per row, so they pause the replies
+/// longer than separate ones do from 384 rows on, FAST passes from 512.
+fn fused_rows(mode: ExecMode) -> usize {
+    match mode {
+        ExecMode::Exact => 256,
+        ExecMode::Fast => 384,
+    }
+}
+
+/// Tokens of the next prompt chunk in a round that has room for `room` of them. Zero to run
+/// the chunk on its own, as when the user chose a size that does not fit.
+fn choose_fused_chunk(mode: ExecMode, base: usize, explicit: bool, room: usize) -> usize {
+    match explicit {
+        true if base <= room => base,
+        true => 0,
+        // The tiles take the rest of the widest pass.
+        false => (room + fused_rows(mode)).saturating_sub(MuseLanes::PASS_ROWS),
+    }
+}
+
+/// `BARE_MUSE_FUSED_PREFILL=0` keeps prompt chunks and rounds apart.
+fn parse_fused_prefill(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
 /// How often a free lane looks for a new request.
 const POLL: Duration = Duration::from_millis(2);
 
@@ -440,6 +485,29 @@ mod tests {
             for others_decoding in [false, true] {
                 assert_eq!(choose_prefill_chunk(base, true, others_decoding), base);
             }
+        }
+    }
+
+    #[test]
+    fn fused_chunks_fill_the_pass_next_to_the_tiles() {
+        for (mode, rows) in [(ExecMode::Exact, 256), (ExecMode::Fast, 384)] {
+            for tiles in [1, 16, 32, 64] {
+                let room = MuseLanes::PASS_ROWS - tiles;
+                for base in [512, 1024] {
+                    assert_eq!(choose_fused_chunk(mode, base, false, room) + tiles, rows);
+                }
+                for base in [32, 256, room] {
+                    assert_eq!(choose_fused_chunk(mode, base, true, room), base);
+                }
+                // Too large to share a pass, so it runs on its own.
+                for base in [room + 1, 1024, 4096] {
+                    assert_eq!(choose_fused_chunk(mode, base, true, room), 0);
+                }
+            }
+            assert_eq!(choose_fused_chunk(mode, 1024, false, 0), 0);
+        }
+        for (value, on) in [(None, true), (Some("1"), true), (Some(""), true), (Some("0"), false), (Some(" 0 "), false)] {
+            assert_eq!(parse_fused_prefill(value), on);
         }
     }
 

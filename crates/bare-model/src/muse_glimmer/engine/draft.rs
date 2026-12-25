@@ -229,7 +229,8 @@ impl Draft {
         let (norm, cap) = (l.norms[3], DC as i32);
         e.mg.draft_heads(&e.stream, k, norm, v, l.k, l.v, cap, base, pos as i32, 8, n)
     }
-    /// Append target features for `count` tapped rows.
+    /// Append target features for `count` tapped rows. Wide EXACT projections also read the
+    /// leftovers up to a whole block, whose results are dropped.
     pub(super) fn context(
         &self,
         e: &MuseGlimmerEngine,
@@ -239,15 +240,17 @@ impl Draft {
         let s = &e.stream;
         let [x, k, v, ..] = self.temp;
         let n = count as u32;
+        let blocks = prefill::is_wide(n) && e.exec_mode() == ExecMode::Exact;
+        let all = if blocks { n.next_multiple_of(32) } else { n };
         let at = pos.map_or((e.step + Step::BASE, 0), |pos| (0, pos));
-        e.linear(&self.fc, self.taps, x, n)?;
+        e.linear(&self.fc, self.taps, x, all)?;
         self.dk
             .reference_rms(s, n, x, self.hidden_norm, H as i32, 1e-5, x)?;
         for l in &self.layers {
-            if prefill::is_wide(n) && e.exec_mode() == ExecMode::Exact {
+            if blocks {
                 // Pack the tapped rows once for both K and V rather than
                 // rereading both weight matrices every 16 rows.
-                e.wide_linears(x, &[(&l.proj[1], k), (&l.proj[2], v)], n)?;
+                e.wide_linears(x, &[(&l.proj[1], k), (&l.proj[2], v)], all)?;
             } else {
                 e.fuse(segments(&l.proj[1..3], &[k, v]), H as i32, x, n)?;
             }

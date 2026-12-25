@@ -590,3 +590,293 @@ fn muse_glimmer_e2e_tools_json_and_ssd_restore() {
         );
     }
 }
+
+/// Prompt work and replies of two lanes, against one lane that serves the same requests.
+mod fused {
+    use super::*;
+    use bare_model::muse_glimmer::cache::{LaneGate, MuseLanes};
+    use bare_model::{generate_guided_stream, muse_glimmer::vision::Patches};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    const CONTEXT: usize = 4096;
+
+    struct Ask {
+        ids: Vec<u32>,
+        rows: Vec<VisualRows>,
+        tokens: usize,
+        sampling: SamplingParams,
+    }
+    /// A reply, and the bits of the distribution after it.
+    #[derive(PartialEq)]
+    struct Output(Vec<u32>, Vec<u32>);
+
+    fn text(ids: &[u32], tokens: usize) -> Ask {
+        Ask { ids: ids.to_vec(), rows: Vec::new(), tokens, sampling: SamplingParams::default() }
+    }
+    fn sampled(ask: Ask, seed: u64) -> Ask {
+        let sampling = SamplingParams { temperature: 0.9, top_p: 0.95, top_k: 40, seed: Some(seed), ..Default::default() };
+        Ask { sampling, ..ask }
+    }
+    fn rows(ask: &Ask) -> Vec<VisualRows> {
+        let copy = |r: &VisualRows| VisualRows { pos: r.pos, rows: r.rows, features: r.features.clone() };
+        ask.rows.iter().map(copy).collect()
+    }
+
+    fn reply(model: &mut dyn BareModelEngine, ask: &Ask, seen: &AtomicUsize) -> Output {
+        let first = argmax(model.logits());
+        // Sampled replies draw their first token from the same logits.
+        let history = ask.sampling.history(&ask.ids);
+        let mut count = |ids: &[u32]| {
+            seen.fetch_add(ids.len(), SeqCst);
+            true
+        };
+        let out = generate_guided_stream(
+            model, history, first, ask.tokens, &ask.sampling, None, &mut count, Instant::now(),
+        )
+        .unwrap();
+        model.decode_step(*out.token_ids.last().unwrap()).unwrap();
+        Output(out.token_ids, model.logits().iter().map(|l| l.to_bits()).collect())
+    }
+    fn argmax(xs: &[f32]) -> u32 {
+        bare_model::engine::argmax_f32(xs) as u32
+    }
+
+    fn engine(mode: ExecMode, nvfp4: bool) -> (MuseGlimmerEngine, MemoryGuard, BareTokenizer) {
+        let dir = PathBuf::from(std::env::var_os("MUSE_GLIMMER_DIR").unwrap());
+        let assistant = PathBuf::from(std::env::var_os("MUSE_GLIMMER_ASSISTANT").unwrap());
+        let ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+        let guard = MemoryGuard::new(Default::default());
+        let mut e = MuseGlimmerEngine::load_with_dflash2(&dir, ctx, &guard, CONTEXT, &assistant, 0).unwrap();
+        e.set_exec_mode(mode).unwrap();
+        e.set_nvfp4_kv(nvfp4).unwrap();
+        (e, guard, tokenizer(&dir).unwrap())
+    }
+    fn split(e: MuseGlimmerEngine, guard: &MemoryGuard) -> LaneGate<MuseLanes> {
+        let dir = std::env::var_os("MUSE_GLIMMER_DIR").unwrap();
+        let assistant = std::env::var_os("MUSE_GLIMMER_ASSISTANT").unwrap();
+        let (mode, nvfp4) = (e.exec_mode(), e.nvfp4_kv());
+        let id = MuseCacheIdentity::from_engine(Path::new(&dir), &e, mode, nvfp4, Some(Path::new(&assistant))).unwrap();
+        LaneGate::new(MuseLanes::new(e, 2, guard, id, 1, None).unwrap())
+    }
+
+    fn start(e: &mut MuseGlimmerEngine, ask: &Ask) -> Result<(), String> {
+        e.reset_caches()?;
+        e.set_visual_rows(rows(ask))
+    }
+    fn alone(e: &mut MuseGlimmerEngine, ask: &Ask) -> Output {
+        start(e, ask).unwrap();
+        e.prefill(&ask.ids).unwrap();
+        reply(e, ask, &AtomicUsize::new(0))
+    }
+
+    /// A prompt chunk in a round, or on its own.
+    #[derive(Clone, Copy, Debug)]
+    enum Part {
+        Fused(usize),
+        Alone(usize),
+    }
+
+    /// Lane 0 streams `a` while lane 1 runs the prompt of `b` in `parts`, over and over, and
+    /// then replies. `b` starts once `a` has `after` tokens.
+    fn overlap(gate: &LaneGate<MuseLanes>, a: &Ask, b: &Ask, parts: &[Part], after: usize) -> [Output; 2] {
+        let seen = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            let first = s.spawn(|| {
+                let prompt = |e: &mut MuseLanes| e.with_lane(0, |e, _| start(e, a).and_then(|()| e.prefill(&a.ids)));
+                let (_, mut model) = gate.turn().decode(0, prompt).unwrap();
+                reply(&mut model, a, &seen)
+            });
+            while seen.load(SeqCst) < after {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let turn = gate.turn();
+            turn.run(|e| e.with_lane(1, |e, _| start(e, b))).unwrap();
+            let mut left = &b.ids[..];
+            let mut parts = parts.iter().cycle();
+            let mut model = loop {
+                let (size, fuse) = match parts.next().unwrap() {
+                    Part::Fused(n) => (*n, true),
+                    Part::Alone(n) => (*n, false),
+                };
+                if fuse {
+                    if let Some((n, model)) = turn.fuse(1, left, |_| size, |_| Ok(())).unwrap() {
+                        left = &left[n..];
+                        match model {
+                            Some(((), model)) => break model,
+                            None => continue,
+                        }
+                    }
+                }
+                if left.len() <= size {
+                    break turn.decode(1, |e| e.with_lane(1, |e, _| e.prefill(left))).unwrap().1;
+                }
+                let (chunk, rest) = left.split_at(size);
+                turn.run(|e| e.with_lane(1, |e, _| e.prefill_tokens_no_logits(chunk))).unwrap();
+                left = rest;
+            };
+            let second = reply(&mut model, b, &AtomicUsize::new(0));
+            drop(model);
+            [first.join().unwrap(), second]
+        })
+    }
+
+    fn sources(tok: &BareTokenizer) -> Vec<u32> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/muse_glimmer_cli.rs");
+        tok.encode(&std::fs::read_to_string(path).unwrap(), false).unwrap()
+    }
+
+    fn check_exact(nvfp4: bool) {
+        use Part::{Alone, Fused};
+        let (mut e, guard, tok) = engine(ExecMode::Exact, nvfp4);
+        let ids = sources(&tok);
+        // Long enough for the slowest of the prompts below.
+        let greedy = text(&ids[..300], 260);
+        let random = sampled(text(&ids[5000..5200], 260), 7);
+        // Leaves in the middle of a prompt.
+        let brief = text(&ids[7000..7100], 36);
+        let long = text(&ids[1000..3400], 40);
+        let replies = [greedy, random, brief].map(|ask| (alone(&mut e, &ask), ask));
+        let [greedy, random, brief] = &replies;
+        type Case<'a> = (&'a str, &'a (Output, Ask), Ask, Vec<Part>);
+        let mut cases: Vec<Case> = vec![
+            // Crosses the wrap of the local rings, and ends in a round.
+            ("long", greedy, text(&ids[1000..3400], 40), vec![Fused(240)]),
+            ("long, sampled", random, sampled(long, 11), vec![Fused(368)]),
+            ("widest", greedy, text(&ids[2000..4100], 24), vec![Fused(1008)]),
+            ("odd sizes", random, text(&ids[3000..3700], 24), vec![Fused(33), Fused(1), Fused(129), Fused(16)]),
+            ("fused and alone", greedy, text(&ids[4000..6500], 24), vec![Fused(240), Alone(512), Alone(45), Fused(97)]),
+            ("ends alone", random, text(&ids[4000..4500], 24), vec![Fused(240), Alone(300)]),
+            ("neighbor leaves", brief, text(&ids[1500..4000], 24), vec![Fused(112)]),
+        ];
+        // The next turns of chats.
+        for n in [1, 2, 15, 16, 17, 100, 299] {
+            let neighbor = if n % 2 == 0 { greedy } else { random };
+            cases.push(("short", neighbor, text(&ids[6000..6000 + n], 24), vec![Fused(368)]));
+        }
+        let want: Vec<Output> = cases.iter().map(|(_, _, b, _)| alone(&mut e, b)).collect();
+        let gate = split(e, &guard);
+        for ((name, a, b, parts), want) in cases.iter().zip(&want) {
+            let before = gate.peek(|e| e.rounds());
+            let got = overlap(&gate, &a.1, b, parts, 8);
+            let after = gate.peek(|e| e.rounds());
+            let (rounds, tokens) = (after.fused - before.fused, after.fused_prompt - before.fused_prompt);
+            let label = format!("nvfp4={nvfp4} {name}, {} prompt tokens", b.ids.len());
+            for (lane, got, want) in [("A", &got[0], &a.0), ("B", &got[1], want)] {
+                let same = got.0.iter().zip(&want.0).take_while(|(x, y)| x == y).count();
+                assert!(got.0 == want.0, "{label}: {lane} differs after {same} tokens");
+                assert!(got.1 == want.1, "{label}: {lane} ends with other logits");
+            }
+            println!("EXACT {label}: both replies identical, {tokens} prompt tokens in {rounds} fused rounds");
+            assert!(rounds > 0, "{label}: nothing was fused");
+            let every = parts.iter().all(|p| matches!(p, Fused(_)));
+            let leaves = std::ptr::eq(*a, brief);
+            assert_eq!(tokens == b.ids.len(), every && !leaves, "{label}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
+    fn muse_glimmer_fused_prefill_is_lossless_in_exact_mode() {
+        check_exact(false);
+    }
+
+    #[test]
+    #[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
+    fn muse_glimmer_fused_prefill_is_lossless_in_exact_mode_with_nvfp4_kv() {
+        check_exact(true);
+    }
+
+    /// FAST passes differ in the last bits. After the same tokens, those of fused rounds must be
+    /// as close to EXACT as those of one lane.
+    #[test]
+    #[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
+    fn muse_glimmer_fused_prefill_keeps_fast_distributions() {
+        let cosine = |a: &[f32], b: &[f32]| {
+            let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum::<f64>();
+            dot(a, b) / (dot(a, a) * dot(b, b)).sqrt()
+        };
+        for nvfp4 in [false, true] {
+            let (mut e, guard, tok) = engine(ExecMode::Fast, nvfp4);
+            let ids = sources(&tok);
+            let (a, b) = (&ids[..300], &ids[1000..3100]);
+            e.reset_caches().unwrap();
+            e.prefill(b).unwrap();
+            let want_b = e.logits().to_vec();
+            e.reset_caches().unwrap();
+            let mut tokens = vec![e.prefill(a).unwrap()];
+            let mut lone = Vec::new();
+            for i in 0..120 {
+                tokens.push(e.decode_step(tokens[i]).unwrap());
+                lone.push(e.logits().to_vec());
+            }
+            e.set_exec_mode(ExecMode::Exact).unwrap();
+            e.prefill(a).unwrap();
+            let mut exact = Vec::new();
+            for &token in &tokens[..120] {
+                e.decode_step(token).unwrap();
+                exact.push(e.logits().to_vec());
+            }
+            e.set_exec_mode(ExecMode::Fast).unwrap();
+            let gate = split(e, &guard);
+            let prompt = |e: &mut MuseLanes| e.with_lane(0, |e, _| e.reset_caches().and_then(|()| e.prefill(a)));
+            let (_, mut model) = gate.turn().decode(0, prompt).unwrap();
+            let (fused, last) = std::thread::scope(|s| {
+                let other = s.spawn(|| {
+                    let turn = gate.turn();
+                    let mut left = b;
+                    while let Some((n, reply)) = turn.fuse(1, left, |_| 320, |_| Ok(())).unwrap() {
+                        left = &left[n..];
+                        if let Some((_, model)) = reply {
+                            return Some(model.logits().to_vec());
+                        }
+                    }
+                    None
+                });
+                let mut fused = Vec::new();
+                for &token in &tokens[..120] {
+                    model.decode_step(token).unwrap();
+                    fused.push(model.logits().to_vec());
+                }
+                drop(model);
+                (fused, other.join().unwrap().expect("the reply ended before the prompt"))
+            });
+            let prompt = cosine(&last, &want_b);
+            // Mean and largest distance from EXACT.
+            let error = |got: &[Vec<f32>]| {
+                let all: Vec<f64> = got.iter().zip(&exact).map(|(a, b)| 1. - cosine(a, b)).collect();
+                (all.iter().sum::<f64>() / all.len() as f64, all.into_iter().fold(0., f64::max))
+            };
+            let (fused, lone) = (error(&fused), error(&lone));
+            println!("FAST nvfp4={nvfp4}: 1 - cosine to EXACT (mean, max) {fused:.6?} fused, {lone:.6?} alone; prompt {prompt:.6}");
+            assert!(fused.0 < 1.5 * lone.0 && fused.1 < 2. * lone.1);
+            assert!(prompt > 0.9999 && argmax(&last) == argmax(&want_b));
+        }
+    }
+
+    /// The image of one lane reaches its prompt rows, not those of the lane that decodes.
+    #[test]
+    #[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
+    fn muse_glimmer_fused_prefill_places_images() {
+        let (mut e, guard, tok) = engine(ExecMode::Exact, false);
+        let dir = PathBuf::from(std::env::var_os("MUSE_GLIMMER_DIR").unwrap());
+        let vision = MuseGlimmerVisionEncoder::load(&dir, &guard).unwrap();
+        let a = text(&sources(&tok)[..300], 200);
+        let mut p = low_effort("What is the single colour of this image? Answer with one word.", 96);
+        p.image_urls = vec![png([230, 10, 10])];
+        let Prompt { ids, images } = request_prompt(&tok, &p, None, CONTEXT, &load_image).unwrap();
+        let images: &[(usize, Patches)] = &images;
+        let b = Ask { rows: visual_rows(&vision, &e, &guard, images, 0).unwrap(), ..text(&ids, 60) };
+        let want = [alone(&mut e, &a), alone(&mut e, &b)];
+        let blind = alone(&mut e, &Ask { rows: Vec::new(), ids: ids.iter().map(|&id| id.min(200_000)).collect(), ..text(&[], 60) });
+        assert!(blind.0 != want[1].0, "the image must matter");
+        let hash = |o: &Output| format!("{:016x}", crate::fnv1a_tokens(&o.0));
+        let gate = split(e, &guard);
+        for size in [368, 64, 37] {
+            let got = overlap(&gate, &a, &b, &[Part::Fused(size)], 8);
+            assert!(gate.peek(|e| e.rounds()).fused > 0);
+            println!("EXACT image, chunks of {size}: A {} = {}, B {} = {}", hash(&got[0]), hash(&want[0]), hash(&got[1]), hash(&want[1]));
+            assert!(got == want, "chunks of {size}");
+        }
+        println!("{}", tok.decode(&want[1].0, false).unwrap());
+    }
+}
