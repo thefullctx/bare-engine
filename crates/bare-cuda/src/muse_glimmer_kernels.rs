@@ -706,9 +706,12 @@ impl MuseGlimmerKernels {
         gap: i32,
         chain: i32,
         budget: i32,
+        exact: bool,
     ) -> Result<(), CudaError> {
         assert!((0..STEP_ROWS as i32).contains(&chain));
         assert!((2..=STEP_ROWS as i32).contains(&budget));
+        // The narrow EXACT tree benefits from keeping more alternative paths.
+        let sharpness: f32 = if exact { 0.6 } else { 0.7 };
         launch!(
             self.draft_tree,
             s,
@@ -725,7 +728,8 @@ impl MuseGlimmerKernels {
             split,
             gap,
             chain,
-            budget
+            budget,
+            sharpness
         )
     }
     /// Embed the anchor of `step` followed by `rows - 1` mask tokens.

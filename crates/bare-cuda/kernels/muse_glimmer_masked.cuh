@@ -3,7 +3,7 @@
 // produce a single 16-input block product. Keep all 32 independent lane
 // chains, then add them in the same tree as the integer reference.
 namespace mg_masked {
-constexpr int N = 64, S = 3, W = N / 8;
+constexpr int N = 32, S = 4, W = N / 8;
 struct Stage {
     uint4 a[S][16][8];
     uint4 b[S][N][8];
@@ -16,7 +16,7 @@ template <bool Fused, bool Six>
 __device__ __forceinline__ void mlp(const mg_fast::Maps *maps, const float *g, const float *ug,
                                     bf *out, int k, int n, int rows) {
     using namespace mg_fast;
-    constexpr int C = Fused ? N / 2 : N, G = 2 * C;
+    constexpr int C = Fused ? N / 2 : N, G = 4 * C;
     auto &s = *reinterpret_cast<mg_masked::Stage *>(storage);
     __shared__ uint64_t ready[S], empty[S];
     __shared__ bf up[16 * C];
@@ -33,7 +33,7 @@ __device__ __forceinline__ void mlp(const mg_fast::Maps *maps, const float *g, c
     if (warp == W) {
         if (lane)
             return;
-        // Each CTA reads half a physical group, including half of each
+        // Each CTA reads a quarter of a physical group, including a quarter of each
         // scale plane when the scales use six bits.
         const int start = (col / G) * G * stripes + col % G;
         for (int i = 0; i < stripes; i++) {
@@ -49,21 +49,22 @@ __device__ __forceinline__ void mlp(const mg_fast::Maps *maps, const float *g, c
             tile_load(s.sb[z], &maps->ws, sx, sy, bar);
             if constexpr (Fused) {
                 tile_load(s.b[z] + C, &maps->up, 0, p, bar);
-                tile_load(s.sb[z] + (Six ? 3 * C / 4 : C), &maps->us, sx, sy, bar);
+                // Reserve all C slots: the 192-byte Six tile ends off the TMA alignment.
+                tile_load(s.sb[z] + C, &maps->us, sx, sy, bar);
             }
         }
         return;
     }
     float acc[32][4] = {};
     int base = warp * 8;
-#pragma unroll 1
+#pragma unroll 2
     for (int t = 0; t < stripes; t += 2) {
 #pragma unroll
         for (int h = 0; h < 2; h++) {
             int i = t + h, z = i % S;
             bar_wait(&ready[z], i / S & 1);
             uint4 sa = s.sa[z][lane / 4 + lane % 2 * 8];
-            uint4 sb = tile_scales<Six, C>(s.sb[z], base + lane / 4);
+            uint4 sb = tile_scales<Six, C>(s.sb[z] + (base >= C ? C : 0), base % C + lane / 4);
 #pragma unroll
             for (int j = 0; j < 4; j++) {
                 uint32_t a[4], b[2];
@@ -100,8 +101,8 @@ __device__ __forceinline__ void mlp(const mg_fast::Maps *maps, const float *g, c
                 up[r * C + c] = bf(acc[0][e] * ug[0]);
             }
         }
-        // Only the eight consumers participate; the TMA warp has exited.
-        asm volatile("barrier.sync 1, 256;" ::: "memory");
+        // Only the consumer warps participate; the TMA warp has exited.
+        asm volatile("barrier.sync 1, %0;" :: "n"(W * 32) : "memory");
         if (base >= C)
             return;
     }
@@ -127,7 +128,7 @@ __device__ __forceinline__ void mlp(const mg_fast::Maps *maps, const float *g, c
         kernel<__VA_ARGS__>(&maps, g, ug, out, k, n, rows);                                    \
     }
 #define STRIPE_GROUP(prefix, fused, six)                                                        \
-    STRIPE_KERNEL(prefix##_exact, 288, mg_masked::mlp, fused, six)                             \
+    STRIPE_KERNEL(prefix##_exact, 160, mg_masked::mlp, fused, six)                             \
     STRIPE_KERNEL(prefix##_t1, 160, mg_step::mlp, fused, 1, true, six)                         \
     STRIPE_KERNEL(prefix##_t2, 160, mg_step::mlp, fused, 2, true, six)                         \
     STRIPE_KERNEL(prefix##_t3, 160, mg_step::mlp, fused, 3, true, six)                         \

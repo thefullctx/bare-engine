@@ -302,6 +302,62 @@ __device__ __forceinline__ void p2_cp_async_wait() {
 __device__ __forceinline__ int p2_off64(int r, int c) { return r * 64 + ((c ^ (r & 7)) << 3); }
 __device__ __forceinline__ int p2_off32(int r, int c) { return r * 32 + ((c ^ ((r >> 1) & 3)) << 3); }
 
+// One 16x8 tile, four consecutive K=16 instructions.
+__device__ __forceinline__ void mma_tile64(float* acc, const uint16_t* tile, int lane) {
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint32_t a[4], b[2];
+        p2_ldsm_x4(a, p2_smem_addr(tile + p2_off64(lane & 15, 2 * j + (lane >> 4))));
+        uint32_t addr = p2_smem_addr(tile + p2_off64(16 + (lane & 7), 2 * j + ((lane >> 3) & 1)));
+        asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];"
+                     : "=r"(b[0]), "=r"(b[1]) : "r"(addr));
+        pm_mma_16816(acc, a, b);
+    }
+}
+
+// DFlash2 convolution and selector, 16 or 15 rows. Give each eight output
+// channels a warp, keeping the full prefill MMA's ascending K order. Splitting
+// K across warps would round partial sums differently.
+extern "C" __global__ void draft_linear(
+    const uint16_t* x, const uint16_t* w, int m, int k, int n, uint16_t* out
+) {
+    constexpr int stages = 4;
+    __shared__ __align__(16) uint16_t tiles[stages][24 * 64];
+    int lane = threadIdx.x, row = lane >> 3, chunk = lane & 7, col = blockIdx.x * 8;
+    auto issue = [&](int t) {
+        if (t < k / 64) {
+            #pragma unroll
+            for (int r = 0; r < 24; r += 4) {
+                int i = r + row;
+                const uint16_t* src = i < 16 ? x + min(i, m - 1) * k : w + (col + i - 16) * k;
+                pm_cp_async16(tiles[t % stages] + p2_off64(i, chunk), src + t * 64 + chunk * 8, 16);
+            }
+        }
+        // Empty groups drain the pipeline at the tail.
+        pm_cp_async_commit();
+    };
+    float acc[4] = {};
+    #pragma unroll
+    for (int t = 0; t < stages - 1; ++t) issue(t);
+    #pragma unroll 4
+    for (int t = 0; t < k / 64; ++t) {
+        issue(t + stages - 1);
+        p2_cp_async_wait<stages - 1>();
+        __syncwarp();
+        mma_tile64(acc, tiles[t % stages], lane);
+        __syncwarp();
+    }
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        int token = lane / 4 + j * 8;
+        if (token < m) {
+            auto dst = out + token * n + col + lane % 4 * 2;
+            *reinterpret_cast<uint32_t*>(dst) = uint32_t(f32_to_bf16(acc[2 * j])) |
+                                                 (uint32_t(f32_to_bf16(acc[2 * j + 1])) << 16);
+        }
+    }
+}
+
 // Eight token rows, 16 output channels per CTA. Split K across the eight
 // warps so even a narrow projection has many weight loads in flight. Each
 // warp streams 128 contiguous bytes per weight row, double buffered.
@@ -335,16 +391,7 @@ extern "C" __global__ void linear_bf16_mma_eight(
         pm_cp_async_commit();
         pm_cp_async_wait<1>();
         __syncwarp();
-        uint16_t* tile = scratch.tiles[warp][stage];
-        #pragma unroll
-        for (int j = 0; j < tile_k / 16; ++j) {
-            uint32_t a[4], b[2];
-            p2_ldsm_x4(a, p2_smem_addr(tile + p2_off64(lane & 15, 2 * j + (lane >> 4))));
-            uint32_t addr = p2_smem_addr(tile + p2_off64(16 + (lane & 7), 2 * j + ((lane >> 3) & 1)));
-            asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];"
-                         : "=r"(b[0]), "=r"(b[1]) : "r"(addr));
-            pm_mma_16816(acc, a, b);
-        }
+        mma_tile64(acc, scratch.tiles[warp][stage], lane);
         __syncwarp();
         stage ^= 1;
     }

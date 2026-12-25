@@ -20,7 +20,7 @@ pub enum MlpLayout {
 
 // EXACT narrow, FAST verification (1..=4 tiles), FAST prefill.
 const TILES: [(&str, u32); 6] = [
-    ("exact", 3 * (16 + 64) * 144),
+    ("exact", 4 * (16 + 32) * 144),
     ("t1", 2 * (16 + 128) * 144),
     ("t2", 2 * (32 + 128) * 144),
     ("t3", 2 * (48 + 128) * 144),
@@ -259,7 +259,7 @@ impl MuseGlimmerKernels {
             512, x, w, sc, g, k, n, y, rows, group, six)
     }
 
-    /// Fused gate/up or down on `pack_nvfp4` input. EXACT loads half a
+    /// Fused gate/up or down on `pack_nvfp4` input. EXACT loads a quarter of a
     /// physical group at a time; FAST loads an entire group for every width.
     pub fn striped_mlp(
         &self,
@@ -276,9 +276,9 @@ impl MuseGlimmerKernels {
         let group = if up.is_some() { 64 } else { 128 };
         check_shape(k, n, rows, group, layout, !exact || rows <= 16)?;
         let six = layout == MlpLayout::Six;
-        let channels = if exact { group / 2 } else { group };
+        let channels = if exact { group / 4 } else { group };
         let (tile, tokens, threads) = if exact {
-            (0, 16, 288)
+            (0, 16, 160)
         } else if rows <= 64 {
             (rows.div_ceil(16) as usize, rows.next_multiple_of(16), 160)
         } else {
@@ -295,7 +295,7 @@ impl MuseGlimmerKernels {
             [16, tokens],
             CU_TENSOR_MAP_SWIZZLE_NONE,
         )?;
-        // Compressed EXACT tiles select a half-row from each of three
+        // Compressed EXACT tiles select a quarter-row from each of three
         // planes. All other scale tiles span contiguous 128-byte rows.
         let (width, height, shape) = if six && exact {
             (

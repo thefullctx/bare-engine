@@ -1,6 +1,5 @@
-// The target's projections use [output group, 256-input stripe, row, fragment].
-// The checkpoint and the assistant retain their canonical layout. Launch with
-// 128 or 256 threads.
+// Reorder target and assistant projections after upload to
+// [output group, 256-input stripe, row, fragment]. Launch with 128 or 256 threads.
 extern "C" __global__ void stripe_mlp(const uint4 *src, uint4 *dst, int stripes, int group,
                                      int width) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;

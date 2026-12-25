@@ -448,7 +448,25 @@ fn muse_glimmer_fused_kernels_match_separate_launches_at_every_width() {
                 .unwrap();
             m.draft_mlp(&s, xp, gate_up.w, gate_up.sc, globals, k, n, want, 0)
                 .unwrap();
-            assert_eq!(swiglu(), bytes(&outs[2], len));
+            let expected = swiglu();
+            assert_eq!(expected, bytes(&outs[2], len));
+            // These are the last uses of the sibling matrices; stripe both in place.
+            let tmp = alloc(wide as usize);
+            let group = m
+                .stripe_projection(
+                    &s,
+                    [wp, scp],
+                    K as u32,
+                    2 * N as u32,
+                    tmp.as_device_ptr(),
+                    wide as usize,
+                )
+                .unwrap();
+            assert_eq!(group, 64);
+            m.draft_mlp(&s, xp, gate_up.w, gate_up.sc, globals, k, n, got, group)
+                .unwrap();
+            s.synchronize().unwrap();
+            assert!(expected == bytes(&outs[5], len), "striped draft gate/up");
         }
     }
 }

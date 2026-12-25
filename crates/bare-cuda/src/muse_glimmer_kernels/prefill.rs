@@ -800,7 +800,6 @@ mod step_tests {
     #[test]
     fn muse_glimmer_draft_tree_grows_to_64_rows() {
         const V: usize = 512;
-        const SHARPNESS: f64 = 0.7;
         let Some(device) = crate::test_device() else {
             return;
         };
@@ -811,7 +810,10 @@ mod step_tests {
         let ids: Vec<i32> = (0..15)
             .flat_map(|d| (0..16).map(move |c| (d * 131 + c * 29) % V as i32))
             .collect();
-        for spread in [0.5f32, 4., 30.] {
+        let cases = [(false, 0.7_f64), (true, 0.6)]
+            .into_iter()
+            .flat_map(|policy| [0.5f32, 4., 30.].map(|spread| (policy, spread)));
+        for ((exact, sharpness), spread) in cases {
             let vals: Vec<f32> = (0..240)
                 .map(|i| -((i % 16) as f32) / 16. * spread + (next() % 100) as f32 / 1000.)
                 .collect();
@@ -831,8 +833,10 @@ mod step_tests {
                 let (st, z) = (step.as_device_ptr(), zero.as_device_ptr());
                 let (i, v) = (top_ids.as_device_ptr(), top_vals.as_device_ptr());
                 m.begin(&s, st, begin).unwrap();
-                m.draft_tree(&s, st, i, v, z, z, z, V as i32, V as i32, 0, chain, budget)
-                    .unwrap();
+                m.draft_tree(
+                    &s, st, i, v, z, z, z, V as i32, V as i32, 0, chain, budget, exact,
+                )
+                .unwrap();
                 Step::read(st, &s).unwrap()
             };
             let full = grow(0, 64);
@@ -847,7 +851,7 @@ mod step_tests {
             }
             let scores = |d: usize| {
                 let e: Vec<f64> = (0..16)
-                    .map(|c| (SHARPNESS * f64::from(vals[d * 16 + c])).exp())
+                    .map(|c| (sharpness * f64::from(vals[d * 16 + c])).exp())
                     .collect();
                 let sum: f64 = e.iter().sum();
                 e.into_iter().map(move |x| x / sum).collect::<Vec<_>>()

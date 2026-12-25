@@ -25,6 +25,14 @@ struct Stripes {
     // Blocks between consecutive stripes of a row, or 16 if canonical.
     __device__ __forceinline__ int step() const { return group ? GROUP * 16 : 16; }
 };
+// Use native BF16 inputs without rounding the product or the FP32 accumulator.
+__device__ __forceinline__ float dot_fma(bf x, bf w, float c) {
+    float y;
+    asm("fma.rn.f32.bf16 %0, %1, %2, %3;" : "=f"(y)
+        : "h"(__bfloat16_as_ushort(x)), "h"(__bfloat16_as_ushort(w)), "f"(c));
+    return y;
+}
+
 // One lane per 16-scalar block. The order within a block, across blocks and in the
 // warp reduction is the same for every M, R and U, so all widths agree bit for bit.
 // STEP is the number of blocks between stripes of a row.
@@ -32,6 +40,8 @@ template <int M, int R, int U, int STEP = 16>
 __device__ __forceinline__ void dot(const bf *__restrict__ x, const uint2 *const (&w)[R],
                                     const __nv_fp8_e4m3 *const (&sc)[R], int k,
                                     float (&acc)[R][M]) {
+    constexpr bool packed = M >= 15 && STEP != 16;
+    using Pair = std::conditional_t<packed, __nv_bfloat162, float2>;
     int lane = threadIdx.x & 31;
 #pragma unroll
     for (int r = 0; r < R; r++)
@@ -41,7 +51,8 @@ __device__ __forceinline__ void dot(const bf *__restrict__ x, const uint2 *const
 #pragma unroll U
     for (int i = lane; i < k / 16; i += 32) {
         uint2 wv[R];
-        float scale[R], a[R][16];
+        float scale[R];
+        Pair a[R][8];
 #pragma unroll
         for (int r = 0; r < R; r++) {
             // A canonical row is contiguous, so its blocks need no other index.
@@ -53,10 +64,16 @@ __device__ __forceinline__ void dot(const bf *__restrict__ x, const uint2 *const
         for (int r = 0; r < R; r++)
 #pragma unroll
             for (int j = 0; j < 8; j++) {
-                float2 pair = __half22float2(
-                    __half2(__nv_cvt_fp4x2_to_halfraw2(((uint8_t *)&wv[r])[j], __NV_E2M1)));
-                a[r][2 * j] = pair.x * scale[r];
-                a[r][2 * j + 1] = pair.y * scale[r];
+                __half2 pair(__nv_cvt_fp4x2_to_halfraw2(((uint8_t *)&wv[r])[j], __NV_E2M1));
+                if constexpr (packed) {
+                    // E2M1 times finite E4M3 needs at most six significant bits;
+                    // nonzero magnitudes [2^-10, 2688] fit both FP16 and BF16 exactly.
+                    auto product = __hmul2(pair, __float2half2_rn(scale[r]));
+                    a[r][j] = __float22bfloat162_rn(__half22float2(product));
+                } else {
+                    float2 v = __half22float2(pair);
+                    a[r][j] = make_float2(v.x * scale[r], v.y * scale[r]);
+                }
             }
 #pragma unroll
         for (int t = 0; t < M; t++) {
@@ -65,16 +82,27 @@ __device__ __forceinline__ void dot(const bf *__restrict__ x, const uint2 *const
             float s[R];
 #pragma unroll
             for (int j = 0; j < 4; j++) {
-                // BF16 is the high half of the corresponding FP32 word.
-                auto unpack = [](unsigned w) {
-                    return make_float2(__uint_as_float(w << 16), __uint_as_float(w & 0xffff0000u));
+                auto load = [&](int index) -> Pair {
+                    if constexpr (packed) {
+                        return reinterpret_cast<const __nv_bfloat162 *>(b)[index];
+                    } else {
+                        unsigned w = reinterpret_cast<const unsigned *>(b)[index];
+                        return make_float2(__uint_as_float(w << 16), __uint_as_float(w & 0xffff0000u));
+                    }
                 };
-                float2 f = unpack(reinterpret_cast<const unsigned *>(b)[j]);
-                float2 h = unpack(reinterpret_cast<const unsigned *>(b)[4 + j]);
+                Pair f = load(j), h = load(4 + j);
 #pragma unroll
                 for (int r = 0; r < R; r++) {
-                    float q = f.x * a[r][2 * j] + f.y * a[r][2 * j + 1] + h.x * a[r][8 + 2 * j] +
-                              h.y * a[r][9 + 2 * j];
+                    Pair u = a[r][j], v = a[r][4 + j];
+                    float q;
+                    if constexpr (packed) {
+                        q = dot_fma(f.x, u.x, 0.f);
+                        q = dot_fma(f.y, u.y, q);
+                        q = dot_fma(h.x, v.x, q);
+                        q = dot_fma(h.y, v.y, q);
+                    } else {
+                        q = f.x * u.x + f.y * u.y + h.x * v.x + h.y * v.y;
+                    }
                     s[r] = j ? s[r] + q : q;
                 }
             }
@@ -160,9 +188,9 @@ __device__ __forceinline__ void fused(const bf *x, const Segments &m, int k) {
     float acc[R][M];
     constexpr int U = M > 1 ? 1 : Striped ? 2 : 7;
     dot<M, R, U, Striped ? 16 * Stripes::GROUP : 16>(x, ww, ss, k, acc);
-    if constexpr (M == 16) {
-        // All lanes store results. Constant indices keep the segment table
-        // in kernel parameters instead of copying it to each thread's stack.
+    if constexpr (M == 16 || (Striped && M == 15)) {
+        // Constant indices keep the segment table off the stack. The draft
+        // head pads each channel to 16 sums so every lane can still shuffle.
         int first = 0, end = m.end[0];
         bf *dst = m.out[0];
         float gain = m.g[0];
@@ -181,9 +209,11 @@ __device__ __forceinline__ void fused(const bf *x, const Segments &m, int k) {
             float v[32];
 #pragma unroll
             for (int i = 0; i < 32; i++)
-                v[i] = acc[pair + i / 16][i % 16];
+                v[i] = i % 16 < M ? acc[pair + i / 16][i % 16] : 0.f;
             int lane = threadIdx.x & 31;
-            dst[(lane % 16) * n + c + pair + lane / 16 - first] = bf(warp_sum32(v) * gain);
+            float sum = warp_sum32(v);
+            if (lane % 16 < M)
+                dst[(lane % 16) * n + c + pair + lane / 16 - first] = bf(sum * gain);
         }
     } else {
         reduce_dot(acc);
@@ -752,13 +782,11 @@ extern "C" __global__ void draft_heads(bf *x, const bf *w, const bf *v, bf *keys
 // Grow the proposal tree best first by the selector's path probability, up to `budget` rows
 // with the anchor: confident contexts become long chains, uncertain ones keep alternatives.
 // Rows are in order of falling probability, so a smaller tree is a prefix of a larger one.
-// `chain` > 0 limits it to a single greedy chain of that many tokens. The selector is overconfident: flattening its scores by
-// `SHARPNESS` keeps more alternatives, which only affects acceptance. Candidate scores
-// condition on the parent token.
-constexpr float SHARPNESS = .7f;
+// `chain` > 0 limits it to a single greedy chain of that many tokens. Flattening the
+// parent-conditioned scores keeps more alternatives, which only affects acceptance.
 extern "C" __global__ void draft_tree(Step *st, const int *top_ids, const float *top_vals,
                                       const bf *hidden, const bf *pred, const bf *succ, int vocab,
-                                      int split, int gap, int chain, int budget) {
+                                      int split, int gap, int chain, int budget, float sharpness) {
     auto token = [&](int column) { return column < split ? column : column + gap; };
     int i = threadIdx.x, warp = i / 32, lane = i % 32;
     __shared__ float query[256], score[16], best[8];
@@ -795,9 +823,9 @@ extern "C" __global__ void draft_tree(Step *st, const int *top_ids, const float 
                 for (int c = 0; c < 16; c++)
                     top = fmaxf(top, score[c]);
                 for (int c = 0; c < 16; c++)
-                    sum += expf(SHARPNESS * (score[c] - top));
+                    sum += expf(sharpness * (score[c] - top));
                 float p = top > -INFINITY
-                              ? st->prob[row] * expf(SHARPNESS * (score[i % 16] - top)) / sum
+                              ? st->prob[row] * expf(sharpness * (score[i % 16] - top)) / sum
                               : 0;
 #pragma unroll
                 for (int t = 0; t < SLOTS; t++)

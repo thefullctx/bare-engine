@@ -1289,7 +1289,7 @@ fn muse_glimmer_striped_mlp_matches_canonical_bytes() {
                 copy_to_device_sync(y, &vec![0xaa; bytes.len()]).unwrap();
                 bytes
             };
-            for rows in [1, 15, 16, 17, 32, 33, 48, 49, 64, 65, 129] {
+            for rows in (1..=16).chain([17, 32, 33, 48, 49, 64, 65, 129]) {
                 mg.pack_nvfp4(&s, x.as_device_ptr(), pp, k, rows, 0.5)
                     .unwrap();
                 mg.fast_mlp(&s, pp, plain[index], fused.then_some(plain[1]), k, n, rows)
@@ -1358,6 +1358,107 @@ fn muse_glimmer_striped_mlp_matches_canonical_bytes() {
                 assert!(result(rows) == want, "EXACT {layout:?} {k} {rows}");
             }
         }
+    }
+}
+
+#[test]
+fn draft_bf16_projections_match_full_mma_including_tail() {
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let s = CudaStream::new().unwrap();
+    let ik = bare_cuda::kernels::InklingKernels::load().unwrap();
+    ik.set_mma_prefill(true);
+    let k = 6656;
+    let x = buffer(&noise(16 * k, 53, 3.));
+    let w = buffer(&noise(1664 * k, 99, 1.));
+    for (m, n) in [(16, 1664), (15, 256)] {
+        let blank = vec![0xab; 16 * n * 2];
+        let out = buffer_u8(&blank);
+        let mut results = Vec::new();
+        for project in [
+            bare_cuda::kernels::InklingKernels::linear_bf16_batched,
+            bare_cuda::kernels::InklingKernels::draft_linear,
+        ] {
+            copy_to_device_sync(out.as_device_ptr(), &blank).unwrap();
+            project(
+                &ik,
+                &s,
+                x.as_device_ptr(),
+                w.as_device_ptr(),
+                m,
+                k as i32,
+                n as i32,
+                out.as_device_ptr(),
+            )
+            .unwrap();
+            s.synchronize().unwrap();
+            results.push(read(&out, blank.len()));
+        }
+        assert!(results[0] == results[1], "draft {m}x{k}x{n}");
+    }
+}
+
+/// One-hot rows expose each E2M1 value at every finite E4M3 scale without
+/// allowing cancellation or a large partial sum to hide a conversion error.
+#[test]
+fn striped_decode_preserves_all_finite_block_products() {
+    use bare_cuda::muse_glimmer_kernels::{Projection, GROUP};
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let s = CudaStream::new().unwrap();
+    let mg = MuseGlimmerKernels::load().unwrap();
+    const K: usize = 512;
+    const N: usize = 256;
+    let mut x = vec![0.; 16 * K];
+    let mut weights = vec![0; N * K / 2];
+    let mut scales = vec![0; N * K / 16];
+    for i in 0..16 {
+        x[i * K + i] = 1.;
+    }
+    for c in 0..N {
+        scales[c * K / 16] = if c & 127 == 127 { 0 } else { c as u8 };
+        for i in 0..8 {
+            weights[c * K / 2 + i] = (2 * i + 16 * (2 * i + 1)) as u8;
+        }
+    }
+    let (x, w, sc) = (buffer(&x), buffer_u8(&weights), buffer_u8(&scales));
+    let tmp = DeviceBuffer::alloc(weights.len()).unwrap();
+    let out = DeviceBuffer::alloc(16 * N * 2).unwrap();
+    let m = Segments {
+        w: w.as_device_ptr(),
+        sc: sc.as_device_ptr(),
+        out: [out.as_device_ptr(), 0, 0, 0],
+        g: [1.; 4],
+        end: [N as i32, 0, 0, 0],
+        split: N as i32,
+        gap: 0,
+    };
+    let project = |group, rows| {
+        copy_to_device_sync(out.as_device_ptr(), &vec![0xab; 16 * N * 2]).unwrap();
+        mg.fused(
+            &s,
+            x.as_device_ptr(),
+            Projection::new(m, group),
+            K as i32,
+            rows,
+        )
+        .unwrap();
+        s.synchronize().unwrap();
+        read(&out, 16 * N * 2)
+    };
+    let expected = [15, 16].map(|rows| project(0, rows));
+    let group = mg
+        .stripe_projection(
+            &s,
+            [m.w, m.sc],
+            K as u32,
+            N as u32,
+            tmp.as_device_ptr(),
+            weights.len(),
+        )
+        .unwrap();
+    assert_eq!(group, GROUP);
+    s.synchronize().unwrap();
+    for (rows, want) in [15, 16].into_iter().zip(expected) {
+        assert!(project(group, rows) == want, "rows={rows}");
     }
 }
 
@@ -1571,4 +1672,75 @@ fn muse_glimmer_striped_draft_mlp_matches_canonical_bytes() {
     let want = run(&plain, 0);
     assert!(want[..].iter().any(|b| *b != 0xaa));
     assert_eq!(run(&striped, GROUP), want);
+}
+
+/// Micro-benchmark: EXACT striped MLP at real decode shapes (rows=16, Six
+/// layout), gate/up fused + down. Prints best-of ms per launch pair.
+#[test]
+#[ignore = "micro-benchmark; run with --ignored --nocapture"]
+fn muse_glimmer_exact_mlp_microbench() {
+    use MlpLayout::*;
+    const H: usize = 6656;
+    const I: usize = 19968;
+    const SIZE: usize = H * I;
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let s = CudaStream::new().unwrap();
+    let mg = MuseGlimmerKernels::load().unwrap();
+    let packed_w = buffer_u8(&random_bytes(3 * SIZE / 2, 15));
+    let g = buffer_u8(&0.003f32.to_le_bytes());
+    let x = buffer(&noise(16 * H, 42, 3.));
+    let quant = DeviceBuffer::alloc(16 * I * 2).unwrap();
+    let tmp = DeviceBuffer::alloc(SIZE / 4).unwrap();
+    let out = DeviceBuffer::alloc(16 * I * 2).unwrap();
+    let scales: Vec<u8> = random_bytes(3 * SIZE / 16, 33)
+        .iter()
+        .map(|b| 64 + b % 63)
+        .collect();
+    let packed_sc = buffer_u8(&scales);
+    let packed = std::array::from_fn(|i| FastProjection {
+        weights: packed_w.as_device_ptr() + (i * SIZE / 2) as u64,
+        scales: packed_sc.as_device_ptr() + (i * SIZE / 16) as u64,
+        global: g.as_device_ptr(),
+        out: out.as_device_ptr(),
+    });
+    assert_eq!(
+        mg.prepare_mlp(
+            &s,
+            packed,
+            H as u32,
+            I as u32,
+            tmp.as_device_ptr(),
+            SIZE / 4
+        )
+        .unwrap(),
+        [Six, Six]
+    );
+    s.synchronize().unwrap();
+    let pp = quant.as_device_ptr();
+    mg.pack_nvfp4(&s, x.as_device_ptr(), pp, H as u32, 16, 0.5)
+        .unwrap();
+    let gate_up_ms = timed(&s, 20, || {
+        mg.striped_mlp(
+            &s,
+            pp,
+            packed[0],
+            Some(packed[1]),
+            H as u32,
+            I as u32,
+            16,
+            Six,
+            true,
+        )
+        .unwrap();
+    });
+    mg.pack_nvfp4(&s, out.as_device_ptr(), pp, I as u32, 16, 0.5)
+        .unwrap();
+    let down_ms = timed(&s, 20, || {
+        mg.striped_mlp(&s, pp, packed[2], None, I as u32, H as u32, 16, Six, true)
+            .unwrap();
+    });
+    println!(
+        "EXACT MLP rows=16 Six: gate_up {gate_up_ms:.4} ms, down {down_ms:.4} ms, pair {:.4} ms",
+        gate_up_ms + down_ms
+    );
 }

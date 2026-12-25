@@ -277,8 +277,7 @@ impl Draft {
             for a in 0..2 {
                 let (base, proj) = l.conv[a];
                 self.dk.reference_rms(s, n, x, l.norms[a], h, 1e-5, norm)?;
-                self.ik
-                    .linear_bf16_batched(s, norm, proj, m, h, h / 4, delta)?;
+                self.ik.draft_linear(s, norm, proj, m, h, h / 4, delta)?;
                 self.dk
                     .dyn_conv(s, conv, norm, base, delta, m, h, h / 16, 16, 0)?;
                 if a == 0 {
@@ -319,7 +318,7 @@ impl Draft {
         (columns_of_head.split, columns_of_head.gap) = (split, gap);
         e.fuse(columns_of_head, h, src, n - 1)?;
         self.ik
-            .linear_bf16_batched(s, src, self.selector, m - 1, h, 256, hproj)?;
+            .draft_linear(s, src, self.selector, m - 1, h, 256, hproj)?;
         self.dk.topk16_bf16(s, topval, topid, sv, si, head, m - 1, columns)?;
         e.mg.draft_tree(
             s,
@@ -334,6 +333,7 @@ impl Draft {
             gap,
             self.steps as i32,
             rows as i32,
+            e.prefill.mode == ExecMode::Exact,
         )
     }
 
@@ -459,6 +459,7 @@ impl Draft {
                 gap,
                 chain,
                 rows as i32,
+                false,
             )?;
         }
         Ok(())
