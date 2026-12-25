@@ -264,7 +264,7 @@ impl MuseGlimmerEngine {
         mg.gqa_attention(s, &a, format, rows, !is_wide(rows))
     }
 
-    fn append_kv(
+    pub(super) fn append_kv(
         &self,
         l: &Layer,
         [keys, values]: [u64; 2],
@@ -314,26 +314,10 @@ impl MuseGlimmerEngine {
         pos: u32,
         tail: WideTail,
     ) -> Result<(), CudaError> {
-        let (s, mg) = (&self.stream, &self.mg);
         let rows = tokens.len() as u32;
         let [x, norm, tmp, q, k, v, gate, attn, ff, up, quant, _] = self.scratch;
         let row = |p: u64, width: usize, i: u32| p + (i as usize * width * 2) as u64;
-        for (i, ids) in tokens.chunks(32).enumerate() {
-            let mut tile = [0; 32];
-            for (dst, &id) in tile.iter_mut().zip(ids) {
-                *dst = text_id(id);
-            }
-            let out = NormOut {
-                w: self.layers[0].norms[0],
-                ..Default::default()
-            };
-            let (w, sc, g) = (self.embed.w, self.embed.sc, self.embed.g);
-            let x = row(x, H, i as u32 * 32);
-            mg.embed_norm(s, 0, tile, w, sc, g, x, out, ids.len() as u32)?;
-        }
-        self.splice(pos as usize, tokens.len())?;
-        let first = self.layers[0].norms[0];
-        mg.norm(s, x, first, norm, H as u32, rows, 1e-5, true, false)?;
+        self.embed_prompt(tokens, pos, x, norm)?;
         for (index, l) in self.layers.iter().enumerate() {
             let is_tail = index + 1 == L;
             let full_tail = is_tail && tail == WideTail::AllRows;
@@ -390,21 +374,49 @@ impl MuseGlimmerEngine {
             self.residual_norm(l, Branch::Mlp, x, out, rows)?;
         }
         if tail == WideTail::LastRow {
-            self.last_layer_row(pos, rows - 1)?;
+            self.last_layer_row(pos + rows - 1, rows - 1)?;
         }
         Ok(())
     }
 
-    /// Finish the last layer and the output norm for one row whose K and V are
-    /// already cached.
-    fn last_layer_row(&self, pos: u32, index: u32) -> Result<(), CudaError> {
+    /// Embed prompt tokens from `pos` into `x`, with their image rows, and apply the first
+    /// norm into `norm`.
+    pub(super) fn embed_prompt(
+        &self,
+        tokens: &[u32],
+        pos: u32,
+        x: u64,
+        norm: u64,
+    ) -> Result<(), CudaError> {
+        let (s, mg) = (&self.stream, &self.mg);
+        let first = self.layers[0].norms[0];
+        for (i, ids) in tokens.chunks(32).enumerate() {
+            let mut tile = [0; 32];
+            for (dst, &id) in tile.iter_mut().zip(ids) {
+                *dst = text_id(id);
+            }
+            let out = NormOut {
+                w: first,
+                ..Default::default()
+            };
+            let (w, sc, g) = (self.embed.w, self.embed.sc, self.embed.g);
+            let x = x + (i * 32 * H * 2) as u64;
+            mg.embed_norm(s, 0, tile, w, sc, g, x, out, ids.len() as u32)?;
+        }
+        self.splice_at(x, pos as usize, tokens.len())?;
+        mg.norm(s, x, first, norm, H as u32, tokens.len() as u32, 1e-5, true, false)
+    }
+
+    /// Finish the last layer and the output norm for the token at `pos`, whose hidden state
+    /// is scratch row `index` and whose K and V are already cached.
+    pub(super) fn last_layer_row(&self, pos: u32, index: u32) -> Result<(), CudaError> {
         let [x, norm, tmp, q, k, v, gate, attn, ..] = self.scratch;
         let l = &self.layers[L - 1];
         let at = u64::from(index) * 2 * H as u64;
         let heads = segments(&l.proj[..4], &[q, k, v, gate]);
         self.fuse(heads, H as i32, norm + at, 1)?;
         // Rewrites this row's K and V, with the same values in EXACT mode.
-        self.attend(l, [q, k, v, gate, attn], Some(pos + index), 1)?;
+        self.attend(l, [q, k, v, gate, attn], Some(pos), 1)?;
         self.linear(&l.proj[4], attn, tmp, 1)?;
         self.residual_norm(l, Branch::Attn, x + at, self.mlp_input(l), 1)?;
         self.mlp(l, 1)?;
