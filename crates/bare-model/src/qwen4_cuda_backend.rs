@@ -3153,11 +3153,12 @@ impl Qwen4Backend for CudaQwen4Backend {
                 self.upload_tokens(tokens)?;
                 self.launch(Seq::Verify, m)?;
                 self.last_verify = m;
+                let vocab = self.net.d.vocab;
                 let out = self.download_out(m)?;
                 Ok(Qwen4DeviceStep {
                     argmax: out
                         .iter()
-                        .map(|&t| checked_token(t, self.net.d.vocab))
+                        .map(|&t| checked_token(t, vocab))
                         .collect::<Result<Vec<_>, _>>()?,
                     path: Vec::new(),
                     logits: p(&self.net.io.work),
@@ -3174,11 +3175,12 @@ impl Qwen4Backend for CudaQwen4Backend {
                 self.upload_tree(tokens, &parents)?;
                 self.launch(Seq::VerifyTree, m)?;
                 self.last_verify = m;
+                let vocab = self.net.d.vocab;
                 let out = self.download_out(m)?;
                 Ok(Qwen4DeviceStep {
                     argmax: out
                         .iter()
-                        .map(|&t| checked_token(t, self.net.d.vocab))
+                        .map(|&t| checked_token(t, vocab))
                         .collect::<Result<Vec<_>, _>>()?,
                     path: Vec::new(),
                     logits: p(&self.net.io.work),
@@ -3195,6 +3197,7 @@ impl Qwen4Backend for CudaQwen4Backend {
                 self.upload_i32(|io| &mut io.budget, budget.min(i32::MAX as usize) as i32)?;
                 self.launch(Seq::Accept, m)?;
                 let (argmax, acc) = {
+                    let vocab = self.net.d.vocab;
                     let out = self.download_out(MAX_VERIFY_B + 1)?;
                     let acc = out
                         .get(MAX_VERIFY_B)
@@ -3208,7 +3211,7 @@ impl Qwen4Backend for CudaQwen4Backend {
                     }
                     let argmax = out[..acc]
                         .iter()
-                        .map(|&t| checked_token(t, self.net.d.vocab))
+                        .map(|&t| checked_token(t, vocab))
                         .collect::<Result<Vec<_>, _>>()?;
                     (argmax, acc)
                 };
@@ -3240,7 +3243,7 @@ impl Qwen4Backend for CudaQwen4Backend {
                 Ok(Qwen4DeviceStep {
                     argmax: emitted[..acc]
                         .iter()
-                        .map(|&t| checked_token(t, self.net.d.vocab))
+                        .map(|&t| checked_token(t, vocab))
                         .collect::<Result<Vec<_>, _>>()?,
                     path: path[..acc].iter().map(|&i| i as usize).collect(),
                     logits: committed,
