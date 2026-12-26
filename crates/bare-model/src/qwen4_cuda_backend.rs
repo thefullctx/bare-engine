@@ -97,6 +97,11 @@ fn cmul(a: usize, b: usize) -> Result<usize, String> {
         .ok_or_else(|| "Qwen4 scratch byte calculation overflow".to_string())
 }
 
+fn output_download_bytes(n: usize) -> Result<usize, String> {
+    n.checked_mul(4)
+        .ok_or_else(|| "Qwen4 output download byte count overflow".to_string())
+}
+
 /// Exact checked per-row activation + MoE routing/expert scratch byte footprint.
 fn prefill_row_scratch_bytes(d: &Dims, ple_embed_dim: usize) -> Result<usize, String> {
     let mut per_row = 0usize;
@@ -634,6 +639,10 @@ pub struct CudaQwen4Backend {
     graphs: HashMap<(Seq, usize), CudaGraphExec>,
     full: Option<DeviceBuffer>,
     host_taps: Option<DeviceBuffer>,
+    /// Reusable host storage for the bounded output download. The stream wait above each
+    /// parse makes the byte/word lifetimes explicit; neither buffer is pinned.
+    out_raw: Vec<u8>,
+    out_words: Vec<i32>,
     fk: Option<Fp8DenseKernels>,
     ik: InklingKernels,
     net: Net,
@@ -1066,6 +1075,8 @@ impl CudaQwen4Backend {
             captures: 0,
             full: None,
             host_taps: None,
+            out_raw: vec![0; output_download_bytes(MAX_VERIFY_B + 1)?],
+            out_words: Vec::with_capacity(MAX_VERIFY_B + 1),
             ctx,
         };
         backend.reset()?;
@@ -1256,21 +1267,35 @@ impl CudaQwen4Backend {
             .map_err(e)
     }
 
-    fn download_out(&self, n: usize) -> Result<Vec<i32>, String> {
-        let bytes = checked_output_bytes(n)?;
-        let mut raw = vec![0u8; bytes];
-        self.net
-            .io
-            .out
-            .copy_to_host(&mut raw, &self.net.stream)
-            .map_err(e)?;
+    fn download_out(&mut self, n: usize) -> Result<&[i32], String> {
+        let bytes = output_download_bytes(n)?;
+        if bytes > self.out_raw.len() {
+            return Err("Qwen4 output download exceeds the staging buffer".into());
+        }
+        if bytes == 0 {
+            self.out_words.clear();
+            return Ok(&self.out_words);
+        }
+        {
+            let raw = &mut self.out_raw[..bytes];
+            self.net
+                .io
+                .out
+                .copy_to_host(raw, &self.net.stream)
+                .map_err(e)?;
+        }
+        // Keep the wait: the reusable host allocation is not pinned, so it must remain alive
+        // and unchanged until the asynchronous copy has completed.
         self.net.stream.synchronize().map_err(e)?;
-        Ok(raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| i32::from_le_bytes(*b))
-            .collect())
+        self.out_words.clear();
+        self.out_words.extend(
+            self.out_raw[..bytes]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| i32::from_le_bytes(*b)),
+        );
+        Ok(&self.out_words)
     }
 
     /// Largest QSA attention span of positions `base..base + m` (host-side bookkeeping).
@@ -3169,24 +3194,28 @@ impl Qwen4Backend for CudaQwen4Backend {
                 self.upload_tokens(tokens)?;
                 self.upload_i32(|io| &mut io.budget, budget.min(i32::MAX as usize) as i32)?;
                 self.launch(Seq::Accept, m)?;
-                let out = self.download_out(MAX_VERIFY_B + 1)?;
-                let acc = out
-                    .get(MAX_VERIFY_B)
-                    .ok_or_else(|| "Qwen4 device returned no acceptance count".to_string())
-                    .and_then(|&acc| {
-                        usize::try_from(acc)
-                            .map_err(|_| format!("Qwen4 device returned negative acceptance count {acc}"))
-                    })?;
-                if !(1..=m).contains(&acc) {
-                    return Err(format!("Qwen4 device acceptance returned {acc} of {m}"));
-                }
+                let (argmax, acc) = {
+                    let out = self.download_out(MAX_VERIFY_B + 1)?;
+                    let acc = *out
+                        .get(MAX_VERIFY_B)
+                        .ok_or_else(|| "Qwen4 device returned no acceptance count".to_string())
+                        .and_then(|&acc| {
+                            usize::try_from(acc)
+                                .map_err(|_| format!("Qwen4 device returned negative acceptance count {acc}"))
+                        })?;
+                    if !(1..=m).contains(&acc) {
+                        return Err(format!("Qwen4 device acceptance returned {acc} of {m}"));
+                    }
+                    let argmax = out[..acc]
+                        .iter()
+                        .map(|&t| checked_token(t, self.net.d.vocab))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    (argmax, acc)
+                };
                 let attended = self.attended(self.pos, m);
                 self.pos += acc;
                 Ok(Qwen4DeviceStep {
-                    argmax: out[..acc]
-                        .iter()
-                        .map(|&t| checked_token(t, self.net.d.vocab))
-                        .collect::<Result<Vec<_>, _>>()?,
+                    argmax,
                     path: Vec::new(),
                     logits: committed,
                     logit_rows: 1,
@@ -3475,6 +3504,12 @@ mod prefill_budget_tests {
         assert_eq!(budget.select(8192, 9000).unwrap(), 8192);
         budget.resident_per_lane.per_row = usize::MAX;
         assert!(budget.select(8192, 8192).is_err());
+    }
+
+    #[test]
+    fn output_download_checks_byte_count_overflow() {
+        assert_eq!(output_download_bytes(2).unwrap(), 8);
+        assert!(output_download_bytes(usize::MAX).is_err());
     }
 
     #[test]
