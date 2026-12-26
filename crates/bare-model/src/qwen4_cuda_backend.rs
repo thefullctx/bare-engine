@@ -3234,6 +3234,7 @@ impl Qwen4Backend for CudaQwen4Backend {
                 self.upload_tree(tokens, &parents)?;
                 self.upload_i32(|io| &mut io.budget, budget.min(i32::MAX as usize) as i32)?;
                 self.launch(Seq::AcceptTree, m)?;
+                let vocab = self.net.d.vocab;
                 let (path, emitted, acc) = self.download_tree_accept()?;
                 if !(1..=m).contains(&acc) {
                     return Err(format!("Qwen4 device tree acceptance returned {acc} of {m}"));
