@@ -3281,7 +3281,6 @@ mod tests {
         assert_eq!(first_argmax(&[7], 10).unwrap(), 7);
     }
 
-    use std::rc::Rc;
 
     struct DropProbe {
         name: &'static str,
