@@ -12,7 +12,7 @@ use bare_runtime::mem_guard::MemoryGuard;
 
 use crate::dflash2::DFlash2Engine;
 use crate::engine::{argmax_f32, AcceptOutcome, QWEN4_MAX_PREFILL_B, MAX_VERIFY_B};
-use crate::model_engine::{BareModelEngine, SpecTargetEngine, TapSink};
+use crate::model_engine::{BareModelEngine, SpecTargetEngine, SpecTargetHead, TapSink};
 use crate::qwen3_moe::ShardedSafetensors;
 use crate::qwen4_cache::{
     Qwen4CacheMetadata, Qwen4DeviceStateView, Qwen4DrafterStateView, Qwen4Snapshot,
@@ -1136,6 +1136,15 @@ impl SpecTargetEngine for Qwen4Engine {
     }
     fn num_tap_layers(&self) -> usize {
         self.tap_layers.len()
+    }
+    fn target_head(&self) -> SpecTargetHead<'_> {
+        SpecTargetHead::new(
+            self.backend.ctx(),
+            self.backend.stream(),
+            self.backend.unembed_ptr(),
+            self.backend.fp8_unembed(),
+            self.backend.fp8_kernels(),
+        )
     }
     fn ctx(&self) -> &CudaContext {
         self.backend.ctx()

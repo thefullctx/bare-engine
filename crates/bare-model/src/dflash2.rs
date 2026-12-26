@@ -11,7 +11,9 @@ use bare_runtime::mem_guard::MemoryGuard;
 use serde::Deserialize;
 
 use crate::engine::InklingEngine;
-use crate::model_engine::SpecTargetEngine;
+use crate::model_engine::{
+    SpecTargetBf16HeadId, SpecTargetEngine, SpecTargetHeadSource, SpecTargetHeadSourceId,
+};
 use crate::safetensors::{SafetensorsArchive, TensorView};
 use crate::sampling::{Rng, SamplingParams, SparseProposal, TokenHistory};
 
@@ -369,11 +371,10 @@ pub struct Dflash2Snapshot {
 }
 
 struct Nvfp4Head {
-    _arena: UnifiedArena,
-    source: u64,
-    packed: u64,
-    block_scales: u64,
-    row_scales: u64,
+    source: SpecTargetBf16HeadId,
+    packed: DeviceBuffer,
+    block_scales: DeviceBuffer,
+    row_scales: DeviceBuffer,
 }
 
 impl Nvfp4Head {
@@ -391,40 +392,34 @@ impl Nvfp4Head {
         }
         let weights = n.checked_mul(k).ok_or("DFlash2 NVFP4 head size overflow")?;
         let sizes = [weights / 2, weights / 16, n * size_of::<f32>()];
-        let bytes = sizes
+        let bytes: usize = sizes
             .iter()
             .map(|n| n.next_multiple_of(DEFAULT_ARENA_ALIGN))
             .sum();
-        let mut arena = UnifiedArena::allocate_device(bytes, guard).map_err(|e| e.to_string())?;
-        let mut alloc = |size| {
-            arena
-                .alloc_aligned(size, DEFAULT_ARENA_ALIGN)
-                .map(|s| s.device_ptr)
-                .map_err(|e| e.to_string())
-        };
+        // Keep the same memory-guard headroom check, but give each allocation a typed owner.
+        // CUDA device allocations are aligned for the kernel inputs; each size was already
+        // rounded to DEFAULT_ARENA_ALIGN above.
+        let _ = guard
+            .check_headroom(bytes as u64)
+            .map_err(|e| e.to_string())?;
+        let alloc = |size| DeviceBuffer::alloc(size).map_err(|e| e.to_string());
         let (packed, block_scales, row_scales) =
             (alloc(sizes[0])?, alloc(sizes[1])?, alloc(sizes[2])?);
-        let stream = engine.stream();
-        let source = engine.unembed_ptr();
-        kernels
-            .quantize_bf16_to_nvfp4(
-                stream,
-                source,
-                n as i32,
-                k as i32,
-                packed,
-                block_scales,
-                row_scales,
-            )
-            .map_err(|e| e.to_string())?;
-        stream.synchronize().map_err(|e| e.to_string())?;
+        let target_head = engine.target_head();
+        target_head.quantize_nvfp4(
+            kernels,
+            n,
+            k,
+            &packed,
+            &block_scales,
+            &row_scales,
+        )?;
         crate::startup::diagnostic(
             || format!("DFlash2 drafter NVFP4 head allocated {bytes} device bytes"),
             |size| format!("DFlash2 drafter NVFP4 head allocated {}", size(bytes as u64)),
         );
         Ok(Self {
-            _arena: arena,
-            source,
+            source: target_head.bf16_id(),
             packed,
             block_scales,
             row_scales,
@@ -449,8 +444,8 @@ struct GpuDraftShortlist {
     head: ShortlistHead,
     ids: DeviceBuffer,
     len: usize,
-    // BF16 (also the source of NVFP4 quantization) or the original FP8 pair.
-    source: (u64, Option<u64>),
+    // Opaque identity of the BF16 or FP8 target head used for this shortlist.
+    source: SpecTargetHeadSourceId,
 }
 
 /// Shared only by lanes built together on the same primary CUDA context.
@@ -1070,71 +1065,52 @@ impl DFlash2Engine {
                 "shortlist requires at least 16 strictly ascending in-vocabulary IDs".into(),
             );
         }
-        let stream = target.stream();
-        target.ctx().set_current().map_err(|e| e.to_string())?;
-        let alloc = |bytes| DeviceBuffer::alloc(bytes).map_err(|e| e.to_string());
         let len = token_ids.len();
-        let mut ids = alloc(len * 4)?;
-        let ids_bytes: Vec<_> = token_ids.iter().flat_map(|id| id.to_ne_bytes()).collect();
-        ids.copy_from_host(&ids_bytes, stream)
-            .map_err(|e| e.to_string())?;
-        stream.synchronize().map_err(|e| e.to_string())?;
-
-        let gather = |source, width: usize| -> Result<DeviceBuffer, String> {
-            if source == 0 {
-                return Err("shortlist target head is unavailable".into());
-            }
-            let size = len
-                .checked_mul(width)
-                .ok_or("shortlist allocation overflows")?;
-            if width == 0 || !width.is_multiple_of(4) || u32::try_from(size / 4).is_err() {
-                return Err("shortlist head row geometry is unsupported".into());
-            }
-            let output = alloc(size)?;
-            self.d2k
-                .gather_shortlist_rows(
-                    stream,
-                    output.as_device_ptr(),
-                    source,
-                    ids.as_device_ptr(),
-                    len as i32,
-                    (width / 4) as i32,
-                )
-                .map_err(|e| e.to_string())?;
-            stream.synchronize().map_err(|e| e.to_string())?;
-            Ok(output)
+        let target_head = target.target_head();
+        let ids = target_head.upload_ids(token_ids)?;
+        let gather = |source: SpecTargetHeadSource<'_>, width: usize| -> Result<DeviceBuffer, String> {
+            target_head.gather_shortlist_rows(&self.d2k, &ids, source, len, width)
         };
         let h = self.cfg.hidden_size;
-        let bf16 = target.unembed_ptr();
+        let bf16_id = target_head.bf16_id();
         let (head, source) = if let Some(nvfp4) = self
             .nvfp4_head
             .as_ref()
             .filter(|_| (h / 2).is_multiple_of(4) && (h / 16).is_multiple_of(4))
         {
-            if nvfp4.source != bf16 {
+            if nvfp4.source != bf16_id {
                 return Err("NVFP4 head was quantized from a different target head".into());
             }
             (
                 ShortlistHead::Nvfp4 {
-                    packed: gather(nvfp4.packed, h / 2)?,
-                    block_scales: gather(nvfp4.block_scales, h / 16)?,
-                    row_scales: gather(nvfp4.row_scales, size_of::<f32>())?,
+                    packed: gather(SpecTargetHeadSource::Device(&nvfp4.packed), h / 2)?,
+                    block_scales: gather(
+                        SpecTargetHeadSource::Device(&nvfp4.block_scales),
+                        h / 16,
+                    )?,
+                    row_scales: gather(
+                        SpecTargetHeadSource::Device(&nvfp4.row_scales),
+                        size_of::<f32>(),
+                    )?,
                 },
-                (bf16, None),
+                SpecTargetHeadSourceId::Bf16(bf16_id),
             )
-        } else if let Some((weights, scales)) = target
-            .fp8_unembed()
-            .filter(|_| target.fp8_kernels().is_some())
-        {
+        } else if target_head.fp8_available() {
+            let fp8_id = target_head
+                .fp8_id()
+                .ok_or("shortlist target head is unavailable")?;
             (
                 ShortlistHead::Fp8 {
-                    weights: gather(weights, h)?,
-                    scales: gather(scales, size_of::<f32>())?,
+                    weights: gather(SpecTargetHeadSource::Fp8Weights, h)?,
+                    scales: gather(SpecTargetHeadSource::Fp8Scales, size_of::<f32>())?,
                 },
-                (weights, Some(scales)),
+                SpecTargetHeadSourceId::Fp8(fp8_id),
             )
         } else {
-            (ShortlistHead::Bf16(gather(bf16, h * 2)?), (bf16, None))
+            (
+                ShortlistHead::Bf16(gather(SpecTargetHeadSource::Bf16, h * 2)?),
+                SpecTargetHeadSourceId::Bf16(bf16_id),
+            )
         };
         self.clear_shortlist();
         self.shortlist = Some(GpuDraftShortlist {
@@ -1718,10 +1694,11 @@ impl DFlash2Engine {
                     block_scales.as_device_ptr(),
                     row_scales.as_device_ptr(),
                 )),
-                None => self
-                    .nvfp4_head
-                    .as_ref()
-                    .map(|head| (head.packed, head.block_scales, head.row_scales)),
+                None => self.nvfp4_head.as_ref().map(|head| (
+                    head.packed.as_device_ptr(),
+                    head.block_scales.as_device_ptr(),
+                    head.row_scales.as_device_ptr(),
+                )),
                 _ => None,
             };
             let fp8 = match self.shortlist.as_ref().map(|shortlist| &shortlist.head) {
@@ -1815,15 +1792,16 @@ impl DFlash2Engine {
 
     fn check_shortlist_source(&self, engine: &dyn SpecTargetEngine) -> Result<(), String> {
         if let Some(head) = &self.shortlist {
-            let source = if head.source.1.is_some() {
-                engine
-                    .fp8_unembed()
-                    .filter(|_| engine.fp8_kernels().is_some())
-                    .map(|(weights, scales)| (weights, Some(scales)))
-            } else {
-                Some((engine.unembed_ptr(), None))
+            let target_head = engine.target_head();
+            let current_source = match head.source {
+                SpecTargetHeadSourceId::Bf16(_) => {
+                    Some(SpecTargetHeadSourceId::Bf16(target_head.bf16_id()))
+                }
+                SpecTargetHeadSourceId::Fp8(_) => target_head
+                    .fp8_id()
+                    .map(SpecTargetHeadSourceId::Fp8),
             };
-            if source != Some(head.source) {
+            if current_source != Some(head.source) {
                 return Err("shortlist is attached to a different target head".into());
             }
         }

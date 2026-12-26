@@ -8,9 +8,10 @@
 use std::path::Path;
 use std::time::Instant;
 
+use bare_cuda::dflash2_kernels::Dflash2Kernels;
 use bare_cuda::fp8_kernels::Fp8DenseKernels;
 use bare_cuda::kernels::InklingKernels;
-use bare_cuda::{CudaContext, CudaStream};
+use bare_cuda::{CudaContext, CudaStream, DeviceBuffer};
 
 use crate::engine::{argmax_f32, AcceptOutcome, GenOutput, InklingEngine};
 use crate::qwen3_moe::Qwen3MoeEngine;
@@ -74,6 +75,191 @@ pub trait TokenGuide {
 /// Receives each prefill chunk's taps: `(engine, base_pos, taps_bf16_ptr, count)`.
 pub type TapSink<'a> = dyn FnMut(&dyn SpecTargetEngine, usize, u64, usize) -> Result<(), String> + 'a;
 
+fn shortlist_gather_geometry(
+    count: usize,
+    width_bytes: usize,
+) -> Result<(usize, i32, i32), String> {
+    let size = count
+        .checked_mul(width_bytes)
+        .ok_or("shortlist allocation overflows")?;
+    if width_bytes == 0
+        || !width_bytes.is_multiple_of(4)
+        || u32::try_from(size / 4).is_err()
+    {
+        return Err("shortlist head row geometry is unsupported".into());
+    }
+    let count = i32::try_from(count).map_err(|_| "shortlist row count is too large".to_string())?;
+    let width_words = i32::try_from(width_bytes / 4)
+        .map_err(|_| "shortlist row width is too large".to_string())?;
+    Ok((size, count, width_words))
+}
+
+/// Opaque identity of the BF16 target head a shortlist is attached to.
+///
+/// The pointer is private so callers compare identities rather than handling CUDA addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SpecTargetBf16HeadId(u64);
+
+/// Opaque identity of the FP8 target head a shortlist is attached to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SpecTargetFp8HeadId {
+    weights: u64,
+    scales: u64,
+}
+
+/// The target head from which an attached shortlist was built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpecTargetHeadSourceId {
+    Bf16(SpecTargetBf16HeadId),
+    Fp8(SpecTargetFp8HeadId),
+}
+
+/// A target-owned head or a drafter-owned device buffer used as a gather source.
+pub(crate) enum SpecTargetHeadSource<'a> {
+    Bf16,
+    Fp8Weights,
+    Fp8Scales,
+    Device(&'a DeviceBuffer),
+}
+
+/// CUDA boundary for target-head operations needed by a speculative drafter.
+///
+/// The view borrows the target's context, stream, and weights. Raw CUDA addresses stay inside
+/// this type; callers pass typed device buffers and opaque head identities instead.
+#[doc(hidden)]
+pub struct SpecTargetHead<'a> {
+    ctx: &'a CudaContext,
+    stream: &'a CudaStream,
+    bf16: u64,
+    fp8: Option<(u64, u64)>,
+    fp8_kernels: Option<&'a Fp8DenseKernels>,
+}
+
+impl<'a> SpecTargetHead<'a> {
+    pub(crate) fn new(
+        ctx: &'a CudaContext,
+        stream: &'a CudaStream,
+        bf16: u64,
+        fp8: Option<(u64, u64)>,
+        fp8_kernels: Option<&'a Fp8DenseKernels>,
+    ) -> Self {
+        Self {
+            ctx,
+            stream,
+            bf16,
+            fp8,
+            fp8_kernels,
+        }
+    }
+
+    pub(crate) fn bf16_id(&self) -> SpecTargetBf16HeadId {
+        SpecTargetBf16HeadId(self.bf16)
+    }
+
+    pub(crate) fn fp8_id(&self) -> Option<SpecTargetFp8HeadId> {
+        let _ = self.fp8_kernels?;
+        let (weights, scales) = self.fp8?;
+        Some(SpecTargetFp8HeadId { weights, scales })
+    }
+
+    pub(crate) fn fp8_available(&self) -> bool {
+        self.fp8_id().is_some()
+    }
+
+    pub(crate) fn upload_ids(&self, token_ids: &[u32]) -> Result<DeviceBuffer, String> {
+        self.ctx.set_current().map_err(|e| e.to_string())?;
+        let bytes = token_ids
+            .len()
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or("shortlist allocation overflows")?;
+        let mut ids = DeviceBuffer::alloc(bytes).map_err(|e| e.to_string())?;
+        let ids_bytes: Vec<_> = token_ids.iter().flat_map(|id| id.to_ne_bytes()).collect();
+        ids.copy_from_host(&ids_bytes, self.stream)
+            .map_err(|e| e.to_string())?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        Ok(ids)
+    }
+
+    pub(crate) fn quantize_nvfp4(
+        &self,
+        kernels: &Dflash2Kernels,
+        n: usize,
+        k: usize,
+        packed: &DeviceBuffer,
+        block_scales: &DeviceBuffer,
+        row_scales: &DeviceBuffer,
+    ) -> Result<(), String> {
+        self.ctx.set_current().map_err(|e| e.to_string())?;
+        kernels
+            .quantize_bf16_to_nvfp4(
+                self.stream,
+                self.bf16,
+                n as i32,
+                k as i32,
+                packed.as_device_ptr(),
+                block_scales.as_device_ptr(),
+                row_scales.as_device_ptr(),
+            )
+            .map_err(|e| e.to_string())?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub(crate) fn gather_shortlist_rows(
+        &self,
+        kernels: &Dflash2Kernels,
+        ids: &DeviceBuffer,
+        source: SpecTargetHeadSource<'_>,
+        count: usize,
+        width_bytes: usize,
+    ) -> Result<DeviceBuffer, String> {
+        let (size, count_i32, width_words) = shortlist_gather_geometry(count, width_bytes)?;
+        let ids_bytes = count
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or("shortlist allocation overflows")?;
+        if ids.len_bytes() < ids_bytes {
+            return Err("shortlist IDs buffer is too small".into());
+        }
+        self.ctx.set_current().map_err(|e| e.to_string())?;
+        let source_ptr = match source {
+            SpecTargetHeadSource::Bf16 => self.bf16,
+            SpecTargetHeadSource::Fp8Weights => {
+                if self.fp8_kernels.is_none() {
+                    return Err("shortlist target head is unavailable".into());
+                }
+                self.fp8
+                    .map(|(weights, _)| weights)
+                    .ok_or("shortlist target head is unavailable")?
+            }
+            SpecTargetHeadSource::Fp8Scales => {
+                if self.fp8_kernels.is_none() {
+                    return Err("shortlist target head is unavailable".into());
+                }
+                self.fp8
+                    .map(|(_, scales)| scales)
+                    .ok_or("shortlist target head is unavailable")?
+            }
+            SpecTargetHeadSource::Device(buffer) => buffer.as_device_ptr(),
+        };
+        if source_ptr == 0 {
+            return Err("shortlist target head is unavailable".into());
+        }
+        let output = DeviceBuffer::alloc(size).map_err(|e| e.to_string())?;
+        kernels
+            .gather_shortlist_rows(
+                self.stream,
+                output.as_device_ptr(),
+                source_ptr,
+                ids.as_device_ptr(),
+                count_i32,
+                width_words,
+            )
+            .map_err(|e| e.to_string())?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        Ok(output)
+    }
+}
+
 /// What a speculative drafter (DFlash2) needs from its target model.
 ///
 /// Taps are the target's hidden states at the drafter's `target_layer_ids`, exported as
@@ -86,6 +272,10 @@ pub trait SpecTargetEngine: BareModelEngine {
     fn hidden_size(&self) -> usize;
     /// Number of hidden-state taps exported per token (Inkling 4, Qwen4 5).
     fn num_tap_layers(&self) -> usize;
+
+    /// Typed CUDA operations for the target head used by the drafter's shortlist path.
+    #[doc(hidden)]
+    fn target_head(&self) -> SpecTargetHead<'_>;
 
     fn ctx(&self) -> &CudaContext;
     fn stream(&self) -> &CudaStream;
@@ -419,6 +609,15 @@ impl SpecTargetEngine for InklingEngine {
     fn num_tap_layers(&self) -> usize {
         crate::engine::NUM_TAP_LAYERS
     }
+    fn target_head(&self) -> SpecTargetHead<'_> {
+        SpecTargetHead::new(
+            InklingEngine::ctx(self),
+            InklingEngine::stream(self),
+            InklingEngine::unembed_ptr(self),
+            InklingEngine::fp8_unembed(self),
+            InklingEngine::fp8_kernels(self),
+        )
+    }
     fn ctx(&self) -> &CudaContext {
         InklingEngine::ctx(self)
     }
@@ -475,7 +674,7 @@ impl SpecTargetEngine for InklingEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::{generate_guided_stream, BareModelEngine, ModelKind, TokenGuide};
+    use super::{generate_guided_stream, shortlist_gather_geometry, BareModelEngine, ModelKind, TokenGuide};
     use crate::sampling::{SamplingParams, TokenHistory};
     use std::time::Instant;
 
@@ -558,6 +757,18 @@ mod tests {
             Err(error) => assert!(error.contains("shorter than the model vocabulary"), "{error}"),
             Ok(_) => panic!("a short logits row must not be accepted"),
         }
+    }
+
+
+    #[test]
+    fn shortlist_gather_geometry_checks_row_bytes() {
+        assert!(shortlist_gather_geometry(usize::MAX, 8).is_err());
+        assert!(shortlist_gather_geometry(16, 0).is_err());
+        assert!(shortlist_gather_geometry(16, 3).is_err());
+        let (size, count, width_words) = shortlist_gather_geometry(16, 8).unwrap();
+        assert_eq!(size, 128);
+        assert_eq!(count, 16);
+        assert_eq!(width_words, 2);
     }
 
     #[test]
