@@ -3196,7 +3196,7 @@ impl Qwen4Backend for CudaQwen4Backend {
                 self.launch(Seq::Accept, m)?;
                 let (argmax, acc) = {
                     let out = self.download_out(MAX_VERIFY_B + 1)?;
-                    let acc = *out
+                    let acc = out
                         .get(MAX_VERIFY_B)
                         .ok_or_else(|| "Qwen4 device returned no acceptance count".to_string())
                         .and_then(|&acc| {
