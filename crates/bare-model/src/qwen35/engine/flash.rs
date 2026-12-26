@@ -234,6 +234,8 @@ impl Qwen35Engine {
         {
             return Err("DFlash2 returned an invalid token block".into());
         }
+        self.tap
+            .publish(|| Proposal::chain(&inputs, Source::Dflash2));
         let f = self.flash.as_ref().unwrap();
         copy_device_async(
             f.matrices.as_device_ptr(),

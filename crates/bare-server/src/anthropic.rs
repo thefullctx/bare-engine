@@ -492,6 +492,8 @@ impl Block {
             StreamEvent::Start { .. }
             | StreamEvent::OutputTokens(_)
             | StreamEvent::PrefillTokens(_)
+            | StreamEvent::XrayDraft { .. }
+            | StreamEvent::XrayRound { .. }
             | StreamEvent::ReasoningTokens(_) => return None,
             StreamEvent::Reasoning(text) if thinking => {
                 (Kind::Thinking, text, String::new(), String::new())

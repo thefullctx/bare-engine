@@ -3,12 +3,13 @@ use std::{
     fs::File,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{atomic::AtomicUsize, Arc, Mutex},
     time::Instant,
 };
 
 use super::qwen35_cli::{bench_engine, BenchOptions, StopText};
 use super::workspace_index::{self, CodrafterFlags};
+use super::xray_tap::Tracer;
 use bare_cuda::{CudaContext, CudaDevice, DeviceBuffer};
 use bare_model::{
     codrafter::WorkspaceSuffixIndex,
@@ -25,6 +26,7 @@ use bare_model::{
     prefix_cache::{ssd_cache::SsdCacheConfig, PrefixPick},
     startup::{self, Event, Step},
     structured::{Schema, TokenVocabulary},
+    xray::Tap,
     BareModelEngine, BareTokenizer, ExecMode, GenOutput, MuseGlimmerBinding, MuseGlimmerConfig, MuseGlimmerEngine,
     SamplingParams, MUSE_FAST_OPS,
 };
@@ -668,6 +670,7 @@ pub(super) struct Backend {
     decoded: DecodedImages,
     /// The last turn is not on SSD yet. True if it contains reasoning.
     unsaved: Option<bool>,
+    tap: Tap,
 }
 
 impl Drop for Backend {
@@ -856,6 +859,7 @@ impl Backend {
             vocabulary: None,
             decoded: DecodedImages::default(),
             unsaved: None,
+            tap: Tap::default(),
         })
     }
     pub(super) fn capacity(&self) -> usize {
@@ -949,7 +953,7 @@ impl Backend {
         let before = (proposed, accepted, self.engine.dflash2_rounds());
         let replied = Replied::generate(
             &mut self.engine, &self.tok, &ids, first, p, sampling, guide.as_mut(), (tools, choice),
-            cancelled, event, started,
+            &self.tap, cancelled, event, started,
         )?;
         self.unsaved = Some(replied.reasoning);
         let (gen, reply) = replied.result?;
@@ -1034,10 +1038,16 @@ impl Replied {
         sampling: &SamplingParams,
         mut guide: Option<&mut MuseGuide>,
         (tools, choice): (&[Value], MuseToolChoice),
+        tap: &Tap,
         cancelled: &dyn Fn() -> bool,
         event: &mut dyn FnMut(StreamEvent) -> bool,
         started: Instant,
     ) -> Result<Self, String> {
+        let tracer = Tracer::new(tap, |ids| tok.decode(ids, false).ok());
+        let event: &mut dyn FnMut(StreamEvent) -> bool = &mut |ev| {
+            tracer.observe(&ev);
+            event(ev)
+        };
         let mut decoder = tok.byte_level_decoder()?;
         let mut reply = Reply {
             parser: p.is_chat.then(|| MuseStreamParser::new(tools, choice, true)),
@@ -1071,7 +1081,10 @@ impl Replied {
                             return false;
                         }
                     };
-                    if !reply.push(id, delta, event) {
+                    let running = reply.push(id, delta, event);
+                    let in_tool = reply.parser.as_ref().is_some_and(MuseStreamParser::in_tool_body);
+                    tracer.token(id, in_tool, event);
+                    if !running {
                         connected = reply.matched.is_some();
                         return false;
                     }
@@ -1087,6 +1100,7 @@ impl Replied {
         if connected && !cancelled() {
             reply.finish(decoder.finish(), event);
         }
+        tracer.finish(event);
         let complete = guide.is_some_and(|g| g.json_complete())
             || gen.token_ids.last().is_some_and(|&id| engine.is_stop_token(id));
         let stats = GenerateStats {
@@ -1142,6 +1156,13 @@ fn validator(tok: Arc<BareTokenizer>, cap: usize, decoded: DecodedImages) -> Req
 }
 
 impl InferenceBackend for Backend {
+    fn set_xray_active(&mut self, active: Arc<AtomicUsize>) {
+        self.tap = Tap::new(active);
+        self.engine.set_xray(self.tap.clone());
+    }
+    fn reports_xray(&self) -> bool {
+        true
+    }
     fn model_id(&self) -> &str {
         &self.model_id
     }

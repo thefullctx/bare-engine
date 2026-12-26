@@ -1045,6 +1045,11 @@ impl MuseStreamParser {
         self.state == ParseState::Body && self.recipient == "self"
     }
 
+    /// The arguments of a call are being written.
+    pub fn in_tool_body(&self) -> bool {
+        self.state == ParseState::Body && self.recipient == "tool"
+    }
+
     /// Text that the user sees is being written.
     pub fn in_content_body(&self) -> bool {
         self.state == ParseState::Body && matches!(self.recipient.as_str(), "user" | "commentary")

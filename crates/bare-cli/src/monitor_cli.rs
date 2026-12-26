@@ -440,7 +440,7 @@ fn fetch_snapshot(connection: &HttpConnection) -> Result<MonitorSnapshot, String
     serde_json::from_value(json).map_err(|error| format!("invalid telemetry: {error}"))
 }
 
-struct RestoreTerminal;
+pub(crate) struct RestoreTerminal;
 
 impl Drop for RestoreTerminal {
     fn drop(&mut self) {
@@ -684,7 +684,7 @@ impl Dashboard {
     }
 }
 
-fn clean_label(text: &str) -> String {
+pub(crate) fn clean_label(text: &str) -> String {
     text.chars().filter(|ch| !ch.is_control()).collect()
 }
 
@@ -712,7 +712,7 @@ fn state(snapshot: Option<&MonitorSnapshot>, sample: Sample) -> (&'static str, T
     }
 }
 
-fn short_name(path: &str) -> String {
+pub(crate) fn short_name(path: &str) -> String {
     let trimmed = path.trim_end_matches('/');
     trimmed
         .rsplit('/')

@@ -8,7 +8,7 @@ use bare_model::muse_glimmer::cache::{Finished, LaneEngine, LaneGate, MuseLanes,
 use bare_server::{BatchInferenceBackend, BatchRequest};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::Duration;
 
@@ -82,6 +82,8 @@ pub(crate) struct MultiLaneBackend {
     /// Loaded for the first constrained reply.
     vocabulary: OnceLock<Result<TokenVocabulary, String>>,
     decoded: DecodedImages,
+    /// Where each lane leaves its verified tiles.
+    taps: Vec<Tap>,
 }
 
 impl Drop for MultiLaneBackend {
@@ -120,6 +122,7 @@ impl MultiLaneBackend {
             fused: parse_fused_prefill(std::env::var("BARE_MUSE_FUSED_PREFILL").ok().as_deref()),
             vocabulary: OnceLock::new(),
             decoded: DecodedImages::default(),
+            taps: vec![Tap::default(); lanes],
         })
     }
 
@@ -267,7 +270,7 @@ impl MultiLaneBackend {
         }
         let replied = Replied::generate(
             &mut model, &self.tok, &ids, first, p, &sampling, guide.as_mut(), (tools, choice),
-            cancelled, event, started,
+            &self.taps[lane], cancelled, event, started,
         );
         // Other lanes need not wait for this one any longer.
         drop(model);
@@ -322,6 +325,12 @@ impl MultiLaneBackend {
 }
 
 impl BatchInferenceBackend for MultiLaneBackend {
+    fn set_xray_active(&mut self, active: Arc<AtomicUsize>) {
+        self.taps = self.gate.peek(|e| e.set_xray(&active));
+    }
+    fn reports_xray(&self) -> bool {
+        true
+    }
     fn model_id(&self) -> &str {
         &self.model_id
     }

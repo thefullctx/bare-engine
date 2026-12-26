@@ -132,6 +132,25 @@ impl Monitor {
         self.prefilled_tokens.clone()
     }
 
+    pub(crate) fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    /// Time since the server started, as `MonitorSnapshot::sample_ms`.
+    pub(crate) fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    /// The last background sample of the GPU's power.
+    pub(crate) fn gpu_power_mw(&self) -> Option<u32> {
+        #[cfg(target_os = "linux")]
+        {
+            self.power.milliwatts()
+        }
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+
     pub(crate) fn sample_gpu_energy(&self) -> Option<crate::power::EnergySample> {
         #[cfg(target_os = "linux")]
         {
@@ -168,15 +187,12 @@ impl Monitor {
 
     fn sample(&self, model: &str) -> (MonitorSnapshot, u64) {
         let memory = UnifiedMemory::read();
-        #[cfg(target_os = "linux")]
-        let gpu_power_mw = self.power.milliwatts();
-        #[cfg(not(target_os = "linux"))]
-        let gpu_power_mw = None;
+        let gpu_power_mw = self.gpu_power_mw();
         let activity = self.activity.lock().unwrap();
         let prefilled = self.prefilled_tokens.load(Relaxed);
         let snapshot = MonitorSnapshot {
             instance_id: self.instance_id.clone(),
-            sample_ms: self.started.elapsed().as_millis() as u64,
+            sample_ms: self.now_ms(),
             model: model.to_owned(),
             solospec_loaded: activity.solospec_loaded,
             max_seq_len: activity.max_seq_len,

@@ -28,6 +28,7 @@ pub mod structured;
 pub mod tokenizer;
 pub mod vision;
 pub mod weights;
+pub mod xray;
 
 pub use bare_runtime::comm::ShardConfig;
 pub use config::{

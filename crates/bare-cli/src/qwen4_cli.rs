@@ -5,7 +5,7 @@
 use bare_model::startup::{self, Event as LoadEvent, Step};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use std::time::Instant;
@@ -25,6 +25,7 @@ use bare_model::qwen4_spec::{
     generate_dflash2_structured_stream, DflashOutput, SpecOptions,
 };
 use bare_model::structured::{Schema, StructuredEvent, StructuredSampler, TokenVocabulary};
+use bare_model::xray::Tap;
 use bare_model::{
     checkpoint_fingerprint, generate_stream, generate_stream_after, inspect_lora_dir,
     AdapterFingerprint, BareModelEngine, DFlash2Config, DFlash2Engine, DraftShortlist,
@@ -39,6 +40,8 @@ use bare_server::{
     ResponseFormat, ServedModelInfo, StreamEvent, WireChat, MODEL_NOT_FOUND_PREFIX,
 };
 use serde_json::Value;
+
+use crate::xray_tap::Tracer;
 
 pub(crate) const DEFAULT_PREFIX_CACHE_RAM_PERCENT: u8 = 95;
 
@@ -1284,6 +1287,7 @@ pub struct Qwen4ServeBackend {
     model_id: String,
     lora: LoraCliConfig,
     pending_checkpoint: bool,
+    tap: Tap,
 }
 
 fn parse_qwen4_l1_cache_bytes(val: Option<&str>) -> usize {
@@ -1427,6 +1431,7 @@ impl Qwen4ServeBackend {
             model_id,
             lora,
             pending_checkpoint: false,
+            tap: Tap::default(),
         })
     }
 
@@ -1577,6 +1582,15 @@ impl Qwen4ServeBackend {
         let mut parser = Qwen4StreamParser::new(&tools, serve_tool_call_prefix(), effort != "off");
         let mut hold = Utf8Hold::default();
         let mut reasoning = Qwen4ReasoningCounter::new(effort != "off");
+        let decode = |ids: &[u32]| self.text.decode(ids).ok();
+        let tracer = match rt.drafter {
+            Some(_) => Tracer::new(&self.tap, decode),
+            None => Tracer::plain(&self.tap, decode),
+        };
+        let on_event: &mut dyn FnMut(StreamEvent) -> bool = &mut |ev| {
+            tracer.observe(&ev);
+            on_event(ev)
+        };
         let schema = match &params.response_format {
             ResponseFormat::Text => None,
             ResponseFormat::JsonObject => Some(Schema::object()),
@@ -1631,6 +1645,7 @@ impl Qwen4ServeBackend {
                         &mut parser,
                         &mut hold,
                         &mut reasoning,
+                        &tracer,
                         on_event,
                         &mut stats,
                         &t_request,
@@ -1659,9 +1674,14 @@ impl Qwen4ServeBackend {
                                     stats.finish_reason = "stop".into();
                                     return false;
                                 }
-                                StructuredEvent::Boundary => return true,
+                                StructuredEvent::Boundary => {
+                                    tracer.emitted(on_event);
+                                    return true;
+                                }
                             };
-                            emit_server_event(text, on_event, &mut stats, &t_request)
+                            let sent = emit_server_event(text, on_event, &mut stats, &t_request);
+                            tracer.emitted(on_event);
+                            sent
                         },
                     )?;
                     out.generation.prefill_ms += pre_chunk_ms;
@@ -1737,6 +1757,7 @@ impl Qwen4ServeBackend {
                     if delta.is_some_and(|ev| !emit_server_event(ev, on_event, &mut stats, &t_request)) {
                         break;
                     }
+                    tracer.token(token, false, on_event);
                     if step + 1 >= max_new || engine.pos() + 1 > engine.max_seq_len() {
                         break;
                     }
@@ -1767,8 +1788,8 @@ impl Qwen4ServeBackend {
                 let mut g = generate_stream_after(engine, &prompt[..final_start], &prompt[final_start..], max_new, &sampling, &mut |ids| {
                     out_ids.extend_from_slice(ids);
                     collect_events(
-                        ids, &eos_ids, &self.text, &mut parser, &mut hold, &mut reasoning, on_event, &mut stats,
-                        &t_request, &mut first,
+                        ids, &eos_ids, &self.text, &mut parser, &mut hold, &mut reasoning, &tracer, on_event,
+                        &mut stats, &t_request, &mut first,
                     ) && !ids.iter().any(|id| eos_ids.contains(id))
                 })?;
                 g.prefill_ms += pre_chunk_ms;
@@ -1789,6 +1810,7 @@ impl Qwen4ServeBackend {
                 }
             }
         }
+        tracer.finish(on_event);
         if let Some(t_first) = first {
             stats
                 .ttft_ms
@@ -1839,6 +1861,17 @@ fn serve_tool_call_prefix() -> String {
 }
 
 impl InferenceBackend for Qwen4ServeBackend {
+    fn set_xray_active(&mut self, active: Arc<AtomicUsize>) {
+        self.tap = Tap::new(active);
+        if let Some(drafter) = &mut self.rt.get_mut().unwrap().drafter {
+            drafter.tap = self.tap.clone();
+        }
+    }
+
+    fn reports_xray(&self) -> bool {
+        true
+    }
+
     fn set_prefill_counter(&mut self, counter: Arc<AtomicU64>) {
         self.rt.get_mut().unwrap().engine.set_prefill_counter(counter);
     }
@@ -1968,11 +2001,17 @@ fn collect_events(
     parser: &mut Qwen4StreamParser<'_>,
     hold: &mut Utf8Hold,
     reasoning: &mut Qwen4ReasoningCounter,
+    tracer: &Tracer<'_>,
     on_event: &mut dyn FnMut(StreamEvent) -> bool,
     stats: &mut GenerateStats,
     t_request: &Instant,
     first: &mut Option<Instant>,
 ) -> bool {
+    if ids.is_empty() {
+        // A proposal is about to be verified.
+        tracer.poll(on_event);
+        return true;
+    }
     if !on_event(StreamEvent::OutputTokens(ids.len())) {
         stats.finish_reason = "cancelled".into();
         return false;
@@ -1994,15 +2033,17 @@ fn collect_events(
         .copied()
         .filter(|id| !eos_ids.contains(id))
         .collect();
-    if visible.is_empty() {
-        return true;
-    }
-    if let Some(delta) = hold.push(text, &visible) {
-        for ev in parser.push(&delta) {
-            if !emit_server_event(ev, on_event, stats, t_request) {
-                return false;
+    if !visible.is_empty() {
+        if let Some(delta) = hold.push(text, &visible) {
+            for ev in parser.push(&delta) {
+                if !emit_server_event(ev, on_event, stats, t_request) {
+                    return false;
+                }
             }
         }
+    }
+    for &id in ids {
+        tracer.token(id, parser.in_tool_call(), on_event);
     }
     true
 }
@@ -2057,6 +2098,7 @@ pub struct Qwen4MultiLaneServeBackend {
     lora: LoraCliConfig,
     max_lanes: usize,
     draft_steps: usize,
+    watchers: Arc<AtomicUsize>,
 }
 
 impl Qwen4MultiLaneServeBackend {
@@ -2156,11 +2198,21 @@ impl Qwen4MultiLaneServeBackend {
             lora,
             max_lanes: opts.lanes,
             draft_steps: opts.draft_steps,
+            watchers: Arc::default(),
         }))
     }
 }
 
 impl BatchInferenceBackend for Qwen4MultiLaneServeBackend {
+    fn set_xray_active(&mut self, active: Arc<AtomicUsize>) {
+        self.watchers = active.clone();
+        self.inner.set_xray_active(active);
+    }
+
+    fn reports_xray(&self) -> bool {
+        true
+    }
+
     fn model_id(&self) -> &str {
         &self.model_id
     }
@@ -2245,6 +2297,7 @@ impl BatchInferenceBackend for Qwen4MultiLaneServeBackend {
 
         // `Box` keeps each request's owned strings at a stable address while the
         // vectors grow, so the borrowed Qwen4ServeRequest fields stay valid.
+        let tokenizer = self.inner.tokenizer();
         let mut owned: Vec<Box<OwnedRequest>> = Vec::new();
         let mut schemas: Vec<Box<Option<Schema>>> = Vec::new();
         let mut emitters: Vec<Box<dyn FnMut(Qwen4ServingEvent) -> bool + Send + '_>> = Vec::new();
@@ -2304,8 +2357,28 @@ impl BatchInferenceBackend for Qwen4MultiLaneServeBackend {
                 }));
                 schemas.push(Box::new(schema));
                 let choice = choice_idx;
+                let tokenizer = tokenizer.clone();
+                let tap = Tap::new(self.watchers.clone());
+                let tracer = Tracer::new(&tap, move |ids: &[u32]| tokenizer.decode(ids).ok());
                 emitters.push(Box::new(move |event| {
+                    let mut send = |ev: StreamEvent| {
+                        tracer.observe(&ev);
+                        job.event(choice, ev)
+                    };
                     let mapped = match event {
+                        Qwen4ServingEvent::Proposal(proposal) => {
+                            tap.publish(|| proposal);
+                            tracer.poll(&mut send);
+                            return true;
+                        }
+                        Qwen4ServingEvent::Token { id, in_tool } => {
+                            tracer.token(id, in_tool, &mut send);
+                            return true;
+                        }
+                        Qwen4ServingEvent::Finished => {
+                            tracer.finish(&mut send);
+                            return true;
+                        }
                         Qwen4ServingEvent::Start { prompt_tokens, cached_tokens } => {
                             StreamEvent::Start { prompt_tokens, cached_tokens }
                         }
@@ -2318,7 +2391,7 @@ impl BatchInferenceBackend for Qwen4MultiLaneServeBackend {
                             StreamEvent::ToolCall { index, id, name, arguments }
                         }
                     };
-                    job.event(choice, mapped)
+                    send(mapped)
                 }));
                 indices.push((job_idx, choice_idx));
             }

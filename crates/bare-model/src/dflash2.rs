@@ -468,6 +468,8 @@ pub(crate) struct DraftWeights {
 }
 
 pub struct DFlash2Engine {
+    /// Where the decode loops leave each verified proposal for `bare xray`.
+    pub tap: crate::xray::Tap,
     // Destroy executable graphs before releasing their modules and buffers.
     draft_graphs: [Option<CudaGraphExec>; 9],
     /// Draft graphs ending in the tree selector (`draft_tree`), by block size.
@@ -990,6 +992,7 @@ impl DFlash2Engine {
         let sel_scores_f32 = alloc(m_draft * TOP_K * 4)?;
 
         Ok(Self {
+            tap: Default::default(),
             draft_graphs: std::array::from_fn(|_| None),
             tree_draft_graphs: std::array::from_fn(|_| None),
             tree_out_buf,
@@ -2206,6 +2209,47 @@ pub enum SpecDrafter {
 }
 
 impl SpecDrafter {
+    pub fn tap(&self) -> &crate::xray::Tap {
+        match self {
+            Self::Dspark(d) => &d.tap,
+            Self::Dflash2(d) => &d.tap,
+        }
+    }
+
+    /// Leaves every verified proposal in `tap`.
+    pub fn set_xray(&mut self, tap: crate::xray::Tap) {
+        match self {
+            Self::Dspark(d) => d.tap = tap,
+            Self::Dflash2(d) => d.tap = tap,
+        }
+    }
+
+    /// Reports the rows that the next target pass verifies. Row 0 is the anchor.
+    pub(crate) fn propose_xray(&self, ids: &[u32], parents: Option<&[i32]>, from_lookup: bool) {
+        use crate::xray::{Proposal, Source};
+        let source = match self {
+            _ if from_lookup => Source::Lookup,
+            Self::Dspark(_) => Source::Dspark,
+            Self::Dflash2(_) => Source::Dflash2,
+        };
+        self.tap().publish(|| Proposal::rows(ids, parents, |_| source));
+    }
+
+    /// `propose_xray`, then lets an unstructured callback show the draft before the verdict.
+    /// It gets an empty slice, and only while someone watches.
+    pub(crate) fn show_xray(
+        &self,
+        ids: &[u32],
+        parents: Option<&[i32]>,
+        from_lookup: bool,
+        on_tokens: &mut dyn FnMut(&[u32]) -> bool,
+    ) {
+        self.propose_xray(ids, parents, from_lookup);
+        if self.tap().active() {
+            on_tokens(&[]);
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             Self::Dspark(_) => "dspark",

@@ -31,6 +31,7 @@ pub(super) struct Lane {
     proposed: usize,
     accepted: usize,
     draft_rounds: usize,
+    tap: Tap,
     pub(super) step: u64,
     rings: u64,
     /// Target features of one verification tile.
@@ -268,6 +269,7 @@ impl MuseLanes {
                 proposed: 0,
                 accepted: 0,
                 draft_rounds: 0,
+                tap: Tap::default(),
                 step,
                 rings,
                 taps,
@@ -367,6 +369,14 @@ impl MuseLanes {
     pub fn draft_counts(&self, i: usize) -> (usize, usize, usize) {
         let l = &self.lanes[i];
         (l.proposed, l.accepted, l.draft_rounds)
+    }
+
+    /// Each lane leaves its verified tiles in its own tap. Returns them in lane order.
+    pub fn set_xray(&mut self, watchers: &Arc<AtomicUsize>) -> Vec<Tap> {
+        for lane in &mut self.lanes {
+            lane.tap = Tap::new(watchers.clone());
+        }
+        self.lanes.iter().map(|lane| lane.tap.clone()).collect()
     }
 
     pub fn rounds(&self) -> LaneRounds {
@@ -602,6 +612,7 @@ impl MuseGlimmerEngine {
         swap(&mut self.proposed, &mut lane.proposed);
         swap(&mut self.accepted, &mut lane.accepted);
         swap(&mut self.draft_rounds, &mut lane.draft_rounds);
+        swap(&mut self.tap, &mut lane.tap);
         swap(&mut self.step, &mut lane.step);
         swap(&mut self.rings, &mut lane.rings);
         swap(&mut self.logits, &mut lane.logits);

@@ -1,5 +1,5 @@
 //! BARE terminal housestyle: the dark and light palettes, the saved theme
-//! choice, and the helpers every screen (`chat`, `monitor`, `bench`, `serve`)
+//! choice, and the helpers every screen (`chat`, `monitor`, `xray`, `bench`, `serve`)
 //! uses to paint ANSI text or ratatui styles from one palette.
 //!
 //! Dark is the default. The theme comes from, in order: the `--theme` flag,
@@ -131,11 +131,7 @@ impl Palette {
 
     /// The ratatui colour for a role at the terminal's colour depth.
     pub(crate) fn tui(&self, role: Role, depth: Depth) -> ratatui::style::Color {
-        let Rgb(r, g, b) = self.rgb(role);
-        match depth {
-            Depth::TrueColor => ratatui::style::Color::Rgb(r, g, b),
-            Depth::Ansi256 => ratatui::style::Color::Indexed(to_ansi256(Rgb(r, g, b))),
-        }
+        depth.color(self.rgb(role))
     }
 }
 
@@ -144,6 +140,16 @@ impl Palette {
 pub(crate) enum Depth {
     TrueColor,
     Ansi256,
+}
+
+impl Depth {
+    /// The nearest ratatui colour that the terminal can show.
+    pub(crate) fn color(self, rgb: Rgb) -> ratatui::style::Color {
+        match self {
+            Self::TrueColor => ratatui::style::Color::Rgb(rgb.0, rgb.1, rgb.2),
+            Self::Ansi256 => ratatui::style::Color::Indexed(to_ansi256(rgb)),
+        }
+    }
 }
 
 pub(crate) fn detect_depth() -> Depth {

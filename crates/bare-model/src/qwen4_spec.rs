@@ -9,6 +9,7 @@ use crate::lookup::{append_lookup_continuation, SuffixLookup};
 use crate::model_engine::SpecTargetEngine;
 use crate::sampling::{Rng, SamplingParams, SamplingScratch, SparseProposal, TargetProbs, TokenHistory};
 use crate::structured::{StructuredEvent, StructuredSampler};
+use crate::xray::{Proposal, Source, Tap};
 
 #[derive(Clone, Copy, Debug)]
 pub struct SpecOptions {
@@ -181,6 +182,7 @@ struct Policy<'a, 'schema> {
     rng: Rng,
     structured: Option<StructuredOutput<'a, 'schema>>,
     on_tokens: &'a mut dyn FnMut(&[u32]) -> bool,
+    tap: Tap,
     /// Penalty context for unstructured sampling; structured samplers keep their own.
     history: TokenHistory,
     /// Reused target-distribution buffers: no vocabulary-sized allocation per verify row.
@@ -198,6 +200,7 @@ impl<'a, 'schema> Policy<'a, 'schema> {
             rng: Rng::from_seed(sampling.seed),
             structured,
             on_tokens,
+            tap: Tap::default(),
             history: TokenHistory::default(),
             scratch: SamplingScratch::default(),
         }
@@ -253,8 +256,18 @@ impl<'a, 'schema> Policy<'a, 'schema> {
         })
     }
 
+    /// Shows a proposal before the target's verdict. An unstructured callback gets an empty
+    /// slice for it, and only while someone watches.
+    fn show_xray(&mut self, proposal: impl FnOnce() -> Proposal) {
+        self.tap.publish(proposal);
+        if self.structured.is_none() && self.tap.active() {
+            (self.on_tokens)(&[]);
+        }
+    }
+
     fn emit(&mut self, token: u32) -> Result<bool, String> {
         if let Some((sampler, event)) = &mut self.structured {
+            self.tap.emitted(token);
             let delta = sampler.accept(token)?;
             let terminal = matches!(delta, StructuredEvent::End);
             return Ok(event(delta) && !terminal);
@@ -424,6 +437,16 @@ fn lookup_extend_draft(
     (extended, appended)
 }
 
+/// Where row `row` of a verified block comes from: the chain of the drafter, `appended` rows of
+/// the lookup (A3), then the drafter's tree branches.
+fn row_source(row: usize, drafted: usize, appended: usize, from_lookup: bool) -> Source {
+    if from_lookup || (drafted + 1..=drafted + appended).contains(&row) {
+        Source::Lookup
+    } else {
+        Source::Dflash2
+    }
+}
+
 /// Lookup continuation that replaces the neural drafter, if any.
 ///
 /// Greedy mode skips DFlash2 only when the match is strictly longer than `k`.
@@ -579,6 +602,7 @@ fn generate(
     if limit == 0 {
         return Ok(output);
     }
+    policy.tap = drafter.tap.clone();
     let eos = target.eos_token_ids().to_vec();
     let vocab = target.vocab_size();
     let mut lengths = AdaptiveDraftLen::new(options.draft_steps);
@@ -705,6 +729,12 @@ fn generate(
             ),
             _ => (draft, None),
         };
+        policy.show_xray(|| {
+            let parents = tree_parents.as_deref();
+            Proposal::rows(&draft, parents, |row| {
+                row_source(row, drafted_chain_len, appended, from_lookup)
+            })
+        });
 
         let mut accepted = 0;
         let mut examined = 0;
@@ -810,6 +840,7 @@ fn generate(
             } else {
                 // Older targets can provide the committed token's logits without
                 // exposing their speculative rows to the model-agnostic driver.
+                policy.tap.publish(|| Proposal::plain(anchor));
                 let top = target.decode_with_taps(anchor, &mut |target, pos, taps, rows| {
                     drafter.commit_context(target, taps, pos, rows)
                 })?;
@@ -1253,5 +1284,95 @@ mod lookup_extension_tests {
         let (toks, parents) = extend_draft_tree(short.chain.clone(), 2, &short, 8, 32, 2.2);
         assert_eq!(toks, vec![10, 11, 12]);
         assert!(parents.is_none());
+    }
+}
+
+#[cfg(test)]
+mod xray_tests {
+    use super::*;
+    use crate::xray::{Report, Tracker};
+    use std::sync::{atomic::AtomicUsize, Arc};
+    use Source::{Dflash2, Lookup, Target};
+
+    type Tokens = Vec<(u32, Source)>;
+
+    /// The tokens, proposals and rejection of the pass over `draft` that emits `tokens`.
+    fn trace(proposal: Proposal, tokens: &[u32]) -> (Tokens, usize, Option<u32>) {
+        let tap = Tap::new(Arc::new(AtomicUsize::new(1)));
+        let mut tracker = Tracker::new(tap.clone());
+        let anchor = proposal.ids[0];
+        tracker.token(anchor, anchor, &mut |_| {});
+        tap.publish(|| proposal);
+        let mut rounds = Vec::new();
+        let mut report = |report| {
+            if let Report::Round {
+                tokens,
+                proposed,
+                rejected,
+                ..
+            } = report
+            {
+                rounds.push((tokens, proposed, rejected));
+            }
+        };
+        tokens
+            .iter()
+            .for_each(|&token| tracker.token(token, token, &mut report));
+        tracker.finish(&mut report);
+        assert_eq!(rounds.len(), 1);
+        rounds.pop().unwrap()
+    }
+
+    #[test]
+    fn appended_and_grafted_rows_keep_their_sources() {
+        // Two drafted rows, then two that the lookup appended (A3).
+        let chain = |from_lookup| {
+            Proposal::rows(&[1, 2, 3, 4, 5], None, |row| {
+                row_source(row, 2, 2, from_lookup)
+            })
+        };
+        assert_eq!(
+            trace(chain(false), &[2, 3, 4, 9]),
+            (
+                vec![(2, Dflash2), (3, Dflash2), (4, Lookup), (9, Target)],
+                4,
+                Some(5)
+            )
+        );
+        assert_eq!(
+            trace(chain(true), &[2, 9]),
+            (vec![(2, Lookup), (9, Target)], 4, Some(3))
+        );
+        assert_eq!(trace(chain(false), &[9]), (vec![(9, Target)], 4, Some(2)));
+        // A tree branch after the appended row is the drafter's.
+        let parents = [-1, 0, 1, 2, 0, 4];
+        let tree = Proposal::rows(&[1, 2, 3, 4, 7, 8], Some(&parents), |row| {
+            row_source(row, 2, 1, false)
+        });
+        assert_eq!(
+            trace(tree, &[7, 8, 9]),
+            (vec![(7, Dflash2), (8, Dflash2), (9, Target)], 5, None)
+        );
+    }
+
+    #[test]
+    fn proposals_reach_the_callback_only_while_watched() {
+        let sampling = SamplingParams::default();
+        for watchers in [0, 1] {
+            let mut calls = Vec::new();
+            let mut on_tokens = |ids: &[u32]| {
+                calls.push(ids.to_vec());
+                true
+            };
+            let mut policy = Policy::new(&sampling, None, &mut on_tokens);
+            policy.tap = Tap::new(Arc::new(AtomicUsize::new(watchers)));
+            policy.show_xray(|| {
+                assert_eq!(watchers, 1);
+                Proposal::plain(1)
+            });
+            assert!(policy.emit(5).unwrap());
+            let expected: &[&[u32]] = if watchers == 1 { &[&[], &[5]] } else { &[&[5]] };
+            assert_eq!(calls, expected);
+        }
     }
 }
