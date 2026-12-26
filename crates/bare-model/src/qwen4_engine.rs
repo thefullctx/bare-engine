@@ -947,10 +947,10 @@ impl Qwen4Engine {
             spec.engine.paged_prewarm = Some((accept, verify));
             let lane = Qwen4PagedLane::new(spec, &cfg, Arc::clone(&pool), slot)?;
             out.push(Box::new(CudaPagedQwen4Lane {
-                lane,
-                lora: switch,
-                _weights: Arc::clone(&weights),
-                _ctx: CudaContext::primary(&device).map_err(cuda_err)?,
+                lane: Some(lane),
+                lora: Some(switch),
+                _weights: Some(Arc::clone(&weights)),
+                _ctx: Some(CudaContext::primary(&device).map_err(cuda_err)?),
             }));
         }
         Ok(out)
@@ -3091,58 +3091,106 @@ impl crate::qwen4_batch::Qwen4PagedEngine for Qwen4Engine {
     }
 }
 
+/// A slot whose owned value is dropped explicitly during lane teardown.
+trait TeardownSlot {
+    fn drop_now(&mut self);
+}
+
+impl<T> TeardownSlot for Option<T> {
+    fn drop_now(&mut self) {
+        drop(self.take());
+    }
+}
+
+/// Drop slots in the caller's named order rather than Rust's field-declaration order.
+fn drop_teardown_slots(slots: &mut [&mut dyn TeardownSlot]) {
+    for slot in slots.iter_mut() {
+        slot.drop_now();
+    }
+}
+
 /// One paged CUDA Qwen4 serving lane of [`Qwen4Engine::load_paged_cuda_lanes`]: the paged
 /// lane plus its adapter switch (per-lane `select_lora`).
 struct CudaPagedQwen4Lane {
-    lane: crate::qwen4_batch::Qwen4PagedLane<Qwen4Engine>,
-    lora: Arc<LoraSwitch>,
-    // Declared after `lane`: the context and the shared weights must outlive the drafter's
-    // graphs and buffers (the lane drops its engine first; releasing the last context
-    // reference before the drafter's CUDA graphs hangs the GB10 driver at teardown).
-    _weights: Arc<crate::qwen4_weights::Qwen4Weights>,
-    _ctx: CudaContext,
+    lane: Option<crate::qwen4_batch::Qwen4PagedLane<Qwen4Engine>>,
+    lora: Option<Arc<LoraSwitch>>,
+    // These slots are taken explicitly by `Drop`: the lane (including its drafter graphs
+    // and buffers) must go before the shared weights and the final context reference.
+    _weights: Option<Arc<crate::qwen4_weights::Qwen4Weights>>,
+    _ctx: Option<CudaContext>,
+}
+
+impl CudaPagedQwen4Lane {
+    fn lane(&self) -> &crate::qwen4_batch::Qwen4PagedLane<Qwen4Engine> {
+        self.lane.as_ref().expect("Qwen4 lane is present")
+    }
+
+    fn lane_mut(&mut self) -> &mut crate::qwen4_batch::Qwen4PagedLane<Qwen4Engine> {
+        self.lane.as_mut().expect("Qwen4 lane is present")
+    }
+
+    fn ctx(&self) -> &CudaContext {
+        self._ctx.as_ref().expect("Qwen4 CUDA context is present")
+    }
+
+    fn lora(&self) -> &LoraSwitch {
+        self.lora.as_ref().expect("Qwen4 LoRA switch is present")
+    }
 }
 
 impl Drop for CudaPagedQwen4Lane {
     fn drop(&mut self) {
-        let _ = self._ctx.set_current();
+        if let Some(ctx) = self._ctx.as_ref() {
+            if let Err(error) = ctx.synchronize() {
+                eprintln!("Qwen4 lane teardown synchronization failed: {error}");
+            }
+        }
+        // Named order: graphs/buffers and lane first, then adapter/weights, context last.
+        // Taking every slot also prevents the automatic field drops from repeating them.
+        let mut slots: [&mut dyn TeardownSlot; 4] = [
+            &mut self.lane,
+            &mut self.lora,
+            &mut self._weights,
+            &mut self._ctx,
+        ];
+        drop_teardown_slots(&mut slots);
     }
 }
 
 impl BareModelEngine for CudaPagedQwen4Lane {
     fn model_type(&self) -> &'static str {
-        self.lane.model_type()
+        self.lane().model_type()
     }
     fn eos_token_id(&self) -> u32 {
-        self.lane.eos_token_id()
+        self.lane().eos_token_id()
     }
     fn vocab_size(&self) -> usize {
-        self.lane.vocab_size()
+        self.lane().vocab_size()
     }
     fn max_seq_len(&self) -> usize {
-        self.lane.max_seq_len()
+        self.lane().max_seq_len()
     }
     fn pos(&self) -> usize {
-        self.lane.pos()
+        self.lane().pos()
     }
     fn reset_caches(&mut self) -> Result<(), String> {
-        self._ctx.set_current().map_err(cuda_err)?;
-        self.lane.reset_caches()
+        self.ctx().set_current().map_err(cuda_err)?;
+        self.lane_mut().reset_caches()
     }
     fn prefix_reuse_len(&self, prompt: &[u32]) -> usize {
-        self.lane.prefix_reuse_len(prompt)
+        self.lane().prefix_reuse_len(prompt)
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<u32, String> {
-        self._ctx.set_current().map_err(cuda_err)?;
-        self.lane.prefill(tokens)
+        self.ctx().set_current().map_err(cuda_err)?;
+        self.lane_mut().prefill(tokens)
     }
     fn decode_step(&mut self, token: u32) -> Result<u32, String> {
-        self._ctx.set_current().map_err(cuda_err)?;
-        self.lane.decode_step(token)
+        self.ctx().set_current().map_err(cuda_err)?;
+        self.lane_mut().decode_step(token)
     }
     fn logits(&self) -> &[f32] {
-        let _ = self._ctx.set_current();
-        self.lane.logits()
+        let _ = self.ctx().set_current();
+        self.lane().logits()
     }
 }
 
@@ -3152,49 +3200,49 @@ impl crate::qwen4_batch::Qwen4ServingLane for CudaPagedQwen4Lane {
         tokens: &[u32],
         on_chunk: &mut dyn FnMut(usize) -> Result<(), String>,
     ) -> Result<u32, String> {
-        self._ctx.set_current().map_err(cuda_err)?;
-        self.lane.prefill_observed(tokens, on_chunk)
+        self.ctx().set_current().map_err(cuda_err)?;
+        self.lane_mut().prefill_observed(tokens, on_chunk)
     }
 
     fn start(&mut self) -> Result<(), String> {
-        self._ctx.set_current().map_err(cuda_err)?;
-        self.lane.start()
+        self.ctx().set_current().map_err(cuda_err)?;
+        self.lane_mut().start()
     }
     fn release(&mut self) -> Result<(), String> {
-        self._ctx.set_current().map_err(cuda_err)?;
-        self.lane.release()
+        self.ctx().set_current().map_err(cuda_err)?;
+        self.lane_mut().release()
     }
     fn eos_ids(&self) -> &[u32] {
-        self.lane.eos_ids()
+        self.lane().eos_ids()
     }
     fn select_lora(
         &mut self,
         name: Option<&str>,
     ) -> Result<crate::lora::AdapterFingerprint, String> {
-        self._ctx.set_current().map_err(cuda_err)?;
-        self.lora.request(name)
+        self.ctx().set_current().map_err(cuda_err)?;
+        self.lora().request(name)
     }
     fn restore_turn(
         &mut self,
         cache: &mut crate::qwen4_cache::Qwen4PrefixCache,
         prompt: &[u32],
     ) -> Result<Option<crate::qwen4_batch::CacheReuse>, String> {
-        self._ctx.set_current().map_err(cuda_err)?;
-        self.lane.restore_turn(cache, prompt)
+        self.ctx().set_current().map_err(cuda_err)?;
+        self.lane_mut().restore_turn(cache, prompt)
     }
     fn store_turn(
         &mut self,
         cache: &mut crate::qwen4_cache::Qwen4PrefixCache,
         tokens: &[u32],
     ) -> Result<bool, String> {
-        self._ctx.set_current().map_err(cuda_err)?;
-        self.lane.store_turn(cache, tokens)
+        self.ctx().set_current().map_err(cuda_err)?;
+        self.lane_mut().store_turn(cache, tokens)
     }
     fn supports_suffix_lookup(&self) -> bool {
-        self.lane.supports_suffix_lookup()
+        self.lane().supports_suffix_lookup()
     }
     fn draft_limit(&self) -> usize {
-        self.lane.draft_limit()
+        self.lane().draft_limit()
     }
     fn draft(
         &mut self,
@@ -3203,22 +3251,24 @@ impl crate::qwen4_batch::Qwen4ServingLane for CudaPagedQwen4Lane {
         sampling: &crate::sampling::SamplingParams,
         rng: &mut crate::sampling::Rng,
     ) -> Result<crate::qwen4_batch::ServingDraft, String> {
-        self._ctx.set_current().map_err(cuda_err)?;
-        self.lane.draft(anchor, count, sampling, rng)
+        self.ctx().set_current().map_err(cuda_err)?;
+        self.lane_mut().draft(anchor, count, sampling, rng)
     }
     fn verify(&mut self, tokens: &[u32]) -> Result<(), String> {
-        self._ctx.set_current().map_err(cuda_err)?;
-        self.lane.verify(tokens)
+        self.ctx().set_current().map_err(cuda_err)?;
+        self.lane_mut().verify(tokens)
     }
     fn commit(&mut self, count: usize) -> Result<(), String> {
-        self._ctx.set_current().map_err(cuda_err)?;
-        self.lane.commit(count)
+        self.ctx().set_current().map_err(cuda_err)?;
+        self.lane_mut().commit(count)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{checked_logits_len, first_argmax, remaining_capacity, dflash2_live_window_start};
+    use super::{checked_logits_len, drop_teardown_slots, first_argmax, remaining_capacity, dflash2_live_window_start, TeardownSlot};
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     #[test]
     fn qwen4_boundaries_return_errors_instead_of_panicking() {
@@ -3229,6 +3279,40 @@ mod tests {
         assert!(first_argmax(&[], 10).is_err());
         assert!(first_argmax(&[10], 10).is_err());
         assert_eq!(first_argmax(&[7], 10).unwrap(), 7);
+    }
+
+    use std::rc::Rc;
+
+    struct DropProbe {
+        name: &'static str,
+        events: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.events.borrow_mut().push(self.name);
+        }
+    }
+
+    #[test]
+    fn teardown_slots_drop_in_named_order() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let probe = |name| {
+            Some(DropProbe {
+                name,
+                events: Rc::clone(&events),
+            })
+        };
+        let mut lane = probe("lane");
+        let mut lora = probe("lora");
+        let mut weights = probe("weights");
+        let mut ctx = probe("ctx");
+        {
+            let mut slots: [&mut dyn TeardownSlot; 4] =
+                [&mut lane, &mut lora, &mut weights, &mut ctx];
+            drop_teardown_slots(&mut slots);
+        }
+        assert_eq!(&*events.borrow(), &["lane", "lora", "weights", "ctx"]);
     }
 
     #[test]
