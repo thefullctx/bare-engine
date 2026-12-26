@@ -256,6 +256,17 @@ impl Tree {
         self.paths[node] = path;
     }
 
+    /// The nodes for `bare xray`.
+    fn proposal(&self, source: Source) -> Proposal {
+        let parents: Vec<i32> = (0..self.tokens.len())
+            .map(|node| match self.paths[node] {
+                [0, ..] => -1,
+                path => path[path[0] as usize] as i32,
+            })
+            .collect();
+        Proposal::rows(&self.tokens, Some(&parents), |_| source)
+    }
+
     // When the current suffix repeats verbatim, verify its previous
     // continuation directly. A match can overlap the suffix (periodic text).
     fn lookup(history: &[u32]) -> Option<Self> {
@@ -665,6 +676,11 @@ impl Qwen35Engine {
             }
             s.transitions.propose(&s.history, block)
         });
+        let source = if lookup.is_some() {
+            Source::Lookup
+        } else {
+            Source::Solospec
+        };
         let tree = if let Some(tree) = lookup {
             s.lookup_hits += 1;
             // Normally draft_solo synchronizes before verify_solo reuses paths.
@@ -681,6 +697,7 @@ impl Qwen35Engine {
             };
             self.draft_solo(&ids)?
         };
+        self.tap.publish(|| tree.proposal(source));
         self.verify_solo(tree, remaining)?;
         self.position += 1;
         self.valid = true;
@@ -762,6 +779,23 @@ mod tests {
             }
             assert!(visited.into_iter().all(|v| v));
         }
+    }
+
+    #[test]
+    fn solo_xray_proposal_keeps_the_tree() {
+        let mut tree = Tree::new(9);
+        tree.push(0, 1);
+        tree.push(0, 2);
+        tree.push(2, 3);
+        tree.push(3, 4);
+        assert_eq!(
+            tree.proposal(Source::Solospec),
+            Proposal {
+                ids: vec![9, 1, 2, 3, 4],
+                parents: vec![0, 0, 0, 2, 3],
+                sources: vec![Source::Solospec; 5],
+            }
+        );
     }
 
     #[test]

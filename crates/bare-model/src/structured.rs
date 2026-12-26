@@ -1868,7 +1868,7 @@ mod tests {
             let mut output = Vec::new();
             let (tokens, n, checked, stopped) = select_structured_rows(
                 &mut sampler, &sampling, 6, draft, &[], &[], 4, |i| &scores[i],
-                &mut Rng::from_seed(Some(1)), &mut |_| true,
+                &mut Rng::from_seed(Some(1)), &Default::default(), &mut |_| true,
             ).unwrap();
             for (i, &token) in tokens.iter().enumerate() {
                 let next = incremental.next(&scores[i], 6, &sampling).unwrap();
@@ -1901,7 +1901,7 @@ mod tests {
         let logits = [-10.0, 5.0, 1.0, 500.0];
         let (tokens, accepted, examined, stopped) = select_structured_rows(
             &mut sampler, &sampling, 4, &[0, 2], &[], &[proposal], 2, |_| &logits,
-            &mut Rng::from_seed(Some(1)), &mut |_| true,
+            &mut Rng::from_seed(Some(1)), &Default::default(), &mut |_| true,
         ).unwrap();
         assert_eq!(tokens, [1]);
         assert_eq!((accepted, examined, stopped), (0, 1, true));

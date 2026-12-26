@@ -4,12 +4,13 @@ use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, OnceLock, Weak};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::metrics::OverlapStamp;
 use crate::monitor::MonitoredRequest;
 use crate::power::{NVML_INTEGRATED, NVML_TRAPEZOIDAL};
+use crate::xray::{TokenChannel, TokenSource, XrayEvent, XrayToken};
 use crate::{
     GenerateParams, GenerateStats, InferenceBackend, RequestTimings, ResponseFormat, ServerMetrics,
     StreamEvent, WireChat,
@@ -120,6 +121,26 @@ impl RequestStamps {
     }
 }
 
+/// What the watchers of `bare xray` know about one choice.
+#[derive(Clone, Default)]
+struct ChoiceXray {
+    /// Prompt and cached tokens from `StreamEvent::Start`.
+    prompt: (usize, usize),
+    /// Prompt tokens that no `Prefill` event covered yet.
+    unread: usize,
+    announced: bool,
+    ended: bool,
+    /// The backend sends the provenance of this reply.
+    traced: bool,
+    /// Rounds made from plain text.
+    plain: u64,
+}
+
+struct RequestXray {
+    id: u64,
+    choices: Vec<Mutex<ChoiceXray>>,
+}
+
 /// One HTTP request. A batch backend can interleave events from several requests
 /// and from the choices within each request.
 pub struct BatchRequest {
@@ -134,6 +155,7 @@ pub struct BatchRequest {
     pub resolved_model: Option<String>,
     sender: mpsc::Sender<ServerChunk>,
     metrics: Arc<ServerMetrics>,
+    xray: RequestXray,
     /// First output instant and energy counter, one slot per choice.
     energy_starts: Vec<OnceLock<EnergyStart>>,
     cancelled: Arc<AtomicBool>,
@@ -174,6 +196,13 @@ impl BatchRequest {
                 wire: None,
                 resolved_model: None,
                 sender,
+                xray: RequestXray {
+                    id: metrics.xray.next_request_id(),
+                    choices: vec![(); if count_only { 0 } else { choices }]
+                        .into_iter()
+                        .map(|()| Mutex::default())
+                        .collect(),
+                },
                 metrics,
                 energy_starts: (0..choices).map(|_| OnceLock::new()).collect(),
                 cancelled,
@@ -224,7 +253,13 @@ impl BatchRequest {
 
     /// Returns false when the connection stopped receiving events.
     pub fn event(&self, index: usize, event: StreamEvent) -> bool {
+        if matches!(event, StreamEvent::Start { .. }) || self.metrics.xray.has_watchers() {
+            self.show_xray(index, &event);
+        }
         match event {
+            StreamEvent::XrayDraft { .. } | StreamEvent::XrayRound { .. } => {
+                return !self.is_cancelled();
+            }
             StreamEvent::OutputTokens(tokens) => {
                 if tokens > 0 {
                     self.note_first_output(index);
@@ -259,6 +294,126 @@ impl BatchRequest {
             }
         }
         !self.is_cancelled() && self.sender.send(ServerChunk::Event(index, event)).is_ok()
+    }
+
+    /// Publishes what an event means to the watchers of `bare xray`.
+    fn show_xray(&self, index: usize, event: &StreamEvent) {
+        let Some(choice) = self.xray.choices.get(index) else { return };
+        let mut choice = choice.lock().unwrap_or_else(|e| e.into_inner());
+        if let StreamEvent::Start { prompt_tokens, cached_tokens } = event {
+            choice.prompt = (*prompt_tokens, *cached_tokens);
+            choice.unread = prompt_tokens.saturating_sub(*cached_tokens);
+        }
+        let hub = &self.metrics.xray;
+        if choice.ended || !hub.has_watchers() {
+            return;
+        }
+        let (request_id, lane, ts_ms) = (self.xray.id, index, self.metrics.monitor.now_ms());
+        // Also tells a watcher that came late what it is looking at.
+        if !std::mem::replace(&mut choice.announced, true) {
+            hub.publish(XrayEvent::RequestStart {
+                request_id,
+                lane,
+                model: self.resolved_model.clone().unwrap_or_default(),
+                prompt_tokens: choice.prompt.0,
+                cached_tokens: choice.prompt.1,
+                ts_ms,
+            });
+        }
+        // Some backends do not report the last chunk. The first output shows that it is done.
+        if !matches!(
+            event,
+            StreamEvent::Start { .. }
+                | StreamEvent::PrefillTokens(_)
+                | StreamEvent::OutputTokens(_)
+                | StreamEvent::ReasoningTokens(_)
+        ) && choice.unread > 0
+        {
+            let tokens = std::mem::take(&mut choice.unread);
+            hub.publish(XrayEvent::Prefill { request_id, lane, tokens, ts_ms });
+        }
+        let gpu_power_mw = || self.metrics.monitor.gpu_power_mw();
+        let (text, channel) = match event {
+            StreamEvent::PrefillTokens(tokens) => {
+                choice.unread = choice.unread.saturating_sub(*tokens);
+                return hub.publish(XrayEvent::Prefill { request_id, lane, tokens: *tokens, ts_ms });
+            }
+            StreamEvent::XrayDraft { round, source, tokens } => {
+                choice.traced = true;
+                return hub.publish(XrayEvent::Draft {
+                    request_id,
+                    lane,
+                    round: *round,
+                    source: *source,
+                    tokens: tokens.clone(),
+                    ts_ms,
+                });
+            }
+            StreamEvent::XrayRound { round, tokens, proposed, rejected_text, round_ms } => {
+                choice.traced = true;
+                return hub.publish(XrayEvent::Round {
+                    request_id,
+                    lane,
+                    round: *round,
+                    tokens: tokens.clone(),
+                    proposed: *proposed,
+                    rejected_text: rejected_text.clone(),
+                    round_ms: *round_ms,
+                    gpu_power_mw: gpu_power_mw(),
+                    ts_ms,
+                });
+            }
+            StreamEvent::Content(text) => (text.clone(), TokenChannel::Content),
+            StreamEvent::Reasoning(text) => (text.clone(), TokenChannel::Reasoning),
+            StreamEvent::ToolCall { name, arguments, .. } => {
+                (format!("{name}({arguments})"), TokenChannel::ToolCall)
+            }
+            StreamEvent::Start { .. } | StreamEvent::OutputTokens(_) | StreamEvent::ReasoningTokens(_) => return,
+        };
+        // Without a drafter all text is the target's own.
+        if text.is_empty() || choice.traced || hub.traced() {
+            return;
+        }
+        hub.publish(XrayEvent::Round {
+            request_id,
+            lane,
+            round: choice.plain,
+            tokens: vec![XrayToken { text, source: TokenSource::Target, channel }],
+            proposed: 0,
+            rejected_text: None,
+            round_ms: None,
+            gpu_power_mw: gpu_power_mw(),
+            ts_ms,
+        });
+        choice.plain += 1;
+    }
+
+    /// Tells the watchers of `bare xray` that a choice is over. `None` if it was cancelled.
+    fn end_xray(&self, index: usize, result: Option<&Result<GenerateStats, String>>) {
+        let Some(choice) = self.xray.choices.get(index) else { return };
+        let mut choice = choice.lock().unwrap_or_else(|e| e.into_inner());
+        if std::mem::replace(&mut choice.ended, true) || !choice.announced {
+            return;
+        }
+        let stats = result.and_then(|result| result.as_ref().ok());
+        let finish_reason = match (result, stats) {
+            (None, _) => "cancelled",
+            (Some(Err(_)), _) if self.is_cancelled() => "cancelled",
+            (_, None) => "error",
+            (_, Some(stats)) if stats.finish_reason.is_empty() => "stop",
+            (_, Some(stats)) => &stats.finish_reason,
+        };
+        let finite = |value: Option<f64>| value.filter(|value| value.is_finite());
+        self.metrics.xray.publish(XrayEvent::RequestEnd {
+            request_id: self.xray.id,
+            lane: index,
+            finish_reason: finish_reason.to_owned(),
+            completion_tokens: stats.map_or(0, |stats| stats.completion_tokens),
+            decode_tok_s: finite(stats.and_then(|stats| stats.decode_tok_s)),
+            accepted_per_round: finite(stats.and_then(|stats| stats.accepted_per_round)),
+            accept_rate_pct: finite(stats.and_then(|stats| stats.accept_rate_pct)),
+            ts_ms: self.metrics.monitor.now_ms(),
+        });
     }
 
     /// Opens `[t_first_output, t_finish]` on the first generated token of a solo choice.
@@ -358,6 +513,7 @@ impl BatchRequest {
 
     /// Records a lane's completion independently of when its HTTP result is sent.
     pub fn finish_telemetry(&self, index: usize, result: &Result<GenerateStats, String>) {
+        self.end_xray(index, Some(result));
         if let Some(monitor) = &self.monitor {
             monitor.finish(index, result);
         }
@@ -375,6 +531,7 @@ impl BatchRequest {
 
     /// A disconnected lane has stopped. No response or Prometheus completion is due.
     pub fn cancel_choice(&self, index: usize) {
+        self.end_xray(index, None);
         if let Some(monitor) = &self.monitor {
             monitor.cancel(index);
         }
@@ -383,6 +540,9 @@ impl BatchRequest {
 
 impl Drop for BatchRequest {
     fn drop(&mut self) {
+        for index in 0..self.xray.choices.len() {
+            self.end_xray(index, None);
+        }
         // Finalize telemetry before closing the response channel on an unwind.
         if let Some(monitor) = &self.monitor {
             monitor.abandon();
@@ -461,6 +621,12 @@ pub trait BatchInferenceBackend {
     fn max_batch_size(&self) -> usize;
     fn worker_start(&mut self) {}
     fn set_prefill_counter(&mut self, _counter: Arc<AtomicU64>) {}
+    /// See `InferenceBackend::set_xray_active`.
+    fn set_xray_active(&mut self, _active: Arc<AtomicUsize>) {}
+    /// See `InferenceBackend::reports_xray`.
+    fn reports_xray(&self) -> bool {
+        false
+    }
     fn multimodal_rejection(&self) -> Option<&'static str> {
         None
     }
@@ -537,6 +703,14 @@ impl<B: InferenceBackend> BatchInferenceBackend for B {
 
     fn set_prefill_counter(&mut self, counter: Arc<AtomicU64>) {
         InferenceBackend::set_prefill_counter(self, counter);
+    }
+
+    fn set_xray_active(&mut self, active: Arc<AtomicUsize>) {
+        InferenceBackend::set_xray_active(self, active);
+    }
+
+    fn reports_xray(&self) -> bool {
+        InferenceBackend::reports_xray(self)
     }
 
     fn multimodal_rejection(&self) -> Option<&'static str> {

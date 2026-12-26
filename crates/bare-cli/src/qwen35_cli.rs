@@ -1,6 +1,12 @@
 //! Single-sequence text entry points for the dense hybrid checkpoint.
-use std::{borrow::Cow, path::Path, sync::Arc, time::Instant};
+use std::{
+    borrow::Cow,
+    path::Path,
+    sync::{atomic::AtomicUsize, Arc},
+    time::Instant,
+};
 
+use crate::xray_tap::Tracer;
 use bare_cuda::{CudaContext, CudaDevice};
 use bare_model::{
     generate_stream,
@@ -9,6 +15,7 @@ use bare_model::{
         is_generation_eos, Qwen35Archive, Qwen35Binding, Qwen35Config, Qwen35Engine, PREFILL_CHUNK,
     },
     tokenizer::{ByteLevelDecoder, Qwen35ChatTemplate},
+    xray::Tap,
     BareModelEngine, BareTokenizer, GenOutput, Qwen4StreamEvent, Qwen4StreamParser, SamplingParams,
 };
 use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig};
@@ -198,6 +205,7 @@ struct Backend {
     think_start: u32,
     think_end: u32,
     model_id: String,
+    tap: Tap,
 }
 
 impl Backend {
@@ -264,6 +272,7 @@ impl Backend {
             think_start,
             think_end,
             model_id: dir.display().to_string(),
+            tap: Tap::default(),
         })
     }
 
@@ -559,7 +568,9 @@ impl Backend {
             bare_model::engine::argmax_f32(&self.engine.logits()[..self.engine.vocab_size()]) as u32
         });
         let mut connected = true;
+        let tracer = Tracer::new(&self.tap, |ids| self.tokenizer.decode(ids, false).ok());
         let mut send = |ev| {
+            tracer.observe(&ev);
             connected = connected && event(ev);
             connected
         };
@@ -593,7 +604,10 @@ impl Backend {
                         running = false;
                         return false;
                     }
-                    match text.push(id) {
+                    let pushed = text.push(id);
+                    let in_tool = text.parser.as_ref().is_some_and(Qwen4StreamParser::in_tool_call);
+                    tracer.token(id, in_tool, text.event);
+                    match pushed {
                         Ok(true) => {}
                         Ok(false) => {
                             running = false;
@@ -615,6 +629,7 @@ impl Backend {
         if running && !cancelled() && text.finish_field() {
             text.finish_tools();
         }
+        tracer.finish(text.event);
         let eos = gen
             .token_ids
             .last()
@@ -679,6 +694,15 @@ impl Backend {
 }
 
 impl InferenceBackend for Backend {
+    fn set_xray_active(&mut self, active: Arc<AtomicUsize>) {
+        self.tap = Tap::new(active);
+        self.engine.set_xray(self.tap.clone());
+    }
+
+    fn reports_xray(&self) -> bool {
+        true
+    }
+
     fn max_seq_len(&self) -> Option<usize> {
         Some(self.engine.max_seq_len())
     }

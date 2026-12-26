@@ -248,6 +248,7 @@ impl Qwen35Engine {
         let inputs: Vec<_> = std::iter::once(current)
             .chain(drafts.iter().copied())
             .collect();
+        self.tap.publish(|| Proposal::chain(&inputs, Source::Mtp));
         let chunk = Chunk::new(self, rows);
         chunk.target(&inputs, self.position, true, LastLayerRows::All, &[], &mut |_, _| Ok(()))?;
         chunk

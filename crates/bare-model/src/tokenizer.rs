@@ -580,6 +580,11 @@ impl InklingStreamParser {
         }
     }
 
+    /// A tool call is being written.
+    pub fn in_tool_call(&self) -> bool {
+        matches!(self.span, StreamSpan::ToolHeader | StreamSpan::ToolJson)
+    }
+
     fn flush_text_span(&mut self, tokenizer: &BareTokenizer, out: &mut Vec<ParsedDelta>) {
         if self.span_tokens.is_empty() {
             return;

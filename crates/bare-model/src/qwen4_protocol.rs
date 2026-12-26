@@ -1225,6 +1225,11 @@ impl<'a> Qwen4StreamParser<'a> {
         }
     }
 
+    /// The text pushed last belongs to a call that is not complete yet.
+    pub fn in_tool_call(&self) -> bool {
+        self.state == StreamState::Tools
+    }
+
     pub fn push(&mut self, text: &str) -> Vec<Qwen4StreamEvent> {
         let mut events = Vec::new();
         if self.state == StreamState::Finished {

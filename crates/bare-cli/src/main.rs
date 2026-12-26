@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::Arc;
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use bare_cuda::{CudaContext, CudaDevice, DeviceBuffer};
 use bare_model::prefix_cache::{ssd_cache, ssd_cache::SsdCacheConfig, SSD_LIMIT_FILE};
 use bare_model::structured::{Schema, StructuredEvent, StructuredSampler, TokenVocabulary};
+use bare_model::xray::Tap;
 use bare_model::AdapterFingerprint;
 use bare_model::ExecMode;
 use bare_model::tokenizer::{
@@ -41,6 +42,7 @@ mod monitor_cli;
 mod muse_glimmer_cli;
 mod qwen4_cli;
 mod model_cache;
+use xray_tap::Tracer;
 use model_cache::{download_hf_file, hf_hub_dir, resolve_model_dir};
 mod qwen_cli;
 mod qwen35_cli;
@@ -48,6 +50,8 @@ mod serve_cli;
 mod service_cli;
 mod theme;
 mod workspace_index;
+mod xray_cli;
+mod xray_tap;
 use workspace_index::CodrafterFlags;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -56,9 +60,9 @@ fn top_level_help() -> String {
     format!(
         "bare {VERSION} — Blackwell Accelerated Runtime Engine (GB10)\n\n\
 USAGE:\n    bare <COMMAND> [OPTIONS]\n\n\
-COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Benchmark a running server or use bare bench <model> locally\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    service  Run bare serve in the background: start, stop, restart, status, logs\n    monitor  Watch live throughput, unified memory, and recent requests\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n    theme    Show or set the terminal theme (dark or light), saved between runs\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|solospec[:dir]|path>   Speculative drafter\n    --mode <exact|fast>               EXACT (default): bit-identical output; FAST: same precision, reordered sums\n    --fp8-dense                       FP8 dense projections / LM head\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default: 65536 Qwen4, 131072 Inkling, full 202048 head Muse Glimmer)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=16>             Concurrent requests (default: 2 Muse Glimmer, 1 others; maximum 16 Qwen4, 8 Inkling and Muse Glimmer)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
+COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Benchmark a running server or use bare bench <model> locally\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    service  Run bare serve in the background: start, stop, restart, status, logs\n    monitor  Watch live throughput, unified memory, and recent requests\n    xray     Watch where each token comes from: target, drafter or lookup\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n    theme    Show or set the terminal theme (dark or light), saved between runs\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|solospec[:dir]|path>   Speculative drafter\n    --mode <exact|fast>               EXACT (default): bit-identical output; FAST: same precision, reordered sums\n    --fp8-dense                       FP8 dense projections / LM head\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default: 65536 Qwen4, 131072 Inkling, full 202048 head Muse Glimmer)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=16>             Concurrent requests (default: 2 Muse Glimmer, 1 others; maximum 16 Qwen4, 8 Inkling and Muse Glimmer)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
 DIAG OPTIONS:\n    --max-mem-gb <N>      Simulate or cap total unified memory in GiB (e.g. 64)\n    --os-reserve-gb <N>   Override OS safety buffer in GiB (default: 8 for <=72G, 12 otherwise)\n    -h, --help            Print help\n    -V, --version         Print version\n\n\
-THEME:\n    --theme <dark|light>  Theme for chat, monitor, bench and serve (this run only)\n    BARE_THEME            Same, from the environment\n    bare theme <name>     Save a theme for future runs (default: dark)"
+THEME:\n    --theme <dark|light>  Theme for chat, monitor, xray, bench and serve (this run only)\n    BARE_THEME            Same, from the environment\n    bare theme <name>     Save a theme for future runs (default: dark)"
     )
 }
 
@@ -2494,6 +2498,7 @@ fn decode_structured<E: BareModelEngine>(
     params: &GenerateParams,
     prompt_tokens: usize,
     t_request: Instant,
+    tracer: Option<&Tracer<'_>>,
     on_event: &mut dyn FnMut(StreamEvent) -> bool,
 ) -> Result<GenerateStats, String> {
     let sampling = SamplingParams {
@@ -2532,6 +2537,9 @@ fn decode_structured<E: BareModelEngine>(
                 break;
             }
         }
+        if let Some(tracer) = tracer {
+            tracer.token(token, false, on_event);
+        }
         if sampler.closed() {
             stats.finish_reason = "stop".into();
             break;
@@ -2561,6 +2569,7 @@ struct BareBackend {
     draft_steps: usize,
     structured_vocab: std::sync::OnceLock<Result<TokenVocabulary, String>>,
     lora: qwen4_cli::LoraCliConfig,
+    tap: Tap,
 }
 
 struct MultiLaneBareBackend {
@@ -2569,7 +2578,7 @@ struct MultiLaneBareBackend {
     max_lanes: usize,
 }
 
-struct ActiveHttpLane {
+struct ActiveHttpLane<'a> {
     slot: usize,
     job_idx: usize,
     choice_idx: usize,
@@ -2583,15 +2592,34 @@ struct ActiveHttpLane {
     ttft_ms: Option<f64>,
     emitted: usize,
     stopped_by_seq: bool,
+    /// Batched lanes don't draft.
+    tracer: Tracer<'a>,
 }
 
 impl MultiLaneBareBackend {
+    /// `emit_lane_text`, with the token's part in the X-Ray.
     fn emit_lane_token(
         tokenizer: &BareTokenizer,
-        lane: &mut ActiveHttpLane,
+        lane: &mut ActiveHttpLane<'_>,
         job: &BatchRequest,
         tok: u32,
     ) -> bool {
+        let running = Self::emit_lane_text(tokenizer, lane, job, tok);
+        let in_tool = lane.parser.in_tool_call();
+        lane.tracer.token(tok, in_tool, &mut |ev| job.event(lane.choice_idx, ev));
+        running
+    }
+
+    fn emit_lane_text(
+        tokenizer: &BareTokenizer,
+        lane: &mut ActiveHttpLane<'_>,
+        job: &BatchRequest,
+        tok: u32,
+    ) -> bool {
+        let send = |ev: StreamEvent| {
+            lane.tracer.observe(&ev);
+            job.event(lane.choice_idx, ev)
+        };
         if lane.ttft_ms.is_none() {
             lane.ttft_ms = Some(lane.t_req.elapsed().as_secs_f64() * 1000.0);
         }
@@ -2612,7 +2640,7 @@ impl MultiLaneBareBackend {
                             };
                             lane.stopped_by_seq = true;
                             if !emit_part.is_empty()
-                                && !job.event(lane.choice_idx, StreamEvent::Content(emit_part))
+                                && !send(StreamEvent::Content(emit_part))
                             {
                                 return false;
                             }
@@ -2639,14 +2667,14 @@ impl MultiLaneBareBackend {
                     arguments,
                 },
             };
-            if !job.event(lane.choice_idx, mapped) {
+            if !send(mapped) {
                 return false;
             }
         }
         !lane.stopped_by_seq
     }
 
-    fn finish_lane(lane: ActiveHttpLane, job: &BatchRequest) {
+    fn finish_lane(lane: ActiveHttpLane<'_>, job: &BatchRequest) {
         let dec_s = lane.t_dec.elapsed().as_secs_f64();
         let decode_tok_s =
             (dec_s > 0.0 && lane.emitted > 1).then_some((lane.emitted - 1) as f64 / dec_s);
@@ -2672,6 +2700,14 @@ impl MultiLaneBareBackend {
 }
 
 impl BatchInferenceBackend for MultiLaneBareBackend {
+    fn set_xray_active(&mut self, active: Arc<AtomicUsize>) {
+        InferenceBackend::set_xray_active(&mut self.inner, active);
+    }
+
+    fn reports_xray(&self) -> bool {
+        true
+    }
+
     fn set_prefill_counter(&mut self, counter: Arc<AtomicU64>) {
         InferenceBackend::set_prefill_counter(&mut self.inner, counter);
     }
@@ -2812,6 +2848,9 @@ impl BatchInferenceBackend for MultiLaneBareBackend {
                     ttft_ms: None,
                     emitted: 0,
                     stopped_by_seq: false,
+                    tracer: Tracer::plain(&self.inner.tap, |ids| {
+                        self.inner.tokenizer.decode(ids, false).ok()
+                    }),
                 };
                 let keep_going =
                     Self::emit_lane_token(&self.inner.tokenizer, &mut lane, job, first_tok);
@@ -2995,6 +3034,17 @@ fn log_prefix_cache(pick: bare_model::PrefixPick, prompt_tokens: usize) {
 }
 
 impl InferenceBackend for BareBackend {
+    fn set_xray_active(&mut self, active: Arc<AtomicUsize>) {
+        self.tap = Tap::new(active);
+        if let Some(drafter) = &mut self.dspark {
+            drafter.set_xray(self.tap.clone());
+        }
+    }
+
+    fn reports_xray(&self) -> bool {
+        true
+    }
+
     fn set_prefill_counter(&mut self, counter: Arc<AtomicU64>) {
         self.engine.set_prefill_counter(counter);
     }
@@ -3158,6 +3208,16 @@ impl InferenceBackend for BareBackend {
             &vis_spans[..]
         };
 
+        let decode = |ids: &[u32]| self.tokenizer.decode(ids, false).ok();
+        let tracer = match self.dspark {
+            Some(_) => Tracer::new(&self.tap, decode),
+            None => Tracer::plain(&self.tap, decode),
+        };
+        let on_event: &mut dyn FnMut(StreamEvent) -> bool = &mut |ev| {
+            tracer.observe(&ev);
+            on_event(ev)
+        };
+
         if let Some(schema) = response_schema(&params.response_format)? {
             let vocabulary = self
                 .structured_vocab
@@ -3201,10 +3261,15 @@ impl InferenceBackend for BareBackend {
                             StructuredEvent::Content(text) if !text.is_empty() => {
                                 StreamEvent::Content(text)
                             }
-                            _ => return true,
+                            _ => {
+                                tracer.emitted(on_event);
+                                return true;
+                            }
                         };
                         ttft_ms.get_or_insert_with(|| t_request.elapsed().as_secs_f64() * 1000.0);
-                        on_event(event)
+                        let connected = on_event(event);
+                        tracer.emitted(on_event);
+                        connected
                     },
                 )
                 .map(|generated| GenerateStats {
@@ -3246,6 +3311,7 @@ impl InferenceBackend for BareBackend {
                         params,
                         prompt_tokens,
                         t_request,
+                        Some(&tracer),
                         on_event,
                     )
                     .map(|mut stats| {
@@ -3257,6 +3323,7 @@ impl InferenceBackend for BareBackend {
                     })
                 })()
             };
+            tracer.finish(on_event);
             if result.is_err() {
                 self.engine.reset_caches()?;
             }
@@ -3271,6 +3338,11 @@ impl InferenceBackend for BareBackend {
         let mut ttft_ms: Option<f64> = None;
 
         let mut handle_toks = |new_toks: &[u32]| -> bool {
+            if new_toks.is_empty() {
+                // A proposal is about to be verified.
+                tracer.poll(on_event);
+                return true;
+            }
             on_event(StreamEvent::OutputTokens(new_toks.len()));
             if ttft_ms.is_none() && !new_toks.is_empty() {
                 ttft_ms = Some(t_request.elapsed().as_secs_f64() * 1000.0);
@@ -3322,6 +3394,7 @@ impl InferenceBackend for BareBackend {
                         return false;
                     }
                 }
+                tracer.token(tok, parser.in_tool_call(), on_event);
                 if stopped_by_seq {
                     return false;
                 }
@@ -3375,6 +3448,7 @@ impl InferenceBackend for BareBackend {
                 (gen.token_ids.len(), gen.decode_tok_s, None, None, None)
             };
 
+        tracer.finish(on_event);
         let finish_reason = if parser.saw_tool_call {
             String::from("tool_calls")
         } else if completion_tokens >= max_new && !stopped_by_seq {
@@ -3485,6 +3559,7 @@ impl InferenceBackend for QwenServingBackend {
                 params,
                 prompt.len(),
                 t_request,
+                None, // the server shows its text
                 on_event,
             )?;
             stats.cached_tokens = reuse;
@@ -3876,6 +3951,7 @@ fn load_inkling_backend(
         prefix,
         structured_vocab: std::sync::OnceLock::new(),
         lora: lora_cfg.clone(),
+        tap: Tap::default(),
     };
     if !lora_cfg.specs.is_empty() {
         let fp = activate_inkling_lora(
@@ -4483,8 +4559,8 @@ USAGE
     bare theme light      Save light for future runs
 
 The saved theme lives in ~/.config/bare/settings (or $XDG_CONFIG_HOME/bare/settings).
---theme <dark|light> on chat, monitor, bench or serve, or BARE_THEME, overrides it for one run.
-In bare chat use /theme; in bare monitor press t.";
+--theme <dark|light> on chat, monitor, xray, bench or serve, or BARE_THEME, overrides it for one run.
+In bare chat use /theme; in bare monitor and bare xray press t.";
 
 fn run_theme(args: &[String], out: &mut impl std::io::Write) -> Result<(), String> {
     use theme::{Row, Source, ThemeName, ACCENT, MUTED, STRONG};
@@ -4530,7 +4606,7 @@ fn main() -> ExitCode {
         print_help();
         return ExitCode::SUCCESS;
     }
-    if matches!(args[0].as_str(), "chat" | "monitor" | "bench" | "serve" | "service") {
+    if matches!(args[0].as_str(), "chat" | "monitor" | "xray" | "bench" | "serve" | "service") {
         match theme::take_theme_flag(&mut args) {
             Ok(flag) => theme::set_active(theme::resolve(flag).0),
             Err(e) => {
@@ -4615,6 +4691,13 @@ fn main() -> ExitCode {
             }
         },
         "monitor" => match monitor_cli::run(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        "xray" => match xray_cli::run(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("error: {e}");
@@ -5287,7 +5370,8 @@ mod bench_http_tests {
             help.contains("bench    Benchmark a running server or use bare bench <model> locally")
         );
         assert!(
-            help.contains("monitor  Watch live throughput, unified memory, and recent requests")
+            help.contains("xray     Watch where each token comes from")
+                && help.contains("monitor  Watch live throughput, unified memory, and recent requests")
         );
         let bench_help = bench_output(&args(&["--help"])).unwrap();
         assert!(bench_help.contains("bare bench [<model>]"));

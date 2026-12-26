@@ -1,6 +1,7 @@
 use super::{config::*, *};
 #[cfg(test)]
 use crate::engine::argmax_f32;
+use crate::xray::{Proposal, Source, Tap};
 use crate::BareModelEngine;
 use bare_cuda::qwen35_kernels::*;
 use bare_cuda::{
@@ -160,6 +161,7 @@ pub struct Qwen35Engine {
     draft: Option<Draft>,
     draft_active: bool,
     prefix: prefix::PrefixCache,
+    tap: Tap,
     ctx: CudaContext,
 }
 
@@ -309,6 +311,7 @@ impl Qwen35Engine {
                 .transpose()?,
             draft_active: depth != 0,
             prefix: prefix::PrefixCache::new(budget.hard_ceiling_bytes - plan.total_bytes),
+            tap: Tap::default(),
             ctx,
         };
         drop(archive);
@@ -336,6 +339,11 @@ impl Qwen35Engine {
         engine.reset_caches()?;
         Ok(engine)
     }
+    /// Leaves the rows of every decode pass in `tap`.
+    pub fn set_xray(&mut self, tap: Tap) {
+        self.tap = tap;
+    }
+
     fn pack_mlp_scales(&self) -> Result<(), CudaError> {
         for (i, layer) in self.weights.layers.iter().enumerate() {
             if let (Mlp::Nvfp4(w), Some(dst)) = (&layer.mlp, self.layer_scales(i)) {
@@ -597,6 +605,7 @@ impl BareModelEngine for Qwen35Engine {
         self.prefill_observed(tokens, &[], |_, _| Ok(()))
     }
     fn decode_step(&mut self, token: u32) -> Result<u32, String> {
+        self.tap.publish(|| Proposal::plain(token));
         self.prefill(&[token])
     }
     fn prepare_generation(&mut self, greedy: bool) {

@@ -3,8 +3,8 @@
 mod schedule;
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use bare_cuda::ffi::memory::STAGING_ALIGN;
@@ -23,6 +23,7 @@ use crate::qwen4_protocol::{
 };
 use crate::sampling::{sample_from_probs, sample_residual, Rng, SamplingParams, TokenHistory};
 use crate::structured::{Schema, StructuredEvent, StructuredSampler, TokenVocabulary};
+use crate::xray::{Proposal, Source};
 use crate::{
     BareModelEngine, DFlash2Engine, DraftShortlist, Qwen4Config, SpecTargetEngine, SuffixLookup,
 };
@@ -833,6 +834,15 @@ pub enum Qwen4ServingEvent {
         name: String,
         arguments: String,
     },
+    /// The rows of the next target pass, before its verdict. Only for watchers of `bare xray`.
+    Proposal(Proposal),
+    /// A generated token, after its text. Only for watchers of `bare xray`.
+    Token {
+        id: u32,
+        in_tool: bool,
+    },
+    /// The reply is complete. Only for watchers of `bare xray`.
+    Finished,
 }
 
 type Emit<'a> = dyn FnMut(Qwen4ServingEvent) -> bool + Send + 'a;
@@ -868,13 +878,19 @@ pub struct Qwen4ServingStats {
 
 pub struct Qwen4ServingBackend {
     lanes: Vec<Box<dyn Qwen4ServingLane>>,
-    tokenizer: Qwen4Tokenizer,
+    tokenizer: Arc<Qwen4Tokenizer>,
     token_bytes: RawTokenBytes,
     vocabulary: TokenVocabulary,
     cache: Option<Mutex<Qwen4PrefixCache>>,
+    watchers: Arc<AtomicUsize>,
 }
 
 impl Qwen4ServingBackend {
+    /// Sends `Proposal` and `Token` events while the counter is above zero.
+    pub fn set_xray_active(&mut self, watchers: Arc<AtomicUsize>) {
+        self.watchers = watchers;
+    }
+
     pub fn from_factory(
         model_dir: &Path,
         lanes: usize,
@@ -884,7 +900,7 @@ impl Qwen4ServingBackend {
         if !(1..=MAX_QWEN4_LANES).contains(&lanes) {
             return Err(format!("Qwen4 requires 1..={MAX_QWEN4_LANES} lanes"));
         }
-        let tokenizer = Qwen4Tokenizer::from_dir(model_dir)?;
+        let tokenizer = Arc::new(Qwen4Tokenizer::from_dir(model_dir)?);
         let vocabulary = TokenVocabulary::from_dir(model_dir)?;
         let token_bytes = RawTokenBytes::from_dir(model_dir)?;
         let lanes = (0..lanes).map(factory).collect::<Result<_, _>>()?;
@@ -894,12 +910,17 @@ impl Qwen4ServingBackend {
             token_bytes,
             vocabulary,
             cache: cache.map(Mutex::new),
+            watchers: Arc::default(),
         })
     }
 
     /// Called from a dependency-free server worker's startup hook.
     pub fn pin_worker_to_performance_cores() {
         let _ = bare_runtime::affinity::pin_current_thread_to_p_cores();
+    }
+
+    pub fn tokenizer(&self) -> Arc<Qwen4Tokenizer> {
+        self.tokenizer.clone()
     }
 
     pub fn count_tokens(&self, request: &Qwen4ServeRequest<'_>) -> Result<usize, String> {
@@ -952,6 +973,7 @@ impl Qwen4ServingBackend {
         let vocabulary = &self.vocabulary;
         let token_bytes = &self.token_bytes;
         let cache = self.cache.as_ref();
+        let watchers = &*self.watchers;
         let on_complete = &on_complete;
         let is_cancelled = &is_cancelled;
         let schedule = (jobs.len() > 1 && coordinated).then(|| LaneSchedule::new(jobs.len()));
@@ -1017,6 +1039,11 @@ impl Qwen4ServingBackend {
                                 }),
                                 TokenEvent::Output => (job.on_event)(Qwen4ServingEvent::OutputTokens(1)),
                                 TokenEvent::Prefill(count) => (job.on_event)(Qwen4ServingEvent::PrefillTokens(count)),
+                                TokenEvent::Proposal(proposal) => (job.on_event)(Qwen4ServingEvent::Proposal(proposal)),
+                                TokenEvent::Produced(id) => {
+                                    let in_tool = writer.parser.in_tool_call();
+                                    (job.on_event)(Qwen4ServingEvent::Token { id, in_tool })
+                                }
                                 TokenEvent::Structured(event) => match event {
                                     StructuredEvent::Reasoning(text) if !text.is_empty() => {
                                         (job.on_event)(Qwen4ServingEvent::Reasoning(text))
@@ -1044,10 +1071,14 @@ impl Qwen4ServingBackend {
                             started,
                             turn.as_ref(),
                             &cancelled,
+                            watchers,
                             &mut emit,
                         )?;
                         if let Some(error) = decode_error {
                             return Err(error);
+                        }
+                        if watchers.load(Ordering::Relaxed) > 0 {
+                            (job.on_event)(Qwen4ServingEvent::Finished);
                         }
                         result.reasoning_tokens = Some(reasoning.count());
                         if result.finish_reason != "cancelled" {
@@ -1289,6 +1320,10 @@ enum TokenEvent {
     Prefill(usize),
     Structured(StructuredEvent),
     Token(u32),
+    /// The rows of the next target pass.
+    Proposal(Proposal),
+    /// Follows the other events of a token.
+    Produced(u32),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1301,6 +1336,7 @@ fn run_lane(
     started: Instant,
     turn: Option<&ScheduledLane<'_>>,
     is_cancelled: &dyn Fn() -> bool,
+    watchers: &AtomicUsize,
     emit: &mut dyn FnMut(TokenEvent) -> bool,
 ) -> Result<Qwen4ServingStats, String> {
     if is_cancelled() {
@@ -1315,7 +1351,7 @@ fn run_lane(
     let adapter = lane.select_lora(request.requested_adapter)?;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         lane.start().and_then(|()| {
-            run_active_lane(lane, plan, request, adapter, cache, sampler, started, turn, is_cancelled, emit)
+            run_active_lane(lane, plan, request, adapter, cache, sampler, started, turn, is_cancelled, watchers, emit)
         })
     }));
     if let Some(turn) = turn {
@@ -1400,6 +1436,7 @@ fn run_active_lane(
     started: Instant,
     turn: Option<&ScheduledLane<'_>>,
     is_cancelled: &dyn Fn() -> bool,
+    watchers: &AtomicUsize,
     emit: &mut dyn FnMut(TokenEvent) -> bool,
 ) -> Result<Qwen4ServingStats, String> {
     let prompt = &plan.tokens;
@@ -1542,9 +1579,11 @@ fn run_active_lane(
     stats.ttft_ms = Some(first_at.duration_since(started).as_secs_f64() * 1_000.);
     let mut anchor = first;
 
-    let mut emit_token = |selection: &mut Selection<'_, '_>,
-                          stats: &mut Qwen4ServingStats,
-                          id|
+    let watched = || watchers.load(Ordering::Relaxed) > 0;
+    let emit_token = |emit: &mut dyn FnMut(TokenEvent) -> bool,
+                      selection: &mut Selection<'_, '_>,
+                      stats: &mut Qwen4ServingStats,
+                      id|
      -> Result<bool, String> {
         stats.completion_tokens += 1;
         stats.token_ids.push(id);
@@ -1558,6 +1597,9 @@ fn run_active_lane(
                 return Ok(false);
             }
         }
+        if watched() {
+            emit(TokenEvent::Produced(id));
+        }
         if selection.eos.contains(&id) {
             stats.finish_reason = "stop";
             return Ok(false);
@@ -1567,7 +1609,7 @@ fn run_active_lane(
     if let Some(turn) = turn {
         turn.finish_prefill();
     }
-    let mut running = emit_token(&mut selection, &mut stats, first)?;
+    let mut running = emit_token(emit, &mut selection, &mut stats, first)?;
     if let Some(lookup) = &mut lookup {
         lookup.push_tokens(&[first]);
     }
@@ -1608,10 +1650,13 @@ fn run_active_lane(
             }
         };
         if draft.tokens.is_empty() {
+            if watched() {
+                emit(TokenEvent::Proposal(Proposal::plain(anchor)));
+            }
             lane.decode_step(anchor)?;
             anchor = selection.select(lane.logits(), vocab, None)?;
             drop(permit);
-            running = emit_token(&mut selection, &mut stats, anchor)?;
+            running = emit_token(emit, &mut selection, &mut stats, anchor)?;
             if let Some(lookup) = &mut lookup {
                 lookup.push_tokens(&[anchor]);
             }
@@ -1627,6 +1672,10 @@ fn run_active_lane(
         let inputs: Vec<_> = std::iter::once(anchor)
             .chain(draft.tokens.iter().copied())
             .collect();
+        if watched() {
+            let source = if from_lookup { Source::Lookup } else { Source::Dflash2 };
+            emit(TokenEvent::Proposal(Proposal::chain(&inputs, source)));
+        }
         lane.verify(&inputs)?;
         let logits = lane.logits();
         if logits.len() != inputs.len() * vocab {
@@ -1652,7 +1701,7 @@ fn run_active_lane(
                 matched += 1;
             }
             produced.push(id);
-            running = emit_token(&mut selection, &mut stats, id)?;
+            running = emit_token(emit, &mut selection, &mut stats, id)?;
             if !running || candidate != Some(id) {
                 break;
             }
@@ -2355,6 +2404,79 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_batch_reports_provenance_only_while_watched() {
+        use crate::xray::{Report, Tap, Tracker};
+        let dir = Scratch::new();
+        tokenizer_fixture(&dir.0);
+        let mut backend = Qwen4ServingBackend::from_factory(&dir.0, 1, None, |_| {
+            Ok(Box::new(SpecScriptLane { pos: 0, rows: 0, logits: Vec::new() }))
+        })
+        .unwrap();
+        for watched in [false, true] {
+            let watchers = Arc::new(AtomicUsize::new(usize::from(watched)));
+            backend.set_xray_active(watchers.clone());
+            let tap = Tap::new(watchers);
+            let mut tracker = Tracker::new(tap.clone());
+            let mut events = 0;
+            let mut rounds = Vec::new();
+            let mut report = |report| {
+                if let Report::Round { tokens, proposed, rejected, .. } = report {
+                    rounds.push((tokens, proposed, rejected));
+                }
+            };
+            let stats = backend
+                .serve_batch(vec![Qwen4ServeJob {
+                    request: Qwen4ServeRequest {
+                        id: "xray",
+                        messages_json: r#"[{"role":"user","content":"Count."}]"#,
+                        tools_json: None,
+                        tool_choice: None,
+                        effort: "off",
+                        schema: None,
+                        max_new_tokens: 9,
+                        sampling: SamplingParams::default(),
+                        draft_steps: 4,
+                        suffix_lookup: false,
+                        requested_adapter: None,
+                    },
+                    on_event: &mut |event| {
+                        match event {
+                            Qwen4ServingEvent::Proposal(proposal) => tap.publish(|| proposal),
+                            Qwen4ServingEvent::Token { id, .. } => tracker.token(id, id, &mut report),
+                            Qwen4ServingEvent::Finished => tracker.finish(&mut report),
+                            _ => return true,
+                        }
+                        events += 1;
+                        true
+                    },
+                }])
+                .unwrap()
+                .pop()
+                .unwrap()
+                .unwrap();
+            assert_eq!(events > 0, watched);
+            if !watched {
+                continue;
+            }
+            let first = stats.token_ids[0];
+            let hit = |i| (first + i, Source::Dflash2);
+            let miss = |i| (first + i, Source::Target);
+            assert_eq!(
+                rounds,
+                [
+                    (vec![miss(0)], 0, None),
+                    (vec![hit(1), hit(2), miss(3)], 4, Some(7)),
+                    (vec![hit(4), hit(5), miss(6)], 4, Some(7)),
+                    // The token budget leaves one proposal, and ends the reply after it.
+                    (vec![hit(7), miss(8)], 1, None),
+                ]
+            );
+            let accepted = rounds.iter().flat_map(|r| &r.0).filter(|t| t.1 != Source::Target).count();
+            assert_eq!(accepted, stats.positions.accepted());
+        }
+    }
+
+    #[test]
     fn qwen4_batch_records_per_position_acceptance() {
         let dir = Scratch::new();
         tokenizer_fixture(&dir.0);
@@ -2777,6 +2899,7 @@ mod tests {
                 Instant::now(),
                 None,
                 &|| false,
+                &AtomicUsize::new(0),
                 &mut |event| {
                     if let TokenEvent::Token(id) = event {
                         ids.push(id);

@@ -22,6 +22,7 @@ mod responses;
 #[path = "../../bare-runtime/src/affinity.rs"]
 mod affinity;
 pub mod scheduler;
+pub mod xray;
 
 use scheduler::{QueueSlot, RequestQueue, ResponseEvents, ServerChunk};
 
@@ -519,6 +520,21 @@ pub enum StreamEvent {
     OutputTokens(usize),
     /// Newly computed prompt tokens; restored prefixes do not count.
     PrefillTokens(usize),
+    /// The primary chain that a drafter proposed. This event stays in the server.
+    XrayDraft {
+        round: u64,
+        source: xray::TokenSource,
+        tokens: Vec<String>,
+    },
+    /// The tokens that one target pass produced, and where each came from. Sent next to the
+    /// text events that carry the same tokens to the client. This event stays in the server.
+    XrayRound {
+        round: u64,
+        tokens: Vec<xray::XrayToken>,
+        proposed: usize,
+        rejected_text: Option<String>,
+        round_ms: Option<f64>,
+    },
     /// Cumulative generated tokens inside the reasoning block, sent before the
     /// reasoning text they decode to whenever the count advances. OpenAI chat
     /// streams carry it as `delta.reasoning_tokens` on the next delta.
@@ -863,6 +879,16 @@ pub trait InferenceBackend {
 
     /// Optional counter for engines that can report completed prefill chunks directly.
     fn set_prefill_counter(&mut self, _counter: Arc<std::sync::atomic::AtomicU64>) {}
+
+    /// Number of `bare xray` watchers. Send `StreamEvent::XrayDraft` and `XrayRound` only
+    /// while it is above zero.
+    fn set_xray_active(&mut self, _active: Arc<AtomicUsize>) {}
+
+    /// Whether every token of a watched reply comes with an `XrayRound`. Otherwise the server
+    /// shows the text of replies without any as the target's own.
+    fn reports_xray(&self) -> bool {
+        false
+    }
 
     fn multimodal_rejection(&self) -> Option<&'static str> {
         None
@@ -2102,6 +2128,8 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
         metrics.set_energy_meter(meter);
     }
     backend.set_prefill_counter(metrics.monitor.prefill_counter());
+    backend.set_xray_active(metrics.xray.active_counter());
+    metrics.xray.set_traced(backend.reports_xray());
     let worker_metrics = metrics.clone();
     std::thread::spawn(move || scheduler::run(backend, rx, &worker_metrics));
     if let Some(ready) = &config.on_listening {
@@ -2142,6 +2170,45 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
         });
     }
     Ok(())
+}
+
+/// `GET /xray/v1/stream`: events as they happen and a heartbeat after every idle second, until
+/// the watcher leaves.
+fn stream_xray(stream: &mut TcpStream, metrics: &ServerMetrics, model: &str) {
+    let Some(events) = metrics.xray.subscribe() else {
+        let message = "too many bare xray watchers";
+        write_openai_error(stream, "429 Too Many Requests", "rate_limit_error", message);
+        return;
+    };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\n{}Content-Type: text/event-stream\r\nCache-Control: no-store\r\n\
+         X-Accel-Buffering: no\r\nConnection: close\r\n\r\n",
+        cors_headers()
+    );
+    let mut event = xray::XrayEvent::Hello {
+        instance_id: metrics.monitor.instance_id().to_owned(),
+        model: model.to_owned(),
+        gpu_power_mw: metrics.monitor.gpu_power_mw(),
+    };
+    if stream.write_all(head.as_bytes()).is_err() {
+        return;
+    }
+    loop {
+        let json = serde_json::to_string(&event).expect("X-Ray events are serializable");
+        if stream.write_all(format_sse_data(&json).as_bytes()).is_err() || stream.flush().is_err() {
+            return;
+        }
+        event = match events.recv_timeout(Duration::from_secs(1)) {
+            Ok(event) => event,
+            Err(mpsc::RecvTimeoutError::Timeout) if !client_disconnected(stream) => {
+                xray::XrayEvent::Heartbeat {
+                    ts_ms: metrics.monitor.now_ms(),
+                    gpu_power_mw: metrics.monitor.gpu_power_mw(),
+                }
+            }
+            Err(_) => return,
+        };
+    }
 }
 
 /// Backend settings shared by connection threads after the scheduler takes ownership.
@@ -2265,7 +2332,7 @@ fn handle_connection<B: BatchInferenceBackend>(
 
     let needs_auth = head.method != "OPTIONS"
         && (head.path.starts_with("/v1/")
-            || matches!(head.path.as_str(), "/metrics" | monitor::MONITOR_PATH));
+            || matches!(head.path.as_str(), "/metrics" | monitor::MONITOR_PATH | xray::XRAY_STREAM_PATH));
     if needs_auth && !is_authorized(&head.headers, config.api_key.as_deref()) {
         set_keep_alive(false); // the body was not read; discard this connection
         let message = "invalid or missing API key";
@@ -2306,6 +2373,11 @@ fn handle_connection<B: BatchInferenceBackend>(
                     write_json_response_with_headers(
                         &mut stream, "200 OK", "Cache-Control: no-store\r\n", &body,
                     );
+                }
+                ("GET", xray::XRAY_STREAM_PATH) => {
+                    keep = false; // the stream ends with the connection
+                    set_keep_alive(false);
+                    stream_xray(&mut stream, metrics, &catalog.model_id);
                 }
                 ("GET", "/v1/models") => {
                     let mut models = catalog.models_json();
@@ -2785,6 +2857,8 @@ fn handle_generation(
                     StreamEvent::Start { .. }
                     | StreamEvent::OutputTokens(_)
                     | StreamEvent::PrefillTokens(_)
+                    | StreamEvent::XrayDraft { .. }
+                    | StreamEvent::XrayRound { .. }
                     | StreamEvent::ReasoningTokens(_) => return true,
                     StreamEvent::Reasoning(r) => json!({"reasoning_content": r}),
                     StreamEvent::Content(c) => json!({"content": c}),
@@ -2819,6 +2893,7 @@ fn handle_generation(
                     StreamEvent::Content(c) | StreamEvent::Reasoning(c) => c,
                     StreamEvent::ToolCall { .. } | StreamEvent::Start { .. }
                     | StreamEvent::OutputTokens(_) | StreamEvent::PrefillTokens(_)
+                    | StreamEvent::XrayDraft { .. } | StreamEvent::XrayRound { .. }
                     | StreamEvent::ReasoningTokens(_) => String::new(),
                 };
                 if txt.is_empty() {
@@ -2917,6 +2992,8 @@ fn handle_generation(
                         StreamEvent::Start { .. }
                         | StreamEvent::OutputTokens(_)
                         | StreamEvent::PrefillTokens(_)
+                        | StreamEvent::XrayDraft { .. }
+                        | StreamEvent::XrayRound { .. }
                         | StreamEvent::ReasoningTokens(_) => {}
                         StreamEvent::Reasoning(r) => choice.reasoning.push_str(&r),
                         StreamEvent::Content(c) => choice.text.push_str(&c),

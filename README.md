@@ -191,9 +191,10 @@ See turnkey model playbooks in [recipes/qwen4-35b-a3b.md](recipes/qwen4-35b-a3b.
 | `bare serve <model>` | Run the OpenAI- and Anthropic-compatible HTTP/SSE server |
 | `bare service [start\|stop\|restart\|logs]` | Run `bare serve` in the background as a systemd user service and check on it |
 | `bare monitor [--url <url>]` | Open the live serving dashboard for throughput, unified memory, and recent request stats |
+| `bare xray [--url <url>]` | Watch speculative decoding live: every token coloured by its origin, whichever client asked |
 | `bare chat` | Start an interactive chat with a running HTTP server |
 | `bare chat <model>` | Run an interactive chat with a locally loaded model |
-| `bare theme [dark\|light]` | Show or save the terminal theme used by `chat`, `monitor`, `bench`, and `serve` |
+| `bare theme [dark\|light]` | Show or save the terminal theme used by `chat`, `monitor`, `xray`, `bench`, and `serve` |
 | `bare cache <status\|clear\|prune>` | Validate, inspect, clear, or fingerprint-prune `.bssd` NVMe prefix-cache files |
 
 Once `bare serve` is listening in an interactive terminal, press `m` to
@@ -216,6 +217,27 @@ short history. It shows `—` if the driver doesn't report a fresh reading.
 Use the arrow keys to browse older rows and `Tab` for extra columns in narrow
 terminals. Recent request decode speed is shown when a request has a single
 measured decode rate; the headline always aggregates concurrent output.
+
+#### Speculative-decoding X-ray
+
+`bare xray` shows where each token of a running reply comes from, for any client of
+`bare serve`: white text is the target model's own, cyan was proposed by DFlash-2 or
+DSpark, green was copied from earlier text (lookup), and violet comes from MTP or
+SoloSpec. The dim words after the cursor are the draft that waits for the target's
+verdict. The strip below shows the last round with the proposal that the target
+overrode, decode speed, tokens per pass, GPU power, and each source's share.
+
+It finds servers on ports `8080–8089` and follows the one that starts to generate.
+`←`/`→`, `m`, or `1`–`9` stay on one server and `a` follows all again; `l` switches
+between concurrent replies, `h` hides thinking, and `r` replays the last reply round
+by round in slow motion (`Space` pauses, `←`/`→` step, `-`/`+` change the speed).
+Pass `--url` to watch one server only, and `--api-key` or `BARE_API_KEY` if it needs a key.
+
+The data comes from `GET /xray/v1/stream`, a server-sent event stream with the prompt's
+progress, each draft, and each round. It is read from what the engine already holds on
+the CPU, never changes a token, and is off while nobody watches. A server takes up to
+eight watchers. Anyone who can read the stream sees the text of all replies, so it needs
+the API key when one is set.
 
 #### Background server
 
@@ -241,9 +263,9 @@ the same port.
 
 #### Terminal theme
 
-`bare chat`, `bare monitor`, `bare bench`, and `bare serve` paint the terminal in
+`bare chat`, `bare monitor`, `bare xray`, `bare bench`, and `bare serve` paint the terminal in
 the BARE dark theme by default; a light theme is also available. Choose one with
-`bare theme light` (or `/theme light` in chat, or `t` in monitor). The choice is
+`bare theme light` (or `/theme light` in chat, or `t` in monitor and xray). The choice is
 saved in `~/.config/bare/settings` (or `$XDG_CONFIG_HOME/bare/settings`) and
 remembered between runs. For a single run, pass `--theme <dark|light>` or set
 `BARE_THEME`; the flag wins over the variable, which wins over the saved choice.
@@ -289,7 +311,7 @@ local `bare serve` instances on ports `8080–8089` and benchmarks them sequenti
 | :--- | :---: | :---: | :--- |
 | `--host <ip>` | `BARE_HOST`, else `127.0.0.1` | `serve` | Bind address. Loopback by default; a non-loopback host without an API key prints a startup warning |
 | `--port <port>` | `8080` | `serve` | TCP port for HTTP server |
-| `--api-key <key>` | `BARE_API_KEY` | `serve` | Require `Authorization: Bearer <key>` or `x-api-key: <key>` on `/v1/*`, `/metrics`, and `/telemetry/v1` (`/health` stays open) |
+| `--api-key <key>` | `BARE_API_KEY` | `serve` | Require `Authorization: Bearer <key>` or `x-api-key: <key>` on `/v1/*`, `/metrics`, `/telemetry/v1`, and `/xray/v1/stream` (`/health` stays open) |
 | `--cors-origin <origin>` | `BARE_CORS_ORIGIN`, else off | `serve` | Send CORS headers for this origin (`'*'` or e.g. `http://localhost:3000`); off: no CORS headers and `OPTIONS` returns `405` |
 | `--default-temperature <0..=2>` | `BARE_DEFAULT_TEMPERATURE`, else unset | `serve` | Server-side `temperature` for requests that omit it (built-in: `0.0` OpenAI, `1.0` Anthropic). `/v1/messages` caps a default above `1.0` at `1.0`; explicit client values always win |
 | `--default-top-p <0..=1>` | `BARE_DEFAULT_TOP_P`, else unset | `serve` | Server-side `top_p` for requests that omit it (built-in `1.0`) |
@@ -339,7 +361,7 @@ local `bare serve` instances on ports `8080–8089` and benchmarks them sequenti
 | `BARE_HOST` | `127.0.0.1` | Default `bare serve` bind address when `--host` is omitted |
 | `BARE_THEME` | saved, else `dark` | Terminal theme for this run (`dark` or `light`); see Terminal theme |
 | `BARE_SERVICE` | `bare-qwen4.service` | systemd user unit managed by `bare service` |
-| `BARE_API_KEY` | unset | Default bearer / `x-api-key` secret for `bare serve`, and the key used by `bare monitor` and `bare chat` |
+| `BARE_API_KEY` | unset | Default bearer / `x-api-key` secret for `bare serve`, and the key used by `bare monitor`, `bare xray`, and `bare chat` |
 | `BARE_CORS_ORIGIN` | unset | Default `--cors-origin`; unset sends no CORS headers |
 | `BARE_DEFAULT_TEMPERATURE` | unset | Default `--default-temperature`; empty is unset |
 | `BARE_DEFAULT_TOP_P` | unset | Default `--default-top-p`; empty is unset |
@@ -396,6 +418,7 @@ Parameters vary by backend. **Qwen3.5 is text-only**: it supports neither tool c
 | `GET /health` | Readiness probe (`200 OK`, never requires a key) |
 | `GET /metrics` | Prometheus text metrics (requires the API key when one is set) |
 | `GET /telemetry/v1` | Live serving snapshot and recent request stats for `bare monitor` (requires the API key when one is set) |
+| `GET /xray/v1/stream` | Server-sent events with the origin of every token for `bare xray` (requires the API key when one is set) |
 
 `bare serve` binds `127.0.0.1` by default. To expose it on a LAN, set a key and a host together, e.g. `BARE_API_KEY=$(openssl rand -hex 32) bare serve <model> --host 0.0.0.0`. Requests are bounded: request line ≤ 8 KiB, ≤ 64 headers / 64 KiB, body ≤ 64 MiB (`413` above that); Bodies may use `Content-Length` or `Transfer-Encoding: chunked`, under the same limit. Other transfer codings return `501`, and sending both headers returns `400`.
 

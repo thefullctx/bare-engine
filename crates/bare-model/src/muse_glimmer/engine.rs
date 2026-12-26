@@ -3,6 +3,7 @@ use crate::codrafter::WorkspaceSuffixIndex;
 use crate::engine::{argmax_f32, compute_prefix_reuse_len};
 use crate::lookup::SuffixLookup;
 use crate::qwen3_moe::{run_copy_tasks, upload_bytes, upload_f32, CopyTask};
+use crate::xray::{Proposal, Source, Tap};
 use crate::{BareModelEngine, ExecMode};
 use bare_cuda::muse_glimmer_kernels::{
     Begin, GateUp, KvFormat, MlpLayout, MuseGlimmerKernels, NormOut, Projection, Ring, Segments,
@@ -11,6 +12,7 @@ use bare_cuda::muse_glimmer_kernels::{
 use bare_cuda::{CudaContext, CudaError, CudaGraphExec, CudaStream, DeviceBuffer};
 use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
 use bare_runtime::mem_guard::MemoryGuard;
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 
 mod draft;
@@ -227,6 +229,19 @@ impl Tile {
     fn pred(&self) -> u32 {
         self.step.preds[self.path[self.path.len() - 1]] as u32
     }
+    /// The rows with their origin, for `bare xray`.
+    fn proposal(&self) -> Proposal {
+        let rows = self.step.rows as usize;
+        let ids: Vec<u32> = self.step.ids[..rows].iter().map(|&id| id as u32).collect();
+        let copied = self.lookup || self.grafts & 1 == 1;
+        Proposal::rows(&ids, Some(&self.step.parent[..rows]), |row| {
+            if copied || self.grafts >> row & 1 == 1 {
+                Source::Lookup
+            } else {
+                Source::Dflash2
+            }
+        })
+    }
     /// Follow `token` if it was proposed after the consumed path.
     fn advance(&mut self, token: u32) -> bool {
         let last = self.path[self.path.len() - 1] as i32;
@@ -294,6 +309,7 @@ pub struct MuseGlimmerEngine {
     proposed: usize,
     accepted: usize,
     draft_rounds: usize,
+    tap: Tap,
     step: u64,
     rings: u64,
     embed: Matrix,
@@ -350,6 +366,11 @@ impl MuseGlimmerEngine {
 
     pub fn adapter_id(&self) -> Option<[u8; 32]> {
         self.adapter_id
+    }
+
+    /// Leaves every verified tile in `tap`.
+    pub fn set_xray(&mut self, tap: Tap) {
+        self.tap = tap;
     }
 
     pub fn dflash2_counts(&self) -> (usize, usize) {
@@ -497,6 +518,7 @@ impl MuseGlimmerEngine {
             proposed: 0,
             accepted: 0,
             draft_rounds: 0,
+            tap: Tap::default(),
             step,
             rings,
             embed,
@@ -1098,6 +1120,7 @@ impl MuseGlimmerEngine {
             offset,
         };
         let pred = tile.pred();
+        self.tap.publish(|| tile.proposal());
         self.tile = Some(tile);
         pred
     }
@@ -1525,5 +1548,152 @@ fn muse_glimmer_settles_verified_branches() {
         engine.reset_caches().unwrap();
         let prefix = [prompt, &[anchor, a, 42]].concat();
         assert_eq!(engine.prefill(&prefix).unwrap(), other);
+    }
+}
+
+#[cfg(test)]
+mod xray_tests {
+    use super::*;
+    use crate::xray::{Report, Tracker};
+    use Source::{Dflash2, Lookup, Target};
+
+    /// `(parent, token)` rows after the anchor 7.
+    fn tile(rows: &[(i32, i32)], lookup: bool, grafts: u64) -> Tile {
+        let mut step = Step {
+            rows: rows.len() as i32 + 1,
+            ..Default::default()
+        };
+        (step.ids[0], step.parent[0]) = (7, -1);
+        for (i, &(parent, id)) in rows.iter().enumerate() {
+            (step.parent[i + 1], step.ids[i + 1]) = (parent, id);
+        }
+        Tile {
+            step,
+            path: vec![0],
+            lookup,
+            grafts,
+            offset: 0,
+        }
+    }
+
+    /// Emits the prediction 7 of a prompt, then `tokens` from `tile`. Checks that the X-Ray
+    /// calls a token proposed exactly if the engine follows it.
+    fn trace(mut tile: Tile, tokens: &[u32]) -> Vec<Report<u32>> {
+        let tap = Tap::new(Arc::new(AtomicUsize::new(1)));
+        let mut tracker = Tracker::new(tap.clone());
+        let mut reports = Vec::new();
+        tracker.token(7, 7, &mut |_| {});
+        tap.publish(|| tile.proposal());
+        let followed = tokens
+            .iter()
+            .take_while(|&&token| tile.advance(token))
+            .count();
+        for &token in tokens {
+            tracker.token(token, token, &mut |report| reports.push(report));
+        }
+        // The caller stops here, as on EOS or its token budget.
+        tracker.finish(&mut |report| reports.push(report));
+        for report in &mut reports {
+            if let Report::Round { ms, tokens, .. } = report {
+                *ms = None;
+                assert_eq!(
+                    tokens
+                        .iter()
+                        .filter(|(_, source)| *source != Target)
+                        .count(),
+                    followed
+                );
+            }
+        }
+        reports
+    }
+
+    fn round(tokens: &[(u32, Source)], proposed: usize, rejected: Option<u32>) -> Report<u32> {
+        Report::Round {
+            round: 1,
+            tokens: tokens.to_vec(),
+            proposed,
+            rejected,
+            ms: None,
+        }
+    }
+
+    #[test]
+    fn follows_count_as_dflash2_until_a_mismatch() {
+        let draft = Report::Draft {
+            round: 1,
+            source: Dflash2,
+            ids: vec![1, 2, 3],
+        };
+        let chain = [(0, 1), (1, 2), (2, 3)];
+        assert_eq!(
+            trace(tile(&chain, false, 0), &[1, 2, 9]),
+            [
+                draft.clone(),
+                round(&[(1, Dflash2), (2, Dflash2), (9, Target)], 3, Some(3))
+            ]
+        );
+        // A leaf has nothing to reject.
+        assert_eq!(
+            trace(tile(&chain, false, 0), &[1, 2, 3, 9]),
+            [
+                draft,
+                round(
+                    &[(1, Dflash2), (2, Dflash2), (3, Dflash2), (9, Target)],
+                    3,
+                    None
+                )
+            ]
+        );
+    }
+
+    #[test]
+    fn grafted_rows_come_from_the_lookup() {
+        // 7 -> 1 -> 2, and the grafts 7 -> 5 -> 6 in rows 3 and 4.
+        let rows = [(0, 1), (1, 2), (0, 5), (3, 6)];
+        let grafts = 1 << 3 | 1 << 4;
+        let draft = Report::Draft {
+            round: 1,
+            source: Dflash2,
+            ids: vec![1, 2],
+        };
+        assert_eq!(
+            trace(tile(&rows, false, grafts), &[5, 6, 9]),
+            [
+                draft.clone(),
+                round(&[(5, Lookup), (6, Lookup), (9, Target)], 4, None)
+            ]
+        );
+        assert_eq!(
+            trace(tile(&rows, false, grafts), &[1, 9]),
+            [draft, round(&[(1, Dflash2), (9, Target)], 4, Some(2))]
+        );
+    }
+
+    #[test]
+    fn copied_tiles_come_from_the_lookup() {
+        for (lookup, grafts) in [(true, 0), (false, 1)] {
+            assert_eq!(
+                trace(tile(&[(0, 1), (1, 2)], lookup, grafts), &[1, 9]),
+                [
+                    Report::Draft {
+                        round: 1,
+                        source: Lookup,
+                        ids: vec![1, 2]
+                    },
+                    round(&[(1, Lookup), (9, Target)], 2, Some(2)),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_stop_inside_a_tile_flushes_its_tokens() {
+        let reports = trace(tile(&[(0, 1), (1, 2), (2, 3)], false, 0), &[1, 2]);
+        assert_eq!(reports[1], round(&[(1, Dflash2), (2, Dflash2)], 3, None));
+        assert_eq!(
+            trace(tile(&[], false, 0), &[4]),
+            [round(&[(4, Target)], 0, None)]
+        );
     }
 }

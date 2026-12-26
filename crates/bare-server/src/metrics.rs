@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use crate::monitor::Monitor;
 use crate::power::{EnergyMeter, EnergySample};
+use crate::xray::XrayHub;
 use crate::{GenerateParams, GenerateStats, InferenceBackend, StreamEvent};
 
 pub const METRICS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -88,6 +89,7 @@ impl GaugeF64 {
 #[derive(Default)]
 pub struct ServerMetrics {
     pub(crate) monitor: Arc<Monitor>,
+    pub(crate) xray: Arc<XrayHub>,
     requests_total: AtomicU64,
     request_errors_total: AtomicU64,
     tokens_generated_total: AtomicU64,

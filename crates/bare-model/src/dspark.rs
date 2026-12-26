@@ -186,6 +186,7 @@ pub struct DsparkSnapshot {
 }
 
 pub struct DsparkEngine {
+    pub(crate) tap: crate::xray::Tap,
     cfg: MtpConfig,
     vocab_size: usize,
     unpadded_vocab_size: usize,
@@ -439,6 +440,7 @@ impl DsparkEngine {
         let draft_toks_buf = DeviceBuffer::alloc_managed(blk * 4).map_err(|e| e.to_string())?;
 
         Ok(Self {
+            tap: Default::default(),
             cfg,
             vocab_size: vocab,
             unpadded_vocab_size: tc.unpadded_vocab_size,
@@ -1327,6 +1329,7 @@ pub fn generate_speculative_with_lookup_history(
         };
         let is_tree = parents.iter().enumerate().any(|(j, &p)| p != j as i32 - 1);
         draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        dspark.show_xray(&toks, Some(&parents), from_lookup, on_tokens);
 
         let step_start_idx = generated.len();
         let (n_commit, taps, accepted, examined, mut hit_eos) = if host_accept {
@@ -1589,6 +1592,7 @@ pub fn generate_speculative_sampled_stream(
         let (draft, q_probs) =
             dspark.draft_block_sampled(engine, cur_tok, base_pos, k_steps, sampling, &mut rng)?;
         draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        dspark.show_xray(&draft, None, false, on_tokens);
 
         let t1 = Instant::now();
         let (_argmax_ids, taps) = engine.verify_block_argmax(&draft)?;
@@ -1759,6 +1763,7 @@ pub(crate) fn select_structured_rows<'a>(
     remaining: usize,
     logits: impl Fn(usize) -> &'a [f32],
     rng: &mut crate::sampling::Rng,
+    tap: &crate::xray::Tap,
     on_event: &mut dyn FnMut(crate::structured::StructuredEvent) -> bool,
 ) -> Result<(Vec<u32>, usize, usize, bool), String> {
     use crate::sampling::{sample_from_probs, sample_residual};
@@ -1795,6 +1800,7 @@ pub(crate) fn select_structured_rows<'a>(
             accepted += usize::from(matched);
         }
         emitted.push(token);
+        tap.emitted(token);
         let event = sampler.accept(token)?;
         let at_end = matches!(event, StructuredEvent::End);
         stopped = !on_event(event) || at_end || sampler.closed();
@@ -1836,6 +1842,7 @@ pub fn generate_speculative_structured_stream(
     }
     let mut anchor = sampler.next(engine.prefill_logits(), vocab, sampling)?;
     let first = sampler.accept(anchor)?;
+    drafter.tap().emitted(anchor);
     let at_end = matches!(first, StructuredEvent::End);
     result.completion_tokens = 1;
     result.stopped = !on_event(first) || at_end || sampler.closed();
@@ -1886,10 +1893,11 @@ pub fn generate_speculative_structured_stream(
             }
         }
 
+        drafter.propose_xray(&draft, None, from_lookup);
         let (argmax_ids, taps) = engine.verify_block_argmax(&draft)?;
         let (emitted, accepted, examined, stopped) = select_structured_rows(
             sampler, sampling, vocab, &draft, &argmax_ids, &proposal_probs, remaining,
-            |row| engine.logits_row_slice(row), &mut rng, on_event,
+            |row| engine.logits_row_slice(row), &mut rng, drafter.tap(), on_event,
         )?;
         let commit = emitted.len();
         anchor = *emitted.last().ok_or("structured verification produced no tokens")?;
