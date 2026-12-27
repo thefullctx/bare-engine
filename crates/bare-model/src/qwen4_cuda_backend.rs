@@ -314,11 +314,6 @@ fn e(err: CudaError) -> String {
     err.to_string()
 }
 
-fn checked_output_bytes(n: usize) -> Result<usize, String> {
-    n.checked_mul(4)
-        .ok_or_else(|| "Qwen4 output byte length overflow".into())
-}
-
 fn checked_token(token: i32, vocab: usize) -> Result<u32, String> {
     let token = u32::try_from(token)
         .map_err(|_| format!("Qwen4 device returned negative token {token}"))?;
@@ -3429,7 +3424,7 @@ mod prefill_budget_tests {
 
     #[test]
     fn qwen4_output_boundaries_are_checked() {
-        assert!(checked_output_bytes(usize::MAX).is_err());
+        assert!(output_download_bytes(usize::MAX).is_err());
         assert!(checked_token(-1, 100).is_err());
         assert!(checked_token(100, 100).is_err());
         assert_eq!(checked_token(7, 100).unwrap(), 7);
