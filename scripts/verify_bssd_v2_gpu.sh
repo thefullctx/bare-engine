@@ -33,9 +33,11 @@ ENVIRONMENT
   QWEN4_SYNTH_DIR          Synthetic Qwen4 dir (default /tmp/qwen4-synth).
   MUSE_GLIMMER_DIR         Muse Glimmer model dir (required for the muse target).
   MUSE_GLIMMER_ASSISTANT   DFlash-2 drafter dir for the muse end-to-end test.
-  QWEN35_DIR               Qwen3.5 model dir (adapter pending).
-  INKLING_DIR              Inkling-2 Loop model dir (adapter pending).
-  QWEN3_MOE_DIR            Qwen3-MoE model dir (adapter pending).
+  BARE_QWEN35_MODEL        Qwen3.5 model dir (alias: QWEN35_DIR).
+  BARE_QWEN35_DFLASH2      Optional DFlash-2 drafter dir for Qwen3.5.
+  BARE_QWEN35_SOLOSPEC     Optional SoloSpec drafter dir for Qwen3.5.
+  BARE_MODEL_DIR           Inkling-2 Loop model dir (alias: INKLING_DIR).
+  BARE_QWEN3_MODEL_DIR     Qwen3-MoE model dir (alias: QWEN3_MOE_DIR).
 
 EXIT CODES
   0  every planned check ran, or was skipped with a printed reason
@@ -146,34 +148,44 @@ target_muse() {
   else
     run_cmd muse-e2e cargo test -p bare-cli --bin bare \
       muse_glimmer_cli::tests::muse_glimmer_e2e_tools_json_and_ssd_restore --locked -- --ignored --nocapture
+    run_cmd muse-boundary cargo test -p bare-cli --bin bare \
+      muse_glimmer_cli::tests::muse_glimmer_e2e_ssd_restart_without_the_reasoning --locked -- --ignored --nocapture
   fi
 }
 
 target_qwen35() {
-  echo "target qwen35: v2 adapter pending"
-  if [[ -z "${QWEN35_DIR:-}" ]]; then
-    skip qwen35 "QWEN35_DIR is not set; placeholder: cargo test -p bare-model --lib qwen35::v2_adapter -- --ignored"
+  echo "target qwen35: Qwen3.5 v2 adapter + SSD restart"
+  local dir="${BARE_QWEN35_MODEL:-${QWEN35_DIR:-}}"
+  if [[ -z "$dir" ]]; then
+    skip qwen35 "BARE_QWEN35_MODEL (or QWEN35_DIR) is not set"
     return 0
   fi
-  run_cmd qwen35 cargo test -p bare-model --lib qwen35::v2_adapter --locked -- --ignored
+  run_cmd qwen35-adapter env BARE_QWEN35_MODEL="$dir" cargo test -p bare-model --lib \
+    qwen35::v2_adapter::tests::qwen35_hybrid_adapter_gpu_roundtrip --locked -- --ignored --nocapture
+  run_cmd qwen35-ssd-restart env BARE_QWEN35_MODEL="$dir" cargo test -p bare-cli --bin bare \
+    qwen35_cli::tests::qwen35_ssd_restart --locked -- --ignored --nocapture
 }
 
 target_inkling2() {
-  echo "target inkling2: v2 adapter pending"
-  if [[ -z "${INKLING_DIR:-}" ]]; then
-    skip inkling2 "INKLING_DIR is not set; placeholder: cargo test -p bare-model --lib inkling2_v2 -- --ignored"
+  echo "target inkling2: Inkling-2 Loop v2 adapter GPU roundtrip"
+  local dir="${BARE_MODEL_DIR:-${INKLING_DIR:-}}"
+  if [[ -z "$dir" ]]; then
+    skip inkling2 "BARE_MODEL_DIR (or INKLING_DIR) is not set"
     return 0
   fi
-  run_cmd inkling2 cargo test -p bare-model --lib inkling2_v2 --locked -- --ignored
+  run_cmd inkling2 env BARE_MODEL_DIR="$dir" cargo test -p bare-model --lib \
+    inkling2_v2::tests::gpu_roundtrip --locked -- --ignored --nocapture
 }
 
 target_qwen3_moe() {
-  echo "target qwen3_moe: v2 adapter pending"
-  if [[ -z "${QWEN3_MOE_DIR:-}" ]]; then
-    skip qwen3_moe "QWEN3_MOE_DIR is not set; placeholder: cargo test -p bare-model --lib qwen3_moe_v2 -- --ignored"
+  echo "target qwen3_moe: Qwen3-MoE v2 adapter GPU roundtrip"
+  local dir="${BARE_QWEN3_MODEL_DIR:-${QWEN3_MOE_DIR:-}}"
+  if [[ -z "$dir" ]]; then
+    skip qwen3_moe "BARE_QWEN3_MODEL_DIR (or QWEN3_MOE_DIR) is not set"
     return 0
   fi
-  run_cmd qwen3_moe cargo test -p bare-model --lib qwen3_moe_v2 --locked -- --ignored
+  run_cmd qwen3_moe env BARE_QWEN3_MODEL_DIR="$dir" cargo test -p bare-model --lib \
+    qwen3_moe_v2::tests::gpu_roundtrip --locked -- --ignored --nocapture
 }
 
 case "$ONLY" in
