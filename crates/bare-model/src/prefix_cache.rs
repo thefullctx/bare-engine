@@ -551,12 +551,13 @@ impl PrefixCache {
         Self::new_with_ssd_config(total, engine, dspark, guard, None)
     }
 
-    pub fn new_with_ssd_config(
+    /// Creates a RAM-only prefix cache without reading `BARE_SSD_CACHE_DIR` or opening a
+    /// legacy v1 SSD tier (used when the caller manages `.bssd` v2 persistence directly).
+    pub fn new_ram_only(
         total: usize,
         engine: &InklingEngine,
         dspark: Option<&SpecDrafter>,
         guard: &MemoryGuard,
-        explicit: Option<SsdCacheConfig>,
     ) -> Result<Self, String> {
         let lru = PrefixLru::new(total);
         let mut slots = Vec::with_capacity(lru.stored_slots());
@@ -569,7 +570,7 @@ impl PrefixCache {
             slots.push(Slot { eng, ds, adapter_fp: BASE_ADAPTER_FP });
         }
         let drafter_ssd_geom = dspark.map(|d| d.ssd_ctx_geom());
-        let mut cache = Self {
+        Ok(Self {
             lru,
             slots,
             drafter_ssd_geom,
@@ -578,7 +579,17 @@ impl PrefixCache {
             active_adapter_fp: BASE_ADAPTER_FP,
             active_adapter_tag: None,
             live_adapter_fp: AdapterCell::new(BASE_ADAPTER_FP),
-        };
+        })
+    }
+
+    pub fn new_with_ssd_config(
+        total: usize,
+        engine: &InklingEngine,
+        dspark: Option<&SpecDrafter>,
+        guard: &MemoryGuard,
+        explicit: Option<SsdCacheConfig>,
+    ) -> Result<Self, String> {
+        let mut cache = Self::new_ram_only(total, engine, dspark, guard)?;
         if let Some(cfg) = explicit {
             return if total > 0 { cache.with_ssd_tier(cfg, engine) } else { Ok(cache) };
         }

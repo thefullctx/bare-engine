@@ -263,7 +263,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                 (Box::new(backend), len)
             }
             ModelKind::Qwen35 => {
-                options.qwen35_flags.check()?;
+                options.qwen35_flags.check_serving()?;
                 bare_model::tokenizer::Qwen35ChatTemplate::validate_effort(options.settings.effort)?;
                 options.settings.qwen35 = true;
                 let accelerator = crate::qwen_accelerator(
@@ -271,6 +271,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                 )?;
                 qwen35_cli::load_chat(
                     &dir, model.to_owned(), engine.max_seq_len, engine.mem_cfg.clone(), &accelerator,
+                    ssd.or_else(bare_model::prefix_cache::ssd_cache::SsdCacheConfig::from_env),
                 )?
             }
             ModelKind::Inkling => {

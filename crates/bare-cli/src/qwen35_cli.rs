@@ -74,6 +74,8 @@ fn solospec_stats(engine: &Qwen35Engine, sampling: &SamplingParams) -> Option<So
 #[derive(Default)]
 pub(super) struct TargetOnlyFlags {
     unsupported: Option<String>,
+    /// The first `--ssd-cache-*` flag. Only serving and chat keep a cache.
+    ssd: Option<String>,
     system: bool,
     draft_steps: bool,
 }
@@ -88,8 +90,6 @@ impl TargetOnlyFlags {
                 | "--fp8-dense"
                 | "--exact-prefill"
                 | "--prefill-chunk"
-                | "--ssd-cache-dir"
-                | "--ssd-cache-gb"
                 | "--shortlist-len"
                 | "--no-shortlist"
                 | "--lora"
@@ -101,27 +101,35 @@ impl TargetOnlyFlags {
         ) {
             self.unsupported.get_or_insert_with(|| flag.to_owned());
         }
+        if matches!(flag, "--ssd-cache-dir" | "--ssd-cache-gb") {
+            self.ssd.get_or_insert_with(|| flag.to_owned());
+        }
     }
 
+    /// For `bare run` and `bare bench`.
     pub fn check(&self) -> Result<(), String> {
-        if let Some(flag) = self
-            .unsupported
+        self.check_serving()?;
+        self.ssd.as_deref().map_or(Ok(()), Self::reject)
+    }
+
+    /// For `bare serve` and `bare chat`, which have an SSD cache.
+    pub fn check_serving(&self) -> Result<(), String> {
+        self.unsupported
             .as_deref()
             .or(self.draft_steps.then_some("--draft-steps"))
             .or(self.system.then_some("--system"))
-        {
-            return Err(format!(
-                "qwen3_5 target-only text inference does not support {flag}"
-            ));
-        }
-        Ok(())
+            .map_or(Ok(()), Self::reject)
+    }
+
+    fn reject(flag: &str) -> Result<(), String> {
+        Err(format!("qwen3_5 target-only text inference does not support {flag}"))
     }
 
     pub fn check_muse(&self, use_spec: bool) -> Result<(), String> {
         if self.draft_steps && !use_spec {
             return Err("Muse Glimmer --draft-steps requires --drafter <assistant_dir>".into());
         }
-        if let Some(flag) = &self.unsupported {
+        if let Some(flag) = self.unsupported.as_ref().or(self.ssd.as_ref()) {
             return Err(format!("Muse Glimmer text inference does not support {flag}"));
         }
         Ok(())
@@ -217,7 +225,7 @@ pub(super) enum Accelerator {
 }
 
 /// Fingerprint of files that replacing or modifying changes, without reading them.
-fn stamp_files(label: &str, files: &[PathBuf]) -> Result<[u8; 16], String> {
+pub(super) fn stamp_files(label: &str, files: &[PathBuf]) -> Result<[u8; 16], String> {
     use std::os::unix::fs::MetadataExt;
     let mut stamps = label.to_owned();
     for path in files {
@@ -1295,8 +1303,8 @@ pub(super) fn load_chat(
     context: Option<usize>,
     mem: MemoryGuardConfig,
     accelerator: &Accelerator,
+    ssd: Option<SsdCacheConfig>,
 ) -> Result<(Box<dyn InferenceBackend>, usize), String> {
-    let ssd = SsdCacheConfig::from_env();
     let mut backend = Backend::load_with_slots(dir, context, mem, accelerator, None, ssd)?;
     backend.model_id = model_id;
     let capacity = backend.engine.max_seq_len();
@@ -1331,6 +1339,33 @@ pub(super) fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssd_flags_are_for_serving_only() {
+        let observed = |flag: &str| {
+            let mut flags = TargetOnlyFlags::default();
+            flags.observe(flag);
+            flags
+        };
+        let error = |flag: &str| Err(format!("qwen3_5 target-only text inference does not support {flag}"));
+        for flag in ["--ssd-cache-dir", "--ssd-cache-gb"] {
+            let flags = observed(flag);
+            assert_eq!(flags.check_serving(), Ok(()));
+            assert_eq!(flags.check(), error(flag));
+            assert!(flags.check_muse(true).unwrap_err().ends_with(flag));
+        }
+        for flag in [
+            "--fp8-dense", "--lora", "--json-schema", "--draft-steps", "--system", "--image", "--exact-prefill",
+            "--prefill-chunk", "--shortlist-len", "--no-shortlist", "--default-lora", "--lora-scale",
+            "--lora-merge", "--verify-baseline",
+        ] {
+            let mut flags = observed(flag);
+            flags.observe("--ssd-cache-dir");
+            assert_eq!(flags.check_serving(), error(flag));
+            assert_eq!(flags.check(), error(flag));
+        }
+        assert_eq!(TargetOnlyFlags::default().check(), Ok(()));
+    }
 
     #[test]
     fn qwen35_thinking_turn_retains_the_stable_chat_prefix() {

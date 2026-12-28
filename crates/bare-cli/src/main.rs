@@ -28,9 +28,22 @@ use bare_model::{
     SamplingParams, ShardConfig, SpecDrafter, VisionEngine, DEFAULT_POOL_TOKENS, DRAFT_STEPS_AUTO,
     MAX_LANES, MAX_PREFILL_B,
 };
+use bare_model::{
+    inkling2_v2::{Inkling2CompatIdentity, Inkling2HybridAdapter},
+    prefix_cache::ssd_cache::{
+        format::{quant_flags, ExecModeWire, SamplerWire},
+        page_state::PageMetaTable,
+        v2_store::HybridPageSource,
+        SsdStateSource,
+    },
+};
 use bare_runtime::comm::NoopCommunicator;
 use bare_runtime::diag::run_system_diag;
 use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig, GIB, MIB};
+use bare_server::checkpoints::{
+    CheckpointError, CheckpointSelectorDto, CheckpointSummaryDto, RestoreCheckpointRequest,
+    RestoreCheckpointResponse, SaveCheckpointRequest, SaveCheckpointResponse, VerifyCheckpointResponse,
+};
 use bare_server::{
     serve_http_with_config, BatchInferenceBackend, BatchRequest, GenerateParams, GenerateStats,
     InferenceBackend, ResponseFormat, SamplingDefaults, ServeConfig, StreamEvent,
@@ -2620,6 +2633,7 @@ fn decode_structured<E: BareModelEngine>(
 
 struct BareBackend {
     prefix: PrefixCache,
+    v2: Option<qwen_cli::Checkpoints>,
     vision: Option<VisionEngine>,
     dspark: Option<SpecDrafter>,
     engine: InklingEngine,
@@ -2631,6 +2645,126 @@ struct BareBackend {
     structured_vocab: std::sync::OnceLock<Result<TokenVocabulary, String>>,
     lora: qwen4_cli::LoraCliConfig,
     tap: Tap,
+}
+
+/// Splits the SSD cache of an Inkling-2 engine into the config of the v1 tier and that of the v2
+/// store, of which at most one is set. The v2 page adapter cannot save the context of DFlash2.
+fn inkling_ssd_configs(
+    explicit: Option<SsdCacheConfig>,
+    env: Option<SsdCacheConfig>,
+    use_spec: bool,
+    drafter: &DrafterChoice,
+) -> (Option<SsdCacheConfig>, Option<SsdCacheConfig>) {
+    let v2 = explicit.clone().or(env);
+    if v2.is_some() && use_spec && matches!(drafter, DrafterChoice::Dflash2(_)) {
+        eprintln!(
+            "[inkling2] .bssd v2 checkpoints require target-only decoding or DSpark; with DFlash2 they are \
+             disabled and only the legacy prefix cache uses the SSD directory"
+        );
+        return (explicit, None);
+    }
+    (None, v2)
+}
+
+/// What a checkpoint must share with this process to be restored.
+fn inkling_identity(
+    dir: &Path,
+    exec_mode: ExecMode,
+    exact_prefill: bool,
+    fp8_dense: bool,
+    native_moe: bool,
+    dspark: bool,
+    adapter_fp: AdapterFingerprint,
+) -> Result<Inkling2CompatIdentity, String> {
+    // The shared fingerprint covers the weights only if the checkpoint has a shard index.
+    let checkpoint = bare_model::checkpoint_fingerprint(dir)?;
+    let model_fingerprint = qwen35_cli::stamp_files(
+        &format!("inkling2 {checkpoint:?}"),
+        &[dir.join("model-00001-of-00001.safetensors")],
+    )?;
+    let drafter_fp = if dspark {
+        qwen35_cli::stamp_files("dspark", &[dir.join("mtp.safetensors")])?
+    } else {
+        [0; 16]
+    };
+    let flags = [
+        (fp8_dense, quant_flags::FP8_DENSE),
+        (!exact_prefill, quant_flags::MMA_PREFILL),
+        (native_moe, quant_flags::NATIVE_MOE),
+        (dspark, quant_flags::HAS_DRAFTER),
+    ];
+    Ok(Inkling2CompatIdentity {
+        model_fingerprint,
+        exec_mode: if exact_prefill && exec_mode == ExecMode::Exact {
+            ExecModeWire::Exact
+        } else {
+            ExecModeWire::Fast
+        },
+        quant_flags: flags.iter().filter(|(on, _)| *on).map(|(_, flag)| flag).sum(),
+        sm_arch_code: muse_glimmer_cli::v2::SM_ARCH_CODE,
+        adapter_fp,
+        drafter_fp,
+    })
+}
+
+/// The live conversation of an Inkling-2 engine and its DSpark drafter.
+struct InklingLive<'a> {
+    engine: &'a mut InklingEngine,
+    dspark: Option<&'a mut DsparkEngine>,
+}
+
+impl<'a> InklingLive<'a> {
+    /// There is no v2 store with DFlash2; see [`inkling_ssd_configs`].
+    fn new(engine: &'a mut InklingEngine, drafter: &'a mut Option<SpecDrafter>) -> Self {
+        let dspark = match drafter {
+            Some(SpecDrafter::Dspark(dspark)) => Some(&mut **dspark),
+            Some(SpecDrafter::Dflash2(_)) | None => None,
+        };
+        Self { engine, dspark }
+    }
+}
+
+impl qwen_cli::LiveState for InklingLive<'_> {
+    fn capacity(&self) -> usize {
+        self.engine.max_seq_len()
+    }
+    fn vocab(&self) -> usize {
+        self.engine.config().text_config.vocab_size
+    }
+    fn is_empty(&self) -> bool {
+        self.engine.pos() == 0
+    }
+    fn reset(&mut self) -> Result<(), String> {
+        self.engine.reset_caches()
+    }
+    fn reprefill(&mut self, tokens: &[u32]) -> Result<(), String> {
+        let dspark = &mut self.dspark;
+        self.engine.prefill_chunked(tokens, &[], |engine, pos, taps, count| match dspark {
+            Some(dspark) => dspark.commit_context(engine, taps, pos, count),
+            None => Ok(()),
+        })?;
+        Ok(())
+    }
+    fn lend<T>(
+        &mut self,
+        id: &Inkling2CompatIdentity,
+        meta: &mut PageMetaTable,
+        sampler: Option<SamplerWire>,
+        op: impl FnOnce(&mut dyn HybridPageSource) -> T,
+    ) -> Result<T, String> {
+        let adapter = Inkling2HybridAdapter::new(self.engine, self.dspark.as_deref_mut(), id)?;
+        qwen_cli::lend_adapter(adapter, meta, sampler, op)
+    }
+}
+
+/// Whether the live conversation is text that the active LoRA adapter computed, which is all
+/// that a checkpoint can hold.
+fn inkling_live_is_text(engine: &InklingEngine) -> bool {
+    engine.ssd_live().is_some_and(|(_, mut tokens)| {
+        // Reuse requires a strict extension.
+        tokens.push(0);
+        engine.prefix_reuse_len(&tokens, false) > 0
+    })
 }
 
 struct MultiLaneBareBackend {
@@ -2760,6 +2894,7 @@ impl MultiLaneBareBackend {
     }
 }
 
+// Checkpoint methods stay `Unsupported`: `InklingBatchEngine` owns a separate paged KV pool.
 impl BatchInferenceBackend for MultiLaneBareBackend {
     fn set_xray_active(&mut self, active: Arc<AtomicUsize>) {
         InferenceBackend::set_xray_active(&mut self.inner, active);
@@ -2982,7 +3117,11 @@ impl BatchInferenceBackend for MultiLaneBareBackend {
             let result = self
                 .inner
                 .generate_stream(&params, &mut |ev| job.event(choice_idx, ev));
+            let failed = result.is_err();
             let _ = job.finish(choice_idx, result);
+            if !failed {
+                job.record_post_turn_spill(self.inner.after_turn());
+            }
         }
     }
 }
@@ -3095,6 +3234,56 @@ fn log_prefix_cache(pick: bare_model::PrefixPick, prompt_tokens: usize) {
 }
 
 impl InferenceBackend for BareBackend {
+    fn after_turn(&mut self) -> bool {
+        let Some(v2) = &mut self.v2 else { return false };
+        v2.after_turn(&mut InklingLive::new(&mut self.engine, &mut self.dspark))
+    }
+
+    fn save_checkpoint(
+        &mut self,
+        req: &SaveCheckpointRequest,
+    ) -> Result<SaveCheckpointResponse, CheckpointError> {
+        let v2 = qwen_cli::enabled(self.v2.as_mut())?;
+        if self.engine.pos() > 0 && !inkling_live_is_text(&self.engine) {
+            return Err(CheckpointError::Incompatible(
+                "the conversation has images or belongs to another LoRA adapter".into(),
+            ));
+        }
+        v2.save(&mut InklingLive::new(&mut self.engine, &mut self.dspark), req)
+    }
+
+    fn restore_checkpoint(
+        &mut self,
+        req: &RestoreCheckpointRequest,
+    ) -> Result<RestoreCheckpointResponse, CheckpointError> {
+        let v2 = qwen_cli::enabled(self.v2.as_mut())?;
+        self.engine.ctx().set_current().map_err(|e| CheckpointError::Io(e.to_string()))?;
+        if !inkling_live_is_text(&self.engine) {
+            // Nothing can continue this conversation under the active adapter. Move it to a RAM
+            // slot, which also tags the live state that is restored next with that adapter.
+            v2.forget_live();
+            self.prefix
+                .prepare(&mut self.engine, self.dspark.as_mut(), &[], false)
+                .map_err(CheckpointError::Io)?;
+        }
+        v2.restore(&mut InklingLive::new(&mut self.engine, &mut self.dspark), req)
+    }
+
+    fn list_checkpoints(&self) -> Result<Vec<CheckpointSummaryDto>, CheckpointError> {
+        qwen_cli::enabled(self.v2.as_ref())?.list_checkpoints()
+    }
+
+    fn verify_checkpoint(
+        &self,
+        sel: &CheckpointSelectorDto,
+    ) -> Result<VerifyCheckpointResponse, CheckpointError> {
+        qwen_cli::enabled(self.v2.as_ref())?.verify_checkpoint(sel)
+    }
+
+    fn unpin_checkpoint(&mut self, sel: &CheckpointSelectorDto) -> Result<(), CheckpointError> {
+        qwen_cli::enabled(self.v2.as_mut())?.unpin_checkpoint(sel)
+    }
+
     fn set_xray_active(&mut self, active: Arc<AtomicUsize>) {
         self.tap = Tap::new(active);
         if let Some(drafter) = &mut self.dspark {
@@ -3149,6 +3338,9 @@ impl InferenceBackend for BareBackend {
         )?;
         let fp = activate_inkling_lora(&mut self.engine, &self.lora, active_lora.as_deref(), |_, _| {})?;
         self.prefix.set_active_adapter(fp, active_lora.as_deref());
+        if let Some(v2) = &mut self.v2 {
+            v2.switch_adapter(fp);
+        }
         let ids = inkling_request_tokens(&self.tokenizer, params)?;
         if !params.image_urls.is_empty() && self.vision.is_none() {
             let config = self
@@ -3182,6 +3374,10 @@ impl InferenceBackend for BareBackend {
         }
 
         let visual = !vis_spans.is_empty();
+        let live_reuse = self.engine.prefix_reuse_len(&prompt_ids, visual);
+        if let Some(v2) = &mut self.v2 {
+            v2.begin_turn(live_reuse, params.choice_index);
+        }
         let mut pick = if params.choice_index > 0 {
             let reuse = self
                 .prefix
@@ -3201,6 +3397,14 @@ impl InferenceBackend for BareBackend {
             self.prefix
                 .prepare(&mut self.engine, self.dspark.as_mut(), &prompt_ids, visual)?
         };
+        if let Some(v2) = &mut self.v2 {
+            if !visual && params.choice_index == 0 {
+                let live = &mut InklingLive::new(&mut self.engine, &mut self.dspark);
+                v2.extend_pick(live, &prompt_ids, live_reuse, &mut pick)?;
+            }
+            // Only greedy replies have a sampler to save, and those continue without it.
+            v2.clear_resume();
+        }
         let reuse = pick.reuse;
         log_prefix_cache(pick, prompt_tokens);
         let sampling = sampling_params(params);
@@ -3219,10 +3423,20 @@ impl InferenceBackend for BareBackend {
         }
 
         let mut prefilled = reuse;
-        if !visual && params.choice_index == 0 && self.prefix.ssd_tier().is_some() {
+        let has_ssd = self.v2.is_some() || self.prefix.ssd_tier().is_some();
+        if !visual && params.choice_index == 0 && has_ssd {
             if let Some(boundary) = inkling_message_boundary(&self.tokenizer, params, &prompt_ids)?
             {
-                if boundary >= prefilled && self.prefix.needs_checkpoint(&prompt_ids[..boundary]) {
+                let history = &prompt_ids[..boundary];
+                let missing = boundary >= prefilled
+                    && match &mut self.v2 {
+                        Some(v2) => {
+                            let live = &mut InklingLive::new(&mut self.engine, &mut self.dspark);
+                            boundary > 0 && !v2.holds(live, history)
+                        }
+                        None => self.prefix.needs_checkpoint(history),
+                    };
+                if missing {
                     if prefilled < boundary {
                         prefill_inkling_prefix(
                             &mut self.engine,
@@ -3232,9 +3446,14 @@ impl InferenceBackend for BareBackend {
                         )?;
                         prefilled = boundary;
                     }
-                    pick.ssd_spilled |= self
-                        .prefix
-                        .checkpoint_prefix(&self.engine, self.dspark.as_ref());
+                    pick.ssd_spilled |= match &mut self.v2 {
+                        Some(v2) => {
+                            v2.spill_live(&mut InklingLive::new(&mut self.engine, &mut self.dspark))
+                        }
+                        None => self
+                            .prefix
+                            .checkpoint_prefix(&self.engine, self.dspark.as_ref()),
+                    };
                 }
             }
         }
@@ -3385,6 +3604,14 @@ impl InferenceBackend for BareBackend {
                 })()
             };
             tracer.finish(on_event);
+            if let Some(v2) = &mut self.v2 {
+                if result.is_err() {
+                    v2.forget_live();
+                } else if !visual {
+                    // The grammar state is not saved.
+                    v2.finish_turn(None);
+                }
+            }
             if result.is_err() {
                 self.engine.reset_caches()?;
             }
@@ -3463,6 +3690,7 @@ impl InferenceBackend for BareBackend {
             true
         };
 
+        let mut sampler = None;
         let (completion_tokens, decode_tok_s, accept_rate_pct, mean_k, accepted_per_round) =
             if let Some(dspark) = self.dspark.as_mut() {
                 let gen = if sampling.is_greedy() {
@@ -3506,10 +3734,20 @@ impl InferenceBackend for BareBackend {
                     &sampling,
                     &mut handle_toks,
                 )?;
+                // A continued greedy reply runs its next token through the same decode graph. A
+                // sampled one would prefill it, which may round differently.
+                if sampling.is_greedy() {
+                    sampler = muse_glimmer_cli::v2::reply_sampler(
+                        &sampling, &sampling, &prompt_ids, &gen.token_ids, false, self.engine.pos(),
+                    );
+                }
                 (gen.token_ids.len(), gen.decode_tok_s, None, None, None)
             };
 
         tracer.finish(on_event);
+        if let Some(v2) = self.v2.as_mut().filter(|_| !visual) {
+            v2.finish_turn(sampler);
+        }
         let finish_reason = if parser.saw_tool_call {
             String::from("tool_calls")
         } else if completion_tokens >= max_new && !stopped_by_seq {
@@ -3549,6 +3787,39 @@ struct QwenServingBackend {
 }
 
 impl InferenceBackend for QwenServingBackend {
+    fn after_turn(&mut self) -> bool {
+        self.q.after_turn()
+    }
+
+    fn save_checkpoint(
+        &mut self,
+        req: &SaveCheckpointRequest,
+    ) -> Result<SaveCheckpointResponse, CheckpointError> {
+        self.q.save_checkpoint(req)
+    }
+
+    fn restore_checkpoint(
+        &mut self,
+        req: &RestoreCheckpointRequest,
+    ) -> Result<RestoreCheckpointResponse, CheckpointError> {
+        self.q.restore_checkpoint(req)
+    }
+
+    fn list_checkpoints(&self) -> Result<Vec<CheckpointSummaryDto>, CheckpointError> {
+        self.q.list_checkpoints()
+    }
+
+    fn verify_checkpoint(
+        &self,
+        sel: &CheckpointSelectorDto,
+    ) -> Result<VerifyCheckpointResponse, CheckpointError> {
+        self.q.verify_checkpoint(sel)
+    }
+
+    fn unpin_checkpoint(&mut self, sel: &CheckpointSelectorDto) -> Result<(), CheckpointError> {
+        self.q.unpin_checkpoint(sel)
+    }
+
     fn set_prefill_counter(&mut self, counter: Arc<AtomicU64>) {
         self.q.engine.set_prefill_counter(counter);
     }
@@ -3579,6 +3850,7 @@ impl InferenceBackend for QwenServingBackend {
             prompt_tokens: prompt.len(),
             cached_tokens: reuse,
         }) {
+            self.q.clear_v2_resume();
             return Ok(GenerateStats {
                 prompt_tokens: prompt.len(),
                 cached_tokens: reuse,
@@ -3608,21 +3880,31 @@ impl InferenceBackend for QwenServingBackend {
                 params.seed,
             );
             sampler.set_history(sampling_params(params).history(&prompt));
-            self.q.engine.prefill(&prompt[prefilled..])?;
-            let mut stats = decode_structured(
-                &mut self.q.engine,
-                None,
-                |engine, token| {
-                    engine.decode_step(token)?;
-                    Ok(engine.logits())
-                },
-                &mut sampler,
-                params,
-                prompt.len(),
-                t_request,
-                None, // the server shows its text
-                on_event,
-            )?;
+            self.q.clear_v2_resume();
+            let result = self.q.engine.prefill(&prompt[prefilled..]).and_then(|_| {
+                decode_structured(
+                    &mut self.q.engine,
+                    None,
+                    |engine, token| {
+                        engine.decode_step(token)?;
+                        Ok(engine.logits())
+                    },
+                    &mut sampler,
+                    params,
+                    prompt.len(),
+                    t_request,
+                    None, // the server shows its text
+                    on_event,
+                )
+            });
+            let mut stats = match result {
+                Ok(stats) => stats,
+                Err(e) => {
+                    self.q.abandon_turn()?;
+                    return Err(e);
+                }
+            };
+            self.q.mark_v2_structured_turn();
             stats.cached_tokens = reuse;
             stats.ssd_spilled = pick.ssd_spilled;
             stats.ssd_restored = pick.ssd_restored;
@@ -3638,14 +3920,12 @@ impl InferenceBackend for QwenServingBackend {
         let mut content = String::new();
         let mut content_started = false;
         let mut stopped = false;
-        let tokenizer = &self.q.tokenizer;
-        let generated = bare_model::generate_stream_after(
-            &mut self.q.engine,
-            &prompt[..prefilled],
-            &prompt[prefilled..],
-            params.max_tokens,
+        let generated = self.q.generate_cached_stream(
+            &prompt,
+            prefilled,
             &sampling,
-            &mut |tokens| {
+            params.max_tokens,
+            &mut |tokens, tokenizer| {
                 if !on_event(StreamEvent::OutputTokens(tokens.len())) {
                     return false;
                 }
@@ -3914,6 +4194,12 @@ fn load_inkling_backend(
     ssd: Option<SsdCacheConfig>,
 ) -> Result<(BareBackend, usize), String> {
     use bare_model::startup::{self, Event, Step};
+    let (ssd, v2_ssd) = inkling_ssd_configs(
+        ssd,
+        SsdCacheConfig::from_env(),
+        options.use_spec,
+        &options.drafter_choice,
+    );
     let cfg = InklingModelConfig::from_file(dir.join("config.json"))?;
     let quant = QuantConfig::from_file(dir.join("hf_quant_config.json"))?;
     let main_st = SafetensorsArchive::open(dir.join("model-00001-of-00001.safetensors"))?;
@@ -4000,8 +4286,28 @@ fn load_inkling_backend(
     }
 
     startup::step(Step::Cache);
-    let prefix =
-        PrefixCache::new_with_ssd_config(prefix_slots, &engine, dspark.as_ref(), &guard, ssd)?;
+    let prefix = if v2_ssd.is_some() {
+        PrefixCache::new_ram_only(prefix_slots, &engine, dspark.as_ref(), &guard)?
+    } else {
+        PrefixCache::new_with_ssd_config(prefix_slots, &engine, dspark.as_ref(), &guard, ssd)?
+    };
+    let v2 = match v2_ssd {
+        Some(ssd) => {
+            let identity = || {
+                inkling_identity(
+                    &dir,
+                    options.exec_mode,
+                    options.exact_prefill,
+                    options.fp8_dense,
+                    engine.inkling_kernels().native_moe_prefill(),
+                    dspark.is_some(),
+                    engine.active_lora_fingerprint(),
+                )
+            };
+            qwen_cli::Checkpoints::open("inkling2", Some(ssd), identity, engine.max_seq_len())?
+        }
+        None => None,
+    };
     let mut backend = BareBackend {
         vision: None,
         dspark,
@@ -4012,6 +4318,7 @@ fn load_inkling_backend(
         guard,
         draft_steps: options.draft_steps,
         prefix,
+        v2,
         structured_vocab: std::sync::OnceLock::new(),
         lora: lora_cfg.clone(),
         tap: Tap::default(),
@@ -4023,6 +4330,9 @@ fn load_inkling_backend(
             lora_cfg.default_name(),
             |fp, tag| backend.prefix.set_active_adapter(fp, tag),
         )?;
+        if let Some(v2) = &mut backend.v2 {
+            v2.switch_adapter(fp);
+        }
         let message = || format!(
             "Inkling LoRA loaded: {} adapters (initial {})",
             lora_cfg.infos.len(),
@@ -4266,7 +4576,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         return serve_http_with_config(&bind_addr, backend, serve_config);
     }
     if kind == ModelKind::Qwen35 {
-        qwen35_flags.check()?;
+        qwen35_flags.check_serving()?;
         let accelerator =
             qwen_accelerator(&engine_options.drafter_choice, engine_options.use_spec, mtp)?;
         if batch_lanes != 1 {
@@ -5054,6 +5364,91 @@ mod cache_tests {
         assert!(err.contains("no checkpoint is bound to tag 'missing-tag'"), "{err}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod main_wiring_tests {
+    use super::*;
+    use bare_model::inkling2_v2::Inkling2V2Layout;
+
+    #[test]
+    fn inkling_ssd_directory_has_one_format() {
+        let flag = Some(SsdCacheConfig::new("/flag", 1));
+        let env = Some(SsdCacheConfig::new("/env", 2));
+        let dir = |c: &Option<SsdCacheConfig>| c.as_ref().map(|c| c.dir.display().to_string());
+        for (use_spec, drafter) in [
+            (false, DrafterChoice::Auto),
+            (false, DrafterChoice::Dflash2(None)),
+            (true, DrafterChoice::Auto),
+            (true, DrafterChoice::Dspark),
+        ] {
+            let (v1, v2) = inkling_ssd_configs(flag.clone(), env.clone(), use_spec, &drafter);
+            assert_eq!((dir(&v1), dir(&v2)), (None, Some("/flag".into())));
+            let (v1, v2) = inkling_ssd_configs(None, env.clone(), use_spec, &drafter);
+            assert_eq!((dir(&v1), dir(&v2)), (None, Some("/env".into())));
+            let (v1, v2) = inkling_ssd_configs(None, None, use_spec, &drafter);
+            assert!(v1.is_none() && v2.is_none());
+        }
+    }
+
+    #[test]
+    fn inkling_checkpoints_are_unsupported_with_dflash2() {
+        let ssd = Some(SsdCacheConfig::new("/flag", 1));
+        let (v1, v2) = inkling_ssd_configs(ssd, None, true, &DrafterChoice::Dflash2(None));
+        assert!(v1.is_some() && v2.is_none());
+        assert!(matches!(qwen_cli::enabled(v2), Err(CheckpointError::Unsupported)));
+    }
+
+    #[test]
+    fn inkling_identity_covers_everything_that_shapes_the_state() {
+        let dir = env::temp_dir().join(format!("bare-inkling-identity-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("model-00001-of-00001.safetensors"), b"weights").unwrap();
+        fs::write(dir.join("mtp.safetensors"), b"drafter").unwrap();
+        let identity = |exact, fp8, native, dspark, adapter| {
+            inkling_identity(&dir, ExecMode::Exact, exact, fp8, native, dspark, adapter).unwrap()
+        };
+        let target = identity(true, false, false, false, [0; 16]);
+        assert_eq!(target.exec_mode, ExecModeWire::Exact);
+        assert_eq!((target.quant_flags, target.drafter_fp), (0, [0; 16]));
+        let dspark = identity(false, true, true, true, [7; 16]);
+        assert_eq!(dspark.exec_mode, ExecModeWire::Fast);
+        assert_eq!(
+            dspark.quant_flags,
+            quant_flags::FP8_DENSE
+                | quant_flags::MMA_PREFILL
+                | quant_flags::NATIVE_MOE
+                | quant_flags::HAS_DRAFTER
+        );
+        assert_ne!(dspark.drafter_fp, [0; 16]);
+        assert_eq!(dspark.adapter_fp, [7; 16]);
+        assert_eq!(dspark.model_fingerprint, target.model_fingerprint);
+        let fast = inkling_identity(&dir, ExecMode::Fast, true, false, false, false, [0; 16]).unwrap();
+        assert_eq!(fast.exec_mode, ExecModeWire::Fast);
+
+        // The adapter only accepts an identity whose drafter matches the engine's.
+        let mut layout = Inkling2V2Layout {
+            vocab_size: 4,
+            hidden_size: 8,
+            num_kv_heads: 1,
+            head_dim: 4,
+            max_seq_len: 192,
+            kv_caps: vec![192, 16, 192],
+            drafter: None,
+        };
+        assert!(layout.compat_spec(&target).is_ok() && layout.compat_spec(&dspark).is_err());
+        layout.drafter = Some((1, 8));
+        assert!(layout.compat_spec(&target).is_err() && layout.compat_spec(&dspark).is_ok());
+
+        fs::write(dir.join("mtp.safetensors"), b"another drafter").unwrap();
+        let other = identity(false, true, true, true, [7; 16]);
+        assert_ne!(other.drafter_fp, dspark.drafter_fp);
+        assert_eq!(other.model_fingerprint, dspark.model_fingerprint);
+        fs::write(dir.join("model-00001-of-00001.safetensors"), b"other weights").unwrap();
+        assert_ne!(identity(true, false, false, false, [0; 16]).model_fingerprint, target.model_fingerprint);
+        fs::remove_dir_all(dir).unwrap();
     }
 }
 

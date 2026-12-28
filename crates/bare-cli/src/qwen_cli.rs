@@ -28,7 +28,9 @@ use bare_model::{
         SsdCacheConfig,
     },
     qwen3_moe::QwenSnapshot,
-    qwen3_moe_v2::{invalidate_from_pos, Qwen3MoeCompatIdentity, Qwen3MoeHybridAdapter, PAGE_TOKENS},
+    qwen3_moe_v2::{
+        invalidate_from_pos, ContiguousAdapter, Qwen3MoeCompatIdentity, Qwen3MoeHybridAdapter, PAGE_TOKENS,
+    },
     sampling::Rng,
     BareModelEngine, PrefixLru, PrefixStore,
 };
@@ -129,7 +131,7 @@ pub fn load_for_serve(
     let (exact, fp8) = (opts.exact_prefill, opts.fp8_lm_head);
     let (mut q, guard, total) = load_inner(dir, opts, LoadMode::Serve { slots })?;
     startup::step(Step::Cache);
-    q.v2 = Checkpoints::open(config, || identity(dir, exact, fp8), q.engine.max_seq_len)?;
+    q.v2 = Checkpoints::open("qwen3", config, || identity(dir, exact, fp8), q.engine.max_seq_len)?;
     let prefix = if env.is_some() && total > 0 {
         let bytes = q
             .engine
@@ -414,7 +416,73 @@ fn identity(dir: &Path, exact: bool, fp8: bool) -> Result<Qwen3MoeCompatIdentity
     })
 }
 
-struct Checkpoints {
+/// An engine whose live conversation [`Checkpoints`] saves and replaces.
+pub(crate) trait LiveState {
+    fn capacity(&self) -> usize;
+    fn vocab(&self) -> usize;
+    /// Whether there is no conversation.
+    fn is_empty(&self) -> bool;
+    fn reset(&mut self) -> Result<(), String>;
+    /// Run `tokens` as a prompt after [`Self::reset`].
+    fn reprefill(&mut self, tokens: &[u32]) -> Result<(), String>;
+    /// Lend the conversation to `op` as a page source; see [`lend_adapter`].
+    fn lend<T>(
+        &mut self,
+        id: &Qwen3MoeCompatIdentity,
+        meta: &mut PageMetaTable,
+        sampler: Option<SamplerWire>,
+        op: impl FnOnce(&mut dyn HybridPageSource) -> T,
+    ) -> Result<T, String>;
+}
+
+pub(crate) fn lend_adapter<'a, E, T>(
+    adapter: ContiguousAdapter<'a, E>,
+    meta: &mut PageMetaTable,
+    sampler: Option<SamplerWire>,
+    op: impl FnOnce(&mut dyn HybridPageSource) -> T,
+) -> Result<T, String>
+where
+    ContiguousAdapter<'a, E>: HybridPageSource,
+{
+    let mut source = adapter.with_page_meta(meta.clone())?;
+    source.set_sampler(sampler);
+    let result = op(&mut source);
+    *meta = source.into_page_meta();
+    Ok(result)
+}
+
+impl LiveState for Qwen3MoeEngine {
+    fn capacity(&self) -> usize {
+        self.max_seq_len
+    }
+    fn vocab(&self) -> usize {
+        self.config().vocab_size
+    }
+    fn is_empty(&self) -> bool {
+        self.committed_tokens().is_empty()
+    }
+    fn reset(&mut self) -> Result<(), String> {
+        self.reset_caches()
+    }
+    fn reprefill(&mut self, tokens: &[u32]) -> Result<(), String> {
+        self.prefill(tokens).map(|_| ())
+    }
+    fn lend<T>(
+        &mut self,
+        id: &Qwen3MoeCompatIdentity,
+        meta: &mut PageMetaTable,
+        sampler: Option<SamplerWire>,
+        op: impl FnOnce(&mut dyn HybridPageSource) -> T,
+    ) -> Result<T, String> {
+        lend_adapter(Qwen3MoeHybridAdapter::new(self, id)?, meta, sampler, op)
+    }
+}
+
+/// The v2 store of an engine with contiguous BF16 KV (Qwen3-MoE, Inkling-2), and what of the
+/// live conversation is in there.
+pub(crate) struct Checkpoints {
+    /// Marks messages on stderr.
+    label: &'static str,
     store: Mutex<V2Store>,
     dir: PathBuf,
     id: Qwen3MoeCompatIdentity,
@@ -423,14 +491,21 @@ struct Checkpoints {
     resume_pos: Option<usize>,
     pending_spill: bool,
 }
+
+/// The routes of a backend without a store are unsupported.
+pub(crate) fn enabled<C>(checkpoints: Option<C>) -> Result<C, CheckpointError> {
+    checkpoints.ok_or(CheckpointError::Unsupported)
+}
+
 impl Checkpoints {
-    fn open(
+    pub(crate) fn open(
+        label: &'static str,
         config: Option<SsdCacheConfig>,
         identity: impl FnOnce() -> Result<Qwen3MoeCompatIdentity, String>,
         capacity: usize,
     ) -> Result<Option<Self>, String> {
         let Some(cfg) = config else {
-            eprintln!("[qwen3] no SSD directory configured, checkpoints disabled");
+            eprintln!("[{label}] no SSD directory configured, checkpoints disabled");
             return Ok(None);
         };
         let store = match V2Store::open_with_config(V2StoreConfig {
@@ -444,7 +519,7 @@ impl Checkpoints {
                 | StoreError::Lock(bare_model::prefix_cache::ssd_cache::lock::LockError::AlreadyLocked(_)),
             ) => {
                 eprintln!(
-                    "[qwen3] SSD directory {} locked, checkpoints disabled",
+                    "[{label}] SSD directory {} locked, checkpoints disabled",
                     cfg.dir.display()
                 );
                 return Ok(None);
@@ -452,6 +527,7 @@ impl Checkpoints {
             Err(e) => return Err(e.to_string()),
         };
         Ok(Some(Self {
+            label,
             store: Mutex::new(store),
             dir: cfg.dir,
             id: identity()?,
@@ -461,38 +537,95 @@ impl Checkpoints {
             pending_spill: false,
         }))
     }
-    fn visit<T>(
+
+    /// The next turn starts a new request instead of continuing a restored one.
+    pub(crate) fn clear_resume(&mut self) {
+        self.resume_pos = None;
+        self.sampler = None;
+    }
+
+    /// Forget what was stored of the live conversation, which something else has replaced.
+    pub(crate) fn forget_live(&mut self) {
+        self.meta.reset_all();
+        self.clear_resume();
+        self.pending_spill = false;
+    }
+
+    /// Note that a turn has ended. Without a sampler, as after a structured or speculative
+    /// turn, a bitwise save is refused.
+    pub(crate) fn finish_turn(&mut self, sampler: Option<SamplerWire>) {
+        self.resume_pos = None;
+        self.sampler = sampler;
+        self.pending_spill = true;
+    }
+
+    /// The engine now runs with the LoRA adapter `fp`. State of another one cannot be reused.
+    pub(crate) fn switch_adapter(&mut self, fp: [u8; 16]) {
+        if self.id.adapter_fp != fp {
+            self.id.adapter_fp = fp;
+            self.forget_live();
+        }
+    }
+
+    fn visit<L: LiveState, T>(
         &mut self,
-        engine: &mut Qwen3MoeEngine,
+        live: &mut L,
         op: impl FnOnce(&mut V2Store, &mut dyn HybridPageSource) -> StoreResult<T>,
     ) -> StoreResult<T> {
-        let mut source = Qwen3MoeHybridAdapter::new(engine, &self.id)
-            .map_err(StoreError::Source)?
-            .with_page_meta(self.meta.clone())
-            .map_err(StoreError::Source)?;
-        source.set_sampler(self.sampler.clone());
         let store = self
             .store
             .get_mut()
             .map_err(|_| StoreError::Index(IndexError::NeedsRecovery))?;
-        let result = store
-            .poll_lru_spills(&mut source)
-            .and_then(|_| op(store, &mut source));
-        if result.is_err() && source.committed_tokens().is_empty() {
-            self.sampler = None;
-            self.resume_pos = None;
+        let (result, lost) = live
+            .lend(&self.id, &mut self.meta, self.sampler.clone(), |source| {
+                let result = store.poll_lru_spills(source).and_then(|_| op(store, source));
+                let lost = result.is_err() && source.committed_tokens().is_empty();
+                (result, lost)
+            })
+            .map_err(StoreError::Source)?;
+        if lost {
+            self.clear_resume();
         }
-        self.meta = source.into_page_meta();
         result
     }
-    fn best(
+
+    /// Store the live conversation in the background. Returns whether it is new on SSD.
+    pub(crate) fn spill_live<L: LiveState>(&mut self, live: &mut L) -> bool {
+        let label = self.label;
+        self.visit(live, |store, source| store.enqueue_lru_spill(source))
+            .unwrap_or_else(|e| {
+                eprintln!("[{label}] SSD spill failed: {e}");
+                false
+            })
+    }
+
+    pub(crate) fn after_turn<L: LiveState>(&mut self, live: &mut L) -> bool {
+        std::mem::take(&mut self.pending_spill) && self.spill_live(live)
+    }
+
+    /// Whether a conversation of exactly `tokens` is on SSD.
+    pub(crate) fn holds<L: LiveState>(&mut self, live: &mut L, tokens: &[u32]) -> bool {
+        // Lookups require a strict extension.
+        let mut probe = tokens.to_vec();
+        probe.push(u32::MAX);
+        self.visit(live, |store, source| {
+            let hit = store.best_prefix_match(&probe, &source.compat_spec(), GuaranteeTier::KvRestore, false);
+            Ok(hit.is_some_and(|hit| hit.matched_tokens == tokens.len()))
+        })
+        .unwrap_or_else(|e| {
+            eprintln!("[{}] SSD lookup failed: {e}", self.label);
+            false
+        })
+    }
+
+    fn best<L: LiveState>(
         &mut self,
-        engine: &mut Qwen3MoeEngine,
+        live: &mut L,
         prompt: &[u32],
         reuse: usize,
     ) -> StoreResult<Option<usize>> {
-        let capacity = engine.max_seq_len;
-        self.visit(engine, |store, source| {
+        let capacity = live.capacity();
+        self.visit(live, |store, source| {
             let tier = GuaranteeTier::KvRestore;
             let Some(hit) = store
                 .best_prefix_match(prompt, &source.compat_spec(), tier, false)
@@ -513,22 +646,104 @@ impl Checkpoints {
             Ok(Some(report.restored_tokens))
         })
     }
-    fn adopt(
+
+    /// Call before the RAM cache picks a conversation. `live_reuse` is what the request can
+    /// reuse of the live one.
+    pub(crate) fn begin_turn(&mut self, live_reuse: usize, choice_index: usize) {
+        self.pending_spill = false;
+        if live_reuse == 0 || choice_index > 0 {
+            self.forget_live();
+        }
+    }
+
+    /// Restore a stored conversation if it saves more of `prompt` than the RAM cache's `pick`,
+    /// and expire the pages that this turn will overwrite.
+    pub(crate) fn extend_pick<L: LiveState>(
         &mut self,
-        engine: &mut Qwen3MoeEngine,
-        report: &V2RestoreReport,
-    ) -> Result<(), CheckpointError> {
+        live: &mut L,
+        prompt: &[u32],
+        live_reuse: usize,
+        pick: &mut PrefixPick,
+    ) -> Result<(), String> {
+        if pick.reuse != live_reuse || pick.restored_slot.is_some() {
+            self.forget_live();
+        }
+        match self.best(live, prompt, pick.reuse) {
+            Ok(Some(n)) => {
+                pick.reuse = n;
+                pick.ssd_restored = true;
+                pick.restored_slot = None;
+                self.clear_resume();
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("[{}] SSD restore failed: {e}", self.label);
+                live.reset()?;
+                self.forget_live();
+                pick.reuse = 0;
+            }
+        }
+        invalidate_from_pos(&mut self.meta, pick.reuse);
+        if self.resume_pos.is_none() {
+            self.sampler = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn save<L: LiveState>(
+        &mut self,
+        live: &mut L,
+        req: &SaveCheckpointRequest,
+    ) -> Result<SaveCheckpointResponse, CheckpointError> {
+        if let Some(tag) = &req.tag {
+            validate_checkpoint_tag(tag)?;
+        }
+        if live.is_empty() {
+            return Err(CheckpointError::NotFound("no committed conversation".into()));
+        }
+        let report = self
+            .visit(live, |store, source| {
+                store.save_pinned(source, None, req.tag.as_deref(), model_tier(req.tier))
+            })
+            .map_err(checkpoint_error)?;
+        let (store, dir) = self.locked_store()?;
+        Ok(SaveCheckpointResponse {
+            checkpoint: checkpoint_summary(&store, dir, report.ckpt_id, req.tag.clone())?,
+            written_bytes: report.bytes_written,
+        })
+    }
+
+    pub(crate) fn restore<L: LiveState>(
+        &mut self,
+        live: &mut L,
+        req: &RestoreCheckpointRequest,
+    ) -> Result<RestoreCheckpointResponse, CheckpointError> {
+        let sel = selector(&req.selector)?;
+        let report = self
+            .visit(live, |store, source| {
+                store.restore_by_selector(sel, source, model_tier(req.min_tier), req.allow_context_fallback)
+            })
+            .map_err(checkpoint_error)?;
+        self.adopt(live, &report)?;
+        Ok(RestoreCheckpointResponse {
+            id: report.ckpt_id.0,
+            tier: wire_tier(report.achieved_tier),
+            restored_tokens: report.restored_tokens as u32,
+            reprefill_tokens: (report.committed_tokens.len() - report.restored_tokens) as u32,
+        })
+    }
+
+    fn adopt<L: LiveState>(&mut self, live: &mut L, report: &V2RestoreReport) -> Result<(), CheckpointError> {
         if report.achieved_tier == GuaranteeTier::ContextOnly {
-            validate_context(&report.committed_tokens, engine.max_seq_len, engine.config().vocab_size)?;
+            validate_context(&report.committed_tokens, live.capacity(), live.vocab())?;
         }
         self.pending_spill = false;
-        self.sampler = None;
-        self.resume_pos = None;
+        self.clear_resume();
         if report.achieved_tier == GuaranteeTier::ContextOnly {
             self.meta.reset_all();
-            engine.reset_caches().map_err(CheckpointError::Io)?;
-            if let Err(e) = engine.prefill(&report.committed_tokens) {
-                let _ = engine.reset_caches();
+            live.reset().map_err(CheckpointError::Io)?;
+            if let Err(e) = live.reprefill(&report.committed_tokens) {
+                let _ = live.reset();
                 return Err(CheckpointError::Io(e));
             }
         } else if let Some(wire) = &report.sampler {
@@ -545,7 +760,7 @@ impl Checkpoints {
 // every token before replacing live KV or launching embedding lookup.
 fn validate_context(tokens: &[u32], capacity: usize, vocab: usize) -> Result<(), CheckpointError> {
     if tokens.is_empty() || tokens.len() > capacity || tokens.iter().any(|&t| t as usize >= vocab) {
-        return Err(CheckpointError::Incompatible("checkpoint does not fit Qwen3 context or vocabulary".into()));
+        return Err(CheckpointError::Incompatible("checkpoint does not fit the context or vocabulary".into()));
     }
     Ok(())
 }
@@ -640,7 +855,8 @@ fn generate_cached(
             state.prompt_len,
         )?);
     }
-    cache.pending_spill = true;
+    let sampler = cache.sampler.take();
+    cache.finish_turn(sampler);
     let decode_ms = decode.elapsed().as_secs_f64() * 1000.;
     let decode_tok_s = token_ids.len().saturating_sub(1) as f64 * 1000. / decode_ms.max(f64::EPSILON);
     Ok(bare_model::GenOutput {
@@ -739,7 +955,7 @@ pub struct QwenBackend {
 }
 
 impl Checkpoints {
-    fn list_checkpoints(&self) -> Result<Vec<CheckpointSummaryDto>, CheckpointError> {
+    pub(crate) fn list_checkpoints(&self) -> Result<Vec<CheckpointSummaryDto>, CheckpointError> {
         let (store, dir) = self.locked_store()?;
         let pins = store.list_checkpoints().map_err(checkpoint_error)?;
         let status = inspect_v2_store(dir).map_err(CheckpointError::Io)?;
@@ -759,7 +975,7 @@ impl Checkpoints {
             .collect()
     }
 
-    fn verify_checkpoint(
+    pub(crate) fn verify_checkpoint(
         &self,
         sel: &CheckpointSelectorDto,
     ) -> Result<VerifyCheckpointResponse, CheckpointError> {
@@ -775,7 +991,7 @@ impl Checkpoints {
         })
     }
 
-    fn unpin_checkpoint(&mut self, sel: &CheckpointSelectorDto) -> Result<(), CheckpointError> {
+    pub(crate) fn unpin_checkpoint(&mut self, sel: &CheckpointSelectorDto) -> Result<(), CheckpointError> {
         let (mut store, _) = self.locked_store()?;
         let id = match selector(sel)? {
             V2Selector::Id(id) => id,
@@ -830,88 +1046,119 @@ pub fn request_tokens(q: &LoadedQwen, params: &GenerateParams) -> Result<Vec<u32
     }
 }
 
+impl LoadedQwen {
+    pub(crate) fn after_turn(&mut self) -> bool {
+        self.v2.as_mut().is_some_and(|v2| v2.after_turn(&mut self.engine))
+    }
+
+    pub(crate) fn save_checkpoint(
+        &mut self,
+        req: &SaveCheckpointRequest,
+    ) -> Result<SaveCheckpointResponse, CheckpointError> {
+        enabled(self.v2.as_mut())?.save(&mut self.engine, req)
+    }
+
+    pub(crate) fn restore_checkpoint(
+        &mut self,
+        req: &RestoreCheckpointRequest,
+    ) -> Result<RestoreCheckpointResponse, CheckpointError> {
+        enabled(self.v2.as_mut())?.restore(&mut self.engine, req)
+    }
+
+    pub(crate) fn list_checkpoints(&self) -> Result<Vec<CheckpointSummaryDto>, CheckpointError> {
+        enabled(self.v2.as_ref())?.list_checkpoints()
+    }
+
+    pub(crate) fn verify_checkpoint(
+        &self,
+        sel: &CheckpointSelectorDto,
+    ) -> Result<VerifyCheckpointResponse, CheckpointError> {
+        enabled(self.v2.as_ref())?.verify_checkpoint(sel)
+    }
+
+    pub(crate) fn unpin_checkpoint(&mut self, sel: &CheckpointSelectorDto) -> Result<(), CheckpointError> {
+        enabled(self.v2.as_mut())?.unpin_checkpoint(sel)
+    }
+
+    pub(crate) fn clear_v2_resume(&mut self) {
+        if let Some(v2) = &mut self.v2 {
+            v2.clear_resume();
+        }
+    }
+
+    /// The grammar state of a structured turn is not saved, so it cannot continue bitwise.
+    pub(crate) fn mark_v2_structured_turn(&mut self) {
+        if let Some(v2) = &mut self.v2 {
+            v2.finish_turn(None);
+        }
+    }
+
+    /// Drop the conversation of a turn that failed partway.
+    pub(crate) fn abandon_turn(&mut self) -> Result<(), String> {
+        if let Some(v2) = &mut self.v2 {
+            v2.forget_live();
+        }
+        self.engine.reset_caches()
+    }
+
+    /// Generate after `ids[..prefilled]`, which the engine holds. Captures the sampler if there
+    /// is a store to save it in.
+    pub(crate) fn generate_cached_stream(
+        &mut self,
+        ids: &[u32],
+        prefilled: usize,
+        params: &SamplingParams,
+        max: usize,
+        on_tokens: &mut dyn FnMut(&[u32], &BareTokenizer) -> bool,
+    ) -> Result<bare_model::GenOutput, String> {
+        let Self { engine, v2, tokenizer, .. } = self;
+        let mut on_tokens = |new: &[u32]| on_tokens(new, tokenizer);
+        match v2 {
+            Some(v2) => generate_cached(engine, v2, ids, prefilled, params, max, &mut on_tokens),
+            None => bare_model::generate_stream_after(
+                engine,
+                &ids[..prefilled],
+                &ids[prefilled..],
+                max,
+                params,
+                &mut on_tokens,
+            ),
+        }
+    }
+}
+
 impl InferenceBackend for QwenBackend {
     fn after_turn(&mut self) -> bool {
-        let Some(cache) = self.q.v2.as_mut() else {
-            return false;
-        };
-        if !std::mem::take(&mut cache.pending_spill) {
-            return false;
-        }
-        cache
-            .visit(&mut self.q.engine, |store, source| {
-                store.enqueue_lru_spill(source)
-            })
-            .unwrap_or_else(|e| {
-                eprintln!("[qwen3] SSD spill failed: {e}");
-                false
-            })
+        self.q.after_turn()
     }
 
     fn save_checkpoint(
         &mut self,
         req: &SaveCheckpointRequest,
     ) -> Result<SaveCheckpointResponse, CheckpointError> {
-        let cache = self.q.v2.as_mut().ok_or(CheckpointError::Unsupported)?;
-        if let Some(tag) = &req.tag {
-            validate_checkpoint_tag(tag)?;
-        }
-        if self.q.engine.committed_tokens().is_empty() {
-            return Err(CheckpointError::NotFound("no committed conversation".into()));
-        }
-        let report = cache
-            .visit(&mut self.q.engine, |store, source| {
-                store.save_pinned(source, None, req.tag.as_deref(), model_tier(req.tier))
-            })
-            .map_err(checkpoint_error)?;
-        let (store, dir) = cache.locked_store()?;
-        Ok(SaveCheckpointResponse {
-            checkpoint: checkpoint_summary(&store, dir, report.ckpt_id, req.tag.clone())?,
-            written_bytes: report.bytes_written,
-        })
+        self.q.save_checkpoint(req)
     }
+
     fn restore_checkpoint(
         &mut self,
         req: &RestoreCheckpointRequest,
     ) -> Result<RestoreCheckpointResponse, CheckpointError> {
-        let cache = self.q.v2.as_mut().ok_or(CheckpointError::Unsupported)?;
-        let sel = selector(&req.selector)?;
-        let report = cache
-            .visit(&mut self.q.engine, |store, source| {
-                store.restore_by_selector(sel, source, model_tier(req.min_tier), req.allow_context_fallback)
-            })
-            .map_err(checkpoint_error)?;
-        cache.adopt(&mut self.q.engine, &report)?;
-        Ok(RestoreCheckpointResponse {
-            id: report.ckpt_id.0,
-            tier: wire_tier(report.achieved_tier),
-            restored_tokens: report.restored_tokens as u32,
-            reprefill_tokens: (report.committed_tokens.len() - report.restored_tokens) as u32,
-        })
+        self.q.restore_checkpoint(req)
     }
+
     fn list_checkpoints(&self) -> Result<Vec<CheckpointSummaryDto>, CheckpointError> {
-        self.q
-            .v2
-            .as_ref()
-            .ok_or(CheckpointError::Unsupported)?
-            .list_checkpoints()
+        self.q.list_checkpoints()
     }
+
     fn verify_checkpoint(
         &self,
         sel: &CheckpointSelectorDto,
     ) -> Result<VerifyCheckpointResponse, CheckpointError> {
-        self.q
-            .v2
-            .as_ref()
-            .ok_or(CheckpointError::Unsupported)?
-            .verify_checkpoint(sel)
+        self.q.verify_checkpoint(sel)
     }
+
     fn unpin_checkpoint(&mut self, sel: &CheckpointSelectorDto) -> Result<(), CheckpointError> {
-        self.q
-            .v2
-            .as_mut()
-            .ok_or(CheckpointError::Unsupported)?
-            .unpin_checkpoint(sel)
+        self.q.unpin_checkpoint(sel)
     }
 
     fn set_prefill_counter(&mut self, counter: Arc<AtomicU64>) {
@@ -937,10 +1184,7 @@ impl InferenceBackend for QwenBackend {
         let (pick, prefilled) = prepare_prefix(&mut self.prefix, &mut self.q, &ids, params)?;
         let reuse = pick.reuse;
         if !on_event(StreamEvent::Start { prompt_tokens, cached_tokens: reuse }) {
-            if let Some(cache) = &mut self.q.v2 {
-                cache.resume_pos = None;
-                cache.sampler = None;
-            }
+            self.q.clear_v2_resume();
             return Ok(GenerateStats { prompt_tokens, cached_tokens: reuse, ssd_spilled: pick.ssd_spilled, ssd_restored: pick.ssd_restored, ..Default::default() });
         }
         let sampling = crate::sampling_params(params);
@@ -953,9 +1197,8 @@ impl InferenceBackend for QwenBackend {
         let mut stopped = false;
         let (think_start, think_end) = (self.think_start, self.think_end);
         let stop_ids = self.stop_ids.clone();
-        let tokenizer = &self.q.tokenizer;
         let stops = &params.stop;
-        let mut on_tokens = |new: &[u32]| -> bool {
+        let mut on_tokens = |new: &[u32], tokenizer: &BareTokenizer| -> bool {
             on_event(StreamEvent::OutputTokens(new.len()));
             if ttft_ms.is_none() {
                 ttft_ms = Some(t_request.elapsed().as_secs_f64() * 1000.0);
@@ -1009,20 +1252,8 @@ impl InferenceBackend for QwenBackend {
             }
             true
         };
-        let gen = if let Some(cache) = &mut self.q.v2 {
-            generate_cached(
-                &mut self.q.engine, cache, &ids, prefilled, &sampling, params.max_tokens, &mut on_tokens,
-            )?
-        } else {
-            bare_model::generate_stream_after(
-                &mut self.q.engine,
-                &ids[..prefilled],
-                &ids[prefilled..],
-                params.max_tokens,
-                &sampling,
-                &mut on_tokens,
-            )?
-        };
+        let gen =
+            self.q.generate_cached_stream(&ids, prefilled, &sampling, params.max_tokens, &mut on_tokens)?;
         let completion_tokens = gen.token_ids.len();
         let finish_reason = if completion_tokens >= params.max_tokens && !stopped { "length" } else { "stop" };
         Ok(GenerateStats {
@@ -1053,13 +1284,8 @@ pub fn prepare_prefix(
 ) -> Result<(PrefixPick, usize), String> {
     let engine = &mut q.engine;
     let live = engine.prefix_reuse_len(prompt);
-    if let Some(v) = &mut q.v2 {
-        v.pending_spill = false;
-        if live == 0 || params.choice_index > 0 {
-            v.meta.reset_all();
-            v.resume_pos = None;
-            v.sampler = None;
-        }
+    if let Some(v2) = &mut q.v2 {
+        v2.begin_turn(live, params.choice_index);
     }
     if params.choice_index > 0 {
         let reuse = cache.restore_prompt(engine, prompt)?.unwrap_or(0);
@@ -1092,34 +1318,8 @@ pub fn prepare_prefix(
     } else {
         cache.prepare(engine, prompt)?
     };
-    if let Some(v) = &mut q.v2 {
-        if pick.reuse != live || pick.restored_slot.is_some() {
-            v.meta.reset_all();
-            v.resume_pos = None;
-            v.sampler = None;
-        }
-        match v.best(engine, prompt, pick.reuse) {
-            Ok(Some(n)) => {
-                pick.reuse = n;
-                pick.ssd_restored = true;
-                pick.restored_slot = None;
-                v.resume_pos = None;
-                v.sampler = None;
-            }
-            Ok(None) => {}
-            Err(e) => {
-                eprintln!("[qwen3] SSD restore failed: {e}");
-                engine.reset_caches()?;
-                v.meta.reset_all();
-                v.sampler = None;
-                v.resume_pos = None;
-                pick.reuse = 0;
-            }
-        }
-        invalidate_from_pos(&mut v.meta, pick.reuse);
-        if v.resume_pos.is_none() {
-            v.sampler = None;
-        }
+    if let Some(v2) = &mut q.v2 {
+        v2.extend_pick(engine, prompt, live, &mut pick)?;
     }
     if pick.restored_slot.is_some() || pick.reuse > 0 {
         crate::log_prefix_cache(pick, prompt.len());
@@ -1173,6 +1373,13 @@ pub fn run_serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bare_model::{
+        prefix_cache::ssd_cache::{
+            format::BareCompatSpec,
+            page_state::{PageBackingState, ScopedPageId},
+        },
+        qwen3_moe_v2::Qwen3MoeV2Layout,
+    };
     use bare_runtime::mem_guard::{HostMemInfo, MemoryProfile};
 
     #[test]
@@ -1299,6 +1506,288 @@ mod tests {
         assert_eq!(fresh.rng.unwrap().next_u64(), first);
     }
 
+    /// A CPU conversation whose pages repeat its tokens.
+    #[derive(Default)]
+    struct FakeLive {
+        tokens: Vec<u32>,
+    }
+    struct FakeSource<'a> {
+        live: &'a mut FakeLive,
+        spec: BareCompatSpec,
+        meta: PageMetaTable,
+        sampler: Option<SamplerWire>,
+        pending: Option<(Vec<u32>, Option<SamplerWire>)>,
+    }
+    impl FakeSource<'_> {
+        fn len(&self) -> usize {
+            self.pending.as_ref().map_or(self.live.tokens.len(), |p| p.0.len())
+        }
+    }
+    impl HybridPageSource for FakeSource<'_> {
+        fn compat_spec(&self) -> BareCompatSpec {
+            self.spec.clone()
+        }
+        fn committed_tokens(&self) -> &[u32] {
+            &self.live.tokens
+        }
+        fn full_page_count(&self) -> usize {
+            self.len() / PAGE_TOKENS
+        }
+        fn tail_kv_tokens(&self) -> u16 {
+            (self.len() % PAGE_TOKENS) as u16
+        }
+        fn scoped_page_id(&self, page: usize) -> Result<ScopedPageId, String> {
+            self.meta.current_id(page as u32).map_err(|e| e.to_string())
+        }
+        fn page_meta_table(&self) -> &PageMetaTable {
+            &self.meta
+        }
+        fn page_meta_table_mut(&mut self) -> &mut PageMetaTable {
+            &mut self.meta
+        }
+        fn export_sampler(&self) -> Option<SamplerWire> {
+            self.sampler.clone()
+        }
+        fn gather_full_page(&self, page: usize, _: ScopedPageId, dst: &mut [u8]) -> Result<(), String> {
+            dst.fill(0);
+            dst[..4].copy_from_slice(&self.live.tokens[page * PAGE_TOKENS].to_le_bytes());
+            Ok(())
+        }
+        fn mutable_state_bytes(&self) -> usize {
+            8
+        }
+        fn gather_mutable_state(&self, dst: &mut [u8]) -> Result<(), String> {
+            dst.copy_from_slice(&(self.len() as u64).to_le_bytes());
+            Ok(())
+        }
+        fn begin_restore(
+            &mut self,
+            tokens: &[u32],
+            pages: usize,
+            _: u16,
+            sampler: Option<&SamplerWire>,
+        ) -> Result<Vec<ScopedPageId>, String> {
+            self.live.tokens.clear();
+            self.meta.reset_all();
+            self.pending = Some((tokens.to_vec(), sampler.cloned()));
+            (0..pages).map(|p| self.scoped_page_id(p)).collect()
+        }
+        fn scatter_full_page(&mut self, page: usize, _: ScopedPageId, src: &[u8]) -> Result<(), String> {
+            let first = self.pending.as_ref().unwrap().0[page * PAGE_TOKENS];
+            (src[..4] == first.to_le_bytes()).then_some(()).ok_or("wrong page".into())
+        }
+        fn scatter_mutable_state(&mut self, src: &[u8]) -> Result<(), String> {
+            (src == (self.len() as u64).to_le_bytes()).then_some(()).ok_or("wrong state".into())
+        }
+        fn finish_restore(&mut self) -> Result<(), String> {
+            (self.live.tokens, self.sampler) = self.pending.take().unwrap();
+            Ok(())
+        }
+        fn abort_and_invalidate(&mut self) {
+            self.live.tokens.clear();
+            self.meta.reset_all();
+            self.pending = None;
+        }
+    }
+    impl LiveState for FakeLive {
+        fn capacity(&self) -> usize {
+            256
+        }
+        fn vocab(&self) -> usize {
+            1000
+        }
+        fn is_empty(&self) -> bool {
+            self.tokens.is_empty()
+        }
+        fn reset(&mut self) -> Result<(), String> {
+            self.tokens.clear();
+            Ok(())
+        }
+        fn reprefill(&mut self, tokens: &[u32]) -> Result<(), String> {
+            self.tokens = tokens.to_vec();
+            Ok(())
+        }
+        fn lend<T>(
+            &mut self,
+            id: &Qwen3MoeCompatIdentity,
+            meta: &mut PageMetaTable,
+            sampler: Option<SamplerWire>,
+            op: impl FnOnce(&mut dyn HybridPageSource) -> T,
+        ) -> Result<T, String> {
+            let layout =
+                Qwen3MoeV2Layout { num_hidden_layers: 2, head_dim: 8, num_kv_heads: 1, vocab_size: 1000 };
+            let spec = layout.compat_spec(id)?;
+            let mut source = FakeSource { live: self, spec, meta: meta.clone(), sampler, pending: None };
+            let result = op(&mut source);
+            *meta = source.meta;
+            Ok(result)
+        }
+    }
+
+    /// An empty store in a directory that is removed when the test ends.
+    struct TestStore {
+        cache: Option<Checkpoints>,
+        dir: PathBuf,
+    }
+    impl TestStore {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("bare-checkpoints-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let id = Qwen3MoeCompatIdentity {
+                model_fingerprint: [1; 16],
+                sm_arch_code: 1210,
+                exec_mode: ExecModeWire::Exact,
+                quant_flags: 0,
+                adapter_fp: [0; 16],
+                drafter_fp: [0; 16],
+            };
+            let cache =
+                Checkpoints::open("test", Some(SsdCacheConfig::new(&dir, 1 << 24)), || Ok(id), 256).unwrap();
+            assert!(cache.is_some());
+            Self { cache, dir }
+        }
+    }
+    impl Drop for TestStore {
+        fn drop(&mut self) {
+            self.cache = None;
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn greedy_wire(prompt: &[u32]) -> Option<SamplerWire> {
+        let params = SamplingParams::default();
+        Some(sampler_to_wire(&params, None, &params.history(prompt), prompt.len() as u32).unwrap())
+    }
+
+    fn save_request(tag: &str, tier: CheckpointTierDto) -> SaveCheckpointRequest {
+        SaveCheckpointRequest { tag: Some(tag.into()), tier, pin: true }
+    }
+
+    fn restore_request(tag: &str, min_tier: CheckpointTierDto) -> RestoreCheckpointRequest {
+        RestoreCheckpointRequest {
+            selector: CheckpointSelectorDto::Tag(tag.into()),
+            min_tier,
+            allow_context_fallback: false,
+        }
+    }
+
+    #[test]
+    fn checkpoints_without_a_store_are_unsupported() {
+        assert!(matches!(enabled(None::<&mut Checkpoints>), Err(CheckpointError::Unsupported)));
+        assert!(enabled(Some(1)).is_ok());
+    }
+
+    #[test]
+    fn turns_without_a_sampler_refuse_only_bitwise_saves() {
+        use CheckpointTierDto::*;
+        let mut test = TestStore::new("tiers");
+        let cache = test.cache.as_mut().unwrap();
+        let tokens: Vec<u32> = (0..70).collect();
+        let mut live = FakeLive::default();
+        assert!(matches!(
+            cache.save(&mut live, &save_request("none", KvRestore)),
+            Err(CheckpointError::NotFound(_))
+        ));
+        live.tokens = tokens.clone();
+        cache.finish_turn(greedy_wire(&tokens));
+        cache.save(&mut live, &save_request("exact", BitwiseContinuation)).unwrap();
+
+        // As `LoadedQwen::mark_v2_structured_turn` does.
+        cache.resume_pos = Some(70);
+        cache.pending_spill = false;
+        cache.finish_turn(None);
+        assert!(cache.sampler.is_none() && cache.resume_pos.is_none() && cache.pending_spill);
+        assert!(matches!(
+            cache.save(&mut live, &save_request("guided", BitwiseContinuation)),
+            Err(CheckpointError::Incompatible(_))
+        ));
+        cache.save(&mut live, &save_request("kv", KvRestore)).unwrap();
+        cache.save(&mut live, &save_request("context", ContextOnly)).unwrap();
+
+        live.tokens = vec![9];
+        assert!(matches!(
+            cache.restore(&mut live, &restore_request("kv", BitwiseContinuation)),
+            Err(CheckpointError::Incompatible(_))
+        ));
+        assert_eq!(live.tokens, [9]);
+        let restored = cache.restore(&mut live, &restore_request("kv", KvRestore)).unwrap();
+        assert_eq!((restored.tier, restored.restored_tokens), (KvRestore, 70));
+        assert_eq!(live.tokens, tokens);
+        assert!(cache.sampler.is_none() && cache.resume_pos.is_none() && !cache.pending_spill);
+        cache.restore(&mut live, &restore_request("exact", BitwiseContinuation)).unwrap();
+        assert_eq!((cache.sampler.clone(), cache.resume_pos), (greedy_wire(&tokens), Some(70)));
+        cache.clear_resume();
+        assert!(cache.sampler.is_none() && cache.resume_pos.is_none());
+        let restored = cache.restore(&mut live, &restore_request("context", ContextOnly)).unwrap();
+        assert_eq!((restored.tier, restored.restored_tokens), (ContextOnly, 0));
+        assert_eq!(live.tokens, tokens);
+    }
+
+    #[test]
+    fn adapter_switch_forgets_the_live_state_of_the_other_adapter() {
+        let mut test = TestStore::new("adapter");
+        let cache = test.cache.as_mut().unwrap();
+        let tokens: Vec<u32> = (0..130).collect();
+        let mut live = FakeLive { tokens: tokens.clone() };
+        cache.finish_turn(greedy_wire(&tokens));
+        cache.save(&mut live, &save_request("base", CheckpointTierDto::KvRestore)).unwrap();
+        let page = cache.meta.current_id(0).unwrap();
+        assert!(matches!(cache.meta.backing(page), Ok(PageBackingState::Backed { .. })));
+
+        cache.switch_adapter([0; 16]);
+        assert_eq!(cache.meta.current_id(0).unwrap(), page);
+        assert!(cache.sampler.is_some() && cache.pending_spill);
+
+        cache.resume_pos = Some(130);
+        cache.switch_adapter([5; 16]);
+        assert_eq!(cache.id.adapter_fp, [5; 16]);
+        assert_ne!(cache.meta.current_id(0).unwrap(), page);
+        assert!(cache.sampler.is_none() && cache.resume_pos.is_none() && !cache.pending_spill);
+        assert!(!cache.holds(&mut live, &tokens));
+        assert!(matches!(
+            cache.restore(&mut live, &restore_request("base", CheckpointTierDto::KvRestore)),
+            Err(CheckpointError::Incompatible(_))
+        ));
+        cache.switch_adapter([0; 16]);
+        assert!(cache.holds(&mut live, &tokens));
+    }
+
+    #[test]
+    fn spilled_turns_extend_later_prompts() {
+        let mut test = TestStore::new("spill");
+        let cache = test.cache.as_mut().unwrap();
+        let tokens: Vec<u32> = (0..130).collect();
+        let mut live = FakeLive { tokens: tokens.clone() };
+        assert!(!cache.after_turn(&mut live));
+        cache.finish_turn(None);
+        assert!(cache.after_turn(&mut live) && !cache.after_turn(&mut live));
+        live.lend(&cache.id.clone(), &mut cache.meta, None, |source| {
+            cache.store.get_mut().unwrap().finish_lru_spills(source)
+        })
+        .unwrap()
+        .unwrap();
+        assert!(cache.holds(&mut live, &tokens) && !cache.holds(&mut live, &tokens[..64]));
+
+        live.tokens.clear();
+        let mut prompt = tokens.clone();
+        prompt.extend([1, 2]);
+        let mut pick = PrefixPick {
+            reuse: 0,
+            restored_slot: None,
+            evicted_slot: None,
+            ssd_restored: false,
+            ssd_spilled: false,
+        };
+        cache.begin_turn(0, 0);
+        cache.extend_pick(&mut live, &prompt, 0, &mut pick).unwrap();
+        assert!(pick.ssd_restored);
+        assert_eq!((pick.reuse, &live.tokens), (130, &tokens));
+        // The turn overwrites the third page, and the first two stay as they are on SSD.
+        let backed = |page| cache.meta.backing(cache.meta.current_id(page).unwrap()).unwrap();
+        assert!(matches!(backed(1), PageBackingState::Backed { .. }));
+        assert!(!matches!(backed(2), PageBackingState::Backed { .. }));
+    }
+
     #[test]
     fn identity_store_lifecycle_and_lock_fallback() {
         use bare_model::prefix_cache::ssd_cache::{
@@ -1329,10 +1818,10 @@ mod tests {
         );
         let root = dir.join("cache");
         let cfg = Some(SsdCacheConfig::new(&root, 1 << 24));
-        assert!(Checkpoints::open(None, || unreachable!(), 128).unwrap().is_none());
+        assert!(Checkpoints::open("test", None, || unreachable!(), 128).unwrap().is_none());
         let mut index = PinIndex::open_and_recover(&root, |_, _, _| unreachable!()).unwrap();
         std::fs::write(root.join("legacy.bssd"), b"legacy").unwrap();
-        assert!(Checkpoints::open(cfg.clone(), || Ok(id.clone()), 128)
+        assert!(Checkpoints::open("test", cfg.clone(), || Ok(id.clone()), 128)
             .unwrap()
             .is_none());
         let ckpt_id = index.allocate_ckpt_id().unwrap();
@@ -1366,7 +1855,7 @@ mod tests {
             .publish_pinned_checkpoint(checkpoint, Some("demo"), &bytes, &[], &[])
             .unwrap();
         drop(index);
-        let mut cache = Checkpoints::open(cfg.clone(), || Ok(id.clone()), 128)
+        let mut cache = Checkpoints::open("test", cfg.clone(), || Ok(id.clone()), 128)
             .unwrap()
             .unwrap();
         let entries = cache.list_checkpoints().unwrap();
@@ -1383,7 +1872,7 @@ mod tests {
             Err(CheckpointError::NotFound(_))
         ));
         drop(cache);
-        let reopened = Checkpoints::open(cfg, || Ok(id), 128).unwrap().unwrap();
+        let reopened = Checkpoints::open("test", cfg, || Ok(id), 128).unwrap().unwrap();
         assert!(reopened.list_checkpoints().unwrap().is_empty());
         drop(reopened);
         assert_eq!(std::fs::read(root.join("legacy.bssd")).unwrap(), b"legacy");
