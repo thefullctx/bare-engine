@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 mod anthropic;
+pub mod checkpoints;
 pub mod metrics;
 pub mod monitor;
 mod power;
@@ -954,6 +955,45 @@ pub trait InferenceBackend {
         let event_sink = on_event;
         let mut checked_event = |event| !cancelled() && event_sink(event);
         self.generate_stream(params, &mut checked_event)
+    }
+
+    /// Saves the live conversation as a durable checkpoint. Checkpoint methods are optional:
+    /// backends without checkpoint storage keep the `Unsupported` defaults.
+    fn save_checkpoint(
+        &mut self,
+        _req: &checkpoints::SaveCheckpointRequest,
+    ) -> Result<checkpoints::SaveCheckpointResponse, checkpoints::CheckpointError> {
+        Err(checkpoints::CheckpointError::Unsupported)
+    }
+
+    /// Restores a checkpoint into the live conversation.
+    fn restore_checkpoint(
+        &mut self,
+        _req: &checkpoints::RestoreCheckpointRequest,
+    ) -> Result<checkpoints::RestoreCheckpointResponse, checkpoints::CheckpointError> {
+        Err(checkpoints::CheckpointError::Unsupported)
+    }
+
+    fn list_checkpoints(
+        &self,
+    ) -> Result<Vec<checkpoints::CheckpointSummaryDto>, checkpoints::CheckpointError> {
+        Err(checkpoints::CheckpointError::Unsupported)
+    }
+
+    /// Checks a checkpoint's integrity without restoring it.
+    fn verify_checkpoint(
+        &self,
+        _selector: &checkpoints::CheckpointSelectorDto,
+    ) -> Result<checkpoints::VerifyCheckpointResponse, checkpoints::CheckpointError> {
+        Err(checkpoints::CheckpointError::Unsupported)
+    }
+
+    /// Makes a checkpoint eligible for eviction again.
+    fn unpin_checkpoint(
+        &mut self,
+        _selector: &checkpoints::CheckpointSelectorDto,
+    ) -> Result<(), checkpoints::CheckpointError> {
+        Err(checkpoints::CheckpointError::Unsupported)
     }
 }
 
