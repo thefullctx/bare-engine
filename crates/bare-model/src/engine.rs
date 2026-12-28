@@ -4850,6 +4850,34 @@ impl InklingEngine {
         }
     }
 
+    pub(crate) fn v2_tokens(&self) -> Result<&[u32], String> {
+        if self.resident_multimodal || self.pos != self.resident_tokens.len()
+            || (self.pos > 0 && self.resident_lora_fp != self.active_lora_fingerprint())
+        {
+            return Err("uncommitted, visual or stale adapter state".into());
+        }
+        Ok(&self.resident_tokens)
+    }
+
+    pub(crate) fn v2_logits_ptr(&self) -> u64 {
+        let row = self.trait_logits_row.unwrap_or(self.prefill_logits_row);
+        self.logits_host.as_device_ptr() + (row * self.cfg.text_config.vocab_size * 4) as u64
+    }
+
+    pub(crate) fn v2_kv_caps(&self) -> &[usize] {
+        &self.kv_caps
+    }
+
+    pub(crate) fn adopt_v2(&mut self, tokens: Vec<u32>) {
+        self.pos = tokens.len();
+        self.resident_tokens = tokens;
+        self.resident_multimodal = false;
+        self.resident_lora_fp = self.active_lora_fingerprint();
+        // The adapter restores the logits row it captured.
+        self.prefill_logits_row = self.trait_logits_row.unwrap_or(self.prefill_logits_row);
+        self.trait_logits_row = None;
+    }
+
     fn kv_row_bytes(&self) -> usize {
         let tc = &self.cfg.text_config;
         tc.num_key_value_heads * tc.head_dim * 2
