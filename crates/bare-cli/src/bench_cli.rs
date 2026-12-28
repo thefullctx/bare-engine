@@ -2742,7 +2742,7 @@ mod tests {
         assert!(text.contains("75ms"), "{text}");
         assert!(text.contains("fixture-model"), "{text}");
         assert!(text.contains("NVFP4   ·   "), "{text}");
-        assert!(text.contains("bare v0.11.1"), "{text}");
+        assert!(text.contains("bare v0.12.0"), "{text}");
         assert!(!text.contains('\u{1b}'));
         assert!(!text.contains("BARE_BENCH_JSON"));
     }
