@@ -36,6 +36,7 @@ pub mod crc;
 pub mod lock;
 pub mod page_state;
 pub mod format;
+pub mod index;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
