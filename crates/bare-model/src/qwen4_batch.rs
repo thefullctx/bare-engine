@@ -13,6 +13,7 @@ use bare_cuda::{copy_device_async, CudaStream, DeviceBuffer};
 use serde_json::Value;
 
 use self::schedule::{LaneSchedule, LaneWork, ScheduledLane};
+use crate::prefix_cache::ssd_cache::page_state::{PageMetaTable, PageStateError, ScopedPageId};
 use crate::qwen4_cache::{
     checkpoint_transfer, Qwen4CacheMetadata, Qwen4CacheUse, Qwen4DeviceStateView, Qwen4DrafterStateView,
     Qwen4PrefixCache, Qwen4Snapshot,
@@ -73,22 +74,26 @@ impl KvPair {
     }
 }
 
-struct PageSlots {
+pub(crate) struct PageSlots {
     free: Vec<i32>,
-    lanes: Vec<Vec<i32>>,
+    pub(crate) lanes: Vec<Vec<i32>>,
     max_per_lane: usize,
+    /// Generation and SSD backing of each physical page. A page changes
+    /// generation whenever it changes hands.
+    pub(crate) meta: PageMetaTable,
 }
 
 impl PageSlots {
-    fn new(pages: i32, lanes: usize, max_per_lane: usize) -> Self {
+    pub(crate) fn new(pages: i32, lanes: usize, max_per_lane: usize) -> Self {
         Self {
             free: (0..pages).rev().collect(),
             lanes: vec![Vec::new(); lanes],
             max_per_lane,
+            meta: PageMetaTable::new(pages as usize),
         }
     }
 
-    fn reserve(&mut self, lane: usize, needed: usize) -> Result<usize, String> {
+    pub(crate) fn reserve(&mut self, lane: usize, needed: usize) -> Result<usize, String> {
         let pages = self.lanes.get_mut(lane).ok_or("invalid Qwen4 lane index")?;
         let old = pages.len();
         let missing = needed.saturating_sub(old);
@@ -98,14 +103,38 @@ impl PageSlots {
         if missing > self.free.len() {
             return Err("Qwen4 KV page pool exhausted".into());
         }
-        pages.extend(self.free.drain(self.free.len() - missing..).rev());
+        let first = self.free.len() - missing;
+        // Check every slot before changing anything, so a failure is atomic.
+        for &phys in &self.free[first..] {
+            self.meta.current_id(phys as u32).map_err(|e| e.to_string())?;
+        }
+        for &phys in &self.free[first..] {
+            self.meta.bump_slot(phys as u32).map_err(|e| e.to_string())?;
+        }
+        pages.extend(self.free.drain(first..).rev());
         Ok(old)
     }
 
-    fn truncate(&mut self, lane: usize, remaining: usize) {
+    pub(crate) fn truncate(&mut self, lane: usize, remaining: usize) {
         let pages = &mut self.lanes[lane];
         if remaining < pages.len() {
+            for &phys in &pages[remaining..] {
+                let bumped = self.meta.bump_slot(phys as u32);
+                debug_assert!(bumped.is_ok(), "assigned page has no metadata");
+            }
             self.free.extend(pages.drain(remaining..).rev());
+        }
+    }
+
+    /// Keep `rows` rows. A page cut in the middle stays assigned, but its later
+    /// rows will be rewritten, so ids and backing for its old contents expire.
+    pub(crate) fn truncate_rows(&mut self, lane: usize, rows: usize, page_size: usize) {
+        self.truncate(lane, rows.div_ceil(page_size));
+        if !rows.is_multiple_of(page_size) {
+            if let Some(&phys) = self.lanes[lane].get(rows / page_size) {
+                let bumped = self.meta.bump_slot(phys as u32);
+                debug_assert!(bumped.is_ok(), "assigned page has no metadata");
+            }
         }
     }
 }
@@ -212,8 +241,50 @@ impl Qwen4PagedKvPool {
             return Err("invalid Qwen4 lane index".into());
         }
         stream.synchronize().map_err(cuda_error)?;
-        self.slots.truncate(lane, rows.div_ceil(self.page_size));
+        self.slots.truncate_rows(lane, rows, self.page_size);
         Ok(())
+    }
+
+    pub fn page_size(&self) -> usize {
+        self.page_size
+    }
+
+    pub fn num_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Bytes of one token's K row (or V row) in one QSA layer.
+    pub fn kv_row_bytes(&self) -> usize {
+        KV_ROW_BYTES
+    }
+
+    /// Physical pages of `lane` in logical order.
+    pub fn lane_pages(&self, lane: usize) -> Option<&[i32]> {
+        self.slots.lanes.get(lane).map(Vec::as_slice)
+    }
+
+    /// The current id of physical page `slot`.
+    pub fn scoped_page_id(&self, slot: u32) -> Result<ScopedPageId, PageStateError> {
+        self.slots.meta.current_id(slot)
+    }
+
+    pub fn page_meta_table(&self) -> &PageMetaTable {
+        &self.slots.meta
+    }
+
+    pub fn page_meta_table_mut(&mut self) -> &mut PageMetaTable {
+        &mut self.slots.meta
+    }
+
+    /// Forget that any page is backed by `seg_uid`; returns how many were.
+    pub fn invalidate_segment(&mut self, seg_uid: u128) -> usize {
+        self.slots.meta.invalidate_segment(seg_uid)
+    }
+
+    /// Device base addresses of the K and V page arrays of one QSA layer.
+    pub fn layer_kv_ptrs(&self, layer: usize) -> Option<(u64, u64)> {
+        let pair = self.layers.get(layer)?;
+        Some((pair.k.as_device_ptr(), pair.v.as_device_ptr()))
     }
 
     pub fn qsa_cache(&self, lane: usize, layer: usize) -> Option<QsaCache> {
@@ -386,6 +457,25 @@ impl Qwen4LaneState {
             max_seq_len,
             restore_uploads: RestoreUploads::default(),
         })
+    }
+
+    pub(crate) fn max_seq_len(&self) -> usize {
+        self.max_seq_len
+    }
+
+    /// Fails while earlier checkpoint uploads are not known to have completed.
+    pub(crate) fn check_uploads_idle(&self) -> Result<(), String> {
+        self.restore_uploads.check_idle()
+    }
+
+    /// Run default-stream uploads and wait for them. If the wait fails, the lane
+    /// refuses reset and restore, because the writes may still be in flight.
+    pub(crate) fn upload_checkpoint(
+        &self,
+        upload: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let drain = || CudaStream::synchronize_default().map_err(cuda_error);
+        self.restore_uploads.run((), upload, drain).map(|_| ())
     }
 
     pub fn reset(&mut self, stream: &CudaStream) -> Result<(), String> {

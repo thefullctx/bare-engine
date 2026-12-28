@@ -20,6 +20,7 @@ pub mod qwen4_engine;
 pub mod qwen4_protocol;
 pub mod qwen4_shortlist;
 pub mod qwen4_spec;
+pub mod qwen4_v2;
 pub mod qwen4_weights;
 pub mod safetensors;
 pub mod sampling;
