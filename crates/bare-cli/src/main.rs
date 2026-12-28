@@ -52,6 +52,9 @@ mod theme;
 mod workspace_index;
 mod xray_cli;
 mod xray_tap;
+// INTEGRATE: remove allow(dead_code) when wiring into cache_command
+#[allow(dead_code)]
+mod cache_v2_cli;
 use workspace_index::CodrafterFlags;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
