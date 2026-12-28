@@ -195,7 +195,11 @@ See turnkey model playbooks in [recipes/qwen4-35b-a3b.md](recipes/qwen4-35b-a3b.
 | `bare chat` | Start an interactive chat with a running HTTP server |
 | `bare chat <model>` | Run an interactive chat with a locally loaded model |
 | `bare theme [dark\|light]` | Show or save the terminal theme used by `chat`, `monitor`, `xray`, `bench`, and `serve` |
-| `bare cache <status\|clear\|prune>` | Validate, inspect, clear, or fingerprint-prune `.bssd` NVMe prefix-cache files |
+| `bare cache <status\|clear\|prune\|checkpoints\|verify\|unpin\|gc\|prune-legacy>` | Validate, inspect, clear or fingerprint-prune legacy `.bssd` files, and list, verify, unpin, gc or prune-legacy `.bssd` v2 checkpoints |
+
+See [docs/CHECKPOINTS.md](docs/CHECKPOINTS.md) for `.bssd` v2 incremental checkpoints: the
+guarantee tiers, the `/v1/bare/checkpoints*` HTTP admin routes, and the `bare chat` slash
+commands (`/save`, `/load`, `/checkpoints`, `/verify`, `/unpin`).
 
 Once `bare serve` is listening in an interactive terminal, press `m` to
 switch between the serving screen and the full monitor. The monitor uses

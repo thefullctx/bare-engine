@@ -59,7 +59,7 @@ requires the exact execution mode (`--mode exact`) and a matching runtime build.
 | --- | --- | --- | --- | --- |
 | Qwen4 MoE | single-lane and multi-lane (`--batch-lanes 1..=16`) | BF16 / FP8 dense | `crates/bare-model/src/qwen4_v2.rs` | live |
 | Muse Glimmer | single-lane and multi-lane (`--batch-lanes` up to 8) | BF16 and NVFP4 global KV (`--nvfp4-kv`) | `crates/bare-model/src/muse_glimmer/v2_adapter.rs` | live |
-| Qwen3.5 | 1 | BF16 | v1 `SsdStateSource` only | v2 being finalized |
+| Qwen3.5 | 1 | FP8 E4M3 (calibrated) | v1 `SsdStateSource` only | v2 being finalized |
 | Qwen3-MoE | 1 | BF16 | v1 `SsdStateSource` only (`qwen3_moe.rs`) | v2 being finalized |
 | Inkling-2 Loop | up to 8 | BF16 | v1 `SsdStateSource` only (`engine.rs`) | v2 being finalized |
 
@@ -181,7 +181,7 @@ curl -sS -X POST "$BASE/v1/bare/checkpoints/unpin" -H "$KEY" -H 'Content-Type: a
   -d '{"selector":{"id":7}}'
 ```
 
-Add `-w '\%{http_code}\n'` to read the status code, which is the fastest way for a coding
+Add `-w '%{http_code}\n'` to read the status code, which is the fastest way for a coding
 harness (Claude Code, Hermes) to branch: `201` after save, `200` after the other four,
 `404` for a stale tag, `409` for an incompatible or busy store.
 
@@ -215,10 +215,10 @@ unrelated line (for example `/savefoo` or plain text) is not a checkpoint comman
   -> Unpinned checkpoint 'before-refactor'
 ```
 
-The same five commands behave identically against a running server
-(`bare chat --url http://127.0.0.1:8080 --api-key <key>`) and in local standalone mode
-(`bare chat <model_dir>`), because both paths issue the same `/v1/bare/checkpoints*`
-requests and render the same DTOs.
+The same five commands are available in both chat modes and render the same DTOs through
+the same formatters. With `--url http://127.0.0.1:8080 --api-key <key>` they call the
+`/v1/bare/checkpoints*` routes over HTTP; in local standalone mode (`bare chat <model_dir>`)
+they call the `InferenceBackend` checkpoint methods directly, with no HTTP layer between.
 
 ## 5. `bare run` One-Shot Checkpoints
 
