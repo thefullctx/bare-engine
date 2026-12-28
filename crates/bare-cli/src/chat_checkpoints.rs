@@ -159,8 +159,6 @@ pub fn parse_chat_checkpoint_command(line: &str) -> Result<Option<ChatCheckpoint
 }
 
 /// Validates the two run flags; returns the owned save tag and the restore selector.
-// `bare run` flag parsing lands in the follow-up once the Qwen4 and Muse PRs merge.
-#[allow(dead_code)]
 pub fn parse_run_checkpoint_flags(
     save_checkpoint: Option<&str>,
     restore_checkpoint: Option<&str>,
