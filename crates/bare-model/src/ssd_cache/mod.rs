@@ -38,6 +38,7 @@ pub mod page_state;
 pub mod format;
 pub mod index;
 pub mod direct_io;
+pub mod inspect_v2;
 #[cfg(test)]
 mod v2_tests;
 
