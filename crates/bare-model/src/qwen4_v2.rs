@@ -19,26 +19,7 @@ use crate::prefix_cache::ssd_cache::page_state::{PageMetaTable, ScopedPageId};
 use crate::qwen4_batch::{Qwen4LaneState, Qwen4PagedKvPool};
 use crate::qwen4_cache::{Qwen4DeviceStateView, Qwen4DrafterStateView};
 
-// INTEGRATE: import from crate::prefix_cache::ssd_cache::v2_store::HybridPageSource
-#[rustfmt::skip]
-pub trait HybridPageSource {
-    fn compat_spec(&self) -> BareCompatSpec;
-    fn committed_tokens(&self) -> &[u32];
-    fn full_page_count(&self) -> usize;
-    fn tail_kv_tokens(&self) -> u16;
-    fn scoped_page_id(&self, logical_page: usize) -> Result<ScopedPageId, String>;
-    fn page_meta_table(&self) -> &PageMetaTable;
-    fn page_meta_table_mut(&mut self) -> &mut PageMetaTable;
-    fn gather_full_page(&self, logical_page: usize, expected_id: ScopedPageId, dst_aligned: &mut [u8]) -> Result<(), String>;
-    fn mutable_state_bytes(&self) -> usize;
-    fn gather_mutable_state(&self, dst: &mut [u8]) -> Result<(), String>;
-    fn export_sampler(&self) -> Option<SamplerWire> { None }
-    fn begin_restore(&mut self, committed_tokens: &[u32], full_page_count: usize, tail_kv_tokens: u16, sampler: Option<&SamplerWire>) -> Result<Vec<ScopedPageId>, String>;
-    fn scatter_full_page(&mut self, logical_page: usize, target_id: ScopedPageId, src_aligned: &[u8]) -> Result<(), String>;
-    fn scatter_mutable_state(&mut self, src: &[u8]) -> Result<(), String>;
-    fn finish_restore(&mut self) -> Result<(), String>;
-    fn abort_and_invalidate(&mut self);
-}
+pub use crate::prefix_cache::ssd_cache::v2_store::HybridPageSource;
 
 /// Bump whenever the mutable-state encoding or the page byte order changes.
 pub const MUTABLE_STATE_VERSION: u32 = 1;
@@ -1237,6 +1218,329 @@ mod tests {
         assert!(check(0, 0, 0).is_err());
         assert!(check(1024, 16, 0).is_err());
         assert!(check(0, usize::MAX, 0).is_err());
+    }
+
+    #[test]
+    fn qwen4_v2_cpu_store_inspect_and_incremental_lifecycle() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use crate::prefix_cache::ssd_cache::format::{GuaranteeTier, RngAlgo};
+        use crate::prefix_cache::ssd_cache::inspect_v2::inspect_v2_store;
+        use crate::prefix_cache::ssd_cache::v2_store::{V2Selector, V2Store, V2StoreConfig};
+
+        struct TempDir(std::path::PathBuf);
+        impl TempDir {
+            fn new() -> Self {
+                static NEXT: AtomicU64 = AtomicU64::new(0);
+                let path = std::env::temp_dir().join(format!(
+                    "bare-qwen4-v2-e2e-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                std::fs::create_dir_all(&path).unwrap();
+                Self(path)
+            }
+        }
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        struct CpuQwen4Lane {
+            layout: Qwen4MutableLayout,
+            compat: BareCompatSpec,
+            slots: PageSlots,
+            lane: usize,
+            phys_pages: Vec<Vec<u8>>,
+            tokens: Vec<u32>,
+            state: Qwen4MutableState,
+            sampler: Option<SamplerWire>,
+            pending: Option<(Vec<u32>, Option<SamplerWire>)>,
+        }
+
+        impl CpuQwen4Lane {
+            fn new(layout: Qwen4MutableLayout, id: &Qwen4CompatIdentity, num_phys: usize) -> Self {
+                let compat = qwen4_compat_spec(&layout, id).unwrap();
+                let raw = compat.raw_page_bytes as usize;
+                let state = Qwen4MutableState::zeroed(&layout, 0).unwrap();
+                Self {
+                    layout,
+                    compat,
+                    slots: PageSlots::new(num_phys as i32, 2, num_phys),
+                    lane: 0,
+                    phys_pages: vec![vec![0u8; raw]; num_phys],
+                    tokens: Vec::new(),
+                    state,
+                    sampler: None,
+                    pending: None,
+                }
+            }
+
+            fn active_pos(&self) -> usize {
+                self.pending
+                    .as_ref()
+                    .map_or(self.tokens.len(), |(t, _)| t.len())
+            }
+
+            fn fill_page(&mut self, logical: usize, seed: u8) {
+                let phys = self.slots.lanes[self.lane][logical] as usize;
+                for (i, b) in self.phys_pages[phys].iter_mut().enumerate() {
+                    *b = seed.wrapping_add((i * 13 + i / 7) as u8);
+                }
+            }
+
+            fn page_bytes(&self, logical: usize) -> &[u8] {
+                let phys = self.slots.lanes[self.lane][logical] as usize;
+                &self.phys_pages[phys]
+            }
+        }
+
+        impl HybridPageSource for CpuQwen4Lane {
+            fn compat_spec(&self) -> BareCompatSpec {
+                self.compat.clone()
+            }
+            fn committed_tokens(&self) -> &[u32] {
+                &self.tokens
+            }
+            fn full_page_count(&self) -> usize {
+                self.active_pos() / self.layout.page_size
+            }
+            fn tail_kv_tokens(&self) -> u16 {
+                (self.active_pos() % self.layout.page_size) as u16
+            }
+            fn scoped_page_id(&self, logical_page: usize) -> Result<ScopedPageId, String> {
+                let phys = *self.slots.lanes[self.lane]
+                    .get(logical_page)
+                    .ok_or("missing logical page")?;
+                self.slots.meta.current_id(phys as u32).map_err(|e| e.to_string())
+            }
+            fn page_meta_table(&self) -> &PageMetaTable {
+                &self.slots.meta
+            }
+            fn page_meta_table_mut(&mut self) -> &mut PageMetaTable {
+                &mut self.slots.meta
+            }
+            fn gather_full_page(
+                &self,
+                logical_page: usize,
+                expected_id: ScopedPageId,
+                dst_aligned: &mut [u8],
+            ) -> Result<(), String> {
+                let current = self.scoped_page_id(logical_page)?;
+                if current != expected_id {
+                    return Err(format!("gather page id: got {current:?}, expected {expected_id:?}"));
+                }
+                let raw = self.compat.raw_page_bytes as usize;
+                dst_aligned[..raw].copy_from_slice(&self.phys_pages[current.slot as usize]);
+                dst_aligned[raw..].fill(0);
+                Ok(())
+            }
+            fn mutable_state_bytes(&self) -> usize {
+                qwen4_mutable_state_bytes(&self.layout, self.active_pos()).unwrap()
+            }
+            fn gather_mutable_state(&self, dst: &mut [u8]) -> Result<(), String> {
+                pack_qwen4_mutable_state(&self.layout, self.active_pos(), &self.state, dst)
+                    .map(|_| ())
+            }
+            fn export_sampler(&self) -> Option<SamplerWire> {
+                self.sampler.clone()
+            }
+            fn begin_restore(
+                &mut self,
+                committed_tokens: &[u32],
+                full_page_count: usize,
+                tail_kv_tokens: u16,
+                sampler: Option<&SamplerWire>,
+            ) -> Result<Vec<ScopedPageId>, String> {
+                check_restore_shape(
+                    committed_tokens.len(),
+                    full_page_count,
+                    tail_kv_tokens,
+                    self.layout.page_size,
+                    self.slots.lanes.len() * 1024,
+                )?;
+                self.slots.truncate(self.lane, 0);
+                self.slots
+                    .reserve(self.lane, committed_tokens.len().div_ceil(self.layout.page_size))?;
+                self.tokens.clear();
+                self.sampler = None;
+                self.pending = Some((committed_tokens.to_vec(), sampler.cloned()));
+                (0..full_page_count).map(|p| self.scoped_page_id(p)).collect()
+            }
+            fn scatter_full_page(
+                &mut self,
+                logical_page: usize,
+                target_id: ScopedPageId,
+                src_aligned: &[u8],
+            ) -> Result<(), String> {
+                let current = self.scoped_page_id(logical_page)?;
+                if current != target_id {
+                    return Err(format!("scatter page id: got {current:?}, expected {target_id:?}"));
+                }
+                let raw = self.compat.raw_page_bytes as usize;
+                self.phys_pages[current.slot as usize].copy_from_slice(&src_aligned[..raw]);
+                Ok(())
+            }
+            fn scatter_mutable_state(&mut self, src: &[u8]) -> Result<(), String> {
+                self.state = unpack_qwen4_mutable_state(&self.layout, self.active_pos(), src)?;
+                Ok(())
+            }
+            fn finish_restore(&mut self) -> Result<(), String> {
+                let (tokens, sampler) = self
+                    .pending
+                    .take()
+                    .ok_or("no restore in progress")?;
+                self.tokens = tokens;
+                self.sampler = sampler;
+                Ok(())
+            }
+            fn abort_and_invalidate(&mut self) {
+                self.slots.truncate(self.lane, 0);
+                self.tokens.clear();
+                self.sampler = None;
+                self.pending = None;
+            }
+        }
+
+        let dir = TempDir::new();
+        let layout = small(Some((2, 8, 16)));
+        let id = identity();
+        let sampler = SamplerWire {
+            rng_algo: RngAlgo::SplitMix64,
+            rng_state: 0x1234_5678_9abc_def0,
+            initial_seed: Some(77),
+            temperature_bits: 0.8f32.to_bits(),
+            top_p_bits: 0.95f32.to_bits(),
+            top_k: 32,
+            presence_penalty_bits: 0.1f32.to_bits(),
+            repetition_penalty_bits: 1.05f32.to_bits(),
+            prompt_len: 100,
+            history_enabled: true,
+            prompt_only_tokens: vec![1, 5, 9],
+            generated_tokens: vec![2, 6],
+        };
+
+        let mut store = V2Store::open_with_config(V2StoreConfig {
+            dir: dir.0.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Turn 1: 145 tokens = 2 full pages + 17-token tail.
+        let mut lane = CpuQwen4Lane::new(layout.clone(), &id, 6);
+        lane.slots.reserve(0, 145usize.div_ceil(64)).unwrap();
+        lane.fill_page(0, 0x11);
+        lane.fill_page(1, 0x22);
+        lane.tokens = (1..=145).collect();
+        lane.state = patterned(&layout, 145);
+        lane.sampler = Some(sampler.clone());
+        let turn1 = store
+            .save_pinned(&mut lane, None, Some("turn1"), GuaranteeTier::BitwiseContinuation)
+            .unwrap();
+        assert_eq!((turn1.reused_pages, turn1.written_pages), (0, 2));
+
+        // Turn 2: 197 tokens = 3 full pages + 5-token tail, reusing pages 0 and 1.
+        lane.slots.reserve(0, 197usize.div_ceil(64)).unwrap();
+        lane.fill_page(2, 0x33);
+        lane.tokens = (1..=197).collect();
+        lane.state = patterned(&layout, 197);
+        let turn2 = store
+            .save_pinned(
+                &mut lane,
+                Some(turn1.ckpt_id),
+                Some("latest"),
+                GuaranteeTier::BitwiseContinuation,
+            )
+            .unwrap();
+        assert_eq!((turn2.reused_pages, turn2.written_pages), (2, 1));
+        let expected_pages = [
+            lane.page_bytes(0).to_vec(),
+            lane.page_bytes(1).to_vec(),
+            lane.page_bytes(2).to_vec(),
+        ];
+        let expected_state = lane.state.clone();
+        let expected_tokens = lane.tokens.clone();
+
+        // Read-only inspection succeeds while V2Store holds StoreLock.
+        let status = inspect_v2_store(&dir.0).unwrap();
+        assert!(status.pins_log_valid);
+        assert_eq!(status.checkpoints.len(), 2);
+        assert_eq!(status.checkpoints[0].tags, vec!["turn1".to_string()]);
+        assert_eq!(status.checkpoints[1].tags, vec!["latest".to_string()]);
+        assert!(status.checkpoints[0].manifest_valid);
+        assert!(status.checkpoints[1].manifest_valid);
+        assert_eq!(status.checkpoints[0].missing_segments, 0);
+        assert_eq!(status.checkpoints[1].missing_segments, 0);
+
+        // Reopen, verify, and restore into a fresh lane.
+        drop(store);
+        let mut store = V2Store::open_with_config(V2StoreConfig {
+            dir: dir.0.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let verified = store.verify(V2Selector::Tag("latest")).unwrap();
+        assert_eq!(verified.verified_pages, 3);
+        assert!(verified.mutable_state_ok);
+
+        let mut restored = CpuQwen4Lane::new(layout.clone(), &id, 6);
+        let report = store
+            .restore_by_selector(
+                V2Selector::Tag("latest"),
+                &mut restored,
+                GuaranteeTier::BitwiseContinuation,
+                false,
+            )
+            .unwrap();
+        assert_eq!(report.achieved_tier, GuaranteeTier::BitwiseContinuation);
+        assert_eq!(report.restored_tokens, 197);
+        assert_eq!(report.restored_pages, 3);
+        assert_eq!(report.tail_kv_tokens, 5);
+        assert_eq!(restored.tokens, expected_tokens);
+        assert_eq!(restored.state, expected_state);
+        assert_eq!(restored.sampler.as_ref(), Some(&sampler));
+        for (i, want) in expected_pages.iter().enumerate() {
+            assert_eq!(restored.page_bytes(i), want.as_slice());
+        }
+
+        // Async LRU spill, strict prefix match, mid-page truncate, unpin, and GC.
+        assert!(store.enqueue_lru_spill(&restored).unwrap());
+        assert_eq!(store.finish_lru_spills(&mut restored).unwrap(), 1);
+        let longer_prompt: Vec<u32> = (1..=229).collect();
+        let hit = store
+            .best_prefix_match(
+                &longer_prompt,
+                &restored.compat_spec(),
+                GuaranteeTier::BitwiseContinuation,
+                false,
+            )
+            .unwrap();
+        assert_eq!(hit.ckpt_id, Some(turn2.ckpt_id));
+        assert_eq!(hit.matched_tokens, 197);
+        assert_eq!(hit.source_tier, GuaranteeTier::BitwiseContinuation);
+
+        let p0 = restored.scoped_page_id(0).unwrap();
+        let p1 = restored.scoped_page_id(1).unwrap();
+        let p2_old = restored.scoped_page_id(2).unwrap();
+        restored.slots.truncate_rows(0, 150, 64);
+        assert!(matches!(
+            restored.page_meta_table().backing(p0),
+            Ok(PageBackingState::Backed { .. })
+        ));
+        assert!(matches!(
+            restored.page_meta_table().backing(p1),
+            Ok(PageBackingState::Backed { .. })
+        ));
+        assert!(matches!(
+            restored.page_meta_table().backing(p2_old),
+            Err(PageStateError::StaleGeneration { .. })
+        ));
+
+        store.unpin_checkpoint(turn1.ckpt_id).unwrap();
+        store.unpin_checkpoint(turn2.ckpt_id).unwrap();
+        // The LRU entry still holds read guards on the borrowed pinned segments.
+        let (deleted, _) = store.gc_unreachable_segments(&mut restored.slots.meta).unwrap();
+        assert_eq!(deleted, 0);
     }
 
     #[test]
