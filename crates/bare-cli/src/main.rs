@@ -53,6 +53,9 @@ mod workspace_index;
 mod xray_cli;
 mod xray_tap;
 mod cache_v2_cli;
+// INTEGRATE: remove allow(dead_code) when wiring into chat_cli
+#[allow(dead_code)]
+mod checkpoint_http;
 use workspace_index::CodrafterFlags;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
