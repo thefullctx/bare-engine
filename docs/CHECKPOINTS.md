@@ -1,10 +1,10 @@
 # `.bssd` v2 Checkpoints
 
-Grounded in `master` at `82fb0561099b70a8135132f661f510a9986b5446`:
-`crates/bare-server/src/checkpoints.rs`, `crates/bare-server/src/lib.rs`,
-`crates/bare-server/src/scheduler.rs`, `crates/bare-cli/src/cache_v2_cli.rs`,
-`crates/bare-cli/src/chat_checkpoints.rs`, `crates/bare-cli/src/qwen4_cli.rs`,
-`crates/bare-cli/src/main.rs`.
+Grounded in the Wave 5 `.bssd` v2 adapters:
+`crates/bare-model/src/qwen4_v2.rs`, `crates/bare-model/src/muse_glimmer/v2_adapter.rs`,
+`crates/bare-model/src/qwen35/v2_adapter.rs`, `crates/bare-model/src/qwen3_moe_v2.rs`,
+`crates/bare-model/src/inkling2_v2.rs`, `scripts/bare_checkpoint.py`, and
+`scripts/verify_bssd_v2_gpu.sh`.
 
 ## 1. Architecture & Guarantees
 
@@ -55,17 +55,19 @@ requires the exact execution mode (`--mode exact`) and a matching runtime build.
 
 ## 2. Model Support Matrix
 
-| Model | Lanes | KV | v2 adapter | Status at `82fb056` |
+| Model | Lanes | KV | v2 adapter | Status |
 | --- | --- | --- | --- | --- |
 | Qwen4 MoE | single-lane and multi-lane (`--batch-lanes 1..=16`) | BF16 / FP8 dense | `crates/bare-model/src/qwen4_v2.rs` | live |
 | Muse Glimmer | single-lane and multi-lane (`--batch-lanes` up to 8) | BF16 and NVFP4 global KV (`--nvfp4-kv`) | `crates/bare-model/src/muse_glimmer/v2_adapter.rs` | live |
-| Qwen3.5 | 1 | FP8 E4M3 (calibrated) | v1 `SsdStateSource` only | v2 being finalized |
-| Qwen3-MoE | 1 | BF16 | v1 `SsdStateSource` only (`qwen3_moe.rs`) | v2 being finalized |
-| Inkling-2 Loop | up to 8 | BF16 | v1 `SsdStateSource` only (`engine.rs`) | v2 being finalized |
+| Qwen3.5 | single-lane | FP8 E4M3 (calibrated) + GDN/MTP mutable state | `crates/bare-model/src/qwen35/v2_adapter.rs` | live |
+| Qwen3-MoE | single-lane | BF16 | `crates/bare-model/src/qwen3_moe_v2.rs` | live |
+| Inkling-2 Loop | single-lane (`--batch-lanes 1`, target-only and DSpark) | BF16 | `crates/bare-model/src/inkling2_v2.rs` | live |
 
-Only the Qwen4 and Muse Glimmer adapters implement the v2 `HybridPageSource` contract at
-this commit; the Wave 5 adapters for Qwen3.5, Qwen3-MoE and Inkling-2 Loop are still the
-v1 single-file path and are not yet wired to `V2Store`.
+All five model families implement `HybridPageSource` and `V2Store`. Muse Glimmer
+also spills a prompt-boundary snapshot after reasoning turns, so clients that omit
+reasoning blocks still get an SSD hit across restarts. Inkling-2 multi-lane
+(`--batch-lanes 2..=8`) uses a separate paged KV pool and does not expose
+checkpoints.
 
 ## 3. `bare serve` HTTP Checkpoint Admin API
 
@@ -185,6 +187,12 @@ Add `-w '%{http_code}\n'` to read the status code, which is the fastest way for 
 harness (Claude Code, Hermes) to branch: `201` after save, `200` after the other four,
 `404` for a stale tag, `409` for an incompatible or busy store.
 
+### Harness CLI (`scripts/bare_checkpoint.py`)
+
+A zero-dependency Python 3 CLI over the same routes, for coding agents such as
+Claude Code and Hermes: `list`, `save`, `restore`, `verify` and `unpin`, with
+`--url`, `--api-key` / `BARE_API_KEY`, and `--json` for machine-readable output.
+
 ## 4. `bare chat` Slash Commands
 
 `/help checkpoints` prints the built-in help (`CHAT_CHECKPOINT_HELP`).
@@ -238,12 +246,14 @@ bare run /models/qwen4 --prompt "continue" \
 | `BARE_SSD_CACHE_DIR` / `BARE_SSD_CACHE_GB` | Same as the two flags; the flags win. |
 | `BARE_QWEN4_SAVE_CHECKPOINT=<tag>` | Saves once after the run under this tag. |
 | `BARE_QWEN4_RESTORE_CHECKPOINT=<id:N|tag>` | Restores before the first prompt. |
+| `--save-checkpoint <tag>` | Saves once after the run under this tag. Live for Muse Glimmer and Qwen4. |
+| `--restore-checkpoint <id:N|tag>` | Restores before the first prompt. Live for Muse Glimmer and Qwen4. |
 
 Notes:
 
-* The `--save-checkpoint` / `--restore-checkpoint` CLI flags are **landing separately**
-  from the env vars: at this commit `bare run` reads the two `BARE_QWEN4_*` variables, and
-  the flag names above are the ones the parser will accept.
+* The `--save-checkpoint` / `--restore-checkpoint` CLI flags are **live** for Muse
+  Glimmer and Qwen4, alongside `BARE_QWEN4_SAVE_CHECKPOINT` and
+  `BARE_QWEN4_RESTORE_CHECKPOINT`; CLI flags take precedence over the Qwen4 env vars.
 * A save tag is validated with `validate_checkpoint_tag`; a bad tag is a hard error.
 * Structured runs are limited: `a bitwise checkpoint cannot capture structured grammar
   state`, and a checkpoint cannot resume a structured sampler without its grammar state.
@@ -277,3 +287,12 @@ bare cache prune-legacy [--dir <path>]              delete top-level legacy .bss
 > `state.lock` per directory, so two servers pointed at the same directory contend on that
 > lock and share one LRU. Give every `bare serve` (and every `bare run` that saves) its own
 > directory, for example `/nvme/bare/qwen4-a` and `/nvme/bare/muse-b`.
+
+## 7. GB10 GPU Verification
+
+`scripts/verify_bssd_v2_gpu.sh` runs the ignored `.bssd` v2 GPU tests for all five
+model families (qwen4, muse, qwen35, inkling2, qwen3_moe). Use `--dry-run` to print
+the planned commands without taking the lock or running cargo, and `--only <name>`
+to run a single target. Real runs serialize GPU work behind
+`flock -x /tmp/bare-gpu.lock` and refuse to touch the GPU while a live `bare serve`
+holds it, unless `--allow-live-serve` is given.
