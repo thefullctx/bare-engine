@@ -11,7 +11,7 @@ pub(super) struct Draft {
     arena: DeviceBuffer,
     offsets: MtpOffsets,
     dense: InklingKernels,
-    kv: DeviceBuffer,
+    pub(super) kv: DeviceBuffer,
     scale: DeviceBuffer,
     pub(super) hidden: DeviceBuffer,
     scores: DeviceBuffer,

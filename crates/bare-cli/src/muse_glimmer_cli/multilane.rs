@@ -180,6 +180,22 @@ impl MultiLaneBackend {
         })
     }
 
+    /// Store the end of the prompt that the finished turn of `lane` answered. See
+    /// [`V2Cache::spill_boundary`].
+    fn spill_boundary(&self, lane: usize) -> Result<bool, String> {
+        // The spill of the turn has the pages of the prompt. The other lanes go on meanwhile.
+        while !self.v2().map_or(Ok(true), |mut v2| v2.landed(lane, false))? {
+            std::thread::sleep(SPILL_POLL);
+        }
+        self.gate.turn().run(|e| {
+            let boundary = e.with_lane(lane, |e, cache| Ok(cache.prompt_boundary(e)))?;
+            let Some(boundary) = boundary else { return Ok(false) };
+            e.with_lane_v2(lane, |e, table| {
+                self.v2().map_or(Ok(false), |mut v2| v2.spill_boundary(lane, e, table, boundary))
+            })
+        })
+    }
+
     /// `Backend::generate` on one of the lanes. Also returns the lane.
     fn generate(
         &self,
@@ -364,15 +380,23 @@ impl MultiLaneBackend {
             Ok((stats, held)) => (Ok(stats), Some(held)),
             Err(e) => (Err(e), None),
         };
+        // The next prompt may leave the reasoning out.
+        let reasoned = result.as_ref().is_ok_and(|stats| stats.reasoning_tokens.is_some());
         let delivered = job.finish(index, result);
         let Some(held) = held else { return false };
         if self.v2_store.is_some() {
-            let store = || self.spill(held.lane);
-            let stored = catch_unwind(AssertUnwindSafe(store)).unwrap_or_else(|_| Err("panic".into()));
-            job.record_post_turn_spill(stored.unwrap_or_else(|e| {
-                eprintln!("[muse-prefix-cache] SSD spill failed: {e}");
-                false
-            }));
+            let attempt = |store: &dyn Fn() -> Result<bool, String>| {
+                let stored = catch_unwind(AssertUnwindSafe(store)).unwrap_or_else(|_| Err("panic".into()));
+                stored.unwrap_or_else(|e| {
+                    eprintln!("[muse-prefix-cache] SSD spill failed: {e}");
+                    false
+                })
+            };
+            let mut stored = attempt(&|| self.spill(held.lane));
+            if reasoned {
+                stored |= attempt(&|| self.spill_boundary(held.lane));
+            }
+            job.record_post_turn_spill(stored);
         }
         delivered
     }

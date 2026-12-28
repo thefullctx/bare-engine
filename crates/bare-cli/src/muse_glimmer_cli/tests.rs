@@ -518,6 +518,58 @@ fn muse_glimmer_e2e_images_with_dflash2() {
     assert!(chunked.content.to_lowercase().contains("red"), "{}", chunked.content);
 }
 
+/// A stored prompt is only found if every token of it starts the next one, so leaving out the
+/// reasoning must not change how its end is split into tokens.
+#[test]
+#[ignore = "requires MUSE_GLIMMER_DIR tokenizer (CPU only)"]
+fn a_prompt_without_the_reasoning_still_starts_with_the_last_one() {
+    let tok = tokenizer(Path::new(&std::env::var("MUSE_GLIMMER_DIR").unwrap())).unwrap();
+    let ids = |p: &GenerateParams| request_prompt(&tok, p, None, 4096, &load_image).unwrap().ids;
+    let tool = json!({"type":"function","function":{"name":"add","description":"Add","parameters":{
+        "type":"object","properties":{"a":{"type":"integer"}}}}});
+    for tools in [None, Some(vec![tool])] {
+        let mut p = low_effort("What is 2+3?", 64);
+        p.tools = tools.clone();
+        let first = ids(&p);
+        let mut replies = vec![json!({"role":"assistant","content":"5"})];
+        if tools.is_some() {
+            replies.push(json!({"role":"assistant","content":"","tool_calls":[
+                {"id":"call_1","type":"function","function":{"name":"add","arguments":"{\"a\":2}"}}]}));
+        }
+        for reply in replies {
+            let mut next = GenerateParams { messages: p.messages.clone(), ..low_effort("", 64) };
+            next.tools = tools.clone();
+            next.messages.push(reply);
+            next.messages.push(json!({"role":"user","content":"And 3+4?"}));
+            let next = ids(&next);
+            assert!(next.len() > first.len() && next.starts_with(&first));
+        }
+    }
+}
+
+/// After a restart, a client that drops the reasoning finds the end of the last prompt on SSD.
+#[test]
+#[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
+fn muse_glimmer_e2e_ssd_restart_without_the_reasoning() {
+    let ssd = TestDir::new("muse-e2e-boundary");
+    let options = || MuseOptions { ssd_cache: Some(SsdCacheConfig::new(&ssd.0, 4 << 30)), ..Default::default() };
+    let mut p = low_effort("What is 17*23? Think first, then answer with the number.", 512);
+    let mut backend = load(true, options());
+    let first = turn(&mut backend, &p);
+    assert!(first.stats.reasoning_tokens.is_some());
+    assert!(backend.after_turn());
+    drop(backend);
+    p.messages.push(json!({"role":"assistant","content":first.content}));
+    p.messages.push(json!({"role":"user","content":"Now add 9."}));
+    let mut backend = load(true, options());
+    let next = turn(&mut backend, &p);
+    assert!(next.stats.ssd_restored);
+    assert_eq!(next.stats.cached_tokens, first.stats.prompt_tokens);
+    // The same tokens follow without any cache.
+    drop(backend);
+    assert_eq!(turn(&mut load(true, MuseOptions::default()), &p).ids, next.ids);
+}
+
 /// A tool call, a server restart, and the tool's answer on the conversation restored from SSD.
 #[test]
 #[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
@@ -1319,6 +1371,107 @@ mod checkpoints {
         // Another format shares the directory but not the entries.
         let other = MuseOptions { nvfp4_kv: true, ..options };
         assert!(open(&dir, &other, 1).lookup(&prompt, 0).is_none());
+    }
+
+    /// The end of the prompt of a [`Fake`] turn, as `MusePromptSource` presents it.
+    struct Boundary<'a>(&'a mut Fake, Vec<u32>);
+
+    impl HybridPageSource for Boundary<'_> {
+        fn compat_spec(&self) -> BareCompatSpec {
+            self.0.compat_spec()
+        }
+        fn committed_tokens(&self) -> &[u32] {
+            &self.1
+        }
+        fn full_page_count(&self) -> usize {
+            self.1.len() / MUSE_V2_PAGE_TOKENS
+        }
+        fn tail_kv_tokens(&self) -> u16 {
+            (self.1.len() % MUSE_V2_PAGE_TOKENS) as u16
+        }
+        fn scoped_page_id(&self, page: usize) -> Result<ScopedPageId, String> {
+            self.0.scoped_page_id(page)
+        }
+        fn page_meta_table(&self) -> &PageMetaTable {
+            &self.0.table
+        }
+        fn page_meta_table_mut(&mut self) -> &mut PageMetaTable {
+            &mut self.0.table
+        }
+        fn gather_full_page(&self, page: usize, id: ScopedPageId, dst: &mut [u8]) -> Result<(), String> {
+            self.0.gather_full_page(page, id, dst)
+        }
+        fn mutable_state_bytes(&self) -> usize {
+            self.0.mutable_state_bytes()
+        }
+        fn gather_mutable_state(&self, dst: &mut [u8]) -> Result<(), String> {
+            dst.fill(self.1.len() as u8);
+            Ok(())
+        }
+        fn begin_restore(
+            &mut self,
+            _: &[u32],
+            _: usize,
+            _: u16,
+            _: Option<&SamplerWire>,
+        ) -> Result<Vec<ScopedPageId>, String> {
+            unreachable!()
+        }
+        fn scatter_full_page(&mut self, _: usize, _: ScopedPageId, _: &[u8]) -> Result<(), String> {
+            unreachable!()
+        }
+        fn scatter_mutable_state(&mut self, _: &[u8]) -> Result<(), String> {
+            unreachable!()
+        }
+        fn finish_restore(&mut self) -> Result<(), String> {
+            unreachable!()
+        }
+        fn abort_and_invalidate(&mut self) {}
+    }
+
+    /// A client may send the reasoning back or leave it out. Either prompt continues something
+    /// on disk after a restart, and the pages that both share are there once.
+    #[test]
+    fn a_reasoning_turn_and_its_prompt_are_both_found_after_a_restart() {
+        const PROMPT: usize = 150;
+        const TURN: usize = 290;
+        let (dir, options) = (TestDir::new("muse-v2-boundary"), options(false, ExecMode::Exact));
+        let mut cache = open(&dir, &options, 1);
+        let mut source = Fake::new(&options, (0..TURN as u32).collect());
+        assert!(cache.spill_from(0, &mut source).unwrap());
+        assert_eq!(cache.landed(0, true), Ok(true));
+        assert_eq!(source.gathered.get(), TURN / MUSE_V2_PAGE_TOKENS);
+        let segment_bytes = || -> u64 {
+            let files = walk(&dir.0).into_iter().filter(|p| p.parent().is_some_and(|d| d.ends_with("seg")));
+            files.map(|p| p.metadata().unwrap().len()).sum()
+        };
+        let written = segment_bytes();
+        assert!(written >= 4 * u64::from(source.compat.stored_page_bytes), "{written}");
+        let prompt = source.tokens[..PROMPT].to_vec();
+        assert!(cache.spill_from(0, &mut Boundary(&mut source, prompt.clone())).unwrap());
+        assert_eq!(cache.landed(0, true), Ok(true));
+        assert_eq!(source.gathered.get(), TURN / MUSE_V2_PAGE_TOKENS, "the prompt's pages were copied again");
+        assert_eq!(segment_bytes(), written);
+        assert!(source.segments()[..PROMPT / MUSE_V2_PAGE_TOKENS].iter().all(Option::is_some));
+        drop(cache);
+
+        let mut cache = open(&dir, &options, 1);
+        let kept = [&source.tokens[..], &[7, 8, 9]].concat();
+        let stripped = [&prompt[..], &[1000, 1001, 1002]].concat();
+        for (next, matched) in [(&kept, TURN), (&stripped, PROMPT)] {
+            let hit = cache.lookup(next, 0).unwrap();
+            assert_eq!((hit.matched_tokens, hit.lru_id.is_some()), (matched, true));
+            let mut target = Fake::new(&options, Vec::new());
+            cache.restore_hit_into(&mut target, &hit).unwrap();
+            assert_eq!(target.tokens, next[..matched]);
+            let pages: Vec<_> = (0..matched / MUSE_V2_PAGE_TOKENS).map(|page| source.page(page)).collect();
+            assert!(target.scattered == pages);
+        }
+    }
+
+    fn walk(dir: &Path) -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+        entries.flat_map(|p| if p.is_dir() { walk(&p) } else { vec![p] }).collect()
     }
 
     /// The store marks pages by slot and generation, which are the same in every lane.

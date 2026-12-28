@@ -1,24 +1,42 @@
 //! Single-sequence text entry points for the dense hybrid checkpoint.
 use std::{
     borrow::Cow,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{atomic::AtomicUsize, Arc},
     time::Instant,
 };
 
+use crate::muse_glimmer_cli::v2::{self, V2Cache};
 use crate::xray_tap::Tracer;
 use bare_cuda::{CudaContext, CudaDevice};
 use bare_model::{
     generate_stream,
     model_engine::generate_prefilled_stream,
+    prefix_cache::ssd_cache::{
+        checksum,
+        format::{quant_flags, BareCompatSpec, ExecModeWire, GuaranteeTier, SamplerWire},
+        page_state::PageMetaTable,
+        sampler_bridge::runtime_build_sha256,
+        v2_store::{V2PrefixHit, V2RestoreReport},
+        SsdCacheConfig,
+    },
     qwen35::{
-        is_generation_eos, Qwen35Archive, Qwen35Binding, Qwen35Config, Qwen35Engine, PREFILL_CHUNK,
+        is_generation_eos,
+        v2_adapter::{
+            invalidate_page_meta_from_pos, qwen35_engine_spec, HybridPageSource, Qwen35CompatIdentity,
+            Qwen35HybridAdapter, QWEN35_V2_PAGE_TOKENS,
+        },
+        Qwen35Archive, Qwen35Binding, Qwen35Config, Qwen35Engine, MTP_FILE, PREFILL_CHUNK,
     },
     tokenizer::{ByteLevelDecoder, Qwen35ChatTemplate},
     xray::Tap,
     BareModelEngine, BareTokenizer, GenOutput, Qwen4StreamEvent, Qwen4StreamParser, SamplingParams,
 };
 use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig};
+use bare_server::checkpoints::{
+    CheckpointError, CheckpointSelectorDto, CheckpointSummaryDto, RestoreCheckpointRequest,
+    RestoreCheckpointResponse, SaveCheckpointRequest, SaveCheckpointResponse, VerifyCheckpointResponse,
+};
 use bare_server::{
     serve_http_with_config, GenerateParams, GenerateStats, InferenceBackend, RequestValidator,
     ServeConfig, SoloSpecStats, StreamEvent,
@@ -198,6 +216,210 @@ pub(super) enum Accelerator {
     SoloSpec(std::path::PathBuf),
 }
 
+/// Fingerprint of files that replacing or modifying changes, without reading them.
+fn stamp_files(label: &str, files: &[PathBuf]) -> Result<[u8; 16], String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut stamps = label.to_owned();
+    for path in files {
+        let meta = path.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+        let stamp = [meta.dev(), meta.ino(), meta.len(), meta.mtime() as u64, meta.mtime_nsec() as u64];
+        stamps.push_str(&format!(" {stamp:?}"));
+    }
+    let mut out = [0; 16];
+    out[..8].copy_from_slice(&checksum(stamps.as_bytes()).to_le_bytes());
+    out[8..].copy_from_slice(&checksum(format!("bssd-v2 {stamps}").as_bytes()).to_le_bytes());
+    Ok(out)
+}
+
+/// What a checkpoint must share with this process to be restored.
+fn compat_identity(dir: &Path, accelerator: &Accelerator) -> Result<Qwen35CompatIdentity, String> {
+    let mut model_fingerprint = bare_model::checkpoint_fingerprint(dir)?;
+    if !dir.join("model.safetensors.index.json").is_file() {
+        // The fingerprint then covers no weights.
+        let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let mut files: Vec<_> = entries
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "safetensors") && !p.ends_with(MTP_FILE))
+            .collect();
+        files.sort();
+        model_fingerprint = stamp_files(&format!("target {model_fingerprint:?}"), &files)?;
+    }
+    // SoloSpec keeps no state besides the tokens.
+    let drafter_fp = match accelerator {
+        Accelerator::Target | Accelerator::SoloSpec(_) => [0; 16],
+        // The state does not depend on the draft depth.
+        Accelerator::Mtp(_) => stamp_files("mtp", &[dir.join(MTP_FILE)])?,
+        Accelerator::Dflash2(path) => {
+            stamp_files("dflash2", &["config.json", "model.safetensors"].map(|f| path.join(f)))?
+        }
+    };
+    Ok(Qwen35CompatIdentity {
+        exec_mode: ExecModeWire::Exact,
+        quant_flags: if drafter_fp == [0; 16] { 0 } else { quant_flags::HAS_DRAFTER },
+        sm_arch_code: v2::SM_ARCH_CODE,
+        model_fingerprint,
+        adapter_fp: [0; 16],
+        drafter_fp,
+        runtime_build_sha256: runtime_build_sha256(),
+    })
+}
+
+/// The `.bssd` v2 store behind a [`Backend`], and which pages of its engine are in there.
+///
+/// Sampled turns do not maintain the state of a drafter, so they are stored under a spec of
+/// their own. Only greedy turns of an engine with such a drafter depend on that state.
+struct Ssd {
+    cache: V2Cache<Qwen35CompatIdentity>,
+    target: BareCompatSpec,
+    /// `None` without a drafter that keeps state.
+    drafted: Option<BareCompatSpec>,
+    table: PageMetaTable,
+    /// The spec of the copies in `table`. Checkpoints cannot refer to pages of another one.
+    copies: Option<BareCompatSpec>,
+}
+
+impl Ssd {
+    fn open(
+        cfg: &SsdCacheConfig,
+        identity: Qwen35CompatIdentity,
+        target: BareCompatSpec,
+        drafted: Option<BareCompatSpec>,
+        capacity: usize,
+    ) -> Result<Option<Self>, String> {
+        let cache = V2Cache::open_unless_locked(cfg, identity, target.clone(), 1)?;
+        Ok(cache.map(|cache| Self {
+            cache,
+            target,
+            drafted,
+            table: PageMetaTable::new(capacity.div_ceil(QWEN35_V2_PAGE_TOKENS)),
+            copies: None,
+        }))
+    }
+
+    fn for_engine(
+        cfg: &SsdCacheConfig,
+        dir: &Path,
+        accelerator: &Accelerator,
+        engine: &Qwen35Engine,
+    ) -> Result<Option<Self>, String> {
+        let identity = compat_identity(dir, accelerator)?;
+        let target = qwen35_engine_spec(engine, &identity, false)?.ok_or("no qwen3_5 target state")?;
+        let drafted = match identity.quant_flags & quant_flags::HAS_DRAFTER {
+            0 => None,
+            _ => qwen35_engine_spec(engine, &identity, true)?,
+        };
+        Self::open(cfg, identity, target, drafted, engine.max_seq_len())
+    }
+
+    /// The page table for state of `spec`. The one left behind has no copies, so it stays right
+    /// if this one never comes back.
+    fn take_table(&mut self, spec: BareCompatSpec) -> PageMetaTable {
+        if self.copies.as_ref() != Some(&spec) {
+            self.table.reset_all();
+            self.copies = Some(spec);
+        }
+        let table = self.table.clone();
+        self.table.reset_all();
+        table
+    }
+
+    /// Lend the live conversation to `f`.
+    fn with_live<R>(
+        &mut self,
+        engine: &mut Qwen35Engine,
+        f: impl FnOnce(&mut V2Cache<Qwen35CompatIdentity>, &mut Qwen35HybridAdapter) -> R,
+    ) -> Result<R, String> {
+        let source = Qwen35HybridAdapter::new(engine, &self.cache.identity)?;
+        let table = self.take_table(source.compat_spec());
+        let mut source = source.with_page_meta(table)?;
+        let result = f(&mut self.cache, &mut source);
+        self.table = source.into_page_meta();
+        Ok(result)
+    }
+
+    /// Lend the engine to `f`, which may restore state of the target alone or, if `drafted`, of
+    /// the drafter as well.
+    fn with_target<R>(
+        &mut self,
+        engine: &mut Qwen35Engine,
+        drafted: bool,
+        f: impl FnOnce(&V2Cache<Qwen35CompatIdentity>, &mut Qwen35HybridAdapter) -> R,
+    ) -> Result<R, String> {
+        let target = Qwen35HybridAdapter::for_restore(engine, &self.cache.identity, drafted)?;
+        // Not the spec that is being restored: `f` may leave the conversation as it is.
+        let held = self.copies.clone();
+        let table = self.table.clone();
+        self.table.reset_all();
+        let mut target = target.with_page_meta(table)?;
+        let result = f(&self.cache, &mut target);
+        let restored = !target.committed_tokens().is_empty();
+        self.copies = if restored { Some(target.compat_spec()) } else { held };
+        self.table = target.into_page_meta();
+        Ok(result)
+    }
+
+    /// The stored conversation that saves more than `known` tokens of `prompt`, and whether it
+    /// has the state of the drafter.
+    fn lookup(&mut self, prompt: &[u32], known: usize, greedy: bool) -> Option<(V2PrefixHit, bool)> {
+        let Self { cache, target, drafted, .. } = self;
+        let with_draft = drafted.as_ref().and_then(|spec| cache.lookup_as(spec, prompt, known));
+        let known = with_draft.as_ref().map_or(known, |hit| hit.matched_tokens);
+        // A greedy turn would start over without the state of its drafter.
+        let alone = if greedy && drafted.is_some() { None } else { cache.lookup_as(target, prompt, known) };
+        alone.map(|hit| (hit, false)).or(with_draft.map(|hit| (hit, true)))
+    }
+
+    /// Replace the conversation in `engine` with `hit`. On failure the engine holds either what
+    /// it did or nothing.
+    fn restore_hit(&mut self, engine: &mut Qwen35Engine, (hit, drafted): &(V2PrefixHit, bool)) -> Result<(), String> {
+        self.with_target(engine, *drafted, |cache, target| cache.restore_hit_into(target, hit))?
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn restore(
+        &mut self,
+        engine: &mut Qwen35Engine,
+        req: &RestoreCheckpointRequest,
+    ) -> Result<(V2RestoreReport, Option<SamplerWire>), CheckpointError> {
+        restore_attempts(self.drafted.is_some(), req, |drafted, req| {
+            self.with_target(engine, drafted, |cache, target| {
+                cache.restore_into(target, req).map(|report| (report, target.export_sampler()))
+            })
+            .map_err(CheckpointError::Io)?
+        })
+    }
+}
+
+/// Try a checkpoint with the state of the drafter first, if there is one, then without. Falls
+/// back to the context only if neither fits.
+fn restore_attempts<R>(
+    has_draft: bool,
+    req: &RestoreCheckpointRequest,
+    mut restore: impl FnMut(bool, &RestoreCheckpointRequest) -> Result<R, CheckpointError>,
+) -> Result<R, CheckpointError> {
+    if has_draft {
+        let exact = RestoreCheckpointRequest { allow_context_fallback: false, ..req.clone() };
+        match restore(true, &exact) {
+            Err(CheckpointError::Incompatible(_)) => {}
+            result => return result,
+        }
+    }
+    restore(false, req)
+}
+
+/// Whether the tokens of a checkpoint can run as a prompt.
+fn check_reprefill(tokens: &[u32], capacity: usize, vocab: usize) -> Result<(), CheckpointError> {
+    let reason = if tokens.is_empty() || tokens.len() > capacity {
+        format!("{} tokens do not fit in a context of {capacity}", tokens.len())
+    } else if let Some(id) = tokens.iter().find(|&&id| id as usize >= vocab) {
+        format!("token {id} is not in the vocabulary of {vocab}")
+    } else {
+        return Ok(());
+    };
+    Err(CheckpointError::Incompatible(format!("cannot run the saved tokens again: {reason}")))
+}
+
 struct Backend {
     engine: Qwen35Engine,
     tokenizer: Arc<BareTokenizer>,
@@ -206,16 +428,22 @@ struct Backend {
     think_end: u32,
     model_id: String,
     tap: Tap,
+    ssd: Option<Ssd>,
+    /// The last turn is not on SSD yet.
+    unsaved: bool,
+    /// Continues the conversation in `engine`, unless something else ran since.
+    sampler: Option<SamplerWire>,
 }
 
 impl Backend {
+    #[cfg(test)]
     fn load(
         dir: &Path,
         context: Option<usize>,
         mem: MemoryGuardConfig,
         accelerator: &Accelerator,
     ) -> Result<Self, String> {
-        Self::load_with_slots(dir, context, mem, accelerator, None)
+        Self::load_with_slots(dir, context, mem, accelerator, None, None)
     }
 
     fn load_with_slots(
@@ -224,6 +452,7 @@ impl Backend {
         mem: MemoryGuardConfig,
         accelerator: &Accelerator,
         prefix_slots: Option<usize>,
+        ssd: Option<SsdCacheConfig>,
     ) -> Result<Self, String> {
         let start = Instant::now();
         let tokenizer = BareTokenizer::from_dir(dir)?;
@@ -265,6 +494,14 @@ impl Backend {
             },
         );
         bare_model::startup::diagnostic(|| load.clone(), |_| load.clone());
+        let ssd = match ssd {
+            Some(cfg) if engine.prefix_slots() > 0 => Ssd::for_engine(&cfg, dir, accelerator, &engine)?,
+            Some(_) => {
+                eprintln!("[qwen35-prefix-cache] no prefix slots; running without SSD cache and checkpoints");
+                None
+            }
+            None => None,
+        };
         Ok(Self {
             engine,
             tokenizer: Arc::new(tokenizer),
@@ -273,6 +510,9 @@ impl Backend {
             think_end,
             model_id: dir.display().to_string(),
             tap: Tap::default(),
+            ssd,
+            unsaved: false,
+            sampler: None,
         })
     }
 
@@ -522,6 +762,54 @@ fn prefill_chunks(suffix: &[u32], thinking: bool, slots: usize) -> impl Iterator
 }
 
 impl Backend {
+    /// Store the last turn on SSD, if that is enabled.
+    fn save_turn(&mut self) -> bool {
+        if !std::mem::take(&mut self.unsaved) || self.engine.resident().is_empty() {
+            return false;
+        }
+        let Some(ssd) = &mut self.ssd else { return false };
+        let stored = ssd.with_live(&mut self.engine, |cache, source| {
+            cache.spill_from(0, source).map_err(|e| e.to_string())
+        });
+        stored.and_then(|stored| stored).unwrap_or_else(|e| {
+            eprintln!("[qwen35-prefix-cache] SSD spill failed: {e}");
+            false
+        })
+    }
+
+    /// Make the live state the longest prefix of `ids` in memory or on SSD. Returns its length
+    /// and whether it came from SSD.
+    fn prepare(&mut self, ids: &[u32], greedy: bool) -> Result<(usize, bool), String> {
+        let mut reuse = self.engine.begin_request(ids, greedy)?;
+        let mut restored = false;
+        let Some(ssd) = &mut self.ssd else { return Ok((reuse, false)) };
+        if let Some(hit) = ssd.lookup(ids, reuse, greedy) {
+            let result = ssd.restore_hit(&mut self.engine, &hit);
+            restored = result.is_ok();
+            if let Err(e) = result {
+                eprintln!("[qwen35-prefix-cache] SSD restore failed: {e}");
+            }
+            // A restore that failed early left the request as it was.
+            if restored || reuse == 0 || self.engine.pos() != reuse {
+                reuse = self.engine.begin_request(ids, greedy)?;
+            }
+        }
+        // The rows from here on are about to be replaced.
+        invalidate_page_meta_from_pos(&mut ssd.table, reuse);
+        Ok((reuse, restored && reuse > 0))
+    }
+
+    /// Run the tokens of a checkpoint as a prompt, and commit them.
+    fn reprefill(&mut self, tokens: &[u32]) -> Result<(), String> {
+        self.engine.reset_caches()?;
+        self.engine.begin_request(tokens, true)?;
+        for chunk in tokens.chunks(PREFILL_CHUNK) {
+            self.engine.prefill(chunk)?;
+            self.engine.checkpoint()?;
+        }
+        self.engine.finish_request(tokens, &[])
+    }
+
     fn generate(
         &mut self,
         ids: &[u32],
@@ -537,9 +825,10 @@ impl Backend {
             ));
         }
         let started = Instant::now();
-        let cached_tokens = self
-            .engine
-            .begin_request(ids, output.sampling.is_greedy())?;
+        self.save_turn();
+        self.sampler = None;
+        let (cached_tokens, ssd_restored) = self.prepare(ids, output.sampling.is_greedy())?;
+        let seeded = v2::fixed_seed(output.sampling);
         if !event(StreamEvent::Start {
             prompt_tokens: ids.len(),
             cached_tokens,
@@ -591,7 +880,7 @@ impl Backend {
             output.sampling.history(ids),
             first,
             output.max_tokens,
-            output.sampling,
+            &seeded,
             &mut |tokens| {
                 for &id in tokens {
                     if cancelled() {
@@ -651,10 +940,16 @@ impl Backend {
             .into(),
             stop_sequence: text.matched_stop.map(str::to_owned),
             decode_tok_s: Some(gen.decode_tok_s),
+            ssd_restored,
             ..Default::default()
         };
         if connected && !cancelled() {
             self.engine.finish_request(ids, &gen.token_ids)?;
+            if self.ssd.is_some() {
+                self.unsaved = true;
+                let pos = self.engine.pos();
+                self.sampler = v2::reply_sampler(output.sampling, &seeded, ids, &gen.token_ids, false, pos);
+            }
         }
         Ok((gen, stats))
     }
@@ -757,10 +1052,70 @@ impl InferenceBackend for Backend {
         };
         let (_, stats) = self.generate(&ids, output, cancelled, event)?;
         if required && stats.finish_reason != "tool_calls" && !cancelled() {
+            self.unsaved = false;
+            self.sampler = None;
             self.engine.reset_caches()?;
             return Err("qwen3_5 finished without the requested tool call".into());
         }
         Ok(stats)
+    }
+
+    fn after_turn(&mut self) -> bool {
+        self.save_turn()
+    }
+
+    fn save_checkpoint(&mut self, req: &SaveCheckpointRequest) -> Result<SaveCheckpointResponse, CheckpointError> {
+        let Some(ssd) = &mut self.ssd else { return Err(CheckpointError::Unsupported) };
+        if self.engine.resident().is_empty() {
+            return Err(v2::nothing_to_save());
+        }
+        let sampler = self.sampler.clone();
+        ssd.with_live(&mut self.engine, |cache, source| {
+            source.set_sampler(sampler);
+            cache.save_from(0, source, req)
+        })
+        .map_err(CheckpointError::Io)?
+    }
+
+    /// If only the tokens of the checkpoint are usable, this runs them as a prompt, so the engine
+    /// holds the conversation either way. `reprefill_tokens` then counts tokens that have run
+    /// already, and the sampler is lost.
+    fn restore_checkpoint(
+        &mut self,
+        req: &RestoreCheckpointRequest,
+    ) -> Result<RestoreCheckpointResponse, CheckpointError> {
+        if self.ssd.is_none() {
+            return Err(CheckpointError::Unsupported);
+        }
+        self.save_turn();
+        let Some(ssd) = &mut self.ssd else { return Err(CheckpointError::Unsupported) };
+        let restored = ssd.restore(&mut self.engine, req);
+        if self.engine.resident().is_empty() {
+            self.sampler = None;
+        }
+        let (report, sampler) = restored?;
+        if report.achieved_tier == GuaranteeTier::ContextOnly {
+            let tokens = &report.committed_tokens;
+            check_reprefill(tokens, self.engine.max_seq_len(), self.engine.vocab_size())?;
+            ssd.table.reset_all();
+            self.sampler = None;
+            self.reprefill(tokens).map_err(CheckpointError::Io)?;
+        } else {
+            self.sampler = sampler;
+        }
+        Ok(v2::restore_response(&report))
+    }
+
+    fn list_checkpoints(&self) -> Result<Vec<CheckpointSummaryDto>, CheckpointError> {
+        self.ssd.as_ref().ok_or(CheckpointError::Unsupported)?.cache.list()
+    }
+
+    fn verify_checkpoint(&self, selector: &CheckpointSelectorDto) -> Result<VerifyCheckpointResponse, CheckpointError> {
+        self.ssd.as_ref().ok_or(CheckpointError::Unsupported)?.cache.verify(selector)
+    }
+
+    fn unpin_checkpoint(&mut self, selector: &CheckpointSelectorDto) -> Result<(), CheckpointError> {
+        self.ssd.as_mut().ok_or(CheckpointError::Unsupported)?.cache.unpin(selector)
     }
 }
 
@@ -774,7 +1129,7 @@ pub(super) fn run(
     accelerator: &Accelerator,
 ) -> Result<(), String> {
     prompt.validate()?;
-    let mut backend = Backend::load_with_slots(dir, context, mem, accelerator, Some(0))?;
+    let mut backend = Backend::load_with_slots(dir, context, mem, accelerator, Some(0), None)?;
     let ids = prompt.encode(&backend)?;
     let mut text = String::new();
     let mut reasoning = String::new();
@@ -835,7 +1190,7 @@ pub(super) fn bench(
 ) -> Result<String, String> {
     prompt.validate()?;
     let start = Instant::now();
-    let mut backend = Backend::load_with_slots(dir, context, mem, accelerator, Some(0))?;
+    let mut backend = Backend::load_with_slots(dir, context, mem, accelerator, Some(0), None)?;
     let cold_load_ms = start.elapsed().as_secs_f64() * 1000.;
     let ids = prompt.encode(&backend)?;
     let linear = match accelerator {
@@ -941,7 +1296,8 @@ pub(super) fn load_chat(
     mem: MemoryGuardConfig,
     accelerator: &Accelerator,
 ) -> Result<(Box<dyn InferenceBackend>, usize), String> {
-    let mut backend = Backend::load(dir, context, mem, accelerator)?;
+    let ssd = SsdCacheConfig::from_env();
+    let mut backend = Backend::load_with_slots(dir, context, mem, accelerator, None, ssd)?;
     backend.model_id = model_id;
     let capacity = backend.engine.max_seq_len();
     Ok((Box::new(backend), capacity))
@@ -956,12 +1312,14 @@ pub(super) fn serve(
     accelerator: &Accelerator,
     prefix_slots: Option<usize>,
 ) -> Result<(), String> {
+    let ssd = opts.ssd_config()?.or_else(SsdCacheConfig::from_env);
     let mut backend = Backend::load_with_slots(
         dir,
         opts.max_seq_len,
         opts.mem_cfg,
         accelerator,
         prefix_slots,
+        ssd,
     )?;
     backend.model_id = model_id;
     if config.on_listening.is_none() {
@@ -1140,6 +1498,40 @@ mod tests {
             backend.generate_stream(&sampled, &mut |_| true).unwrap();
             assert_eq!(run(&mut backend, &prompt, 0), cold);
         }
+    }
+
+    /// A conversation continues from SSD after a restart with the tokens of a cold run.
+    #[test]
+    #[ignore = "requires GB10 and pinned Qwen3.8 target"]
+    fn qwen35_ssd_restart() {
+        let dir = std::env::var("BARE_QWEN35_MODEL").unwrap();
+        let ssd = std::env::temp_dir().join(format!("bare-qwen35-ssd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ssd);
+        let load = |ssd: Option<SsdCacheConfig>| {
+            let (context, target) = (Some(1024), &Accelerator::Target);
+            Backend::load_with_slots(Path::new(&dir), context, Default::default(), target, None, ssd).unwrap()
+        };
+        let cfg = || Some(SsdCacheConfig::new(&ssd, 4 << 30));
+        let mut params = GenerateParams {
+            prompt_ids: Some((1000..1200).collect()),
+            max_tokens: 12,
+            ..Default::default()
+        };
+        let mut backend = load(cfg());
+        backend.generate_stream(&params, &mut |_| true).unwrap();
+        assert!(backend.after_turn());
+        let held = backend.engine.resident().to_vec();
+        drop(backend);
+        params.prompt_ids = Some([&held[..], &[11, 220]].concat());
+        let mut backend = load(cfg());
+        let warm = backend.generate_stream(&params, &mut |_| true).unwrap();
+        assert_eq!((warm.ssd_restored, warm.cached_tokens), (true, held.len()));
+        let restored = backend.engine.resident().to_vec();
+        drop(backend);
+        let mut backend = load(None);
+        backend.generate_stream(&params, &mut |_| true).unwrap();
+        assert_eq!(backend.engine.resident(), restored);
+        let _ = std::fs::remove_dir_all(&ssd);
     }
 
     #[test]
@@ -1495,5 +1887,324 @@ mod tests {
             pending.push("NDextraé!".into(), &stops),
             (String::new(), Some("END"))
         );
+    }
+
+    mod checkpoints {
+        use super::*;
+        use bare_model::{
+            prefix_cache::ssd_cache::page_state::{PageBackingState, ScopedPageId},
+            qwen35::v2_adapter::{qwen35_compat_spec, Qwen35DraftLayout, Qwen35V2Layout},
+        };
+        use bare_server::checkpoints::CheckpointTierDto;
+
+        struct TempDir(PathBuf);
+
+        impl TempDir {
+            fn new(label: &str) -> Self {
+                let name = format!("bare-qwen35-cli-{label}-{}", std::process::id());
+                let dir = std::env::temp_dir().join(name);
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                Self(dir)
+            }
+        }
+
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn identity() -> Qwen35CompatIdentity {
+            Qwen35CompatIdentity {
+                exec_mode: ExecModeWire::Exact,
+                quant_flags: quant_flags::HAS_DRAFTER,
+                sm_arch_code: v2::SM_ARCH_CODE,
+                model_fingerprint: [1; 16],
+                adapter_fp: [0; 16],
+                drafter_fp: [3; 16],
+                runtime_build_sha256: runtime_build_sha256(),
+            }
+        }
+
+        /// A small model with an MTP drafter, or its target alone.
+        fn spec(drafted: bool) -> BareCompatSpec {
+            let layout = Qwen35V2Layout {
+                vocab_size: 11,
+                num_full_layers: 2,
+                num_linear_layers: 3,
+                kv_heads: 2,
+                head_dim: 4,
+                conv_channels: 5,
+                conv_rows: 3,
+                ssm_heads: 2,
+                ssm_key_dim: 3,
+                ssm_value_dim: 4,
+                page_size: QWEN35_V2_PAGE_TOKENS,
+                drafter: drafted.then_some(Qwen35DraftLayout::Mtp { hidden_bytes: 10, row_bytes: 8 }),
+            };
+            let identity = if drafted { identity() } else { identity().target_only() };
+            qwen35_compat_spec(&layout, &identity).unwrap()
+        }
+
+        fn open(dir: &TempDir, drafter: bool) -> Option<Ssd> {
+            let cfg = SsdCacheConfig::new(&dir.0, 1 << 30);
+            Ssd::open(&cfg, identity(), spec(false), drafter.then(|| spec(true)), 1000).unwrap()
+        }
+
+        /// An engine whose pages are functions of its tokens.
+        struct Fake {
+            compat: BareCompatSpec,
+            tokens: Vec<u32>,
+            table: PageMetaTable,
+            /// Pages copied out so far.
+            gathered: std::cell::Cell<usize>,
+            scattered: usize,
+        }
+
+        impl Fake {
+            fn new(ssd: &mut Ssd, drafted: bool, tokens: std::ops::Range<u32>) -> Self {
+                let compat = spec(drafted);
+                let table = ssd.take_table(compat.clone());
+                Self { compat, tokens: tokens.collect(), table, gathered: 0.into(), scattered: 0 }
+            }
+            fn page(&self, page: usize) -> Vec<u8> {
+                let mut bytes = vec![0; self.compat.stored_page_bytes as usize];
+                bytes[0] = self.tokens[page * QWEN35_V2_PAGE_TOKENS] as u8;
+                bytes
+            }
+        }
+
+        impl HybridPageSource for Fake {
+            fn compat_spec(&self) -> BareCompatSpec {
+                self.compat.clone()
+            }
+            fn committed_tokens(&self) -> &[u32] {
+                &self.tokens
+            }
+            fn full_page_count(&self) -> usize {
+                self.tokens.len() / QWEN35_V2_PAGE_TOKENS
+            }
+            fn tail_kv_tokens(&self) -> u16 {
+                (self.tokens.len() % QWEN35_V2_PAGE_TOKENS) as u16
+            }
+            fn scoped_page_id(&self, page: usize) -> Result<ScopedPageId, String> {
+                self.table.current_id(page as u32).map_err(|e| e.to_string())
+            }
+            fn page_meta_table(&self) -> &PageMetaTable {
+                &self.table
+            }
+            fn page_meta_table_mut(&mut self) -> &mut PageMetaTable {
+                &mut self.table
+            }
+            fn gather_full_page(&self, page: usize, _: ScopedPageId, dst: &mut [u8]) -> Result<(), String> {
+                self.gathered.set(self.gathered.get() + 1);
+                dst.copy_from_slice(&self.page(page));
+                Ok(())
+            }
+            fn mutable_state_bytes(&self) -> usize {
+                5000
+            }
+            fn gather_mutable_state(&self, dst: &mut [u8]) -> Result<(), String> {
+                dst.fill(self.tokens.len() as u8);
+                Ok(())
+            }
+            fn begin_restore(
+                &mut self,
+                tokens: &[u32],
+                pages: usize,
+                _: u16,
+                _: Option<&SamplerWire>,
+            ) -> Result<Vec<ScopedPageId>, String> {
+                self.table.reset_all();
+                self.tokens = tokens.to_vec();
+                (0..pages).map(|page| self.scoped_page_id(page)).collect()
+            }
+            fn scatter_full_page(&mut self, page: usize, _: ScopedPageId, src: &[u8]) -> Result<(), String> {
+                assert_eq!(src, self.page(page));
+                self.scattered += 1;
+                Ok(())
+            }
+            fn scatter_mutable_state(&mut self, _: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+            fn finish_restore(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn abort_and_invalidate(&mut self) {
+                self.table.reset_all();
+                self.tokens.clear();
+            }
+        }
+
+        fn spill(ssd: &mut Ssd, source: &mut Fake) {
+            assert!(ssd.cache.spill_from(0, source).unwrap());
+            assert_eq!(ssd.cache.landed(0, true), Ok(true));
+        }
+
+        fn request(tier: CheckpointTierDto, fallback: bool) -> RestoreCheckpointRequest {
+            RestoreCheckpointRequest {
+                selector: CheckpointSelectorDto::Tag("main".into()),
+                min_tier: tier,
+                allow_context_fallback: fallback,
+            }
+        }
+
+        #[test]
+        fn identities_follow_the_weights_and_the_drafter() {
+            let dir = TempDir::new("identity");
+            let write = |name: &str, bytes: &str| std::fs::write(dir.0.join(name), bytes).unwrap();
+            write("config.json", "{}");
+            write("model.safetensors", "weights");
+            let of = |accelerator| compat_identity(&dir.0, &accelerator);
+            let target = of(Accelerator::Target).unwrap();
+            assert_eq!((target.quant_flags, target.drafter_fp, target.adapter_fp), (0, [0; 16], [0; 16]));
+            assert_eq!((target.exec_mode, target.sm_arch_code), (ExecModeWire::Exact, 1210));
+            assert_eq!(target.runtime_build_sha256, runtime_build_sha256());
+            assert_eq!(of(Accelerator::Target).unwrap(), target);
+            // Its pair of models adds no state to a checkpoint.
+            assert_eq!(of(Accelerator::SoloSpec("x".into())).unwrap(), target);
+
+            assert!(of(Accelerator::Mtp(3)).is_err(), "there is no MTP head yet");
+            write(MTP_FILE, "head");
+            let mtp = of(Accelerator::Mtp(3)).unwrap();
+            assert_eq!(mtp.quant_flags, quant_flags::HAS_DRAFTER);
+            assert_ne!(mtp.drafter_fp, [0; 16]);
+            assert_eq!(of(Accelerator::Mtp(1)).unwrap(), mtp);
+            let flash = of(Accelerator::Dflash2(dir.0.clone())).unwrap();
+            assert_eq!(flash.quant_flags, quant_flags::HAS_DRAFTER);
+            assert_ne!(flash.drafter_fp, mtp.drafter_fp);
+            // All of them can use the state of the target.
+            assert_eq!((mtp.target_only(), flash.target_only()), (target.clone(), target.clone()));
+
+            write("model.safetensors", "other weights");
+            assert_ne!(of(Accelerator::Target).unwrap().model_fingerprint, target.model_fingerprint);
+        }
+
+        #[test]
+        fn turns_are_spilled_once_and_found_after_a_restart() {
+            let dir = TempDir::new("lifecycle");
+            let mut ssd = open(&dir, false).unwrap();
+            let mut turn = Fake::new(&mut ssd, false, 0..130);
+            spill(&mut ssd, &mut turn);
+            turn.tokens.extend(130..200);
+            spill(&mut ssd, &mut turn);
+            assert_eq!(turn.gathered.get(), 3, "the first two pages were on disk");
+            // Spills are not checkpoints.
+            assert_eq!(ssd.cache.list(), Ok(vec![]));
+
+            // Another process would run without the store rather than fail.
+            assert!(open(&dir, false).is_none());
+            drop(ssd);
+            let mut ssd = open(&dir, false).unwrap();
+            let prompt: Vec<u32> = (0..300).collect();
+            for greedy in [false, true] {
+                let hit = ssd.lookup(&prompt, 130, greedy).unwrap();
+                assert_eq!((hit.0.matched_tokens, hit.1), (200, false));
+                assert!(ssd.lookup(&prompt, 200, greedy).is_none(), "memory already has as much");
+                assert!(ssd.lookup(&prompt[..130], 0, greedy).is_none(), "no token left to run");
+            }
+            let (hit, _) = ssd.lookup(&prompt, 0, true).unwrap();
+            let mut target = Fake::new(&mut ssd, false, 0..0);
+            ssd.cache.restore_hit_into(&mut target, &hit).unwrap();
+            assert_eq!((&target.tokens[..], target.scattered), (&prompt[..200], 3));
+            // The restored pages are still on disk, so the next turn adds only its own.
+            target.tokens.extend(200..260);
+            spill(&mut ssd, &mut target);
+            assert_eq!(target.gathered.get(), 1);
+        }
+
+        #[test]
+        fn greedy_turns_need_the_state_of_their_drafter() {
+            let dir = TempDir::new("drafter");
+            let mut ssd = open(&dir, true).unwrap();
+            let mut turn = Fake::new(&mut ssd, true, 0..130);
+            spill(&mut ssd, &mut turn);
+            // Tell the table about the finished spill.
+            ssd.cache.spill_from(0, &mut turn).unwrap();
+            ssd.table = turn.table.clone();
+            let backed = |table: &PageMetaTable| {
+                table.backing(table.current_id(0).unwrap()).unwrap() != PageBackingState::Unbacked
+            };
+            assert!(backed(&ssd.table));
+            // A sampled reply leaves the drafter behind. Its pages cannot refer to the others.
+            let mut sampled = Fake::new(&mut ssd, false, 0..200);
+            assert!(!backed(&sampled.table));
+            spill(&mut ssd, &mut sampled);
+            assert_eq!(sampled.gathered.get(), 3);
+
+            let prompt: Vec<u32> = (0..300).collect();
+            let mut found = |known, greedy| {
+                ssd.lookup(&prompt, known, greedy).map(|(hit, drafted)| (hit.matched_tokens, drafted))
+            };
+            assert_eq!(found(0, true), Some((130, true)));
+            assert_eq!(found(130, true), None);
+            assert_eq!(found(0, false), Some((200, false)));
+            assert_eq!(found(130, false), Some((200, false)));
+            drop(ssd);
+            // Without the drafter, only the state of the target fits.
+            let mut ssd = open(&dir, false).unwrap();
+            assert_eq!(ssd.lookup(&prompt, 0, true).unwrap().0.matched_tokens, 200);
+        }
+
+        #[test]
+        fn checkpoints_are_saved_listed_restored_and_unpinned() {
+            use CheckpointTierDto::{BitwiseContinuation, ContextOnly, KvRestore};
+            let dir = TempDir::new("pinned");
+            let mut ssd = open(&dir, true).unwrap();
+            let mut turn = Fake::new(&mut ssd, false, 0..150);
+            let save = |tag: &str, tier| SaveCheckpointRequest { tag: Some(tag.into()), tier, pin: true };
+            let error = ssd.cache.save_from(0, &mut turn, &save("a/b", KvRestore)).unwrap_err();
+            assert!(matches!(error, CheckpointError::InvalidTag(_)), "{error}");
+            let error = ssd.cache.save_from(0, &mut turn, &save("main", BitwiseContinuation)).unwrap_err();
+            assert!(matches!(error, CheckpointError::Incompatible(_)), "no sampler: {error}");
+            let saved = ssd.cache.save_from(0, &mut turn, &save("main", KvRestore)).unwrap().checkpoint;
+            assert_eq!((saved.tag.as_deref(), saved.tier, saved.committed_tokens), (Some("main"), KvRestore, 150));
+            assert_eq!(ssd.cache.list(), Ok(vec![saved.clone()]));
+
+            // Falls through to the state of the target, which is what was saved.
+            let mut restore = |req: &RestoreCheckpointRequest| {
+                let mut tried = Vec::new();
+                let report = restore_attempts(true, req, |drafted, req| {
+                    tried.push(drafted);
+                    let mut target = Fake::new(&mut ssd, drafted, 0..0);
+                    let report = ssd.cache.restore_into(&mut target, req)?;
+                    let kv = report.achieved_tier != GuaranteeTier::ContextOnly;
+                    assert_eq!(target.tokens.len(), if kv { 150 } else { 0 });
+                    Ok(report)
+                });
+                (report.map(|report| v2::restore_response(&report)), tried)
+            };
+            for fallback in [false, true] {
+                let (response, tried) = restore(&request(KvRestore, fallback));
+                let r = response.unwrap();
+                assert_eq!((r.id, r.tier, r.restored_tokens, r.reprefill_tokens), (saved.id, KvRestore, 150, 0));
+                assert_eq!(tried, [true, false]);
+            }
+            let r = restore(&request(ContextOnly, false)).0.unwrap();
+            assert_eq!((r.tier, r.restored_tokens, r.reprefill_tokens), (ContextOnly, 0, 150));
+            let error = restore(&request(BitwiseContinuation, false)).0.unwrap_err();
+            assert!(matches!(error, CheckpointError::Incompatible(_)), "{error}");
+            let other = CheckpointSelectorDto::Tag("other".into());
+            let (missing, tried) = restore(&RestoreCheckpointRequest { selector: other.clone(), ..request(KvRestore, true) });
+            assert!(matches!(missing, Err(CheckpointError::NotFound(_))));
+            assert_eq!(tried, [true], "only a mismatch is worth another try");
+
+            let main = CheckpointSelectorDto::Tag("main".into());
+            let ok = ssd.cache.verify(&main).unwrap();
+            assert_eq!((ok.id, ok.valid, ok.pages_checked), (saved.id, true, 2));
+            assert!(matches!(ssd.cache.verify(&other), Err(CheckpointError::NotFound(_))));
+            ssd.cache.unpin(&main).unwrap();
+            assert_eq!(ssd.cache.list(), Ok(vec![]));
+        }
+
+        #[test]
+        fn saved_tokens_run_again_only_if_they_fit() {
+            assert_eq!(check_reprefill(&[1, 9], 2, 10), Ok(()));
+            for (tokens, capacity) in [(&[][..], 2), (&[1, 2, 3], 2), (&[1, 10], 2)] {
+                let error = check_reprefill(tokens, capacity, 10).unwrap_err();
+                assert!(matches!(error, CheckpointError::Incompatible(_)), "{error}");
+            }
+        }
     }
 }

@@ -188,6 +188,24 @@ struct RingCheckpoint {
     _arena: UnifiedArena,
     copies: Vec<u64>,
     tokens: Vec<u32>,
+    /// Host logits after `tokens`.
+    logits: Vec<f32>,
+}
+
+/// The state at the end of the last prompt, for a `.bssd` v2 spill. See
+/// [`MusePrefixCache::prompt_boundary`].
+pub struct PromptBoundary {
+    pub(super) tokens: Vec<u32>,
+    pub(super) logits: Vec<f32>,
+    /// Device copy of each K and V plane, in the order of `planes`. Zero for global planes,
+    /// whose live rows still hold the prompt.
+    pub(super) copies: Vec<u64>,
+}
+
+impl PromptBoundary {
+    pub fn tokens(&self) -> &[u32] {
+        &self.tokens
+    }
 }
 
 impl RingCheckpoint {
@@ -609,11 +627,26 @@ impl MusePrefixCache {
         engine.flush_pending_settle()?;
         if self.rings.is_none() {
             let (arena, copies) = alloc_copies(engine, &self.guard, |p| !p.global)?;
-            self.rings = Some(RingCheckpoint { _arena: arena, copies, tokens: Vec::new() });
+            self.rings = Some(RingCheckpoint { _arena: arena, copies, tokens: Vec::new(), logits: Vec::new() });
         }
         let Some(rings) = self.rings.as_mut() else { return Ok(()) };
         rings.tokens = engine.resident().to_vec();
+        // The prompt's prefill has just read them.
+        rings.logits.clear();
+        rings.logits.extend_from_slice(engine.logits());
         rings.copy(engine, false)
+    }
+
+    /// The state that `checkpoint_prompt` saved, if the live conversation has grown beyond it
+    /// but still starts with it. The addresses in it stay valid until this cache is dropped,
+    /// their contents until the next `checkpoint_prompt`.
+    pub fn prompt_boundary(&self, engine: &MuseGlimmerEngine) -> Option<PromptBoundary> {
+        let saved = self.rings.as_ref()?;
+        (saved.valid(engine) && saved.tokens.len() < engine.pos()).then(|| PromptBoundary {
+            tokens: saved.tokens.clone(),
+            logits: saved.logits.clone(),
+            copies: saved.copies.clone(),
+        })
     }
 
     /// Store the finished turn on SSD. With `reasoning`, also store the state before the

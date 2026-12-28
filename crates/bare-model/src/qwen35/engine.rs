@@ -550,6 +550,152 @@ impl Qwen35Engine {
     }
 }
 
+/// Not a token. [`Qwen35Engine::settle`] appends it to the committed tokens when the DFlash2
+/// ring ran ahead of them, so that [`Qwen35Engine::live_prefix`] keeps refusing the live state.
+const RING_AHEAD: u32 = u32::MAX;
+
+/// Rows of the loaded drafter that belong to a checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DraftRows {
+    Mtp,
+    Dflash2 { layers: usize, ring_rows: usize, row_bytes: usize },
+}
+
+/// Hooks for `v2_adapter`. The live state must be settled before its regions are read.
+impl Qwen35Engine {
+    /// Tokens whose state is committed and live. Empty during a request, after a failed one,
+    /// and without prefix slots.
+    pub fn resident(&self) -> &[u32] {
+        if self.valid { self.prefix.tokens.get(..self.position).unwrap_or(&[]) } else { &[] }
+    }
+
+    /// Whether the loaded drafter holds state for every resident token. Sampled turns do not
+    /// maintain it.
+    pub(super) fn draft_is_live(&self) -> bool {
+        let ring_ahead = self.prefix.tokens.len() != self.position;
+        self.draft_active
+            || (self.flash_active
+                && !ring_ahead
+                && self.flash.as_ref().is_some_and(|f| f.context_committed(self.position)))
+    }
+
+    /// `None` without a drafter that keeps state. SoloSpec only needs the token history.
+    pub(super) fn draft_rows(&self) -> Option<DraftRows> {
+        if self.draft.is_some() {
+            return Some(DraftRows::Mtp);
+        }
+        let flash = self.flash.as_ref()?;
+        let bytes = |pos| flash.context_regions(pos).first().map_or(0, |r| r.1);
+        let row_bytes = bytes(1);
+        Some(DraftRows::Dflash2 {
+            layers: flash.context_regions(1).len() / 2,
+            ring_rows: bytes(self.capacity).checked_div(row_bytes).unwrap_or(0),
+            row_bytes,
+        })
+    }
+
+    /// `(address, bytes)` of the drafter's state at `pos`: the MTP hidden row, K and V, or K and
+    /// V of each DFlash2 ring.
+    pub(super) fn draft_regions(&self, pos: usize) -> Vec<(u64, usize)> {
+        if let Some(d) = &self.draft {
+            // The MTP row of a token sits one position before the token.
+            let row = KV_HEADS * HEAD_DIM;
+            let kv = d.kv.as_device_ptr();
+            let bytes = pos.saturating_sub(1) * row;
+            return vec![
+                (d.hidden.as_device_ptr(), draft::ROW as usize),
+                (kv, bytes),
+                (kv + (self.capacity * row) as u64, bytes),
+            ];
+        }
+        self.flash.as_ref().map_or_else(Vec::new, |f| f.context_regions(pos))
+    }
+
+    /// Convolution history and recurrent matrices. MTP swaps these buffers between steps.
+    pub(super) fn recurrent_regions(&self) -> [(u64, usize); 2] {
+        [&self.histories, &self.matrices].map(|b| (b.as_device_ptr(), b.len_bytes()))
+    }
+
+    /// `(address, bytes)` of one K or V plane's rows `start..start + rows`.
+    pub(super) fn kv_rows(&self, layer: usize, value: bool, start: usize, rows: usize) -> (u64, usize) {
+        let row = KV_HEADS * HEAD_DIM;
+        let plane = 2 * layer + usize::from(value);
+        let offset = (plane * self.kv_capacity + start) * row;
+        (self.kv.as_device_ptr() + offset as u64, rows * row)
+    }
+
+    pub(super) fn full_layers(&self) -> usize {
+        let full = |l: &&Layer| matches!(l.attention, Attention::Full(_));
+        self.weights.layers.iter().filter(full).count()
+    }
+
+    pub(super) fn cuda_ctx(&self) -> &CudaContext {
+        &self.ctx
+    }
+
+    pub(super) fn cuda_stream(&self) -> &CudaStream {
+        &self.stream
+    }
+
+    /// Bring recurrent state, KV and host logits to the committed position, as the last
+    /// speculative block of a turn may extend beyond it.
+    pub(super) fn settle(&mut self) -> Result<(), String> {
+        self.ctx.set_current().map_err(cuda)?;
+        if self.resident().is_empty() {
+            return Ok(());
+        }
+        let ring_ahead = self.prefix.tokens.len() == self.position && !self.live_prefix();
+        let logits = self.logits().to_vec();
+        self.valid = false;
+        self.logits.copy_from_slice(&logits);
+        self.finish_solo_block()?;
+        self.finish_flash_block()?;
+        self.stream.synchronize().map_err(cuda)?;
+        if ring_ahead {
+            self.prefix.tokens.push(RING_AHEAD);
+        }
+        self.valid = true;
+        Ok(())
+    }
+
+    /// Forget the live state and all prefix slots before a checkpoint overwrites them.
+    pub(super) fn begin_restore(&mut self) {
+        self.valid = false;
+        self.position = 0;
+        self.prefix.clear();
+        self.clear_verifiers();
+    }
+
+    /// Publish restored device state as the committed conversation. `draft` says whether the
+    /// drafter's state was restored too. Captured graphs hold addresses, not contents, so they
+    /// stay usable.
+    pub(super) fn adopt_restored(&mut self, tokens: &[u32], logits: &[u8], draft: bool) -> Result<(), String> {
+        if tokens.is_empty() || tokens.len() > self.capacity {
+            return Err(format!("cannot restore {} tokens with capacity {}", tokens.len(), self.capacity));
+        }
+        if let Some(id) = tokens.iter().find(|&&id| id as usize >= self.sampleable_vocab) {
+            return Err(format!("invalid Qwen35 token ID {id}"));
+        }
+        let (values, rest) = logits.as_chunks::<4>();
+        if values.len() != self.logits.len() || !rest.is_empty() {
+            return Err("restored logits have the wrong size".into());
+        }
+        for (dst, &src) in self.logits.iter_mut().zip(values) {
+            *dst = f32::from_le_bytes(src);
+        }
+        self.prefix.tokens.extend_from_slice(tokens);
+        if let Some(s) = &mut self.solo {
+            s.history.extend_from_slice(tokens);
+        }
+        self.solo_active = self.solo.is_some();
+        self.draft_active = draft && self.draft.is_some();
+        self.flash_active = draft && self.flash.is_some();
+        self.position = tokens.len();
+        self.valid = true;
+        Ok(())
+    }
+}
+
 impl BareModelEngine for Qwen35Engine {
     fn model_type(&self) -> &'static str {
         "qwen3_5"

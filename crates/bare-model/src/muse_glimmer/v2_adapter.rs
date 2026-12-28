@@ -16,6 +16,7 @@ use bare_cuda::ffi::memory::RegisteredStagingBuffer;
 use bare_cuda::{copy_device_async, copy_from_device_sync, copy_to_device_sync, CudaStream};
 use sha2::{Digest, Sha256};
 
+use super::cache::PromptBoundary;
 use super::engine::{DraftLayout, KvLayout, MuseGlimmerEngine};
 use super::KV;
 use crate::prefix_cache::ssd_cache::format::{
@@ -514,6 +515,32 @@ fn state_planes(
     out
 }
 
+/// The layouts with every ring replaced by its copy. `copies` has one entry per K or V plane,
+/// target layers first; zero keeps the live plane.
+fn with_copies(
+    mut layers: Vec<KvLayout>,
+    mut draft: Option<DraftLayout>,
+    copies: &[u64],
+) -> Result<(Vec<KvLayout>, Option<DraftLayout>), String> {
+    let rings = draft.as_mut().map_or(&mut [][..], |d| &mut d.rings);
+    expect_eq("saved planes", copies.len(), 2 * (layers.len() + rings.len()))?;
+    let planes = layers
+        .iter_mut()
+        .map(|l| (&mut l.keys, &mut l.values))
+        .chain(rings.iter_mut().map(|(k, v)| (k, v)));
+    for ((k, v), copy) in planes.zip(copies.as_chunks::<2>().0) {
+        for (live, &copy) in [k, v].into_iter().zip(copy) {
+            if copy != 0 {
+                *live = copy;
+            }
+        }
+    }
+    if layers.iter().zip(copies.as_chunks::<2>().0).any(|(l, copy)| !l.global && copy.contains(&0)) {
+        return Err("Muse v2 prompt boundary lacks a local ring".into());
+    }
+    Ok((layers, draft))
+}
+
 /// Pairs each piece with its range in a host buffer that must hold them all exactly.
 fn host_ranges(
     pieces: &[(u64, usize)],
@@ -734,6 +761,31 @@ impl<'a> MuseHybridAdapter<'a> {
         Ok(())
     }
 
+    /// Packs the state at `pos` from `planes` and host `logits`.
+    fn gather_state(
+        &self,
+        pos: usize,
+        logits: &[f32],
+        planes: Vec<Vec<(u64, usize)>>,
+        dst: &mut [u8],
+    ) -> Result<(), String> {
+        let total = muse_mutable_state_bytes(&self.layout, pos)?;
+        expect_eq("mutable state buffer bytes", dst.len(), total)?;
+        let mut state = MuseMutableState::zeroed(&self.layout, pos)?;
+        expect_eq("logits", logits.len(), self.layout.vocab_size)?;
+        for (bytes, value) in state.logits.as_chunks_mut().0.iter_mut().zip(logits) {
+            *bytes = value.to_le_bytes();
+        }
+        self.engine.ctx().set_current().map_err(text)?;
+        self.engine.stream().synchronize().map_err(text)?;
+        for (plane, pieces) in state.planes_mut().zip(planes) {
+            for (ptr, range) in host_ranges(&pieces, plane.len())? {
+                copy_from_device_sync(&mut plane[range], ptr).map_err(text)?;
+            }
+        }
+        pack_muse_mutable_state(&self.layout, pos, &state, dst).map(|_| ())
+    }
+
     fn device_planes(&self) -> Vec<Vec<(u64, usize)>> {
         state_planes(
             &self.engine.kv_layout(),
@@ -806,23 +858,7 @@ impl HybridPageSource for MuseHybridAdapter<'_> {
         if self.committed_tokens.is_empty() {
             return Err("Muse v2 engine has no committed state".into());
         }
-        let pos = self.pos();
-        let total = muse_mutable_state_bytes(&self.layout, pos)?;
-        expect_eq("mutable state buffer bytes", dst.len(), total)?;
-        let mut state = MuseMutableState::zeroed(&self.layout, pos)?;
-        let logits = self.engine.logits();
-        expect_eq("logits", logits.len(), self.layout.vocab_size)?;
-        for (bytes, value) in state.logits.as_chunks_mut().0.iter_mut().zip(logits) {
-            *bytes = value.to_le_bytes();
-        }
-        self.engine.ctx().set_current().map_err(text)?;
-        self.engine.stream().synchronize().map_err(text)?;
-        for (plane, pieces) in state.planes_mut().zip(self.device_planes()) {
-            for (ptr, range) in host_ranges(&pieces, plane.len())? {
-                copy_from_device_sync(&mut plane[range], ptr).map_err(text)?;
-            }
-        }
-        pack_muse_mutable_state(&self.layout, pos, &state, dst).map(|_| ())
+        self.gather_state(self.pos(), self.engine.logits(), self.device_planes(), dst)
     }
 
     fn export_sampler(&self) -> Option<SamplerWire> {
@@ -947,6 +983,93 @@ impl HybridPageSource for MuseHybridAdapter<'_> {
         self.invalidate_all();
         self.sampler = None;
     }
+}
+
+/// The live conversation as it was at the end of its last prompt. Full pages and the partial
+/// one come from the live global planes, which are append-only, and share the adapter's page
+/// table. Rings and logits come from the copies in the [`PromptBoundary`]. Read-only.
+pub struct MusePromptSource<'b, 'a> {
+    adapter: &'b mut MuseHybridAdapter<'a>,
+    boundary: PromptBoundary,
+}
+
+const READ_ONLY: &str = "Muse v2 prompt boundary cannot be restored into";
+
+impl<'b, 'a> MusePromptSource<'b, 'a> {
+    pub fn new(adapter: &'b mut MuseHybridAdapter<'a>, boundary: PromptBoundary) -> Result<Self, String> {
+        let held = &adapter.committed_tokens;
+        if boundary.tokens.is_empty()
+            || boundary.tokens.len() >= held.len()
+            || !held.starts_with(&boundary.tokens)
+        {
+            return Err("Muse v2 conversation no longer extends the prompt boundary".into());
+        }
+        Ok(Self { adapter, boundary })
+    }
+}
+
+impl HybridPageSource for MusePromptSource<'_, '_> {
+    fn compat_spec(&self) -> BareCompatSpec {
+        self.adapter.compat_spec()
+    }
+    fn committed_tokens(&self) -> &[u32] {
+        &self.boundary.tokens
+    }
+    fn full_page_count(&self) -> usize {
+        self.boundary.tokens.len() / self.adapter.layout.page_size
+    }
+    fn tail_kv_tokens(&self) -> u16 {
+        self.adapter.layout.tail_kv_tokens(self.boundary.tokens.len())
+    }
+    fn scoped_page_id(&self, logical_page: usize) -> Result<ScopedPageId, String> {
+        current_page_id(&self.adapter.page_meta, logical_page, self.full_page_count())
+    }
+    fn page_meta_table(&self) -> &PageMetaTable {
+        self.adapter.page_meta_table()
+    }
+    fn page_meta_table_mut(&mut self) -> &mut PageMetaTable {
+        self.adapter.page_meta_table_mut()
+    }
+    fn gather_full_page(
+        &self,
+        logical_page: usize,
+        expected_id: ScopedPageId,
+        dst_aligned: &mut [u8],
+    ) -> Result<(), String> {
+        self.scoped_page_id(logical_page)?;
+        self.adapter.gather_full_page(logical_page, expected_id, dst_aligned)
+    }
+    fn mutable_state_bytes(&self) -> usize {
+        // Shorter than the live conversation, which fits.
+        muse_mutable_state_bytes(&self.adapter.layout, self.boundary.tokens.len()).unwrap_or(0)
+    }
+    fn gather_mutable_state(&self, dst: &mut [u8]) -> Result<(), String> {
+        let (engine, pos) = (&*self.adapter.engine, self.boundary.tokens.len());
+        let (layers, draft) =
+            with_copies(engine.kv_layout(), engine.draft_layout(), &self.boundary.copies)?;
+        let planes = state_planes(&layers, draft.as_ref(), pos, self.adapter.layout.page_size);
+        self.adapter.gather_state(pos, &self.boundary.logits, planes, dst)
+    }
+    fn begin_restore(
+        &mut self,
+        _: &[u32],
+        _: usize,
+        _: u16,
+        _: Option<&SamplerWire>,
+    ) -> Result<Vec<ScopedPageId>, String> {
+        Err(READ_ONLY.into())
+    }
+    fn scatter_full_page(&mut self, _: usize, _: ScopedPageId, _: &[u8]) -> Result<(), String> {
+        Err(READ_ONLY.into())
+    }
+    fn scatter_mutable_state(&mut self, _: &[u8]) -> Result<(), String> {
+        Err(READ_ONLY.into())
+    }
+    fn finish_restore(&mut self) -> Result<(), String> {
+        Err(READ_ONLY.into())
+    }
+    /// Nothing to undo, as no restore ever begins.
+    fn abort_and_invalidate(&mut self) {}
 }
 
 #[cfg(test)]
@@ -1642,6 +1765,32 @@ mod tests {
                 .0
                 .assert_same_state(&fresh(&history));
         }
+    }
+
+    #[test]
+    fn prompt_boundary_reads_rings_from_the_copies_and_globals_from_the_engine() {
+        let layers = || {
+            vec![
+                KvLayout::for_test(1000, 2000, 100, false, false),
+                KvLayout::for_test(3000, 4000, 256, true, false),
+            ]
+        };
+        let draft = || Some(DraftLayout { rings: vec![(5000, 6000)], rows: 40, row_bytes: 16 });
+        let copies = [10, 20, 0, 0, 50, 60];
+        let (saved, rings) = with_copies(layers(), draft(), &copies).unwrap();
+        assert_eq!([saved[0].keys, saved[0].values], [10, 20]);
+        assert_eq!([saved[1].keys, saved[1].values], [3000, 4000]);
+        assert_eq!(rings.as_ref().unwrap().rings, [(50, 60)]);
+        // Only the addresses differ, so the state has the size and order of a live one.
+        let sizes = |planes: Vec<Vec<(u64, usize)>>| -> Vec<Vec<usize>> {
+            planes.iter().map(|p| p.iter().map(|piece| piece.1).collect()).collect()
+        };
+        let live = state_planes(&layers(), draft().as_ref(), 70, 64);
+        let boundary = state_planes(&saved, rings.as_ref(), 70, 64);
+        assert_eq!(boundary[4..], live[4..], "tail rows of the global layer");
+        assert_eq!(sizes(boundary), sizes(live));
+        assert!(with_copies(layers(), None, &copies).is_err());
+        assert!(with_copies(layers(), draft(), &[10, 0, 0, 0, 50, 60]).is_err());
     }
 
     /// Needs `MUSE_GLIMMER_DIR`; `MUSE_GLIMMER_ASSISTANT` adds the drafter rings.
