@@ -15,7 +15,7 @@ use bare_model::{
     codrafter::WorkspaceSuffixIndex,
     model_engine::{generate_guided_stream, TokenGuide},
     muse_glimmer::{
-        cache::{LanePlan, MuseCacheIdentity, MusePrefixCache},
+        cache::{LanePlan, MuseCacheIdentity, MusePrefixCache, PromptBoundary},
         guide::MuseGuide,
         protocol::{
             declared_tool_names, render_chat_json, MuseStreamEvent, MuseStreamParser, MuseToolChoice, START_ID,
@@ -679,6 +679,8 @@ pub(super) struct Backend {
     decoded: DecodedImages,
     /// The last turn is not on SSD yet.
     unsaved: bool,
+    /// That turn has reasoning, which the next prompt may leave out.
+    reasoned: bool,
     tap: Tap,
     /// The only user of the SSD directory. `cache` keeps to memory.
     v2_store: Option<V2Cache>,
@@ -770,17 +772,19 @@ impl<'a> Reply<'a> {
 
 /// `.bssd` v2 storage behind the serving backends and `bare run`.
 ///
-/// Everything that takes a [`HybridPageSource`] runs without a GPU.
-mod v2 {
+/// Everything that takes a [`HybridPageSource`] runs without a GPU, and serves the backends of
+/// other architectures as well.
+pub(super) mod v2 {
     use super::*;
     use bare_model::muse_glimmer::v2_adapter::{
-        muse_compat_spec, HybridPageSource, MuseCompatIdentity, MuseHybridAdapter, MuseV2Layout,
+        muse_compat_spec, HybridPageSource, MuseCompatIdentity, MuseHybridAdapter, MusePromptSource,
+        MuseV2Layout,
         MUSE_V2_PAGE_TOKENS,
     };
     use bare_model::prefix_cache::ssd_cache::{
         checksum,
         format::{
-            self, quant_flags, BareCompatSpec, CkptId, ExecModeWire, FormatError, GuaranteeTier, SamplerWire,
+            self, quant_flags, ArchKind, BareCompatSpec, CkptId, ExecModeWire, FormatError, GuaranteeTier, SamplerWire,
             SegUid,
         },
         index::{ckpt_filename, IndexError},
@@ -802,12 +806,12 @@ mod v2 {
     use std::io::Read;
 
     /// `sm_121a`, the only target that BARE compiles kernels for.
-    const SM_ARCH_CODE: u32 = 1210;
+    pub(crate) const SM_ARCH_CODE: u32 = 1210;
     /// Token IDs from here on stand for rows of an image.
     const TEXT_TOKENS: u32 = 202048;
 
     /// What a checkpoint must share with this process to be restored.
-    pub(super) fn compat_identity(
+    pub(crate) fn compat_identity(
         identity: &MuseCacheIdentity,
         options: &MuseOptions,
     ) -> MuseCompatIdentity {
@@ -836,7 +840,15 @@ mod v2 {
         }
     }
 
-    pub(super) fn checkpoint_error(error: StoreError) -> CheckpointError {
+    /// Marks messages on stderr.
+    fn label(compat: &BareCompatSpec) -> &'static str {
+        match compat.arch_kind {
+            ArchKind::Qwen35 => "qwen35-prefix-cache",
+            _ => "muse-prefix-cache",
+        }
+    }
+
+    pub(crate) fn checkpoint_error(error: StoreError) -> CheckpointError {
         use CheckpointError::*;
         let text = error.to_string();
         match error {
@@ -878,7 +890,7 @@ mod v2 {
         }
     }
 
-    pub(super) fn tier_from_dto(tier: CheckpointTierDto) -> GuaranteeTier {
+    pub(crate) fn tier_from_dto(tier: CheckpointTierDto) -> GuaranteeTier {
         match tier {
             CheckpointTierDto::ContextOnly => GuaranteeTier::ContextOnly,
             CheckpointTierDto::KvRestore => GuaranteeTier::KvRestore,
@@ -886,7 +898,7 @@ mod v2 {
         }
     }
 
-    pub(super) fn tier_to_dto(tier: GuaranteeTier) -> CheckpointTierDto {
+    pub(crate) fn tier_to_dto(tier: GuaranteeTier) -> CheckpointTierDto {
         match tier {
             GuaranteeTier::ContextOnly => CheckpointTierDto::ContextOnly,
             GuaranteeTier::KvRestore => CheckpointTierDto::KvRestore,
@@ -894,7 +906,7 @@ mod v2 {
         }
     }
 
-    pub(super) fn selector_from_dto(
+    pub(crate) fn selector_from_dto(
         selector: &CheckpointSelectorDto,
     ) -> Result<V2Selector<'_>, CheckpointError> {
         match selector {
@@ -904,7 +916,7 @@ mod v2 {
         }
     }
 
-    pub(super) fn selector_to_dto(selector: V2Selector<'_>) -> CheckpointSelectorDto {
+    pub(crate) fn selector_to_dto(selector: V2Selector<'_>) -> CheckpointSelectorDto {
         match selector {
             V2Selector::Id(id) => CheckpointSelectorDto::Id(id.0),
             V2Selector::Tag(tag) => CheckpointSelectorDto::Tag(tag.into()),
@@ -944,7 +956,7 @@ mod v2 {
         }
     }
 
-    pub(super) fn restore_response(report: &V2RestoreReport) -> RestoreCheckpointResponse {
+    pub(crate) fn restore_response(report: &V2RestoreReport) -> RestoreCheckpointResponse {
         let context = report.achieved_tier == GuaranteeTier::ContextOnly;
         RestoreCheckpointResponse {
             id: report.ckpt_id.0,
@@ -955,7 +967,7 @@ mod v2 {
     }
 
     /// Expire the pages that no longer hold what they did when the engine held `held`.
-    pub(super) fn expire_replaced(table: &mut PageMetaTable, held: &[u32], now: &[u32]) {
+    pub(crate) fn expire_replaced(table: &mut PageMetaTable, held: &[u32], now: &[u32]) {
         let kept = held.iter().zip(now).take_while(|(a, b)| a == b).count();
         if kept < held.len() {
             bare_model::muse_glimmer::v2_adapter::invalidate_page_meta_from_pos(table, kept);
@@ -964,7 +976,7 @@ mod v2 {
 
     /// The seed that `sampling` uses, chosen here if the request has none. Generating with it
     /// draws what generating with the clock would have.
-    pub(super) fn fixed_seed(sampling: &SamplingParams) -> SamplingParams {
+    pub(crate) fn fixed_seed(sampling: &SamplingParams) -> SamplingParams {
         let seed = sampling.seed.unwrap_or_else(|| Rng::from_seed(None).raw_state());
         SamplingParams { seed: Some(seed), ..sampling.clone() }
     }
@@ -972,7 +984,7 @@ mod v2 {
     /// The sampler as it was when it picked the token after `prompt` and `replied`, the tokens
     /// that the engine holds. The last token of a reply is not among those: it is picked again
     /// from the saved logits. `seeded` is the result of `fixed_seed`.
-    pub(super) fn turn_sampler(
+    pub(crate) fn turn_sampler(
         sampling: &SamplingParams,
         seeded: &SamplingParams,
         prompt: &[u32],
@@ -993,7 +1005,7 @@ mod v2 {
 
     /// `turn_sampler` for a reply that ended at `pos`. `None` if the sampler alone cannot
     /// continue it, as after a constrained reply.
-    pub(super) fn reply_sampler(
+    pub(crate) fn reply_sampler(
         sampling: &SamplingParams,
         seeded: &SamplingParams,
         prompt: &[u32],
@@ -1092,10 +1104,12 @@ mod v2 {
     /// whichever page table asks next. Slots and generations of two lanes look alike, so only
     /// one lane may have spills in flight, and their results go into a copy of its table.
     /// [`Self::adopt`] then carries over the marks of pages that the lane still holds.
-    pub(super) struct V2Cache {
+    ///
+    /// `I` is what the engine's adapter needs to know about this process.
+    pub(crate) struct V2Cache<I = MuseCompatIdentity> {
         store: V2Store,
         dir: PathBuf,
-        identity: MuseCompatIdentity,
+        pub(crate) identity: I,
         compat: BareCompatSpec,
         /// The lane that spilled last, and whose spills may still be in flight.
         writing: Option<usize>,
@@ -1103,10 +1117,10 @@ mod v2 {
         spilled: Vec<Option<PageMetaTable>>,
     }
 
-    impl V2Cache {
-        pub(super) fn open(
+    impl<I> V2Cache<I> {
+        pub(crate) fn open(
             cfg: &SsdCacheConfig,
-            identity: MuseCompatIdentity,
+            identity: I,
             compat: BareCompatSpec,
             lanes: usize,
         ) -> StoreResult<Self> {
@@ -1122,23 +1136,20 @@ mod v2 {
             })
         }
 
-        /// Open the store of `options`, if there is one. Another process may hold its lock; this
-        /// one then runs without an SSD cache.
-        pub(super) fn for_engine(
-            engine: &MuseGlimmerEngine,
-            identity: &MuseCacheIdentity,
-            options: &MuseOptions,
+        /// [`Self::open`], except that another process may hold the lock of the store. This one
+        /// then runs without an SSD cache.
+        pub(crate) fn open_unless_locked(
+            cfg: &SsdCacheConfig,
+            identity: I,
+            compat: BareCompatSpec,
             lanes: usize,
         ) -> Result<Option<Self>, String> {
-            let Some(cfg) = &options.ssd_cache else { return Ok(None) };
-            let identity = compat_identity(identity, options);
-            let layout = MuseV2Layout::from_engine(engine, MUSE_V2_PAGE_TOKENS)?;
-            let compat = muse_compat_spec(&layout, &identity)?;
+            let label = label(&compat);
             match Self::open(cfg, identity, compat, lanes) {
                 Ok(cache) => Ok(Some(cache)),
                 Err(StoreError::Index(IndexError::StoreLocked) | StoreError::Lock(LockError::AlreadyLocked(_))) => {
                     eprintln!(
-                        "[muse-prefix-cache] {} is in use by another process; running without SSD cache and checkpoints",
+                        "[{label}] {} is in use by another process; running without SSD cache and checkpoints",
                         cfg.dir.display()
                     );
                     Ok(None)
@@ -1162,7 +1173,7 @@ mod v2 {
         }
 
         /// Whether `lane` can spill without waiting for the spills of another one.
-        pub(super) fn ready_for(&mut self, lane: usize) -> Result<bool, String> {
+        pub(crate) fn ready_for(&mut self, lane: usize) -> Result<bool, String> {
             self.collect(false).map_err(|e| e.to_string())?;
             if self.writing.is_some_and(|w| w != lane) {
                 if self.store.stats().pending_spill_bytes > 0 {
@@ -1176,7 +1187,7 @@ mod v2 {
         /// Mark the pages in `table`, that of `lane`, which its spills have stored meanwhile.
         fn adopt(&mut self, lane: usize, table: &mut PageMetaTable) {
             let Some(spilled) = &self.spilled[lane] else { return };
-            let page = MUSE_V2_PAGE_TOKENS as u16;
+            let page = self.compat.page_tokens;
             for slot in 0..table.len() as u32 {
                 let (Ok(id), Ok(then)) = (table.current_id(slot), spilled.current_id(slot)) else { return };
                 // Keep a checkpoint's copy. A copy in the LRU part may be evicted by now.
@@ -1196,9 +1207,19 @@ mod v2 {
             }
         }
 
+        /// Whether everything that `lane` spilled is on disk, so that its next spill can reuse
+        /// those pages. With `wait`, wait for that first.
+        pub(crate) fn landed(&mut self, lane: usize, wait: bool) -> Result<bool, String> {
+            if self.writing != Some(lane) {
+                return Ok(true);
+            }
+            self.collect(wait).map_err(|e| e.to_string())?;
+            Ok(wait || self.store.stats().pending_spill_bytes == 0)
+        }
+
         /// Store the conversation of `lane` in the background, reusing the pages that earlier
         /// turns wrote. Returns whether it is new on SSD.
-        pub(super) fn spill_from(
+        pub(crate) fn spill_from(
             &mut self,
             lane: usize,
             source: &mut dyn HybridPageSource,
@@ -1206,7 +1227,7 @@ mod v2 {
             if self.writing.is_some_and(|w| w != lane) {
                 self.collect(true)?;
             } else if let Err(e) = self.collect(false) {
-                eprintln!("[muse-prefix-cache] SSD spill failed: {e}");
+                eprintln!("[{}] SSD spill failed: {e}", label(&self.compat));
             }
             self.adopt(lane, source.page_meta_table_mut());
             if !self.store.enqueue_lru_spill(source)? {
@@ -1217,60 +1238,65 @@ mod v2 {
             Ok(true)
         }
 
-        pub(super) fn spill(
-            &mut self,
-            lane: usize,
-            engine: &mut MuseGlimmerEngine,
-            table: &mut PageMetaTable,
-        ) -> Result<bool, String> {
-            if engine.resident().is_empty() {
-                return Ok(false);
-            }
-            let identity = self.identity.clone();
-            with_adapter(&identity, engine, table, |source| self.spill_from(lane, source))?.map_err(|e| e.to_string())
+        /// The stored conversation that saves more than `known` tokens of `prompt`.
+        pub(crate) fn lookup(&mut self, prompt: &[u32], known: usize) -> Option<V2PrefixHit> {
+            let compat = self.compat.clone();
+            self.lookup_as(&compat, prompt, known)
         }
 
-        /// The stored conversation that saves more than `known` tokens of `prompt`.
-        pub(super) fn lookup(&mut self, prompt: &[u32], known: usize) -> Option<V2PrefixHit> {
+        /// `lookup` for state that was saved under `compat`.
+        pub(crate) fn lookup_as(
+            &mut self,
+            compat: &BareCompatSpec,
+            prompt: &[u32],
+            known: usize,
+        ) -> Option<V2PrefixHit> {
             if let Err(e) = self.collect(false) {
-                eprintln!("[muse-prefix-cache] SSD spill failed: {e}");
+                eprintln!("[{}] SSD spill failed: {e}", label(&self.compat));
             }
-            let hit = self.store.best_prefix_match(prompt, &self.compat, GuaranteeTier::KvRestore, false);
+            let hit = self.store.best_prefix_match(prompt, compat, GuaranteeTier::KvRestore, false);
             hit.filter(|hit| hit.matched_tokens > known)
         }
 
-        /// Replace the conversation in `engine` with `hit`. On failure the engine holds either
-        /// what it did or nothing.
-        pub(super) fn restore_hit(
-            &mut self,
-            engine: &mut MuseGlimmerEngine,
-            table: &mut PageMetaTable,
+        /// Restore `hit` into `target`.
+        pub(crate) fn restore_hit_into(
+            &self,
+            target: &mut dyn HybridPageSource,
             hit: &V2PrefixHit,
-        ) -> Result<(), String> {
-            with_adapter(&self.identity, engine, table, |target| {
-                let tier = GuaranteeTier::KvRestore;
-                match (hit.lru_id, hit.ckpt_id) {
-                    (Some(id), _) => self.store.restore_lru(id, target, tier, false),
-                    (None, Some(id)) => self.store.restore_by_selector(V2Selector::Id(id), target, tier, false),
-                    (None, None) => Err(IndexError::CheckpointNotFound.into()),
-                }
-            })?
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        ) -> StoreResult<V2RestoreReport> {
+            let tier = GuaranteeTier::KvRestore;
+            match (hit.lru_id, hit.ckpt_id) {
+                (Some(id), _) => self.store.restore_lru(id, target, tier, false),
+                (None, Some(id)) => self.store.restore_by_selector(V2Selector::Id(id), target, tier, false),
+                (None, None) => Err(IndexError::CheckpointNotFound.into()),
+            }
+        }
+
+        /// Restore the checkpoint that `req` asks for into `target`. If only its tokens are
+        /// usable, this leaves `target` alone.
+        pub(crate) fn restore_into(
+            &self,
+            target: &mut dyn HybridPageSource,
+            req: &RestoreCheckpointRequest,
+        ) -> Result<V2RestoreReport, CheckpointError> {
+            let selector = selector_from_dto(&req.selector)?;
+            let tier = tier_from_dto(req.min_tier);
+            let report = self.store.restore_by_selector(selector, target, tier, req.allow_context_fallback);
+            report.map_err(checkpoint_error)
         }
 
         /// A failed commit leaves the store locked up until it has read its log again.
         fn recover(&mut self, error: StoreError) -> CheckpointError {
             if matches!(error, StoreError::Index(IndexError::NeedsRecovery | IndexError::CommitOutcomeUnknown(_))) {
                 if let Err(e) = self.store.recover_in_place() {
-                    eprintln!("[muse-prefix-cache] checkpoint recovery failed: {e}");
+                    eprintln!("[{}] checkpoint recovery failed: {e}", label(&self.compat));
                 }
             }
             checkpoint_error(error)
         }
 
         /// Every checkpoint with an ID is pinned, whether or not `req.pin` asks for it.
-        pub(super) fn save_from(
+        pub(crate) fn save_from(
             &mut self,
             lane: usize,
             source: &mut dyn HybridPageSource,
@@ -1304,55 +1330,7 @@ mod v2 {
             })
         }
 
-        pub(super) fn save(
-            &mut self,
-            lane: usize,
-            engine: &mut MuseGlimmerEngine,
-            table: &mut PageMetaTable,
-            sampler: Option<SamplerWire>,
-            req: &SaveCheckpointRequest,
-        ) -> Result<SaveCheckpointResponse, CheckpointError> {
-            if engine.resident().is_empty() {
-                return Err(nothing_to_save());
-            }
-            let identity = self.identity.clone();
-            with_adapter(&identity, engine, table, |source| {
-                source.set_sampler(sampler);
-                self.save_from(lane, source, req)
-            })
-            .map_err(CheckpointError::Io)?
-        }
-
-        /// Restore a checkpoint into `engine`. If only its tokens are usable, this runs them as a
-        /// prompt in chunks of `chunk`, so the engine holds the conversation either way.
-        /// `reprefill_tokens` then counts tokens that have run already, and the sampler is lost.
-        pub(super) fn restore(
-            &mut self,
-            engine: &mut MuseGlimmerEngine,
-            table: &mut PageMetaTable,
-            req: &RestoreCheckpointRequest,
-            chunk: usize,
-        ) -> Result<(RestoreCheckpointResponse, Option<SamplerWire>), CheckpointError> {
-            let selector = selector_from_dto(&req.selector)?;
-            let (report, sampler) = with_adapter(&self.identity, engine, table, |target| {
-                let tier = tier_from_dto(req.min_tier);
-                let report = self.store.restore_by_selector(selector, target, tier, req.allow_context_fallback);
-                (report, target.export_sampler())
-            })
-            .map_err(CheckpointError::Io)?;
-            let report = report.map_err(checkpoint_error)?;
-            let response = restore_response(&report);
-            if report.achieved_tier != GuaranteeTier::ContextOnly {
-                return Ok((response, sampler));
-            }
-            let tokens = &report.committed_tokens;
-            check_reprefill(tokens, engine.max_seq_len())?;
-            table.reset_all();
-            reprefill(engine, tokens, chunk).map_err(CheckpointError::Io)?;
-            Ok((response, None))
-        }
-
-        pub(super) fn list(&self) -> Result<Vec<CheckpointSummaryDto>, CheckpointError> {
+        pub(crate) fn list(&self) -> Result<Vec<CheckpointSummaryDto>, CheckpointError> {
             let live = self.store.list_checkpoints().map_err(checkpoint_error)?;
             let status = inspect_v2_store(&self.dir).map_err(CheckpointError::Io)?;
             let infos = status.checkpoints.into_iter();
@@ -1377,7 +1355,7 @@ mod v2 {
         }
 
         /// Damage is a result, not an error.
-        pub(super) fn verify(
+        pub(crate) fn verify(
             &self,
             selector: &CheckpointSelectorDto,
         ) -> Result<VerifyCheckpointResponse, CheckpointError> {
@@ -1406,7 +1384,7 @@ mod v2 {
             }
         }
 
-        pub(super) fn unpin(
+        pub(crate) fn unpin(
             &mut self,
             selector: &CheckpointSelectorDto,
         ) -> Result<(), CheckpointError> {
@@ -1415,12 +1393,118 @@ mod v2 {
         }
     }
 
-    pub(super) fn nothing_to_save() -> CheckpointError {
+    /// What needs a [`MuseGlimmerEngine`].
+    impl V2Cache {
+        /// Open the store of `options`, if there is one.
+        pub(crate) fn for_engine(
+            engine: &MuseGlimmerEngine,
+            identity: &MuseCacheIdentity,
+            options: &MuseOptions,
+            lanes: usize,
+        ) -> Result<Option<Self>, String> {
+            let Some(cfg) = &options.ssd_cache else { return Ok(None) };
+            let identity = compat_identity(identity, options);
+            let layout = MuseV2Layout::from_engine(engine, MUSE_V2_PAGE_TOKENS)?;
+            let compat = muse_compat_spec(&layout, &identity)?;
+            Self::open_unless_locked(cfg, identity, compat, lanes)
+        }
+
+        pub(crate) fn spill(
+            &mut self,
+            lane: usize,
+            engine: &mut MuseGlimmerEngine,
+            table: &mut PageMetaTable,
+        ) -> Result<bool, String> {
+            if engine.resident().is_empty() {
+                return Ok(false);
+            }
+            let identity = self.identity.clone();
+            with_adapter(&identity, engine, table, |source| self.spill_from(lane, source))?.map_err(|e| e.to_string())
+        }
+
+        /// Store the end of the last prompt of `lane`. The client may leave the reasoning out of
+        /// the next prompt, which then continues this state only.
+        /// Call this once the spill of the whole turn has [`Self::landed`], or the pages of the
+        /// prompt are written twice.
+        pub(crate) fn spill_boundary(
+            &mut self,
+            lane: usize,
+            engine: &mut MuseGlimmerEngine,
+            table: &mut PageMetaTable,
+            boundary: PromptBoundary,
+        ) -> Result<bool, String> {
+            let identity = self.identity.clone();
+            with_adapter(&identity, engine, table, |adapter| {
+                let mut source = MusePromptSource::new(adapter, boundary)?;
+                self.spill_from(lane, &mut source).map_err(|e| e.to_string())
+            })?
+        }
+
+        /// Replace the conversation in `engine` with `hit`. On failure the engine holds either
+        /// what it did or nothing.
+        pub(crate) fn restore_hit(
+            &mut self,
+            engine: &mut MuseGlimmerEngine,
+            table: &mut PageMetaTable,
+            hit: &V2PrefixHit,
+        ) -> Result<(), String> {
+            with_adapter(&self.identity, engine, table, |target| self.restore_hit_into(target, hit))?
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        }
+
+        pub(crate) fn save(
+            &mut self,
+            lane: usize,
+            engine: &mut MuseGlimmerEngine,
+            table: &mut PageMetaTable,
+            sampler: Option<SamplerWire>,
+            req: &SaveCheckpointRequest,
+        ) -> Result<SaveCheckpointResponse, CheckpointError> {
+            if engine.resident().is_empty() {
+                return Err(nothing_to_save());
+            }
+            let identity = self.identity.clone();
+            with_adapter(&identity, engine, table, |source| {
+                source.set_sampler(sampler);
+                self.save_from(lane, source, req)
+            })
+            .map_err(CheckpointError::Io)?
+        }
+
+        /// Restore a checkpoint into `engine`. If only its tokens are usable, this runs them as a
+        /// prompt in chunks of `chunk`, so the engine holds the conversation either way.
+        /// `reprefill_tokens` then counts tokens that have run already, and the sampler is lost.
+        pub(crate) fn restore(
+            &mut self,
+            engine: &mut MuseGlimmerEngine,
+            table: &mut PageMetaTable,
+            req: &RestoreCheckpointRequest,
+            chunk: usize,
+        ) -> Result<(RestoreCheckpointResponse, Option<SamplerWire>), CheckpointError> {
+            let (report, sampler) = with_adapter(&self.identity, engine, table, |target| {
+                (self.restore_into(target, req), target.export_sampler())
+            })
+            .map_err(CheckpointError::Io)?;
+            let report = report?;
+            let response = restore_response(&report);
+            if report.achieved_tier != GuaranteeTier::ContextOnly {
+                return Ok((response, sampler));
+            }
+            let tokens = &report.committed_tokens;
+            check_reprefill(tokens, engine.max_seq_len())?;
+            table.reset_all();
+            reprefill(engine, tokens, chunk).map_err(CheckpointError::Io)?;
+            Ok((response, None))
+        }
+    }
+
+    pub(crate) fn nothing_to_save() -> CheckpointError {
         CheckpointError::NotFound("no committed conversation state to save".into())
     }
 
     /// Whether the tokens of a checkpoint can run as a prompt.
-    pub(super) fn check_reprefill(
+    pub(crate) fn check_reprefill(
         tokens: &[u32],
         capacity: usize,
     ) -> Result<(), CheckpointError> {
@@ -1559,6 +1643,7 @@ impl Backend {
             vocabulary: None,
             decoded: DecodedImages::default(),
             unsaved: false,
+            reasoned: false,
             tap: Tap::default(),
         })
     }
@@ -1577,19 +1662,27 @@ impl Backend {
         Self::load(dir, id, MuseOptions::for_engine(opts)?, draft)
     }
 
-    /// Store the last turn on SSD, if that is enabled.
+    /// Store the last turn on SSD, if that is enabled. After reasoning also store the end of its
+    /// prompt, which waits until the disk has the turn.
     fn save_turn(&mut self) -> bool {
         if !std::mem::take(&mut self.unsaved) {
             return false;
         }
+        let reasoned = std::mem::take(&mut self.reasoned);
         self.track_pages();
         let Some(v2) = &mut self.v2_store else { return false };
-        let stored = v2.spill(0, &mut self.engine, &mut self.v2_page_meta);
-        self.track_pages();
-        stored.unwrap_or_else(|e| {
+        let failed = |e| {
             eprintln!("[muse-prefix-cache] SSD spill failed: {e}");
             false
-        })
+        };
+        let (engine, table) = (&mut self.engine, &mut self.v2_page_meta);
+        let mut stored = v2.spill(0, engine, table).unwrap_or_else(failed);
+        if let Some(boundary) = reasoned.then(|| self.cache.prompt_boundary(engine)).flatten() {
+            let landed = v2.landed(0, true);
+            stored |= landed.and_then(|_| v2.spill_boundary(0, engine, table, boundary)).unwrap_or_else(failed);
+        }
+        self.track_pages();
+        stored
     }
 
     /// Expire the pages that the engine dropped or replaced since the last call.
@@ -1694,7 +1787,9 @@ impl Backend {
             &self.tap, cancelled, event, started,
         )?;
         self.unsaved = true;
+        self.reasoned = false;
         let (gen, reply) = replied.result?;
+        self.reasoned = reply.reasoning_tokens.is_some();
         if self.v2_store.is_some() {
             let (reply, pos) = (&gen.token_ids, self.engine.pos());
             self.last_sampler = v2::reply_sampler(sampling, &seeded, &ids, reply, guide.is_some(), pos);
