@@ -52,8 +52,6 @@ mod theme;
 mod workspace_index;
 mod xray_cli;
 mod xray_tap;
-// INTEGRATE: remove allow(dead_code) when wiring into cache_command
-#[allow(dead_code)]
 mod cache_v2_cli;
 use workspace_index::CodrafterFlags;
 
@@ -148,8 +146,17 @@ USAGE
     bare cache prune  [--dir <path>] [--keep-fingerprint <32-hex>]
                                        Delete corrupt files and, with --keep-fingerprint,
                                        every file from another model
+    bare cache checkpoints [--dir <path>]
+                                       List .bssd v2 checkpoints (read-only)
+    bare cache verify <id:N|tag> [--dir <path>]
+                                       Verify a v2 checkpoint and its segments
+    bare cache unpin <id:N|tag> [--dir <path>]
+                                       Remove a v2 checkpoint pin
+    bare cache gc [--dir <path>]       Delete unreachable v2 segment files
+    bare cache prune-legacy [--dir <path>]
+                                       Delete top-level legacy .bssd files
 
---dir defaults to BARE_SSD_CACHE_DIR. Only .bssd cache files are touched.";
+--dir defaults to BARE_SSD_CACHE_DIR. Legacy commands only touch .bssd files.";
 
 fn print_help() {
     println!("{}", top_level_help());
@@ -4414,19 +4421,36 @@ fn cache_command(args: &[String], out: &mut impl std::io::Write) -> Result<(), S
         Some("status") => "status",
         Some("clear") => "clear",
         Some("prune") => "prune",
+        Some("checkpoints") => "checkpoints",
+        Some("verify") => "verify",
+        Some("unpin") => "unpin",
+        Some("gc") => "gc",
+        Some("prune-legacy") => "prune-legacy",
         Some("--help" | "-h") => {
             writeln!(out, "{CACHE_HELP}").map_err(|e| e.to_string())?;
             return Ok(());
         }
         Some(other) => {
             return Err(format!(
-                "unknown cache action {other}; use status, clear or prune (see bare cache --help)"
+                "unknown cache action {other}; use status, clear or prune, \
+                 or checkpoints, verify, unpin, gc, prune-legacy (see bare cache --help)"
             ))
         }
-        None => return Err("bare cache needs an action: status, clear or prune (see bare cache --help)".into()),
+        None => {
+            return Err(
+                "bare cache needs an action: status, clear or prune, \
+                 or checkpoints, verify, unpin, gc, prune-legacy (see bare cache --help)"
+                    .into(),
+            )
+        }
     };
+    let is_v2_action = matches!(
+        action,
+        "checkpoints" | "verify" | "unpin" | "gc" | "prune-legacy"
+    );
     let mut dir: Option<PathBuf> = None;
     let mut keep: Option<String> = None;
+    let mut v2_args: Vec<String> = Vec::new();
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -4445,6 +4469,9 @@ fn cache_command(args: &[String], out: &mut impl std::io::Write) -> Result<(), S
                 keep = Some(ssd_cache::normalize_fingerprint_hex(value)?);
                 i += 1;
             }
+            other if is_v2_action && !other.starts_with("--") => {
+                v2_args.push(other.to_owned());
+            }
             other => return Err(format!("unexpected argument for `bare cache {action}`: {other}")),
         }
         i += 1;
@@ -4452,6 +4479,10 @@ fn cache_command(args: &[String], out: &mut impl std::io::Write) -> Result<(), S
     let dir = dir
         .or_else(ssd_dir_from_env)
         .ok_or("set BARE_SSD_CACHE_DIR or supply --dir")?;
+
+    if is_v2_action {
+        return cache_v2_cli::run_v2_cache_command(action, &v2_args, &dir, out);
+    }
 
     if action == "prune" {
         let report = ssd_cache::prune_dir(&dir, keep.as_deref())?;
@@ -4553,6 +4584,9 @@ fn cache_command(args: &[String], out: &mut impl std::io::Write) -> Result<(), S
             .unwrap_or_else(ssd_budget_from_env);
         writeln!(out, "{count} entries, {invalid} invalid, {tokens} tokens, {bytes} bytes ({:.3} / {:.3} GiB)",
             bytes as f64 / GIB as f64, cap as f64 / GIB as f64).map_err(|e| e.to_string())?;
+        if cache_v2_cli::has_v2_files(&dir) {
+            cache_v2_cli::write_v2_status_section(&dir, out)?;
+        }
     }
     Ok(())
 }
@@ -4904,6 +4938,71 @@ mod cache_tests {
             &mut output,
         )
         .is_err());
+    }
+
+    #[test]
+    fn cache_command_dispatches_v2_actions_and_status() {
+        use bare_model::prefix_cache::ssd_cache::index::PinIndex;
+        let dir = std::env::temp_dir().join(format!("bare-cli-v2-dispatch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_string_lossy().into_owned();
+
+        // Empty / v1-only directory omits the v2 status section.
+        let mut out = Vec::new();
+        cache_command(&["status".into(), "--dir".into(), d.clone()], &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("v2 store:"), "{text}");
+
+        // Initialize a header-only v2 store and place a legacy .bssd file.
+        drop(PinIndex::open_and_recover(&dir, |_, _, _| Ok(Vec::new())).unwrap());
+        fs::write(dir.join("legacy.bssd"), b"abcd").unwrap();
+
+        let mut out = Vec::new();
+        cache_command(&["status".into(), "--dir".into(), d.clone()], &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("v2 store:"), "{text}");
+        assert!(text.contains("v2 pins.log: present and valid"), "{text}");
+
+        let mut out = Vec::new();
+        cache_command(&["checkpoints".into(), "--dir".into(), d.clone()], &mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "No v2 checkpoints found\n");
+
+        let mut out = Vec::new();
+        cache_command(&["gc".into(), "--dir".into(), d.clone()], &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "gc removed 0 segments, freed 0 bytes\n"
+        );
+
+        let mut out = Vec::new();
+        cache_command(&["prune-legacy".into(), "--dir".into(), d.clone()], &mut out).unwrap();
+        assert!(
+            String::from_utf8(out).unwrap().starts_with("pruned 1 legacy .bssd files, freed 4 bytes")
+        );
+
+        let err = cache_command(
+            &["verify".into(), "--dir".into(), d.clone(), "--bogus".into()],
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(err.contains("unexpected argument"), "{err}");
+
+        let err = cache_command(
+            &["verify".into(), "id:1".into(), "--dir".into(), d.clone()],
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(!err.contains("unexpected argument"), "{err}");
+
+        let err = cache_command(
+            &["unpin".into(), "missing-tag".into(), "--dir".into(), d],
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(err.contains("no checkpoint is bound to tag 'missing-tag'"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

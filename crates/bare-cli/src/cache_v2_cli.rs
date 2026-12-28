@@ -55,10 +55,12 @@ pub fn parse_selector(arg: &str) -> Result<OwnedSelector, String> {
 /// Uses `inspect_v2_store` only — NEVER opens or locks `state.lock`.
 pub fn write_v2_status_section(dir: &Path, out: &mut impl Write) -> Result<(), String> {
     let status = inspect_v2_store(dir)?;
-    let log = match (&status.pins_log_error, status.has_pins_log) {
-        (None, true) => "present and valid".to_string(),
-        (Some(reason), _) => format!("invalid: {reason}"),
-        (None, false) => "missing".to_string(),
+    let log = if !status.has_pins_log {
+        "missing".to_string()
+    } else if let Some(reason) = &status.pins_log_error {
+        format!("invalid: {reason}")
+    } else {
+        "present and valid".to_string()
     };
     writeln!(out, "v2 store: {}", dir.display()).map_err(|e| e.to_string())?;
     writeln!(out, "v2 pins.log: {log}").map_err(|e| e.to_string())?;
@@ -84,7 +86,12 @@ pub fn write_v2_status_section(dir: &Path, out: &mut impl Write) -> Result<(), S
     Ok(())
 }
 
-/// Executes one `.bssd` v2 cache subcommand:
+/// Returns true when `dir` already contains any `.bssd` v2 store files.
+pub fn has_v2_files(dir: &Path) -> bool {
+    inspect_v2_store(dir).is_ok_and(|s| {
+        s.has_pins_log || s.segment_file_count > 0 || s.ckpt_file_count > 0
+    })
+}
 /// - `"checkpoints"`: read-only via `inspect_v2_store(dir)`; takes 0 extra args.
 ///   Prints `"No v2 checkpoints found"` when empty, else one readable line per
 ///   checkpoint (id, parent, tags, tokens, pages, tier, valid/invalid, missing segs).
@@ -483,6 +490,75 @@ mod tests {
         assert!(
             run_v2_cache_command("prune-legacy", &args(&["x"]), &dir, &mut Vec::new()).is_err()
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_and_checkpoints_work_with_live_store_lock_and_missing_log() {
+        let empty = scratch("missing-log");
+        fs::create_dir_all(&empty).unwrap();
+        assert!(!has_v2_files(&empty));
+        let mut out = Vec::new();
+        write_v2_status_section(&empty, &mut out).expect("missing log status");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("v2 pins.log: missing"), "{text}");
+
+        let dir = scratch("locked");
+        let ckpt_id = build_store(&dir);
+        assert!(has_v2_files(&dir));
+        let _live = V2Store::open(&dir).expect("hold state.lock");
+
+        let mut out = Vec::new();
+        write_v2_status_section(&dir, &mut out).expect("status while locked");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("v2 pins.log: present and valid"), "{text}");
+        assert!(text.contains("v2 checkpoints: 1"), "{text}");
+
+        let mut out = Vec::new();
+        run_v2_cache_command("checkpoints", &args(&[]), &dir, &mut out)
+            .expect("checkpoints while locked");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(&format!("checkpoint id={ckpt_id}")), "{text}");
+
+        drop(_live);
+        let _ = fs::remove_dir_all(&empty);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_detects_single_bit_flip_and_gc_reclaims_unpinned_segment() {
+        let dir = scratch("bitflip-gc");
+        build_store(&dir);
+        let seg_path = fs::read_dir(dir.join("seg"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("bseg"))
+            .expect("segment file");
+        let mut bytes = fs::read(&seg_path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x01;
+        fs::write(&seg_path, &bytes).unwrap();
+        assert!(run_v2_cache_command("verify", &args(&["id:1"]), &dir, &mut Vec::new()).is_err());
+
+        bytes[last] ^= 0x01;
+        fs::write(&seg_path, &bytes).unwrap();
+        let mut out = Vec::new();
+        run_v2_cache_command("verify", &args(&["id:1"]), &dir, &mut out).expect("restored verify");
+        assert!(String::from_utf8(out).unwrap().contains("verified checkpoint id=1"));
+
+        let mut out = Vec::new();
+        run_v2_cache_command("unpin", &args(&["id:1"]), &dir, &mut out).expect("unpin");
+        assert!(seg_path.exists(), "unpin leaves the segment file for gc/reopen");
+
+        let mut out = Vec::new();
+        run_v2_cache_command("gc", &args(&[]), &dir, &mut out).expect("gc after unpin");
+        let text = String::from_utf8(out).unwrap();
+        // `V2Store::open` runs `PinIndex::open_and_recover`, which sweeps unreachable `.bseg`
+        // files before `gc_unreachable_segments` runs, so the segment is gone even when
+        // `gc_unreachable_segments` itself reports 0.
+        assert!(text.starts_with("gc removed "), "{text}");
+        assert!(!seg_path.exists(), "gc must reclaim the unpinned segment");
+
         let _ = fs::remove_dir_all(&dir);
     }
 
