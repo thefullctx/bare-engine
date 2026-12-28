@@ -130,6 +130,54 @@ impl TokenHistory {
             self.push(t);
         }
     }
+
+    /// Returns `(enabled, prompt_only, generated)` with both token lists sorted ascending.
+    /// Both lists are empty when `!self.enabled`.
+    pub fn snapshot_tokens(&self) -> (bool, Vec<u32>, Vec<u32>) {
+        if !self.enabled {
+            return (false, Vec::new(), Vec::new());
+        }
+        let mut prompt_only = Vec::new();
+        let mut generated = Vec::new();
+        for (&tok, &in_output) in &self.seen {
+            if in_output {
+                generated.push(tok);
+            } else {
+                prompt_only.push(tok);
+            }
+        }
+        prompt_only.sort_unstable();
+        generated.sort_unstable();
+        (true, prompt_only, generated)
+    }
+
+    /// Restores a `TokenHistory` from a snapshot produced by [`Self::snapshot_tokens`].
+    /// Rejects non-empty slices when `!enabled`, duplicates within either slice, and any
+    /// token appearing in both `prompt_only` and `generated`.
+    pub fn from_snapshot(enabled: bool, prompt_only: &[u32], generated: &[u32]) -> Result<Self, String> {
+        if !enabled {
+            if !prompt_only.is_empty() || !generated.is_empty() {
+                return Err("disabled token history snapshot must be empty".into());
+            }
+            return Ok(Self { enabled: false, seen: HashMap::new() });
+        }
+        let mut seen = HashMap::with_capacity(prompt_only.len() + generated.len());
+        for &tok in prompt_only {
+            if seen.insert(tok, false).is_some() {
+                return Err(format!("duplicate token {tok} in prompt_only snapshot"));
+            }
+        }
+        for &tok in generated {
+            match seen.insert(tok, true) {
+                None => {}
+                Some(true) => return Err(format!("duplicate token {tok} in generated snapshot")),
+                Some(false) => {
+                    return Err(format!("token {tok} appears in both prompt_only and generated snapshots"));
+                }
+            }
+        }
+        Ok(Self { enabled: true, seen })
+    }
 }
 
 /// Applies the repetition penalty to every token in `history` / `pending` (positive logits
@@ -242,6 +290,16 @@ impl Rng {
     pub fn next_f32(&mut self) -> f32 {
         let bits = (self.next_u64() >> 40) as u32;
         (bits as f32) * (1.0 / ((1u32 << 24) as f32))
+    }
+
+    /// Returns the raw internal SplitMix64 state for deterministic checkpointing.
+    pub fn raw_state(&self) -> u64 {
+        self.state
+    }
+
+    /// Restores an `Rng` from a previously captured raw SplitMix64 state.
+    pub fn from_raw_state(state: u64) -> Self {
+        Self { state }
     }
 }
 
@@ -870,6 +928,69 @@ fn sparse_top_k_probs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rng_raw_state_round_trips_mid_stream() {
+        let mut original = Rng::from_seed(Some(42));
+        for _ in 0..17 {
+            original.next_u64();
+        }
+        let state = original.raw_state();
+        let mut restored = Rng::from_raw_state(state);
+        assert_eq!(restored.raw_state(), state);
+        for _ in 0..1000 {
+            assert_eq!(original.next_u64(), restored.next_u64());
+        }
+        for _ in 0..1000 {
+            assert_eq!(original.next_f32().to_bits(), restored.next_f32().to_bits());
+        }
+        assert_eq!(Rng::from_raw_state(0).raw_state(), 0);
+        let mut a = Rng::from_raw_state(0);
+        let mut b = Rng::from_raw_state(0);
+        for _ in 0..1000 {
+            assert_eq!(a.next_u64(), b.next_u64());
+            assert_eq!(a.next_f32().to_bits(), b.next_f32().to_bits());
+        }
+    }
+
+    #[test]
+    fn token_history_snapshot_round_trips_and_validates() {
+        let disabled = TokenHistory::new(false, &[1, 2, 3]);
+        assert_eq!(disabled.snapshot_tokens(), (false, Vec::new(), Vec::new()));
+        assert!(TokenHistory::from_snapshot(false, &[1], &[]).is_err());
+        assert!(TokenHistory::from_snapshot(false, &[], &[2]).is_err());
+        let restored_disabled = TokenHistory::from_snapshot(false, &[], &[]).unwrap();
+        assert_eq!(restored_disabled.snapshot_tokens(), (false, Vec::new(), Vec::new()));
+
+        let mut history = TokenHistory::new(true, &[9, 3, 7, 3]);
+        history.push(7);
+        history.push(2);
+        assert_eq!(history.snapshot_tokens(), (true, vec![3, 9], vec![2, 7]));
+
+        assert!(TokenHistory::from_snapshot(true, &[1, 1], &[]).is_err());
+        assert!(TokenHistory::from_snapshot(true, &[], &[1, 1]).is_err());
+        assert!(TokenHistory::from_snapshot(true, &[1], &[1]).is_err());
+
+        let (enabled, prompt_only, generated) = history.snapshot_tokens();
+        let restored = TokenHistory::from_snapshot(enabled, &prompt_only, &generated).unwrap();
+        assert_eq!(restored.snapshot_tokens(), history.snapshot_tokens());
+
+        let logits = [2.5f32, -1.25, 0.0, -3.5, 1.75, -0.5, 4.0, -2.0, 0.25, -1.0];
+        let params = SamplingParams {
+            temperature: 0.9,
+            presence_penalty: 0.4,
+            repetition_penalty: 1.3,
+            ..Default::default()
+        };
+        let mut a = logits.to_vec();
+        let mut b = logits.to_vec();
+        apply_penalties(&mut a, &history, &[], params.presence_penalty, params.repetition_penalty);
+        apply_penalties(&mut b, &restored, &[], params.presence_penalty, params.repetition_penalty);
+        assert_eq!(a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), b.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        let pa = params.probs(&logits, logits.len(), &history, &[]);
+        let pb = params.probs(&logits, logits.len(), &restored, &[]);
+        assert_eq!(pa.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), pb.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    }
 
     #[test]
     fn top_p_truncation_and_renormalization() {
