@@ -2278,6 +2278,114 @@ impl RequestPolicy {
     }
 }
 
+const CHECKPOINT_HEADERS: &str = "Cache-Control: no-store\r\n";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckpointRoute {
+    List,
+    Save,
+    Restore,
+    Verify,
+    Unpin,
+}
+
+impl CheckpointRoute {
+    fn lookup(method: &str, path: &str) -> Option<Self> {
+        match (method, path) {
+            ("GET", "/v1/bare/checkpoints") => Some(Self::List),
+            ("POST", "/v1/bare/checkpoints") => Some(Self::Save),
+            ("POST", "/v1/bare/checkpoints/restore") => Some(Self::Restore),
+            ("POST", "/v1/bare/checkpoints/verify") => Some(Self::Verify),
+            ("POST", "/v1/bare/checkpoints/unpin") => Some(Self::Unpin),
+            _ => None,
+        }
+    }
+
+    fn parse(self, body: &[u8]) -> Result<scheduler::CheckpointOp, serde_json::Error> {
+        use scheduler::CheckpointOp;
+        Ok(match self {
+            Self::List => CheckpointOp::List,
+            Self::Save => CheckpointOp::Save(serde_json::from_slice(body)?),
+            Self::Restore => CheckpointOp::Restore(serde_json::from_slice(body)?),
+            Self::Verify | Self::Unpin => {
+                let checkpoints::SelectorCheckpointRequest { selector } = serde_json::from_slice(body)?;
+                if self == Self::Verify {
+                    CheckpointOp::Verify(selector)
+                } else {
+                    CheckpointOp::Unpin(selector)
+                }
+            }
+        })
+    }
+}
+
+fn checkpoint_response(
+    route: CheckpointRoute,
+    body: &[u8],
+    queue: &RequestQueue,
+) -> (&'static str, String) {
+    use checkpoints::{validate_checkpoint_tag, CheckpointError, CheckpointSelectorDto::Tag};
+    use scheduler::CheckpointOp;
+
+    let op = match route.parse(body) {
+        Ok(op) if route == CheckpointRoute::List || body.trim_ascii_start().starts_with(b"{") => op,
+        _ => return (BAD_REQUEST, json!({"error":{"message":"invalid checkpoint request"}}).to_string()),
+    };
+    let validation = match &op {
+        CheckpointOp::Save(req) => req.tag.as_deref().map_or(Ok(()), validate_checkpoint_tag),
+        CheckpointOp::Restore(req) => match &req.selector {
+            Tag(tag) => validate_checkpoint_tag(tag),
+            _ => Ok(()),
+        },
+        CheckpointOp::Verify(Tag(tag)) | CheckpointOp::Unpin(Tag(tag)) => validate_checkpoint_tag(tag),
+        _ => Ok(()),
+    };
+    match validation.and_then(|()| queue.checkpoint(op)) {
+        Ok(reply) => {
+            let status = if route == CheckpointRoute::Save { "201 Created" } else { "200 OK" };
+            (status, serde_json::to_string(&reply).expect("serializable checkpoint reply"))
+        }
+        Err(error) => {
+            let status = match &error {
+                CheckpointError::Unsupported => "501 Not Implemented",
+                CheckpointError::InvalidTag(_) => BAD_REQUEST,
+                CheckpointError::NotFound(_) => "404 Not Found",
+                CheckpointError::Incompatible(_) | CheckpointError::Busy(_) => "409 Conflict",
+                CheckpointError::Integrity(_) => "422 Unprocessable Entity",
+                CheckpointError::Io(_) => "500 Internal Server Error",
+            };
+            (status, json!({"error":error}).to_string())
+        }
+    }
+}
+
+fn read_post_body(
+    reader: &mut BufReader<DeadlineReader<'_>>,
+    head: &RequestHead,
+    config: &ServeConfig,
+) -> Result<Vec<u8>, HttpError> {
+    // Keep any body bytes already buffered with the headers.
+    let body_started = Instant::now();
+    let body_deadline = body_started + config.body_timeout(head.content_len.min(config.max_body_bytes));
+    let socket_reader = reader.get_mut();
+    socket_reader.deadline = body_deadline;
+    socket_reader.idle_timeout = Duration::from_secs(30);
+    let body = if head.chunked {
+        // The total size is unknown, so each announced chunk earns its own transfer time.
+        read_chunked_body(reader, config.max_body_bytes, |reader, decoded| {
+            reader.get_mut().deadline = body_started + config.body_timeout(decoded);
+        })
+    } else {
+        read_request_body(reader, head.content_len, config.max_body_bytes)
+    };
+    match body {
+        Ok(body) if !body.is_empty() && Instant::now() >= reader.get_ref().deadline => {
+            Err(HttpError::new(REQUEST_TIMEOUT, "request body timed out"))
+        }
+        result => result,
+    }
+}
+
 enum PostRoute {
     Completions,
     Chat,
@@ -2362,7 +2470,8 @@ fn handle_connection<B: BatchInferenceBackend>(
             RequestTimings { parse_ms, total_ms: parse_ms, ..Default::default() }.server_timing(),
         );
         let mut keep = config.keep_alive && head.wants_keep_alive() && served + 1 < max_requests;
-        let is_post = matches!(
+        let checkpoint = CheckpointRoute::lookup(&head.method, &head.path);
+        let is_post = (checkpoint.is_some() && head.method == "POST") || matches!(
             (head.method.as_str(), head.path.as_str()),
             (
                 "POST",
@@ -2386,7 +2495,24 @@ fn handle_connection<B: BatchInferenceBackend>(
         } else {
             json!({"error":{"message":message,"type":"authentication_error"}})
         };
-        write_json_response(&mut stream, "401 Unauthorized", &body.to_string());
+        let headers = if checkpoint.is_some() { CHECKPOINT_HEADERS } else { "" };
+        write_json_response_with_headers(&mut stream, "401 Unauthorized", headers, &body.to_string());
+        linger_close(&stream);
+        return;
+    }
+
+    if let Some(route) = checkpoint {
+        let body = if is_post { read_post_body(&mut reader, &head, config) } else { Ok(Vec::new()) };
+        let (status, response) = match body {
+            Ok(body) => checkpoint_response(route, &body, queue),
+            Err(error) => (error.status, json!({"error":{"message":error.message}}).to_string()),
+        };
+        keep &= status.starts_with('2');
+        set_keep_alive(keep);
+        write_json_response_with_headers(&mut stream, status, CHECKPOINT_HEADERS, &response);
+        if keep {
+            continue;
+        }
         linger_close(&stream);
         return;
     }
@@ -2444,27 +2570,10 @@ fn handle_connection<B: BatchInferenceBackend>(
         }
     };
 
-    // Keep any body bytes already buffered with the headers.
-    let body_started = Instant::now();
-    let body_deadline = body_started + config.body_timeout(head.content_len.min(config.max_body_bytes));
-    let socket_reader = reader.get_mut();
-    socket_reader.deadline = body_deadline;
-    socket_reader.idle_timeout = Duration::from_secs(30);
-    let body = if head.chunked {
-        // The total size is unknown, so each announced chunk earns its own transfer time.
-        read_chunked_body(&mut reader, config.max_body_bytes, |reader, decoded| {
-            reader.get_mut().deadline = body_started + config.body_timeout(decoded);
-        })
-    } else {
-        read_request_body(&mut reader, head.content_len, config.max_body_bytes)
-    };
-    let body = match body {
-        Ok(body) if body.is_empty() || Instant::now() < reader.get_ref().deadline => body,
-        result => {
-            set_keep_alive(false); // unread body bytes: the socket cannot be reused
-            let error = result.err().unwrap_or_else(|| {
-                HttpError::new(REQUEST_TIMEOUT, "request body timed out")
-            });
+    let body = match read_post_body(&mut reader, &head, config) {
+        Ok(body) => body,
+        Err(error) => {
+            set_keep_alive(false);
             write_openai_error(&mut stream, error.status, "invalid_request_error", &error.message);
             linger_close(&stream);
             return;
@@ -3315,7 +3424,9 @@ mod tests {
                     &RequestPolicy::from_backend(&StructuredFixture { fail: false }),
                 );
             });
-            let (_, job) = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let scheduler::Work::Generate(_slot, job) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+                panic!("expected generation");
+            };
             let retain_prompt = job.params.retain_prompt;
             drop(job);
             handler.join().unwrap();
@@ -4601,6 +4712,278 @@ pub(crate) mod test_support {
         let mut body = vec![0u8; len];
         stream.read_exact(&mut body).unwrap();
         (head, String::from_utf8(body).unwrap())
+    }
+
+    mod checkpoint_http {
+        use super::read_one_response;
+        use crate::checkpoints::*;
+        use crate::*;
+        use std::thread;
+
+        const SAVE: &str = r#"{"tag":"snap","tier":"kv_restore","pin":true}"#;
+        const SELECT: &str = r#"{"selector":{"tag":"snap"}}"#;
+        const RESTORE: &str = r#"{"selector":{"id":7},"min_tier":"kv_restore"}"#;
+        const AUTH: &str = "Authorization: Bearer secret\r\n";
+        const ROUTES: [(&str, &str, &str); 5] = [
+            ("POST", "", SAVE),
+            ("GET", "", ""),
+            ("POST", "/verify", SELECT),
+            ("POST", "/restore", RESTORE),
+            ("POST", "/unpin", SELECT),
+        ];
+
+        fn config() -> ServeConfig {
+            ServeConfig { api_key: Some("secret".into()), ..Default::default() }
+        }
+
+        fn sockets<B: BatchInferenceBackend + Send + 'static>(
+            backend: B, config: ServeConfig, count: usize,
+        ) -> Vec<TcpStream> {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut clients = Vec::new();
+            let mut accepted = Vec::new();
+            for _ in 0..count {
+                let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                clients.push(client);
+                accepted.push(Ok(listener.accept().unwrap().0));
+            }
+            serve_connections(accepted, backend, config).unwrap();
+            clients
+        }
+
+        fn send(client: &mut TcpStream, method: &str, suffix: &str, body: &str, auth: &str) {
+            write!(client, "{method} /v1/bare/checkpoints{suffix} HTTP/1.1\r\n{auth}Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        }
+
+        fn response(client: &mut TcpStream, status: &str) -> Value {
+            let (head, body) = read_one_response(client);
+            assert!(head.starts_with(&format!("HTTP/1.1 {status}\r\n")), "{head}{body}");
+            assert!(head.contains("Cache-Control: no-store\r\n"), "{head}");
+            assert!(head.contains("Content-Type: application/json\r\n"), "{head}");
+            if !status.starts_with('2') {
+                assert!(head.contains("Connection: close"), "{head}");
+            }
+            serde_json::from_str(&body).unwrap()
+        }
+
+        #[derive(Default)]
+        struct Mock {
+            calls: Arc<AtomicUsize>,
+            saved: Option<CheckpointSummaryDto>,
+            error: Option<CheckpointError>,
+        }
+
+        impl Mock {
+            fn record(&self) -> Result<(), CheckpointError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.error.clone().map_or(Ok(()), Err)
+            }
+        }
+
+        impl InferenceBackend for Mock {
+            fn model_id(&self) -> &str { "mock" }
+            fn generate_stream(&mut self, _: &GenerateParams, _: &mut dyn FnMut(StreamEvent) -> bool)
+                -> Result<GenerateStats, String> {
+                unreachable!()
+            }
+            fn save_checkpoint(&mut self, req: &SaveCheckpointRequest)
+                -> Result<SaveCheckpointResponse, CheckpointError> {
+                self.record()?;
+                let checkpoint = CheckpointSummaryDto {
+                    id: 7, parent_id: None, tag: req.tag.clone(), tier: req.tier,
+                    created_unix_ms: 123, committed_tokens: 8, stored_bytes: 4096, pinned: req.pin,
+                };
+                self.saved = Some(checkpoint.clone());
+                Ok(SaveCheckpointResponse { checkpoint, written_bytes: 4096 })
+            }
+            fn list_checkpoints(&self) -> Result<Vec<CheckpointSummaryDto>, CheckpointError> {
+                self.record()?;
+                Ok(self.saved.iter().cloned().collect())
+            }
+            fn verify_checkpoint(&self, selector: &CheckpointSelectorDto)
+                -> Result<VerifyCheckpointResponse, CheckpointError> {
+                self.record()?;
+                assert_eq!(selector, &CheckpointSelectorDto::Tag("snap".into()));
+                Ok(VerifyCheckpointResponse {
+                    id: 7, valid: true, pages_checked: 1, bytes_checked: 4096, error: None,
+                })
+            }
+            fn restore_checkpoint(&mut self, req: &RestoreCheckpointRequest)
+                -> Result<RestoreCheckpointResponse, CheckpointError> {
+                self.record()?;
+                assert_eq!(req.selector, CheckpointSelectorDto::Id(7));
+                Ok(RestoreCheckpointResponse {
+                    id: 7, tier: req.min_tier, restored_tokens: 8, reprefill_tokens: 0,
+                })
+            }
+            fn unpin_checkpoint(&mut self, selector: &CheckpointSelectorDto) -> Result<(), CheckpointError> {
+                self.record()?;
+                assert_eq!(selector, &CheckpointSelectorDto::Tag("snap".into()));
+                self.saved.take();
+                Ok(())
+            }
+        }
+
+        #[test]
+        fn default_backend_rejects_all_routes() {
+            let clients = sockets(super::PanicFixture { panics: 0 }, config(), ROUTES.len());
+            for (mut c, (method, path, body)) in clients.into_iter().zip(ROUTES) {
+                send(&mut c, method, path, body, AUTH);
+                assert_eq!(response(&mut c, "501 Not Implemented"), json!({"error":{"code":"unsupported"}}));
+            }
+        }
+
+        #[test]
+        fn authenticated_round_trip_on_one_connection() {
+            let mut c = sockets(Mock::default(), config(), 1).pop().unwrap();
+            let summary = json!({"id":7,"tag":"snap","tier":"kv_restore","pinned":true,
+                "created_unix_ms":123,"committed_tokens":8,"stored_bytes":4096});
+            let expected = [
+                json!({"checkpoint":summary,"written_bytes":4096}),
+                json!({"checkpoints":[summary]}),
+                json!({"id":7,"valid":true,"pages_checked":1,"bytes_checked":4096}),
+                json!({"id":7,"tier":"kv_restore","restored_tokens":8,"reprefill_tokens":0}),
+                json!({"unpinned":true}),
+            ];
+            for ((method, path, body), expected) in ROUTES.into_iter().zip(expected) {
+                let save = method == "POST" && path.is_empty();
+                if save {
+                    write!(c, "POST /v1/bare/checkpoints HTTP/1.1\r\n{AUTH}Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n", body.len()).unwrap();
+                } else {
+                    send(&mut c, method, path, body, AUTH);
+                }
+                let status = if save { "201 Created" } else { "200 OK" };
+                assert_eq!(response(&mut c, status), expected);
+            }
+            send(&mut c, "GET", "", "", AUTH);
+            assert_eq!(response(&mut c, "200 OK"), json!({"checkpoints":[]}));
+        }
+
+        #[test]
+        fn bad_requests_never_reach_backend() {
+            let mock = Mock::default();
+            let calls = mock.calls.clone();
+            for (method, path, body) in ROUTES {
+                if method != "POST" { continue; }
+                let invalid = if path == "/restore" {
+                    body.replace(r#""id":7"#, r#""tag":"../bad""#)
+                } else {
+                    body.replace("snap", "../bad")
+                };
+                for bad in [invalid, body.replacen('{', r#"{"extra":1,"#, 1), "{".into()] {
+                    let backend = Mock { calls: calls.clone(), ..Default::default() };
+                    let mut c = sockets(backend, config(), 1).pop().unwrap();
+                    send(&mut c, method, path, &bad, AUTH);
+                    let result = response(&mut c, BAD_REQUEST);
+                    if bad.contains("../bad") {
+                        assert_eq!(result["error"]["code"], "invalid_tag");
+                    }
+                }
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+
+        #[test]
+        fn missing_or_incorrect_bearer_is_rejected() {
+            let backend = Mock::default();
+            let calls = backend.calls.clone();
+            let mut clients = sockets(backend, config(), ROUTES.len() * 2);
+            for (method, path, body) in ROUTES {
+                for auth in ["", "Authorization: Bearer wrong\r\n"] {
+                    let mut c = clients.pop().unwrap();
+                    send(&mut c, method, path, body, auth);
+                    response(&mut c, "401 Unauthorized");
+                }
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+
+        #[test]
+        fn typed_error_status_and_body() {
+            use CheckpointError::*;
+            for (error, status) in [
+                (Unsupported, "501 Not Implemented"),
+                (InvalidTag("tag".into()), BAD_REQUEST),
+                (NotFound("gone".into()), "404 Not Found"),
+                (Busy("running".into()), "409 Conflict"),
+                (Incompatible("layout".into()), "409 Conflict"),
+                (Integrity("page".into()), "422 Unprocessable Entity"),
+                (Io("disk".into()), "500 Internal Server Error"),
+            ] {
+                let backend = Mock { error: Some(error.clone()), ..Default::default() };
+                let mut c = sockets(backend, config(), 1).pop().unwrap();
+                send(&mut c, "GET", "", "", AUTH);
+                assert_eq!(response(&mut c, status), json!({"error":error}));
+            }
+        }
+
+        #[test]
+        fn unread_bodies_force_close() {
+            let config = ServeConfig { max_body_bytes: 4, ..config() };
+            let mut clients = sockets(Mock::default(), config, 2);
+            let mut c = clients.pop().unwrap();
+            send(&mut c, "POST", "", SAVE, AUTH);
+            response(&mut c, PAYLOAD_TOO_LARGE);
+            let mut c = clients.pop().unwrap();
+            write!(c, "POST /v1/bare/checkpoints HTTP/1.1\r\n{AUTH}Transfer-Encoding: chunked\r\n\r\nbad-size\r\n").unwrap();
+            response(&mut c, BAD_REQUEST);
+        }
+
+        struct Joining {
+            events: mpsc::Sender<(&'static str, thread::ThreadId)>,
+            release: mpsc::Receiver<()>,
+        }
+
+        impl Joining {
+            fn event(&self, label: &'static str) {
+                self.events.send((label, thread::current().id())).unwrap();
+            }
+        }
+        impl BatchInferenceBackend for Joining {
+            fn model_id(&self) -> &str { "joining" }
+            fn max_batch_size(&self) -> usize { 2 }
+            fn run_batch(&mut self, _: Vec<BatchRequest>) { unreachable!() }
+            fn run_batch_joinable(
+                &mut self, jobs: Vec<BatchRequest>,
+                next: &mut dyn FnMut(&Self, Duration) -> Option<BatchRequest>,
+            ) {
+                self.event("generation");
+                assert!(next(self, Duration::from_secs(3)).is_none());
+                self.event("barrier");
+                self.release.recv_timeout(Duration::from_secs(3)).unwrap();
+                for job in jobs {
+                    job.finish(0, Ok(GenerateStats::default()));
+                }
+                self.event("finished");
+            }
+            fn list_checkpoints(&self) -> Result<Vec<CheckpointSummaryDto>, CheckpointError> {
+                self.event("list");
+                Ok(vec![])
+            }
+        }
+
+        #[test]
+        fn checkpoint_waits_for_joinable_generation_on_same_worker() {
+            let (events, rx) = mpsc::channel();
+            let (tx, release) = mpsc::channel();
+            let mut clients = sockets(Joining { events, release }, config(), 2);
+            let mut gen_client = clients.pop().unwrap();
+            let mut admin = clients.pop().unwrap();
+            let body = r#"{"prompt":"hello","max_tokens":1}"#;
+            write!(gen_client, "POST /v1/completions HTTP/1.1\r\n{AUTH}Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            let event = || rx.recv_timeout(Duration::from_secs(4)).unwrap();
+            let (label, worker) = event();
+            assert_eq!(label, "generation");
+            send(&mut admin, "GET", "", "", AUTH);
+            assert_eq!(event(), ("barrier", worker));
+            assert!(rx.try_recv().is_err());
+            tx.send(()).unwrap();
+            assert_eq!(event(), ("finished", worker));
+            assert_eq!(event(), ("list", worker));
+            assert_eq!(response(&mut admin, "200 OK"), json!({"checkpoints":[]}));
+            assert!(read_one_response(&mut gen_client).0.starts_with("HTTP/1.1 200 OK"));
+        }
     }
 
     fn health_server(config: ServeConfig) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {

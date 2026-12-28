@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+use crate::checkpoints::{self, CheckpointError, CheckpointSelectorDto, RestoreCheckpointRequest, SaveCheckpointRequest};
 use crate::metrics::OverlapStamp;
 use crate::monitor::MonitoredRequest;
 use crate::power::{NVML_INTEGRATED, NVML_TRAPEZOIDAL};
@@ -36,13 +37,68 @@ pub enum ServerChunk {
     Count(Result<usize, String>),
 }
 
+pub(crate) enum CheckpointOp {
+    List,
+    Save(SaveCheckpointRequest),
+    Restore(RestoreCheckpointRequest),
+    Verify(CheckpointSelectorDto),
+    Unpin(CheckpointSelectorDto),
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum CheckpointReply {
+    List { checkpoints: Vec<checkpoints::CheckpointSummaryDto> },
+    Save(checkpoints::SaveCheckpointResponse),
+    Restore(checkpoints::RestoreCheckpointResponse),
+    Verify(checkpoints::VerifyCheckpointResponse),
+    Unpin { unpinned: bool },
+}
+
+type CheckpointResult = Result<CheckpointReply, CheckpointError>;
+
+pub(crate) struct Control {
+    op: CheckpointOp,
+    deadline: Instant,
+    reply: mpsc::Sender<CheckpointResult>,
+}
+
+impl Control {
+    fn execute(self, backend: &mut impl BatchInferenceBackend) {
+        // Never start a queued mutation after its caller's deadline.
+        if Instant::now() >= self.deadline {
+            return;
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match self.op {
+            CheckpointOp::List => backend.list_checkpoints()
+                .map(|checkpoints| CheckpointReply::List { checkpoints }),
+            CheckpointOp::Save(req) => backend.save_checkpoint(&req).map(CheckpointReply::Save),
+            CheckpointOp::Restore(req) => backend.restore_checkpoint(&req).map(CheckpointReply::Restore),
+            CheckpointOp::Verify(sel) => backend.verify_checkpoint(&sel).map(CheckpointReply::Verify),
+            CheckpointOp::Unpin(sel) => backend.unpin_checkpoint(&sel)
+                .map(|()| CheckpointReply::Unpin { unpinned: true }),
+        }));
+        // A panic drops the reply sender and wakes the caller with Busy.
+        if let Ok(result) = result {
+            let _ = self.reply.send(result);
+        }
+    }
+}
+
+// Keep generation inline as before: one FIFO, no extra allocation on its hot path.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Work {
+    Generate(QueueSlot, BatchRequest),
+    Checkpoint(Control),
+}
+
 /// One pending queue entry, reserved before parsing and released on dequeue.
 /// Running jobs (including every lane of an active batch) no longer occupy it.
 pub(crate) struct QueueSlot(Arc<RequestQueue>);
 
 impl QueueSlot {
     pub fn enqueue(self, job: BatchRequest) -> bool {
-        if let Err(mpsc::SendError((_, job))) = self.0.sender.clone().send((self, job)) {
+        if let Err(mpsc::SendError(Work::Generate(_, job))) = self.0.sender.clone().send(Work::Generate(self, job)) {
             job.reject();
             return false;
         }
@@ -58,14 +114,29 @@ impl Drop for QueueSlot {
 
 pub(crate) struct RequestQueue {
     available: AtomicUsize,
-    sender: mpsc::Sender<(QueueSlot, BatchRequest)>,
+    sender: mpsc::Sender<Work>,
 }
 
 impl RequestQueue {
-    pub fn new(capacity: usize) -> (Arc<Self>, mpsc::Receiver<(QueueSlot, BatchRequest)>) {
+    pub fn new(capacity: usize) -> (Arc<Self>, mpsc::Receiver<Work>) {
         let (sender, receiver) = mpsc::channel();
         let queue = Self { available: AtomicUsize::new(capacity), sender };
         (Arc::new(queue), receiver)
+    }
+
+    pub(crate) fn checkpoint(&self, op: CheckpointOp) -> CheckpointResult {
+        self.checkpoint_timeout(op, Duration::from_secs(60))
+    }
+
+    fn checkpoint_timeout(&self, op: CheckpointOp, timeout: Duration) -> CheckpointResult {
+        let (reply, rx) = mpsc::channel();
+        let control = Control { op, deadline: Instant::now() + timeout, reply };
+        self.sender.send(Work::Checkpoint(control))
+            .map_err(|_| CheckpointError::Busy("scheduler unavailable".into()))?;
+        rx.recv_timeout(timeout).map_err(|err| CheckpointError::Busy(match err {
+            mpsc::RecvTimeoutError::Disconnected => "scheduler disconnected".into(),
+            mpsc::RecvTimeoutError::Timeout => "checkpoint timed out; outcome unknown".into(),
+        }))?
     }
 
     pub fn try_reserve(self: &Arc<Self>) -> Option<QueueSlot> {
@@ -613,6 +684,45 @@ impl Drop for ConnectionEvents {
 }
 
 pub trait BatchInferenceBackend {
+    /// Saves the live conversation as a durable checkpoint. Checkpoint methods are optional:
+    /// backends without checkpoint storage keep the `Unsupported` defaults.
+    fn save_checkpoint(
+        &mut self,
+        _req: &checkpoints::SaveCheckpointRequest,
+    ) -> Result<checkpoints::SaveCheckpointResponse, checkpoints::CheckpointError> {
+        Err(checkpoints::CheckpointError::Unsupported)
+    }
+
+    /// Restores a checkpoint into the live conversation.
+    fn restore_checkpoint(
+        &mut self,
+        _req: &checkpoints::RestoreCheckpointRequest,
+    ) -> Result<checkpoints::RestoreCheckpointResponse, checkpoints::CheckpointError> {
+        Err(checkpoints::CheckpointError::Unsupported)
+    }
+
+    fn list_checkpoints(
+        &self,
+    ) -> Result<Vec<checkpoints::CheckpointSummaryDto>, checkpoints::CheckpointError> {
+        Err(checkpoints::CheckpointError::Unsupported)
+    }
+
+    /// Checks a checkpoint's integrity without restoring it.
+    fn verify_checkpoint(
+        &self,
+        _selector: &checkpoints::CheckpointSelectorDto,
+    ) -> Result<checkpoints::VerifyCheckpointResponse, checkpoints::CheckpointError> {
+        Err(checkpoints::CheckpointError::Unsupported)
+    }
+
+    /// Makes a checkpoint eligible for eviction again.
+    fn unpin_checkpoint(
+        &mut self,
+        _selector: &checkpoints::CheckpointSelectorDto,
+    ) -> Result<(), checkpoints::CheckpointError> {
+        Err(checkpoints::CheckpointError::Unsupported)
+    }
+
     fn solospec_loaded(&self) -> bool { false }
     fn max_seq_len(&self) -> Option<usize> { None }
     fn strict_text_api() -> bool where Self: Sized { false }
@@ -688,6 +798,40 @@ pub trait BatchInferenceBackend {
 }
 
 impl<B: InferenceBackend> BatchInferenceBackend for B {
+    fn save_checkpoint(
+        &mut self,
+        req: &checkpoints::SaveCheckpointRequest,
+    ) -> Result<checkpoints::SaveCheckpointResponse, checkpoints::CheckpointError> {
+        InferenceBackend::save_checkpoint(self, req)
+    }
+
+    fn restore_checkpoint(
+        &mut self,
+        req: &checkpoints::RestoreCheckpointRequest,
+    ) -> Result<checkpoints::RestoreCheckpointResponse, checkpoints::CheckpointError> {
+        InferenceBackend::restore_checkpoint(self, req)
+    }
+
+    fn list_checkpoints(
+        &self,
+    ) -> Result<Vec<checkpoints::CheckpointSummaryDto>, checkpoints::CheckpointError> {
+        InferenceBackend::list_checkpoints(self)
+    }
+
+    fn verify_checkpoint(
+        &self,
+        selector: &checkpoints::CheckpointSelectorDto,
+    ) -> Result<checkpoints::VerifyCheckpointResponse, checkpoints::CheckpointError> {
+        InferenceBackend::verify_checkpoint(self, selector)
+    }
+
+    fn unpin_checkpoint(
+        &mut self,
+        selector: &checkpoints::CheckpointSelectorDto,
+    ) -> Result<(), checkpoints::CheckpointError> {
+        InferenceBackend::unpin_checkpoint(self, selector)
+    }
+
     fn solospec_loaded(&self) -> bool { InferenceBackend::solospec_loaded(self) }
     fn max_seq_len(&self) -> Option<usize> { InferenceBackend::max_seq_len(self) }
     fn strict_text_api() -> bool { B::strict_text_api() }
@@ -800,11 +944,25 @@ fn admit(backend: &impl BatchInferenceBackend, mut job: BatchRequest) -> Option<
 
 /// Jobs taken off the channel that resolved to a different model than the batch being
 /// formed. They keep their arrival order and are served before newer channel jobs.
+#[derive(Default)]
 struct Pending {
+    // A control is a FIFO barrier. Drain older deferred jobs, but do not
+    // batch or join anything from the channel until it has executed.
+    control: Option<Control>,
     jobs: VecDeque<(String, BatchRequest)>,
 }
 
 impl Pending {
+    fn generation(&mut self, work: Work) -> Option<BatchRequest> {
+        match work {
+            Work::Generate(_slot, job) => Some(job),
+            Work::Checkpoint(control) => {
+                self.control = Some(control);
+                None
+            }
+        }
+    }
+
     /// Moves queued jobs for `model` (any model when `mixed`) into `batch` (up to
     /// `capacity`) in arrival order, dropping cancelled ones.
     fn take_matching(&mut self, model: &str, mixed: bool, batch: &mut Vec<BatchRequest>, capacity: usize) {
@@ -827,13 +985,25 @@ impl Pending {
 /// multi-lane step never mixes adapters); a backend that `supports_heterogeneous_models`
 /// gets the waiting jobs in plain FIFO order whatever each one resolved to.
 fn next_batch(
-    backend: &impl BatchInferenceBackend,
-    rx: &mpsc::Receiver<(QueueSlot, BatchRequest)>,
+    backend: &mut impl BatchInferenceBackend,
+    rx: &mpsc::Receiver<Work>,
     pending: &mut Pending,
 ) -> Option<Option<(String, Vec<BatchRequest>)>> {
     let head = match pending.jobs.pop_front() {
         Some(head) => Some(head),
-        None => admit(backend, rx.recv().ok()?.1),
+        None => {
+            let work = match pending.control.take() {
+                Some(control) => Work::Checkpoint(control),
+                None => rx.recv().ok()?,
+            };
+            match work {
+                Work::Generate(_slot, job) => admit(backend, job),
+                Work::Checkpoint(control) => {
+                    control.execute(backend);
+                    return Some(None);
+                }
+            }
+        }
     };
     let Some((model, head)) = head.filter(|(_, job)| !job.is_cancelled()) else {
         return Some(None);
@@ -856,17 +1026,21 @@ fn next_batch(
     };
     if capacity > 1 {
         let deadline = std::time::Instant::now() + Duration::from_millis(2);
-        while jobs.len() < capacity && pending.jobs.len() < capacity {
+        while pending.control.is_none() && jobs.len() < capacity && pending.jobs.len() < capacity {
             let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
                 break;
             };
             match rx.recv_timeout(rem) {
-                Ok((_, next)) => offer(next, &mut jobs, pending),
+                Ok(work) => {
+                    let Some(next) = pending.generation(work) else { break };
+                    offer(next, &mut jobs, pending);
+                }
                 Err(_) => break,
             }
         }
-        while jobs.len() < capacity && pending.jobs.len() < capacity {
-            let Ok((_, next)) = rx.try_recv() else { break };
+        while pending.control.is_none() && jobs.len() < capacity && pending.jobs.len() < capacity {
+            let Ok(work) = rx.try_recv() else { break };
+            let Some(next) = pending.generation(work) else { break };
             offer(next, &mut jobs, pending);
         }
     }
@@ -876,19 +1050,19 @@ fn next_batch(
 /// The next job that may join a running batch for `model`. None joins past deferred jobs.
 fn next_joining<B: BatchInferenceBackend>(
     backend: &B,
-    rx: &mpsc::Receiver<(QueueSlot, BatchRequest)>,
+    rx: &mpsc::Receiver<Work>,
     pending: &mut Pending,
     model: &str,
     wait: Duration,
 ) -> Option<BatchRequest> {
-    let next = if pending.jobs.is_empty() {
+    let next = if pending.control.is_none() && pending.jobs.is_empty() {
         rx.recv_timeout(wait)
     } else {
         Err(mpsc::RecvTimeoutError::Disconnected)
     };
     match next {
-        Ok((_, job)) => {
-            let (m, job) = admit(backend, job)?;
+        Ok(work) => {
+            let (m, job) = admit(backend, pending.generation(work)?)?;
             if backend.supports_heterogeneous_models() || m == model {
                 return Some(job);
             }
@@ -903,13 +1077,13 @@ fn next_joining<B: BatchInferenceBackend>(
 
 pub(crate) fn run<B: BatchInferenceBackend>(
     mut backend: B,
-    rx: mpsc::Receiver<(QueueSlot, BatchRequest)>,
+    rx: mpsc::Receiver<Work>,
     metrics: &ServerMetrics,
 ) {
     let _ = crate::affinity::pin_current_thread_to_p_cores();
     backend.worker_start();
-    let mut pending = Pending { jobs: VecDeque::new() };
-    while let Some(batch) = next_batch(&backend, &rx, &mut pending) {
+    let mut pending = Pending::default();
+    while let Some(batch) = next_batch(&mut backend, &rx, &mut pending) {
         let Some((model, jobs)) = batch else { continue };
         // The whole batch shares one GPU clock. Solo jobs stay at active == 1.
         let start = |job: &BatchRequest| {
@@ -1013,6 +1187,73 @@ mod tests {
     use std::time::Instant;
 
     const OPENAI: &str = "/v1/chat/completions";
+
+    #[test]
+    fn checkpoint_timeout_and_worker_disconnect_are_busy() {
+        let (queue, rx) = RequestQueue::new(1);
+        assert!(matches!(
+            queue.checkpoint_timeout(CheckpointOp::List, Duration::ZERO),
+            Err(CheckpointError::Busy(_))
+        ));
+        let Work::Checkpoint(expired) = rx.recv().unwrap() else { unreachable!() };
+        assert!(expired.deadline <= Instant::now());
+
+        let caller = {
+            let queue = queue.clone();
+            std::thread::spawn(move || queue.checkpoint(CheckpointOp::List))
+        };
+        // Drop the worker after receiving the request but before replying.
+        let work = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        drop(rx);
+        drop(work);
+        assert!(matches!(caller.join().unwrap(), Err(CheckpointError::Busy(_))));
+        assert!(matches!(queue.checkpoint(CheckpointOp::List), Err(CheckpointError::Busy(_))));
+    }
+
+    #[test]
+    fn controls_and_batches_keep_fifo_order_and_skip_expired_mutations() {
+        struct Recorder(mpsc::Sender<&'static str>);
+        impl BatchInferenceBackend for Recorder {
+            fn model_id(&self) -> &str { "recorder" }
+            fn max_batch_size(&self) -> usize { 4 }
+            fn run_batch(&mut self, jobs: Vec<BatchRequest>) {
+                assert_eq!(jobs.len(), 1);
+                self.0.send("generate").unwrap();
+                jobs[0].finish(0, Ok(GenerateStats::default()));
+            }
+            fn unpin_checkpoint(&mut self, _: &CheckpointSelectorDto) -> Result<(), CheckpointError> {
+                self.0.send("unpin").unwrap();
+                Ok(())
+            }
+        }
+
+        let (queue, rx) = RequestQueue::new(2);
+        let metrics = Arc::new(ServerMetrics::new());
+        let control = || CheckpointOp::Unpin(CheckpointSelectorDto::Id(1));
+        assert!(matches!(
+            queue.checkpoint_timeout(control(), Duration::ZERO),
+            Err(CheckpointError::Busy(_))
+        ));
+        let mut clients = Vec::new();
+        let mut replies = Vec::new();
+        for _ in 0..2 {
+            let (job, events) = BatchRequest::channel(GenerateParams::default(), 1, false, metrics.clone());
+            assert!(queue.try_reserve().unwrap().enqueue(job));
+            clients.push(events);
+            let (reply, result) = mpsc::channel();
+            queue.sender.send(Work::Checkpoint(Control {
+                op: control(), reply, deadline: Instant::now() + Duration::from_secs(5),
+            })).unwrap();
+            replies.push(result);
+        }
+        let (tx, log) = mpsc::channel();
+        drop(queue);
+        run(Recorder(tx), rx, &metrics);
+        assert_eq!(log.iter().collect::<Vec<_>>(), ["generate", "unpin", "generate", "unpin"]);
+        for reply in replies {
+            assert!(matches!(reply.recv(), Ok(Ok(CheckpointReply::Unpin { unpinned: true }))));
+        }
+    }
 
     #[test]
     #[cfg(target_os = "linux")]
