@@ -33,6 +33,7 @@
 //! the least recently used entries.
 
 pub mod crc;
+pub mod lock;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
