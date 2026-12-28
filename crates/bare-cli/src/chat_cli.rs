@@ -926,9 +926,16 @@ fn command(
     match name {
         "/exit" | "/quit" => return Ok(Next::Exit),
         "/help" => {
+            if arg == "checkpoints" {
+                for line in crate::chat_checkpoints::CHAT_CHECKPOINT_HELP.lines() {
+                    status_notice(out, display, line)?;
+                }
+                return Ok(Next::Continue);
+            }
             let pair = |k: &str, v: &str| (k.to_owned(), v.to_owned());
             let commands = [
                 pair("/model [id|url]", "list or switch served model"),
+                pair("/save /load", "checkpoints (/help checkpoints)"),
                 pair("/think [mode]", "expand or toggle"),
                 pair("/effort [lvl]", "off, low, med, high"),
                 pair("/temp <n>", "sampling temperature"),
@@ -2044,6 +2051,19 @@ fn repl(
                     continue;
                 }
             }
+            match crate::chat_checkpoints::parse_chat_checkpoint_command(&prompt) {
+                Ok(Some(cmd)) => {
+                    handle_checkpoint_command(&cmd, &mut transport, &display, out)?;
+                    out.flush()?;
+                    continue;
+                }
+                Err(e) => {
+                    error_notice(out, &display, &e)?;
+                    out.flush()?;
+                    continue;
+                }
+                Ok(None) => {}
+            }
             let base = transport.base_model_id().to_owned();
             let models = transport.available_models().to_vec();
             let next = command(
@@ -3019,6 +3039,92 @@ fn resolve_served_model<'a>(
         return ModelTarget::Ambiguous(sub_matches);
     }
     ModelTarget::SameServer(arg.to_owned())
+}
+
+fn handle_checkpoint_command(
+    cmd: &crate::chat_checkpoints::ChatCheckpointCmd,
+    transport: &mut Transport,
+    display: &Display,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    use crate::chat_checkpoints::{
+        format_checkpoint_list, format_restore_response, format_save_response,
+        format_unpin_response, format_verify_response, ChatCheckpointCmd,
+    };
+    use crate::checkpoint_http::CheckpointHttpClient;
+    use bare_server::checkpoints::{RestoreCheckpointRequest, SaveCheckpointRequest};
+
+    let message: Result<String, String> = match transport {
+        Transport::Http(http) => CheckpointHttpClient::new(
+            &http.connection.endpoint.url(),
+            http.connection.api_key.clone(),
+        )
+        .and_then(|client| match cmd {
+            ChatCheckpointCmd::Save { tag, tier, pin } => client
+                .save(&SaveCheckpointRequest { tag: tag.clone(), tier: *tier, pin: *pin })
+                .map(|resp| format_save_response(&resp))
+                .map_err(|e| e.to_string()),
+            ChatCheckpointCmd::Load { selector, min_tier, allow_context_fallback } => client
+                .restore(&RestoreCheckpointRequest {
+                    selector: selector.clone(),
+                    min_tier: *min_tier,
+                    allow_context_fallback: *allow_context_fallback,
+                })
+                .map(|resp| format_restore_response(&resp))
+                .map_err(|e| e.to_string()),
+            ChatCheckpointCmd::List => client
+                .list()
+                .map(|items| format_checkpoint_list(&items))
+                .map_err(|e| e.to_string()),
+            ChatCheckpointCmd::Verify { selector } => client
+                .verify(selector)
+                .map(|resp| format_verify_response(&resp))
+                .map_err(|e| e.to_string()),
+            ChatCheckpointCmd::Unpin { selector } => client
+                .unpin(selector)
+                .map(|unpinned| format_unpin_response(selector, unpinned))
+                .map_err(|e| e.to_string()),
+        }),
+        Transport::Direct { backend, .. } => match cmd {
+            ChatCheckpointCmd::Save { tag, tier, pin } => backend
+                .save_checkpoint(&SaveCheckpointRequest {
+                    tag: tag.clone(),
+                    tier: *tier,
+                    pin: *pin,
+                })
+                .map(|resp| format_save_response(&resp))
+                .map_err(|e| e.to_string()),
+            ChatCheckpointCmd::Load { selector, min_tier, allow_context_fallback } => backend
+                .restore_checkpoint(&RestoreCheckpointRequest {
+                    selector: selector.clone(),
+                    min_tier: *min_tier,
+                    allow_context_fallback: *allow_context_fallback,
+                })
+                .map(|resp| format_restore_response(&resp))
+                .map_err(|e| e.to_string()),
+            ChatCheckpointCmd::List => backend
+                .list_checkpoints()
+                .map(|items| format_checkpoint_list(&items))
+                .map_err(|e| e.to_string()),
+            ChatCheckpointCmd::Verify { selector } => backend
+                .verify_checkpoint(selector)
+                .map(|resp| format_verify_response(&resp))
+                .map_err(|e| e.to_string()),
+            ChatCheckpointCmd::Unpin { selector } => backend
+                .unpin_checkpoint(selector)
+                .map(|()| format_unpin_response(selector, true))
+                .map_err(|e| e.to_string()),
+        },
+    };
+    match message {
+        Ok(text) => {
+            for line in text.lines() {
+                status_notice(out, display, line)?;
+            }
+        }
+        Err(err) => error_notice(out, display, &err)?,
+    }
+    Ok(())
 }
 
 fn handle_http_model_command(
@@ -4732,6 +4838,246 @@ mod tests {
         let lines: Vec<String> = (&mut body).lines().map(Result::unwrap).collect();
         assert_eq!(lines, ["ab", "cd", "e"]);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn checkpoint_commands_dispatch_over_direct_backend() {
+        use bare_server::checkpoints::{
+            CheckpointError, CheckpointSelectorDto, CheckpointSummaryDto, CheckpointTierDto,
+            RestoreCheckpointRequest, RestoreCheckpointResponse, SaveCheckpointRequest,
+            SaveCheckpointResponse, VerifyCheckpointResponse,
+        };
+
+        struct PlainBackend;
+        impl InferenceBackend for PlainBackend {
+            fn model_id(&self) -> &str {
+                "plain"
+            }
+            fn generate_stream(
+                &mut self,
+                _: &GenerateParams,
+                _: &mut dyn FnMut(StreamEvent) -> bool,
+            ) -> Result<bare_server::GenerateStats, String> {
+                Ok(bare_server::GenerateStats::default())
+            }
+        }
+
+        struct CkptBackend {
+            summary: CheckpointSummaryDto,
+        }
+        impl InferenceBackend for CkptBackend {
+            fn model_id(&self) -> &str {
+                "ckpt-mock"
+            }
+            fn generate_stream(
+                &mut self,
+                _: &GenerateParams,
+                _: &mut dyn FnMut(StreamEvent) -> bool,
+            ) -> Result<bare_server::GenerateStats, String> {
+                Ok(bare_server::GenerateStats::default())
+            }
+            fn save_checkpoint(
+                &mut self,
+                req: &SaveCheckpointRequest,
+            ) -> Result<SaveCheckpointResponse, CheckpointError> {
+                Ok(SaveCheckpointResponse {
+                    checkpoint: CheckpointSummaryDto {
+                        tag: req.tag.clone(),
+                        tier: req.tier,
+                        pinned: req.pin,
+                        ..self.summary.clone()
+                    },
+                    written_bytes: 4096,
+                })
+            }
+            fn restore_checkpoint(
+                &mut self,
+                req: &RestoreCheckpointRequest,
+            ) -> Result<RestoreCheckpointResponse, CheckpointError> {
+                Ok(RestoreCheckpointResponse {
+                    id: 7,
+                    tier: req.min_tier,
+                    restored_tokens: 128,
+                    reprefill_tokens: 5,
+                })
+            }
+            fn list_checkpoints(&self) -> Result<Vec<CheckpointSummaryDto>, CheckpointError> {
+                Ok(vec![self.summary.clone()])
+            }
+            fn verify_checkpoint(
+                &self,
+                _: &CheckpointSelectorDto,
+            ) -> Result<VerifyCheckpointResponse, CheckpointError> {
+                Ok(VerifyCheckpointResponse {
+                    id: 7,
+                    valid: true,
+                    pages_checked: 2,
+                    bytes_checked: 8192,
+                    error: None,
+                })
+            }
+            fn unpin_checkpoint(
+                &mut self,
+                _: &CheckpointSelectorDto,
+            ) -> Result<(), CheckpointError> {
+                Ok(())
+            }
+        }
+
+        let summary = CheckpointSummaryDto {
+            id: 7,
+            parent_id: None,
+            tag: Some("main".to_owned()),
+            tier: CheckpointTierDto::KvRestore,
+            created_unix_ms: 1_798_000_000_000,
+            committed_tokens: 133,
+            stored_bytes: 8192,
+            pinned: true,
+        };
+        let display = Display::default();
+        let mut transport = Transport::Direct {
+            backend: Box::new(CkptBackend { summary }),
+            max_seq_len: 1024,
+        };
+        let run = |transport: &mut Transport, line: &str| {
+            let cmd = crate::chat_checkpoints::parse_chat_checkpoint_command(line)
+                .unwrap()
+                .unwrap();
+            let mut out = Vec::new();
+            handle_checkpoint_command(&cmd, transport, &display, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+
+        assert!(run(&mut transport, "/save main").contains("Saved checkpoint #7 tag=main tier=bitwise"));
+        assert!(run(&mut transport, "/checkpoints").contains("#7 root tag=main tier=kv tokens=133"));
+        assert!(run(&mut transport, "/verify main").contains("Checkpoint #7 is valid"));
+        assert!(run(&mut transport, "/load id:7").contains("Restored checkpoint #7 at tier=kv"));
+        assert!(run(&mut transport, "/unpin main").contains("Unpinned checkpoint 'main'"));
+
+        // Default-unsupported backend reports a clean error notice.
+        let mut plain = Transport::Direct {
+            backend: Box::new(PlainBackend),
+            max_seq_len: 1024,
+        };
+        let err_out = run(&mut plain, "/checkpoints");
+        assert!(err_out.contains("checkpoints are unavailable"), "{err_out}");
+
+        // `/help checkpoints` renders the checkpoint help text.
+        let mut help_out = Vec::new();
+        let mut settings = Settings::default();
+        let mut history = Vec::new();
+        let mut disp = Display::default();
+        command(
+            "/help checkpoints",
+            &mut settings,
+            &mut history,
+            None,
+            "m",
+            &[],
+            &mut disp,
+            &mut help_out,
+        )
+        .unwrap();
+        let help = String::from_utf8(help_out).unwrap();
+        assert!(help.contains("/save [tag]"), "{help}");
+        assert!(help.contains("/unpin <id:N|tag>"), "{help}");
+    }
+
+    #[test]
+    fn checkpoint_commands_dispatch_over_http_client() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_server = Arc::clone(&seen);
+        let server = thread::spawn(move || {
+            for _ in 0..5 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    head.push_str(&line);
+                    if line == "\r\n" || line == "\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                let content_len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Content-Length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let mut req_body = vec![0u8; content_len];
+                if content_len > 0 {
+                    reader.read_exact(&mut req_body).unwrap();
+                }
+                assert!(head.contains("Authorization: Bearer tok\r\n"), "{head}");
+                let req_line = head.lines().next().unwrap_or("").to_owned();
+                seen_server.lock().unwrap().push(req_line.clone());
+                let summary = r#"{"id":7,"tag":"main","tier":"kv_restore","created_unix_ms":1,"committed_tokens":133,"stored_bytes":8192,"pinned":true}"#;
+                let (status, body) = match req_line.as_str() {
+                    "POST /v1/bare/checkpoints HTTP/1.1" => (
+                        "201 Created",
+                        format!(r#"{{"checkpoint":{summary},"written_bytes":4096}}"#),
+                    ),
+                    "GET /v1/bare/checkpoints HTTP/1.1" => {
+                        ("200 OK", format!(r#"{{"checkpoints":[{summary}]}}"#))
+                    }
+                    "POST /v1/bare/checkpoints/verify HTTP/1.1" => (
+                        "200 OK",
+                        r#"{"id":7,"valid":true,"pages_checked":2,"bytes_checked":8192}"#.to_owned(),
+                    ),
+                    "POST /v1/bare/checkpoints/restore HTTP/1.1" => (
+                        "200 OK",
+                        r#"{"id":7,"tier":"kv_restore","restored_tokens":128,"reprefill_tokens":5}"#
+                            .to_owned(),
+                    ),
+                    "POST /v1/bare/checkpoints/unpin HTTP/1.1" => {
+                        ("200 OK", r#"{"unpinned":true}"#.to_owned())
+                    }
+                    other => panic!("unexpected request line: {other}"),
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+
+        let connection = HttpConnection::new(
+            &url,
+            Some("tok".to_owned()),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let mut transport = Transport::Http(HttpClient {
+            connection,
+            default_effort: None,
+            base_model: "m".to_owned(),
+            model: "m".to_owned(),
+            available_models: vec!["m".to_owned()],
+            discovered_models: Vec::new(),
+        });
+        let display = Display::default();
+        let run = |transport: &mut Transport, line: &str| {
+            let cmd = crate::chat_checkpoints::parse_chat_checkpoint_command(line)
+                .unwrap()
+                .unwrap();
+            let mut out = Vec::new();
+            handle_checkpoint_command(&cmd, transport, &display, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+
+        assert!(run(&mut transport, "/save main --tier kv").contains("Saved checkpoint #7 tag=main"));
+        assert!(run(&mut transport, "/checkpoints").contains("#7 root tag=main tier=kv"));
+        assert!(run(&mut transport, "/verify id:7").contains("Checkpoint #7 is valid"));
+        assert!(run(&mut transport, "/load main").contains("Restored checkpoint #7 at tier=kv"));
+        assert!(run(&mut transport, "/unpin main").contains("Unpinned checkpoint 'main'"));
+        server.join().unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 5);
     }
 }
 

@@ -53,6 +53,8 @@ mod workspace_index;
 mod xray_cli;
 mod xray_tap;
 mod cache_v2_cli;
+mod checkpoint_http;
+mod chat_checkpoints;
 use workspace_index::CodrafterFlags;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
