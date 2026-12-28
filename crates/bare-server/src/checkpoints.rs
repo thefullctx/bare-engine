@@ -85,6 +85,12 @@ pub struct SaveCheckpointResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct SelectorCheckpointRequest {
+    pub selector: CheckpointSelectorDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RestoreCheckpointRequest {
     pub selector: CheckpointSelectorDto,
     pub min_tier: CheckpointTierDto,
