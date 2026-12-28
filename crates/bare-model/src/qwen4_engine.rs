@@ -660,6 +660,13 @@ impl Qwen4Engine {
         self.backend.set_skip_unused_tail(on);
     }
 
+    pub fn ctx(&self) -> &CudaContext {
+        self.backend.ctx()
+    }
+    pub fn stream(&self) -> &CudaStream {
+        self.backend.stream()
+    }
+
     /// Committed token history.
     pub fn tokens(&self) -> &[u32] {
         &self.prefix
@@ -853,6 +860,39 @@ impl Qwen4Engine {
         guard: &MemoryGuard,
         mode: crate::ExecMode,
     ) -> Result<Vec<Box<dyn crate::qwen4_batch::Qwen4ServingLane>>, String> {
+        Self::load_paged_lanes_for_cache(
+            dir,
+            device_ordinal,
+            lanes,
+            max_seq_len,
+            fp8_dense,
+            experts,
+            drafter_dir,
+            shortlist,
+            lora_specs,
+            lora_merge,
+            guard,
+            mode,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_paged_lanes_for_cache(
+        dir: &Path,
+        device_ordinal: i32,
+        lanes: usize,
+        max_seq_len: usize,
+        fp8_dense: bool,
+        experts: ExpertMode,
+        drafter_dir: Option<&Path>,
+        shortlist: Option<&crate::DraftShortlist>,
+        lora_specs: &[crate::lora::LoraAdapterSpec],
+        lora_merge: bool,
+        guard: &MemoryGuard,
+        mode: crate::ExecMode,
+        v2: bool,
+    ) -> Result<Vec<Box<dyn crate::qwen4_batch::Qwen4ServingLane>>, String> {
         use crate::qwen4_batch::{
             validate_paged_lanes, Qwen4PagedKvPool, Qwen4PagedLane, Qwen4SpecLane,
         };
@@ -870,7 +910,11 @@ impl Qwen4Engine {
             None => (Vec::new(), None),
         };
         // one physical KV page pool for every lane (sized so no lane can exhaust it)
-        let page_size = if max_seq_len >= 4096 { 256 } else { 64 };
+        let page_size = if !v2 && max_seq_len >= 4096 {
+            256
+        } else {
+            crate::qwen4_v2::QWEN4_V2_PAGE_TOKENS
+        };
         let reserve = Qwen4Startup {
             drafter: drafter_dir.zip(drafter_cfg.as_ref()),
             shortlist,
@@ -3195,6 +3239,17 @@ impl BareModelEngine for CudaPagedQwen4Lane {
 }
 
 impl crate::qwen4_batch::Qwen4ServingLane for CudaPagedQwen4Lane {
+    fn with_checkpoint(
+        &mut self,
+        session: &crate::qwen4_batch::LaneCheckpoint,
+        op: &mut crate::qwen4_batch::LaneOperation<'_>,
+    ) -> crate::prefix_cache::ssd_cache::v2_store::StoreResult<()> {
+        self.lane_mut().with_checkpoint(session, op)
+    }
+    fn publish_checkpoint(&mut self, tokens: &[u32]) -> Result<(), String> {
+        self.lane_mut().publish_checkpoint(tokens)
+    }
+
     fn prefill_observed(
         &mut self,
         tokens: &[u32],

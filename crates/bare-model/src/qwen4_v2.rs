@@ -525,18 +525,114 @@ struct PendingRestore {
     state_received: bool,
 }
 
+pub const QWEN4_V2_PAGE_TOKENS: usize = 64;
+
+/// Only the addressing and allocation policy differ. The wire layout, staging
+/// copies, mutable regions and restore state machine are shared.
+pub type Qwen4HybridAdapter<'a> = Qwen4Adapter<'a, PagedStorage<'a>>;
+pub type Qwen4ContiguousAdapter<'a> = Qwen4Adapter<'a, ContiguousStorage>;
+
+pub struct PagedStorage<'a> {
+    pool: &'a mut Qwen4PagedKvPool,
+    state: &'a mut Qwen4LaneState,
+    lane: usize,
+}
+
+pub struct ContiguousStorage {
+    view: Qwen4DeviceStateView,
+    capacity: usize,
+    meta: PageMetaTable,
+}
+
+trait Storage {
+    fn capacity(&self) -> usize;
+    fn meta(&self) -> &PageMetaTable;
+    fn meta_mut(&mut self) -> &mut PageMetaTable;
+    fn physical(&self, logical: usize) -> Option<u32>;
+    fn kv(&self, layer: usize) -> Option<(u64, u64)>;
+    fn prepare(&mut self, rows: usize, stream: &CudaStream) -> Result<(), String>;
+    fn upload(&self, copy: impl FnOnce() -> Result<(), String>) -> Result<(), String>;
+    fn abort(&mut self, stream: &CudaStream);
+}
+
+impl Storage for PagedStorage<'_> {
+    fn capacity(&self) -> usize {
+        self.state.max_seq_len()
+    }
+    fn meta(&self) -> &PageMetaTable {
+        self.pool.page_meta_table()
+    }
+    fn meta_mut(&mut self) -> &mut PageMetaTable {
+        self.pool.page_meta_table_mut()
+    }
+    fn physical(&self, logical: usize) -> Option<u32> {
+        self.pool.lane_pages(self.lane)?.get(logical).map(|&p| p as u32)
+    }
+    fn kv(&self, layer: usize) -> Option<(u64, u64)> {
+        self.pool.layer_kv_ptrs(layer)
+    }
+    fn prepare(&mut self, rows: usize, stream: &CudaStream) -> Result<(), String> {
+        self.state.check_uploads_idle()?;
+        self.pool.truncate(self.lane, 0, stream)?;
+        self.pool.reserve(self.lane, rows, stream)
+    }
+    fn upload(&self, copy: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        self.state.upload_checkpoint(copy)
+    }
+    fn abort(&mut self, stream: &CudaStream) {
+        let _ = self.state.reset(stream);
+        if self.pool.truncate(self.lane, 0, stream).is_err() {
+            for phys in self.pool.lane_pages(self.lane).unwrap_or_default().to_vec() {
+                let _ = self.meta_mut().bump_slot(phys as u32);
+            }
+        }
+    }
+}
+
+impl Storage for ContiguousStorage {
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+    fn meta(&self) -> &PageMetaTable {
+        &self.meta
+    }
+    fn meta_mut(&mut self) -> &mut PageMetaTable {
+        &mut self.meta
+    }
+    fn physical(&self, logical: usize) -> Option<u32> {
+        (logical < self.meta.len()).then_some(logical as u32)
+    }
+    fn kv(&self, layer: usize) -> Option<(u64, u64)> {
+        Some((
+            *self.view.qsa_k_bf16.get(layer)?,
+            *self.view.qsa_v_bf16.get(layer)?,
+        ))
+    }
+    fn prepare(&mut self, _: usize, stream: &CudaStream) -> Result<(), String> {
+        stream.synchronize().map_err(cuda_error)?;
+        self.meta.reset_all();
+        Ok(())
+    }
+    fn upload(&self, copy: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        let result = copy();
+        let drained = CudaStream::synchronize_default().map_err(cuda_error);
+        result.and(drained)
+    }
+    fn abort(&mut self, _: &CudaStream) {
+        self.meta.reset_all();
+    }
+}
+
 /// One lane's state as a [`HybridPageSource`].
 ///
 /// `stream` must be the stream that last used the lane, with its CUDA context current.
 /// While a restore is in progress the geometry methods describe the checkpoint being
 /// restored, and `committed_tokens` is empty until `finish_restore` succeeds. On any
 /// restore error, call `abort_and_invalidate`.
-pub struct Qwen4HybridAdapter<'a> {
-    pool: &'a mut Qwen4PagedKvPool,
-    lane_state: &'a mut Qwen4LaneState,
-    lane: usize,
+pub struct Qwen4Adapter<'a, S> {
+    storage: S,
+    view: Qwen4DeviceStateView,
     stream: &'a CudaStream,
-    drafter: Option<Qwen4DrafterStateView>,
     compat: BareCompatSpec,
     layout: Qwen4MutableLayout,
     committed_tokens: Vec<u32>,
@@ -549,6 +645,10 @@ pub struct Qwen4HybridAdapter<'a> {
 }
 
 impl<'a> Qwen4HybridAdapter<'a> {
+    fn layout_for(view: &Qwen4DeviceStateView, page_size: usize) -> Qwen4MutableLayout {
+        Qwen4MutableLayout::from_view(view, page_size)
+    }
+
     /// `committed_tokens` is the history whose state the lane currently holds (empty for
     /// a lane that will only be restored into).
     pub fn new(
@@ -565,7 +665,7 @@ impl<'a> Qwen4HybridAdapter<'a> {
         }
         let pos = committed_tokens.len();
         let layout =
-            Qwen4MutableLayout::from_view(&lane_state.view(pos, drafter.clone()), pool.page_size());
+            Self::layout_for(&lane_state.view(pos, drafter.clone()), pool.page_size());
         expect_eq("QSA layers", layout.num_qsa, pool.num_layers())?;
         expect_eq("KV row bytes", layout.kv_row_bytes()?, pool.kv_row_bytes())?;
         let compat = qwen4_compat_spec(&layout, identity)?;
@@ -577,11 +677,13 @@ impl<'a> Qwen4HybridAdapter<'a> {
         let staging =
             RegisteredStagingBuffer::new(compat.stored_page_bytes as usize).map_err(cuda_error)?;
         Ok(Self {
-            pool,
-            lane_state,
-            lane,
+            view: lane_state.view(pos, drafter),
+            storage: PagedStorage {
+                pool,
+                state: lane_state,
+                lane,
+            },
             stream,
-            drafter,
             compat,
             layout,
             committed_tokens,
@@ -592,6 +694,71 @@ impl<'a> Qwen4HybridAdapter<'a> {
         })
     }
 
+}
+
+impl<'a> Qwen4ContiguousAdapter<'a> {
+    pub fn layout_for(view: &Qwen4DeviceStateView) -> Qwen4MutableLayout {
+        Qwen4MutableLayout::from_view(view, QWEN4_V2_PAGE_TOKENS)
+    }
+
+    /// Borrow the engine and drafter for the entire lifetime of their device addresses.
+    pub fn with_page_meta(
+        engine: &'a mut crate::qwen4_engine::Qwen4Engine,
+        drafter: Option<&'a mut crate::DFlash2Engine>,
+        identity: &Qwen4CompatIdentity,
+        meta: PageMetaTable,
+    ) -> Result<Self, String> {
+        use crate::BareModelEngine;
+        engine.ctx().set_current().map_err(cuda_error)?;
+        let view = engine.state_view(drafter.as_deref())?;
+        let capacity = engine.max_seq_len();
+        let pos = engine.tokens().len();
+        expect_eq("committed position", view.pos, pos)?;
+        expect_eq("page slots", meta.len(), capacity.div_ceil(QWEN4_V2_PAGE_TOKENS))?;
+        expect_eq("K layers", view.qsa_k_bf16.len(), view.num_qsa)?;
+        expect_eq("V layers", view.qsa_v_bf16.len(), view.num_qsa)?;
+        let layout = Self::layout_for(&view);
+        let compat = qwen4_compat_spec(&layout, identity)?;
+        let staging = RegisteredStagingBuffer::new(compat.stored_page_bytes as usize).map_err(cuda_error)?;
+        Ok(Self {
+            storage: ContiguousStorage {
+                view: view.clone(),
+                capacity,
+                meta,
+            },
+            view,
+            stream: engine.stream(),
+            committed_tokens: engine.tokens().to_vec(),
+            sampler: None,
+            mutable_bytes: qwen4_mutable_state_bytes(&layout, pos)?,
+            layout,
+            compat,
+            staging: RefCell::new(Some(staging)),
+            pending: None,
+        })
+    }
+
+    pub fn into_page_meta(self) -> PageMetaTable {
+        self.storage.meta
+    }
+
+    pub fn invalidate_from_pos(&mut self, pos: usize) {
+        invalidate_from_pos(&mut self.storage.meta, pos);
+    }
+
+    pub fn invalidate_all(&mut self) {
+        self.storage.meta.reset_all();
+    }
+}
+
+/// Expire the partial page too, since its suffix will be overwritten.
+pub fn invalidate_from_pos(meta: &mut PageMetaTable, pos: usize) {
+    for slot in pos / QWEN4_V2_PAGE_TOKENS..meta.len() {
+        meta.bump_slot(slot as u32).expect("slot in page table");
+    }
+}
+
+impl<S> Qwen4Adapter<'_, S> {
     /// Sets the sampler that the next checkpoint should record.
     pub fn set_sampler(&mut self, sampler: Option<SamplerWire>) {
         self.sampler = sampler;
@@ -604,16 +771,20 @@ impl<'a> Qwen4HybridAdapter<'a> {
             .map_or(self.committed_tokens.len(), |p| p.tokens.len())
     }
 
-    fn physical_page(&self, logical_page: usize) -> Result<u32, String> {
-        self.pool
-            .lane_pages(self.lane)
-            .and_then(|pages| pages.get(logical_page))
-            .map(|&phys| phys as u32)
+    fn physical_page(&self, logical_page: usize) -> Result<u32, String>
+    where
+        S: Storage,
+    {
+        self.storage
+            .physical(logical_page)
             .ok_or_else(|| format!("Qwen4 v2 page {logical_page} is not assigned"))
     }
 
     /// Resolves a full page and checks that `id` still names its contents.
-    fn checked_page(&self, logical_page: usize, id: ScopedPageId) -> Result<u32, String> {
+    fn checked_page(&self, logical_page: usize, id: ScopedPageId) -> Result<u32, String>
+    where
+        S: Storage,
+    {
         let current = self.scoped_page_id(logical_page)?;
         if current != id {
             return Err(format!(
@@ -624,13 +795,14 @@ impl<'a> Qwen4HybridAdapter<'a> {
     }
 
     /// Queues copies between `staging` (raw page layout) and one physical page.
-    fn queue_page_copies(&self, staging: u64, phys: u32, restore: bool) -> Result<(), String> {
-        let bytes = self.pool.page_size() * self.pool.kv_row_bytes();
+    fn queue_page_copies(&self, staging: u64, phys: u32, restore: bool) -> Result<(), String>
+    where
+        S: Storage,
+    {
+        let bytes = self.layout.page_size * self.layout.kv_row_bytes()?;
         let mut host = staging;
-        for layer in 0..self.pool.num_layers() {
-            let (k, v) = self
-                .pool
-                .layer_kv_ptrs(layer)
+        for layer in 0..self.layout.num_qsa {
+            let (k, v) = self.storage.kv(layer)
                 .ok_or("invalid Qwen4 QSA layer")?;
             for base in [k, v] {
                 let device = base + phys as u64 * bytes as u64;
@@ -667,9 +839,12 @@ impl<'a> Qwen4HybridAdapter<'a> {
     }
 
     /// Device address of every mutable region, in `Qwen4MutableState::regions` order.
-    fn device_regions(&self) -> Result<Vec<u64>, String> {
+    fn device_regions(&self) -> Result<Vec<u64>, String>
+    where
+        S: Storage,
+    {
         let pos = self.pos();
-        let view = self.lane_state.view(pos, self.drafter.clone());
+        let view = self.view.clone();
         let mut out = vec![view.logits_ptr];
         out.extend(interleave(view.linear_conv_bf16, view.linear_ssm_f32));
         out.extend(interleave(
@@ -686,12 +861,10 @@ impl<'a> Qwen4HybridAdapter<'a> {
             0
         } else {
             self.physical_page(pos / page_size)? as u64
-                * (page_size * self.pool.kv_row_bytes()) as u64
+                * (page_size * self.layout.kv_row_bytes()?) as u64
         };
-        for layer in 0..self.pool.num_layers() {
-            let (k, v) = self
-                .pool
-                .layer_kv_ptrs(layer)
+        for layer in 0..self.layout.num_qsa {
+            let (k, v) = self.storage.kv(layer)
                 .ok_or("invalid Qwen4 QSA layer")?;
             out.extend([k + tail_offset, v + tail_offset]);
         }
@@ -699,7 +872,7 @@ impl<'a> Qwen4HybridAdapter<'a> {
     }
 }
 
-impl HybridPageSource for Qwen4HybridAdapter<'_> {
+impl<S: Storage> HybridPageSource for Qwen4Adapter<'_, S> {
     fn compat_spec(&self) -> BareCompatSpec {
         self.compat.clone()
     }
@@ -721,17 +894,18 @@ impl HybridPageSource for Qwen4HybridAdapter<'_> {
         if logical_page >= self.full_page_count() {
             return Err(format!("Qwen4 v2 page {logical_page} is not a full page"));
         }
-        self.pool
-            .scoped_page_id(self.physical_page(logical_page)?)
+        self.storage
+            .meta()
+            .current_id(self.physical_page(logical_page)?)
             .map_err(|e| e.to_string())
     }
 
     fn page_meta_table(&self) -> &PageMetaTable {
-        self.pool.page_meta_table()
+        self.storage.meta()
     }
 
     fn page_meta_table_mut(&mut self) -> &mut PageMetaTable {
-        self.pool.page_meta_table_mut()
+        self.storage.meta_mut()
     }
 
     fn gather_full_page(
@@ -797,17 +971,13 @@ impl HybridPageSource for Qwen4HybridAdapter<'_> {
             full_page_count,
             tail_kv_tokens,
             self.layout.page_size,
-            self.lane_state.max_seq_len(),
+            self.storage.capacity(),
         )?;
-        self.lane_state.check_uploads_idle()?;
         let mutable_bytes = qwen4_mutable_state_bytes(&self.layout, rows)?;
 
         // Release the lane's old pages first. Reusing them in place would keep their
         // generations and backing while the restore overwrites their contents.
-        let reserved = self
-            .pool
-            .truncate(self.lane, 0, self.stream)
-            .and_then(|()| self.pool.reserve(self.lane, rows, self.stream));
+        let reserved = self.storage.prepare(rows, self.stream);
         if let Err(error) = reserved {
             self.abort_and_invalidate();
             return Err(error);
@@ -862,7 +1032,7 @@ impl HybridPageSource for Qwen4HybridAdapter<'_> {
         let state = unpack_qwen4_mutable_state(&self.layout, self.pos(), src)?;
         let targets = self.device_regions()?;
         self.stream.synchronize().map_err(cuda_error)?;
-        self.lane_state.upload_checkpoint(|| {
+        self.storage.upload(|| {
             for (region, ptr) in state.regions().zip(targets) {
                 copy_to_device_sync(ptr, region).map_err(cuda_error)?;
             }
@@ -895,19 +1065,11 @@ impl HybridPageSource for Qwen4HybridAdapter<'_> {
 
     fn abort_and_invalidate(&mut self) {
         // Each step is best effort: a failure must not keep the others from running.
-        let _ = self.lane_state.reset(self.stream);
-        if let Some(d) = &self.drafter {
+        self.storage.abort(self.stream);
+        if let Some(d) = &self.view.drafter {
             let zeroes = vec![0; d.ring_len * d.row_bytes];
             for &ptr in d.k_ptrs.iter().chain(&d.v_ptrs) {
                 let _ = copy_to_device_sync(ptr, &zeroes);
-            }
-        }
-        if self.pool.truncate(self.lane, 0, self.stream).is_err() {
-            // The pages stay assigned because copies may still be writing them, but
-            // nothing may keep trusting their contents.
-            let pages = self.pool.lane_pages(self.lane).unwrap_or_default().to_vec();
-            for phys in pages {
-                let _ = self.pool.page_meta_table_mut().bump_slot(phys as u32);
             }
         }
         self.committed_tokens.clear();
@@ -918,7 +1080,7 @@ impl HybridPageSource for Qwen4HybridAdapter<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::prefix_cache::ssd_cache::page_state::{PageBackingState, PageStateError};
     use crate::qwen4_batch::PageSlots;
@@ -959,7 +1121,7 @@ mod tests {
         }
     }
 
-    fn identity() -> Qwen4CompatIdentity {
+    pub(crate) fn identity() -> Qwen4CompatIdentity {
         Qwen4CompatIdentity {
             exec_mode: ExecModeWire::Exact,
             quant_flags: 0,
@@ -979,6 +1141,48 @@ mod tests {
             }
         }
         state
+    }
+
+    #[test]
+    fn contiguous_and_paged_compatibility_and_invalidation() {
+        let mut view = Qwen4DeviceStateView {
+            num_qsa: 2,
+            kv_heads: 2,
+            head_dim: 4,
+            vocab_size: 11,
+            indexer_head_dim: 6,
+            indexer_compress_ratio: 4,
+            num_ple: 2,
+            num_linear: 3,
+            conv_dim: 5,
+            ssm_heads: 2,
+            ssm_dim: 3,
+            drafter: Some(Qwen4DrafterStateView {
+                k_ptrs: vec![1, 2],
+                v_ptrs: vec![3, 4],
+                ring_len: 8,
+                row_bytes: 16,
+            }),
+            ..Default::default()
+        };
+        let paged = Qwen4HybridAdapter::layout_for(&view, 64);
+        view.qsa_k_bf16 = vec![5, 6];
+        view.qsa_v_bf16 = vec![7, 8];
+        let contiguous = Qwen4ContiguousAdapter::layout_for(&view);
+        let id = identity();
+        let spec = qwen4_compat_spec(&contiguous, &id).unwrap();
+        assert_eq!(spec.page_tokens, 64);
+        assert_eq!(spec, qwen4_compat_spec(&paged, &id).unwrap());
+        let state = patterned(&contiguous, 131);
+        let mut bytes = vec![0; qwen4_mutable_state_bytes(&paged, 131).unwrap()];
+        pack_qwen4_mutable_state(&contiguous, 131, &state, &mut bytes).unwrap();
+        assert_eq!(unpack_qwen4_mutable_state(&paged, 131, &bytes).unwrap(), state);
+        let mut meta = PageMetaTable::new(3);
+        let ids = [0, 1, 2].map(|slot| meta.current_id(slot).unwrap());
+        invalidate_from_pos(&mut meta, 65);
+        assert!(meta.backing(ids[0]).is_ok());
+        assert!(meta.backing(ids[1]).is_err());
+        assert!(meta.backing(ids[2]).is_err());
     }
 
     #[test]
@@ -1220,6 +1424,170 @@ mod tests {
         assert!(check(0, usize::MAX, 0).is_err());
     }
 
+    struct CpuQwen4Lane {
+        layout: Qwen4MutableLayout,
+        compat: BareCompatSpec,
+        slots: PageSlots,
+        lane: usize,
+        phys_pages: Vec<Vec<u8>>,
+        tokens: Vec<u32>,
+        state: Qwen4MutableState,
+        sampler: Option<SamplerWire>,
+        pending: Option<(Vec<u32>, Option<SamplerWire>)>,
+    }
+
+    impl CpuQwen4Lane {
+        fn new(layout: Qwen4MutableLayout, id: &Qwen4CompatIdentity, num_phys: usize) -> Self {
+            let compat = qwen4_compat_spec(&layout, id).unwrap();
+            let raw = compat.raw_page_bytes as usize;
+            let state = Qwen4MutableState::zeroed(&layout, 0).unwrap();
+            Self {
+                layout,
+                compat,
+                slots: PageSlots::new(num_phys as i32, 2, num_phys),
+                lane: 0,
+                phys_pages: vec![vec![0u8; raw]; num_phys],
+                tokens: Vec::new(),
+                state,
+                sampler: None,
+                pending: None,
+            }
+        }
+
+        fn active_pos(&self) -> usize {
+            self.pending.as_ref().map_or(self.tokens.len(), |(t, _)| t.len())
+        }
+
+        fn fill_page(&mut self, logical: usize, seed: u8) {
+            let phys = self.slots.lanes[self.lane][logical] as usize;
+            for (i, b) in self.phys_pages[phys].iter_mut().enumerate() {
+                *b = seed.wrapping_add((i * 13 + i / 7) as u8);
+            }
+        }
+
+        fn page_bytes(&self, logical: usize) -> &[u8] {
+            let phys = self.slots.lanes[self.lane][logical] as usize;
+            &self.phys_pages[phys]
+        }
+    }
+
+    impl HybridPageSource for CpuQwen4Lane {
+        fn compat_spec(&self) -> BareCompatSpec {
+            self.compat.clone()
+        }
+        fn committed_tokens(&self) -> &[u32] {
+            &self.tokens
+        }
+        fn full_page_count(&self) -> usize {
+            self.active_pos() / self.layout.page_size
+        }
+        fn tail_kv_tokens(&self) -> u16 {
+            (self.active_pos() % self.layout.page_size) as u16
+        }
+        fn scoped_page_id(&self, logical_page: usize) -> Result<ScopedPageId, String> {
+            let phys = *self.slots.lanes[self.lane]
+                .get(logical_page)
+                .ok_or("missing logical page")?;
+            self.slots.meta.current_id(phys as u32).map_err(|e| e.to_string())
+        }
+        fn page_meta_table(&self) -> &PageMetaTable {
+            &self.slots.meta
+        }
+        fn page_meta_table_mut(&mut self) -> &mut PageMetaTable {
+            &mut self.slots.meta
+        }
+        fn gather_full_page(
+            &self,
+            logical_page: usize,
+            expected_id: ScopedPageId,
+            dst_aligned: &mut [u8],
+        ) -> Result<(), String> {
+            let current = self.scoped_page_id(logical_page)?;
+            if current != expected_id {
+                return Err(format!(
+                    "gather page id: got {current:?}, expected {expected_id:?}"
+                ));
+            }
+            let raw = self.compat.raw_page_bytes as usize;
+            dst_aligned[..raw].copy_from_slice(&self.phys_pages[current.slot as usize]);
+            dst_aligned[raw..].fill(0);
+            Ok(())
+        }
+        fn mutable_state_bytes(&self) -> usize {
+            qwen4_mutable_state_bytes(&self.layout, self.active_pos()).unwrap()
+        }
+        fn gather_mutable_state(&self, dst: &mut [u8]) -> Result<(), String> {
+            pack_qwen4_mutable_state(&self.layout, self.active_pos(), &self.state, dst).map(|_| ())
+        }
+        fn export_sampler(&self) -> Option<SamplerWire> {
+            self.sampler.clone()
+        }
+        fn begin_restore(
+            &mut self,
+            committed_tokens: &[u32],
+            full_page_count: usize,
+            tail_kv_tokens: u16,
+            sampler: Option<&SamplerWire>,
+        ) -> Result<Vec<ScopedPageId>, String> {
+            check_restore_shape(
+                committed_tokens.len(),
+                full_page_count,
+                tail_kv_tokens,
+                self.layout.page_size,
+                self.slots.lanes.len() * 1024,
+            )?;
+            self.slots.truncate(self.lane, 0);
+            self.slots
+                .reserve(self.lane, committed_tokens.len().div_ceil(self.layout.page_size))?;
+            self.tokens.clear();
+            self.sampler = None;
+            self.pending = Some((committed_tokens.to_vec(), sampler.cloned()));
+            (0..full_page_count).map(|p| self.scoped_page_id(p)).collect()
+        }
+        fn scatter_full_page(
+            &mut self,
+            logical_page: usize,
+            target_id: ScopedPageId,
+            src_aligned: &[u8],
+        ) -> Result<(), String> {
+            let current = self.scoped_page_id(logical_page)?;
+            if current != target_id {
+                return Err(format!(
+                    "scatter page id: got {current:?}, expected {target_id:?}"
+                ));
+            }
+            let raw = self.compat.raw_page_bytes as usize;
+            self.phys_pages[current.slot as usize].copy_from_slice(&src_aligned[..raw]);
+            Ok(())
+        }
+        fn scatter_mutable_state(&mut self, src: &[u8]) -> Result<(), String> {
+            self.state = unpack_qwen4_mutable_state(&self.layout, self.active_pos(), src)?;
+            Ok(())
+        }
+        fn finish_restore(&mut self) -> Result<(), String> {
+            let (tokens, sampler) = self.pending.take().ok_or("no restore in progress")?;
+            self.tokens = tokens;
+            self.sampler = sampler;
+            Ok(())
+        }
+        fn abort_and_invalidate(&mut self) {
+            self.slots.truncate(self.lane, 0);
+            self.tokens.clear();
+            self.sampler = None;
+            self.pending = None;
+        }
+    }
+
+    pub(crate) fn cpu_adapter(session: &crate::qwen4_batch::LaneCheckpoint) -> impl HybridPageSource {
+        let layout = small(None);
+        let mut lane = CpuQwen4Lane::new(layout.clone(), &session.identity, 32);
+        lane.slots.reserve(0, session.tokens.len().div_ceil(64)).unwrap();
+        lane.state = patterned(&layout, session.tokens.len());
+        lane.tokens = session.tokens.clone();
+        lane.sampler = session.sampler.clone();
+        lane
+    }
+
     #[test]
     fn qwen4_v2_cpu_store_inspect_and_incremental_lifecycle() {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -1243,162 +1611,6 @@ mod tests {
         impl Drop for TempDir {
             fn drop(&mut self) {
                 let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-
-        struct CpuQwen4Lane {
-            layout: Qwen4MutableLayout,
-            compat: BareCompatSpec,
-            slots: PageSlots,
-            lane: usize,
-            phys_pages: Vec<Vec<u8>>,
-            tokens: Vec<u32>,
-            state: Qwen4MutableState,
-            sampler: Option<SamplerWire>,
-            pending: Option<(Vec<u32>, Option<SamplerWire>)>,
-        }
-
-        impl CpuQwen4Lane {
-            fn new(layout: Qwen4MutableLayout, id: &Qwen4CompatIdentity, num_phys: usize) -> Self {
-                let compat = qwen4_compat_spec(&layout, id).unwrap();
-                let raw = compat.raw_page_bytes as usize;
-                let state = Qwen4MutableState::zeroed(&layout, 0).unwrap();
-                Self {
-                    layout,
-                    compat,
-                    slots: PageSlots::new(num_phys as i32, 2, num_phys),
-                    lane: 0,
-                    phys_pages: vec![vec![0u8; raw]; num_phys],
-                    tokens: Vec::new(),
-                    state,
-                    sampler: None,
-                    pending: None,
-                }
-            }
-
-            fn active_pos(&self) -> usize {
-                self.pending
-                    .as_ref()
-                    .map_or(self.tokens.len(), |(t, _)| t.len())
-            }
-
-            fn fill_page(&mut self, logical: usize, seed: u8) {
-                let phys = self.slots.lanes[self.lane][logical] as usize;
-                for (i, b) in self.phys_pages[phys].iter_mut().enumerate() {
-                    *b = seed.wrapping_add((i * 13 + i / 7) as u8);
-                }
-            }
-
-            fn page_bytes(&self, logical: usize) -> &[u8] {
-                let phys = self.slots.lanes[self.lane][logical] as usize;
-                &self.phys_pages[phys]
-            }
-        }
-
-        impl HybridPageSource for CpuQwen4Lane {
-            fn compat_spec(&self) -> BareCompatSpec {
-                self.compat.clone()
-            }
-            fn committed_tokens(&self) -> &[u32] {
-                &self.tokens
-            }
-            fn full_page_count(&self) -> usize {
-                self.active_pos() / self.layout.page_size
-            }
-            fn tail_kv_tokens(&self) -> u16 {
-                (self.active_pos() % self.layout.page_size) as u16
-            }
-            fn scoped_page_id(&self, logical_page: usize) -> Result<ScopedPageId, String> {
-                let phys = *self.slots.lanes[self.lane]
-                    .get(logical_page)
-                    .ok_or("missing logical page")?;
-                self.slots.meta.current_id(phys as u32).map_err(|e| e.to_string())
-            }
-            fn page_meta_table(&self) -> &PageMetaTable {
-                &self.slots.meta
-            }
-            fn page_meta_table_mut(&mut self) -> &mut PageMetaTable {
-                &mut self.slots.meta
-            }
-            fn gather_full_page(
-                &self,
-                logical_page: usize,
-                expected_id: ScopedPageId,
-                dst_aligned: &mut [u8],
-            ) -> Result<(), String> {
-                let current = self.scoped_page_id(logical_page)?;
-                if current != expected_id {
-                    return Err(format!("gather page id: got {current:?}, expected {expected_id:?}"));
-                }
-                let raw = self.compat.raw_page_bytes as usize;
-                dst_aligned[..raw].copy_from_slice(&self.phys_pages[current.slot as usize]);
-                dst_aligned[raw..].fill(0);
-                Ok(())
-            }
-            fn mutable_state_bytes(&self) -> usize {
-                qwen4_mutable_state_bytes(&self.layout, self.active_pos()).unwrap()
-            }
-            fn gather_mutable_state(&self, dst: &mut [u8]) -> Result<(), String> {
-                pack_qwen4_mutable_state(&self.layout, self.active_pos(), &self.state, dst)
-                    .map(|_| ())
-            }
-            fn export_sampler(&self) -> Option<SamplerWire> {
-                self.sampler.clone()
-            }
-            fn begin_restore(
-                &mut self,
-                committed_tokens: &[u32],
-                full_page_count: usize,
-                tail_kv_tokens: u16,
-                sampler: Option<&SamplerWire>,
-            ) -> Result<Vec<ScopedPageId>, String> {
-                check_restore_shape(
-                    committed_tokens.len(),
-                    full_page_count,
-                    tail_kv_tokens,
-                    self.layout.page_size,
-                    self.slots.lanes.len() * 1024,
-                )?;
-                self.slots.truncate(self.lane, 0);
-                self.slots
-                    .reserve(self.lane, committed_tokens.len().div_ceil(self.layout.page_size))?;
-                self.tokens.clear();
-                self.sampler = None;
-                self.pending = Some((committed_tokens.to_vec(), sampler.cloned()));
-                (0..full_page_count).map(|p| self.scoped_page_id(p)).collect()
-            }
-            fn scatter_full_page(
-                &mut self,
-                logical_page: usize,
-                target_id: ScopedPageId,
-                src_aligned: &[u8],
-            ) -> Result<(), String> {
-                let current = self.scoped_page_id(logical_page)?;
-                if current != target_id {
-                    return Err(format!("scatter page id: got {current:?}, expected {target_id:?}"));
-                }
-                let raw = self.compat.raw_page_bytes as usize;
-                self.phys_pages[current.slot as usize].copy_from_slice(&src_aligned[..raw]);
-                Ok(())
-            }
-            fn scatter_mutable_state(&mut self, src: &[u8]) -> Result<(), String> {
-                self.state = unpack_qwen4_mutable_state(&self.layout, self.active_pos(), src)?;
-                Ok(())
-            }
-            fn finish_restore(&mut self) -> Result<(), String> {
-                let (tokens, sampler) = self
-                    .pending
-                    .take()
-                    .ok_or("no restore in progress")?;
-                self.tokens = tokens;
-                self.sampler = sampler;
-                Ok(())
-            }
-            fn abort_and_invalidate(&mut self) {
-                self.slots.truncate(self.lane, 0);
-                self.tokens.clear();
-                self.sampler = None;
-                self.pending = None;
             }
         }
 

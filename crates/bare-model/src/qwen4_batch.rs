@@ -14,6 +14,13 @@ use serde_json::Value;
 
 use self::schedule::{LaneSchedule, LaneWork, ScheduledLane};
 use crate::prefix_cache::ssd_cache::page_state::{PageMetaTable, PageStateError, ScopedPageId};
+use crate::prefix_cache::ssd_cache::{
+    format::{CkptId, GuaranteeTier, SamplerWire},
+    index::{Checkpoint, IndexError},
+    sampler_bridge::{sampler_from_wire, sampler_to_wire, RestoredSampler},
+    v2_store::{StoreError, StoreResult, V2RestoreReport, V2SaveReport, V2Selector, V2Store, V2VerifyReport},
+};
+use crate::qwen4_v2::{HybridPageSource, Qwen4CompatIdentity, Qwen4HybridAdapter};
 use crate::qwen4_cache::{
     checkpoint_transfer, Qwen4CacheMetadata, Qwen4CacheUse, Qwen4DeviceStateView, Qwen4DrafterStateView,
     Qwen4PrefixCache, Qwen4Snapshot,
@@ -665,10 +672,124 @@ pub struct CacheReuse {
     pub from_ssd: bool,
 }
 
+/// Resume only an explicit restore with the same sampling controls. Ordinary
+/// prefix hits and requests changing the sampling policy start a new RNG.
+pub fn resume_sampler(
+    mut state: RestoredSampler,
+    params: &SamplingParams,
+    suffix: &[u32],
+) -> Option<RestoredSampler> {
+    let saved = &state.params;
+    if saved.temperature != params.temperature
+        || saved.top_p != params.top_p
+        || saved.top_k != params.top_k
+        || saved.seed != params.seed
+        || saved.presence_penalty != params.presence_penalty
+        || saved.repetition_penalty != params.repetition_penalty
+    {
+        return None;
+    }
+    state.history.extend(suffix);
+    Some(state)
+}
+
+/// Checkpoint metadata follows the lane, never the current request's batch index.
+pub struct LaneCheckpoint {
+    pub identity: Qwen4CompatIdentity,
+    pub tokens: Vec<u32>,
+    pub sampler: Option<SamplerWire>,
+    resume: bool,
+}
+
+pub type LaneOperation<'a> = dyn FnMut(&mut dyn HybridPageSource) -> StoreResult<()> + 'a;
+
+impl LaneCheckpoint {
+    fn clear(&mut self) {
+        self.tokens.clear();
+        self.resume = false;
+        self.sampler = None;
+    }
+
+    fn publish(&mut self, lane: &mut dyn Qwen4ServingLane, report: &V2RestoreReport) -> StoreResult<()> {
+        let tokens = &report.committed_tokens;
+        if tokens.len() > lane.max_seq_len() {
+            return Err(StoreError::Source("checkpoint exceeds lane context".into()));
+        }
+        if report.achieved_tier == GuaranteeTier::ContextOnly {
+            lane.start().map_err(StoreError::Source)?;
+            lane.prefill(tokens).map_err(StoreError::Source)?;
+        } else {
+            lane.publish_checkpoint(tokens).map_err(StoreError::Source)?;
+        }
+        self.tokens.clone_from(tokens);
+        self.sampler = report
+            .sampler
+            .as_ref()
+            .map(|wire| {
+                let state = sampler_from_wire(wire)?;
+                sampler_to_wire(
+                    &state.params,
+                    state.rng.as_ref(),
+                    &state.history,
+                    state.prompt_len,
+                )
+            })
+            .transpose()
+            .map_err(StoreError::Source)?;
+        Ok(())
+    }
+
+    fn restore(
+        &mut self,
+        lane: &mut dyn Qwen4ServingLane,
+        read: impl FnOnce(&mut dyn HybridPageSource) -> StoreResult<V2RestoreReport>,
+    ) -> StoreResult<V2RestoreReport> {
+        let mut read = Some(read);
+        let mut restored = None;
+        let mut overwritten = false;
+        let result = lane
+            .with_checkpoint(self, &mut |source| {
+                let result = read.take().expect("single adapter visit")(source);
+                overwritten = result.is_ok() || source.committed_tokens().is_empty();
+                restored = Some(result?);
+                Ok(())
+            })
+            .and_then(|()| {
+                let report = restored.ok_or(StoreError::Invalid("missing restore report"))?;
+                self.publish(lane, &report)?;
+                Ok(report)
+            });
+        if result.is_err() && overwritten {
+            self.clear();
+            let _ = lane.start();
+        }
+        result
+    }
+
+    fn spill(&self, lane: &mut dyn Qwen4ServingLane, store: &mut V2Store) -> StoreResult<bool> {
+        let mut queued = false;
+        lane.with_checkpoint(self, &mut |source| {
+            store.poll_lru_spills(source)?;
+            queued = store.enqueue_lru_spill(source)?;
+            Ok(())
+        })?;
+        Ok(queued)
+    }
+}
+
+type LaneCache<'a> = (&'a Mutex<V2Store>, &'a mut LaneCheckpoint);
+
 /// Model-side interface for a server adapter. CUDA adapters bind the paged
 /// pool and fixed state at lane creation, then implement snapshot/restore
 /// hooks that also publish the restored position to their engine.
 pub trait Qwen4ServingLane: BareModelEngine + Send {
+    fn with_checkpoint(&mut self, _: &LaneCheckpoint, _: &mut LaneOperation<'_>) -> StoreResult<()> {
+        Err(StoreError::Invalid("checkpoint adapter unsupported"))
+    }
+    fn publish_checkpoint(&mut self, _: &[u32]) -> Result<(), String> {
+        Err("checkpoint restore unsupported".into())
+    }
+
     /// An observer error stops prefill before another chunk is computed.
     fn prefill_observed(
         &mut self,
@@ -967,6 +1088,8 @@ pub struct Qwen4ServingStats {
 }
 
 pub struct Qwen4ServingBackend {
+    checkpoints: Option<Mutex<V2Store>>,
+    sessions: Vec<Option<LaneCheckpoint>>,
     lanes: Vec<Box<dyn Qwen4ServingLane>>,
     tokenizer: Arc<Qwen4Tokenizer>,
     token_bytes: RawTokenBytes,
@@ -976,6 +1099,95 @@ pub struct Qwen4ServingBackend {
 }
 
 impl Qwen4ServingBackend {
+    /// The HTTP protocol has no lane selector. Lane zero owns the primary
+    /// conversation. Every lane still participates in automatic prefix caching.
+    pub fn enable_checkpoints(&mut self, store: V2Store, identity: Qwen4CompatIdentity) {
+        self.checkpoints = Some(Mutex::new(store));
+        for session in &mut self.sessions {
+            *session = Some(LaneCheckpoint {
+                identity: identity.clone(),
+                tokens: Vec::new(),
+                sampler: None,
+                resume: false,
+            });
+        }
+    }
+
+    pub fn checkpoint_store(&self) -> Option<&Mutex<V2Store>> {
+        self.checkpoints.as_ref()
+    }
+
+    pub fn save_checkpoint(&mut self, tag: Option<&str>, tier: GuaranteeTier) -> StoreResult<V2SaveReport> {
+        let store = self
+            .checkpoints
+            .as_mut()
+            .ok_or(StoreError::Invalid("SSD disabled"))?
+            .get_mut()
+            .map_err(|_| StoreError::Invalid("checkpoint store unavailable"))?;
+        let session = self.sessions[0]
+            .as_ref()
+            .ok_or(StoreError::Invalid("SSD disabled"))?;
+        if session.tokens.is_empty() {
+            return Err(IndexError::CheckpointNotFound.into());
+        }
+        let mut saved = None;
+        self.lanes[0].with_checkpoint(session, &mut |source| {
+            store.poll_lru_spills(source)?;
+            saved = Some(store.save_pinned(source, None, tag, tier)?);
+            Ok(())
+        })?;
+        saved.ok_or(StoreError::Invalid("missing save report"))
+    }
+
+    pub fn restore_checkpoint(
+        &mut self,
+        selector: V2Selector<'_>,
+        tier: GuaranteeTier,
+        fallback: bool,
+    ) -> StoreResult<V2RestoreReport> {
+        let store = self
+            .checkpoints
+            .as_mut()
+            .ok_or(StoreError::Invalid("SSD disabled"))?
+            .get_mut()
+            .map_err(|_| StoreError::Invalid("checkpoint store unavailable"))?;
+        let session = self.sessions[0]
+            .as_mut()
+            .ok_or(StoreError::Invalid("SSD disabled"))?;
+        let report = session.restore(self.lanes[0].as_mut(), |source| {
+            store.restore_by_selector(selector, source, tier, fallback)
+        })?;
+        session.resume = report.achieved_tier == GuaranteeTier::BitwiseContinuation;
+        Ok(report)
+    }
+
+    pub fn list_checkpoints(&self) -> StoreResult<Vec<Checkpoint>> {
+        self.checkpoints
+            .as_ref()
+            .ok_or(StoreError::Invalid("SSD disabled"))?
+            .lock()
+            .map_err(|_| StoreError::Invalid("checkpoint store unavailable"))?
+            .list_checkpoints()
+    }
+
+    pub fn verify_checkpoint(&self, selector: V2Selector<'_>) -> StoreResult<V2VerifyReport> {
+        self.checkpoints
+            .as_ref()
+            .ok_or(StoreError::Invalid("SSD disabled"))?
+            .lock()
+            .map_err(|_| StoreError::Invalid("checkpoint store unavailable"))?
+            .verify(selector)
+    }
+
+    pub fn unpin_checkpoint(&mut self, id: CkptId) -> StoreResult<()> {
+        self.checkpoints
+            .as_mut()
+            .ok_or(StoreError::Invalid("SSD disabled"))?
+            .get_mut()
+            .map_err(|_| StoreError::Invalid("checkpoint store unavailable"))?
+            .unpin_checkpoint(id)
+    }
+
     /// Sends `Proposal` and `Token` events while the counter is above zero.
     pub fn set_xray_active(&mut self, watchers: Arc<AtomicUsize>) {
         self.watchers = watchers;
@@ -993,8 +1205,11 @@ impl Qwen4ServingBackend {
         let tokenizer = Arc::new(Qwen4Tokenizer::from_dir(model_dir)?);
         let vocabulary = TokenVocabulary::from_dir(model_dir)?;
         let token_bytes = RawTokenBytes::from_dir(model_dir)?;
+        let sessions = (0..lanes).map(|_| None).collect();
         let lanes = (0..lanes).map(factory).collect::<Result<_, _>>()?;
         Ok(Self {
+            checkpoints: None,
+            sessions,
             lanes,
             tokenizer,
             token_bytes,
@@ -1063,6 +1278,7 @@ impl Qwen4ServingBackend {
         let vocabulary = &self.vocabulary;
         let token_bytes = &self.token_bytes;
         let cache = self.cache.as_ref();
+        let store = self.checkpoints.as_ref();
         let watchers = &*self.watchers;
         let on_complete = &on_complete;
         let is_cancelled = &is_cancelled;
@@ -1072,9 +1288,10 @@ impl Qwen4ServingBackend {
             let workers: Vec<_> = self
                 .lanes
                 .iter_mut()
+                .zip(&mut self.sessions)
                 .zip(jobs)
                 .enumerate()
-                .map(|(index, (lane, job))| {
+                .map(|(index, ((lane, session), job))| {
                     let run = move || {
                         Self::pin_worker_to_performance_cores();
                         let started = Instant::now();
@@ -1154,6 +1371,7 @@ impl Qwen4ServingBackend {
                         };
                         let mut result = run_lane(
                             lane.as_mut(),
+                            store.zip(session.as_mut()),
                             &plan,
                             &job.request,
                             cache,
@@ -1416,9 +1634,75 @@ enum TokenEvent {
     Produced(u32),
 }
 
+fn restore_best(
+    lane: &mut dyn Qwen4ServingLane,
+    session: &mut LaneCheckpoint,
+    store: &Mutex<V2Store>,
+    cache: Option<&Mutex<Qwen4PrefixCache>>,
+    prompt: &[u32],
+    name: Option<&str>,
+) -> Result<Option<CacheReuse>, String> {
+    let live = if lane.pos() == session.tokens.len()
+        && prompt.starts_with(&session.tokens)
+        && session.tokens.len() < prompt.len()
+    {
+        session.tokens.len()
+    } else {
+        0
+    };
+    let l1 = if let Some(cache) = cache {
+        let mut cache = cache.lock().map_err(|_| "prefix cache unavailable")?;
+        cache.set_active_adapter(session.identity.adapter_fp, name);
+        cache
+            .best(
+                prompt,
+                Qwen4CacheUse {
+                    min_trailing: 1,
+                    has_visual: false,
+                },
+            )
+            .map_or(0, |h| h.1)
+    } else {
+        0
+    };
+    let mut store = store.lock().map_err(|_| "checkpoint store unavailable")?;
+    let mut hit = None;
+    lane.with_checkpoint(session, &mut |source| {
+        store.poll_lru_spills(source)?;
+        hit = store.best_prefix_match(prompt, &source.compat_spec(), GuaranteeTier::KvRestore, false);
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    if let Some(hit) = hit.filter(|h| h.matched_tokens > live.max(l1)) {
+        let report = session
+            .restore(lane, |source| {
+                if let Some(id) = hit.ckpt_id {
+                    store.restore_by_selector(V2Selector::Id(id), source, GuaranteeTier::KvRestore, false)
+                } else {
+                    store.restore_lru(
+                        hit.lru_id.ok_or(StoreError::Invalid("missing LRU id"))?,
+                        source,
+                        GuaranteeTier::KvRestore,
+                        false,
+                    )
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        return Ok(Some(CacheReuse {
+            tokens: report.restored_tokens,
+            from_ssd: true,
+        }));
+    }
+    Ok((live > 0 && live >= l1).then_some(CacheReuse {
+        tokens: live,
+        from_ssd: false,
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_lane(
     lane: &mut dyn Qwen4ServingLane,
+    mut checkpoint: Option<LaneCache<'_>>,
     plan: &PromptPlan,
     request: &Qwen4ServeRequest<'_>,
     cache: Option<&Mutex<Qwen4PrefixCache>>,
@@ -1440,14 +1724,87 @@ fn run_lane(
     // computed; an unknown adapter fails the request without touching the lane.
     let adapter = lane.select_lora(request.requested_adapter)?;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        lane.start().and_then(|()| {
-            run_active_lane(lane, plan, request, adapter, cache, sampler, started, turn, is_cancelled, watchers, emit)
-        })
+        let mut reuse = None;
+        let mut resume = None;
+        if let Some((store, session)) = &mut checkpoint {
+            if session.identity.adapter_fp != adapter {
+                session.clear();
+                session.identity.adapter_fp = adapter;
+            }
+            if std::mem::take(&mut session.resume) && sampler.is_none() {
+                if let (Some(wire), Some(suffix)) = (
+                    &session.sampler,
+                    plan.tokens.strip_prefix(session.tokens.as_slice()),
+                ) {
+                    resume = resume_sampler(sampler_from_wire(wire)?, &request.sampling, suffix);
+                }
+            }
+            match restore_best(
+                lane,
+                session,
+                store,
+                cache,
+                &plan.tokens,
+                request.requested_adapter,
+            ) {
+                Ok(hit) => reuse = hit,
+                Err(error) => eprintln!("Qwen4 v2 prefix restore failed: {error}"),
+            }
+        }
+        if reuse.is_none() {
+            lane.start()?;
+        }
+        let mut wire = None;
+        let mut stats = run_active_lane(
+            lane,
+            plan,
+            request,
+            adapter,
+            cache,
+            reuse,
+            resume,
+            checkpoint.is_some().then_some(&mut wire),
+            sampler,
+            started,
+            turn,
+            is_cancelled,
+            watchers,
+            emit,
+        )?;
+        if let Some((store, session)) = &mut checkpoint {
+            if stats.finish_reason != "cancelled" {
+                let mut tokens = plan.tokens.clone();
+                tokens.extend_from_slice(&stats.token_ids);
+                // Generation returns the last sampled token before feeding it back.
+                if lane.pos() + 1 == tokens.len() {
+                    lane.decode_step(tokens[lane.pos()])?;
+                }
+                if lane.pos() != tokens.len() {
+                    return Err("Qwen4 committed position mismatch".to_owned());
+                }
+                session.tokens = tokens;
+                session.sampler = wire;
+                let mut store = store.lock().map_err(|_| "checkpoint store unavailable")?;
+                match session.spill(lane, &mut store) {
+                    Ok(queued) => stats.ssd_spilled |= queued,
+                    Err(error) => eprintln!("Qwen4 v2 spill failed: {error}"),
+                }
+            }
+        }
+        Ok(stats)
     }));
     if let Some(turn) = turn {
         turn.finish_prefill();
     }
-    let release = lane.release();
+    let keep = checkpoint.is_some() && matches!(&result, Ok(Ok(stats)) if stats.finish_reason != "cancelled");
+    let release = if keep {
+        Ok(())
+    } else {
+        if let Some((_, session)) = checkpoint {
+            session.clear();
+        }
+        lane.release()
+    };
     let result = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     match (result, release) {
         (Ok(stats), Ok(())) => Ok(stats),
@@ -1522,6 +1879,9 @@ fn run_active_lane(
     request: &Qwen4ServeRequest<'_>,
     adapter: crate::lora::AdapterFingerprint,
     cache: Option<&Mutex<Qwen4PrefixCache>>,
+    resident: Option<CacheReuse>,
+    resume: Option<RestoredSampler>,
+    save_sampler: Option<&mut Option<SamplerWire>>,
     sampler: Option<&mut StructuredSampler<'_>>,
     started: Instant,
     turn: Option<&ScheduledLane<'_>>,
@@ -1538,7 +1898,7 @@ fn run_active_lane(
         finish_reason: "length",
         ..Default::default()
     };
-    let reuse = if let Some(cache) = cache {
+    let reuse = if resident.is_some() { resident } else if let Some(cache) = cache {
         let mut cache = cache
             .lock()
             .map_err(|_| "Qwen4 prefix cache is unavailable")?;
@@ -1653,6 +2013,14 @@ fn run_active_lane(
         match &mut selection.sampler {
             Some(sampler) => sampler.set_history(request.sampling.history(prompt)),
             None => selection.history = request.sampling.history(prompt),
+        }
+    }
+    let mut prompt_len = prompt.len() as u32;
+    if let Some(state) = resume {
+        selection.history = state.history;
+        prompt_len = state.prompt_len;
+        if let Some(rng) = state.rng {
+            selection.rng = rng;
         }
     }
     let mut rng = Rng::from_seed(request.sampling.seed.map(|seed| seed ^ 0x9e3779b97f4a7c15));
@@ -1817,6 +2185,16 @@ fn run_active_lane(
         }
         anchor = *produced.last().ok_or("Qwen4 verify produced no tokens")?;
     }
+    if let Some(wire) = save_sampler {
+        if selection.sampler.is_none() {
+            *wire = Some(sampler_to_wire(
+                selection.sampling,
+                (!selection.sampling.is_greedy()).then_some(&selection.rng),
+                &selection.history,
+                prompt_len,
+            )?);
+        }
+    }
     let decode = first_at.elapsed().as_secs_f64();
     if stats.completion_tokens > 1 && decode > 0.0 {
         stats.decode_tok_s = Some((stats.completion_tokens - 1) as f64 / decode);
@@ -1968,6 +2346,38 @@ impl<E: Qwen4PagedEngine> BareModelEngine for Qwen4PagedLane<E> {
 }
 
 impl<E: Qwen4PagedEngine> Qwen4ServingLane for Qwen4PagedLane<E> {
+    fn with_checkpoint(&mut self, session: &LaneCheckpoint, op: &mut LaneOperation<'_>) -> StoreResult<()> {
+        self.inner
+            .engine
+            .ctx()
+            .set_current()
+            .map_err(cuda_error)
+            .map_err(StoreError::Source)?;
+        let ring = self.ring_view();
+        let mut pool = self
+            .pool
+            .lock()
+            .map_err(|_| StoreError::Invalid("KV pool unavailable"))?;
+        let mut source = Qwen4HybridAdapter::new(
+            &mut pool,
+            &mut self.state,
+            self.slot,
+            self.inner.engine.stream(),
+            ring,
+            &session.identity,
+            session.tokens.clone(),
+        )
+        .map_err(StoreError::Source)?;
+        source.set_sampler(session.sampler.clone());
+        op(&mut source)
+    }
+
+    fn publish_checkpoint(&mut self, tokens: &[u32]) -> Result<(), String> {
+        // The adapter restored the full ring through ring_view, including wraparound.
+        self.inner.pending_taps = 0;
+        self.inner.engine.publish_restored_prefix(tokens)
+    }
+
     fn prefill_observed(
         &mut self,
         tokens: &[u32],
@@ -2465,6 +2875,19 @@ mod tests {
     }
 
     impl Qwen4ServingLane for SpecScriptLane {
+        fn with_checkpoint(
+            &mut self,
+            session: &LaneCheckpoint,
+            op: &mut LaneOperation<'_>,
+        ) -> StoreResult<()> {
+            let mut source = crate::qwen4_v2::tests::cpu_adapter(session);
+            op(&mut source)
+        }
+        fn publish_checkpoint(&mut self, tokens: &[u32]) -> Result<(), String> {
+            self.pos = tokens.len();
+            Ok(())
+        }
+
         fn eos_ids(&self) -> &[u32] {
             &EOS_TOKEN_IDS
         }
@@ -2493,6 +2916,84 @@ mod tests {
         }
     }
 
+    #[test]
+    fn restored_sampler_keeps_cursor_only_for_matching_controls() {
+        let mut params = SamplingParams {
+            temperature: 0.7,
+            seed: Some(5),
+            presence_penalty: 0.5,
+            ..Default::default()
+        };
+        let mut rng = Rng::from_seed(params.seed);
+        rng.next_u64();
+        let mut history = params.history(&[7]);
+        history.push(9);
+        let wire = sampler_to_wire(&params, Some(&rng), &history, 1).unwrap();
+        let saved = sampler_from_wire(&wire).unwrap();
+        let resumed = resume_sampler(saved.clone(), &params, &[11]).unwrap();
+        assert_eq!(resumed.rng.unwrap().next_u64(), rng.next_u64());
+        history.push(11);
+        assert_eq!(resumed.history.snapshot_tokens(), history.snapshot_tokens());
+        params.temperature = 0.8;
+        assert!(resume_sampler(saved, &params, &[]).is_none());
+    }
+
+    #[test]
+    fn checkpoint_lifecycle_with_cpu_lanes() {
+        let dir = Scratch::new();
+        tokenizer_fixture(&dir.0);
+        let mut backend = Qwen4ServingBackend::from_factory(&dir.0, 2, None, |_| {
+            Ok(Box::new(SpecScriptLane {
+                pos: 0,
+                rows: 0,
+                logits: Vec::new(),
+            }))
+        })
+        .unwrap();
+        let store = V2Store::open(dir.0.join("ssd")).unwrap();
+        backend.enable_checkpoints(store, crate::qwen4_v2::tests::identity());
+        let tier = GuaranteeTier::BitwiseContinuation;
+        assert!(matches!(
+            backend.save_checkpoint(None, tier),
+            Err(StoreError::Index(IndexError::CheckpointNotFound))
+        ));
+        let result = backend.serve_batch(vec![Qwen4ServeJob {
+            request: Qwen4ServeRequest {
+                id: "cpu-v2", messages_json: r#"[{"role":"user","content":"Test the CPU checkpoint lifecycle across more than sixty four tokens. Another full page follows with a test request."}]"#,
+                tools_json: None, tool_choice: None, effort: "off", schema: None,
+                max_new_tokens: 4, sampling: SamplingParams::default(), draft_steps: 4,
+                suffix_lookup: false, requested_adapter: None,
+            },
+            on_event: &mut |_| true,
+        }]).unwrap().pop().unwrap().unwrap();
+        assert!(result.ssd_spilled);
+        let session = backend.sessions[0].as_ref().unwrap();
+        let tokens = session.tokens.clone();
+        let sampler = session.sampler.clone();
+        assert!(tokens.len() >= 64 && sampler.is_some());
+        let saved = backend.save_checkpoint(Some("snap"), tier).unwrap();
+        assert_eq!(backend.list_checkpoints().unwrap()[0].ckpt_id, saved.ckpt_id.0);
+        let verified = backend.verify_checkpoint(V2Selector::Tag("snap")).unwrap();
+        assert_eq!(verified.verified_pages, tokens.len() / 64);
+        backend.sessions[0].as_mut().unwrap().clear();
+        backend.lanes[0].start().unwrap();
+        let restored = backend
+            .restore_checkpoint(V2Selector::Id(saved.ckpt_id), tier, false)
+            .unwrap();
+        assert_eq!(restored.committed_tokens, tokens);
+        assert_eq!(backend.lanes[0].pos(), tokens.len());
+        assert_eq!(backend.sessions[0].as_ref().unwrap().sampler, sampler);
+        assert_eq!(backend.lanes[1].pos(), 0);
+        backend.sessions[0].as_mut().unwrap().identity.adapter_fp = [9; 16];
+        let context = backend
+            .restore_checkpoint(V2Selector::Tag("snap"), GuaranteeTier::KvRestore, true)
+            .unwrap();
+        assert_eq!(context.achieved_tier, GuaranteeTier::ContextOnly);
+        assert_eq!(context.restored_tokens, 0);
+        assert_eq!(backend.lanes[0].pos(), tokens.len());
+        backend.unpin_checkpoint(saved.ckpt_id).unwrap();
+        assert!(backend.list_checkpoints().unwrap().is_empty());
+    }
     #[test]
     fn qwen4_batch_reports_provenance_only_while_watched() {
         use crate::xray::{Report, Tap, Tracker};
@@ -2982,6 +3483,7 @@ mod tests {
             let mut ids = Vec::new();
             let stats = run_lane(
                 solo.as_mut(),
+                None,
                 &plan,
                 &request,
                 None,
