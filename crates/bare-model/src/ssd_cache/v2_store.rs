@@ -3,6 +3,7 @@
 //! Only full, immutable pages can be shared. Tail state travels with each manifest.
 use super::{
     crc::crc32c,
+    direct_io::{pread_aligned, AlignedBuf, DirectFile},
     format::{
         decode_checkpoint_header_block, decode_segment_meta, encode_checkpoint_file,
         encode_segment_meta, evaluate_compatibility, peek_header_block_bytes,
@@ -21,7 +22,6 @@ use std::{
     fmt,
     fs::File,
     io::{self, Read},
-    os::unix::fs::FileExt,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -293,22 +293,6 @@ impl Drop for Writer {
         self.shutdown()
     }
 }
-// INTEGRATE: replace with super::direct_io::*
-fn read_at(file: &File, offset: u64, dst: &mut [u8]) -> io::Result<()> {
-    file.read_exact_at(dst, offset)
-}
-struct PageBuffer(Vec<u8>);
-impl PageBuffer {
-    fn new(compat: &BareCompatSpec) -> Self {
-        Self(vec![0; compat.stored_page_bytes as usize + PAGE_ALIGN - 1])
-    }
-    fn bytes(&mut self) -> &mut [u8] {
-        let start = self.0.as_ptr().align_offset(PAGE_ALIGN);
-        let len = self.0.len() - (PAGE_ALIGN - 1);
-        &mut self.0[start..start + len]
-    }
-}
-
 fn geometry(compat: &BareCompatSpec, count: usize, tail: u16, tokens: usize) -> StoreResult<()> {
     let size = compat.page_tokens as usize;
     if tokens == 0
@@ -327,18 +311,25 @@ fn read_header(
     path: &Path,
     id: u64,
     sha: &[u8; 32],
-) -> StoreResult<(CheckpointManifest, File, u64, u64)> {
-    let file = File::open(path)?;
-    let len = file.metadata()?.len();
-    let mut block = vec![0; PAGE_ALIGN];
-    read_at(&file, 0, &mut block)?;
-    let header = peek_header_block_bytes(&block)?;
+) -> StoreResult<(CheckpointManifest, DirectFile, u64, u64)> {
+    let file = DirectFile::open_read(path)?;
+    let len = file.file_len()?;
+    let mut first = AlignedBuf::new_zeroed(PAGE_ALIGN);
+    file.pread_aligned(0, first.as_mut_slice())?;
+    let header = peek_header_block_bytes(first.as_slice())?;
     if header as u64 > len {
         return Err(FormatError::Truncated.into());
     }
-    block.resize(header, 0);
-    read_at(&file, PAGE_ALIGN as u64, &mut block[PAGE_ALIGN..])?;
-    let m = decode_checkpoint_header_block(&block)?;
+    let full = if header > PAGE_ALIGN {
+        let mut buf = AlignedBuf::new_zeroed(header);
+        buf.as_mut_slice()[..PAGE_ALIGN].copy_from_slice(first.as_slice());
+        file.pread_aligned(PAGE_ALIGN as u64, &mut buf.as_mut_slice()[PAGE_ALIGN..])?;
+        Some(buf)
+    } else {
+        None
+    };
+    let block = full.as_ref().map_or(first.as_slice(), AlignedBuf::as_slice);
+    let m = decode_checkpoint_header_block(block)?;
     if m.ckpt_id.0 != id || &block[92..124] != sha {
         return Err(Invalid("manifest identity differs from pin log"));
     }
@@ -372,11 +363,11 @@ fn read_manifest(
     sha: &[u8; 32],
 ) -> StoreResult<(CheckpointManifest, Vec<u8>)> {
     let (m, file, header, padded) = read_header(path, id, sha)?;
-    let mut state = vec![0; usize::try_from(padded).map_err(|_| FormatError::Truncated)?];
-    read_at(&file, header, &mut state)?;
-    let raw = verify_mutable_state_payload(&m, &state)?.len();
-    state.truncate(raw);
-    Ok((m, state))
+    let mut buf =
+        AlignedBuf::new_zeroed(usize::try_from(padded).map_err(|_| FormatError::Truncated)?);
+    file.pread_aligned(header, buf.as_mut_slice())?;
+    let raw = verify_mutable_state_payload(&m, buf.as_slice())?;
+    Ok((m, raw.to_vec()))
 }
 fn links(m: &CheckpointManifest) -> Vec<u128> {
     m.page_refs
@@ -403,12 +394,12 @@ struct SegmentReader {
 impl SegmentReader {
     fn open(root: &Path, uid: SegUid) -> StoreResult<Self> {
         let path = root.join("seg").join(seg_filename(uid.0));
-        let file = File::open(&path)?;
-        let mut meta = vec![0; SEG_PAYLOAD_OFFSET];
-        read_at(&file, 0, &mut meta)?;
-        let (header, entries) = decode_segment_meta(&meta)?;
+        let file = DirectFile::open_read(&path)?;
+        let mut meta = AlignedBuf::new_zeroed(SEG_PAYLOAD_OFFSET);
+        file.pread_aligned(0, meta.as_mut_slice())?;
+        let (header, entries) = decode_segment_meta(meta.as_slice())?;
         if header.seg_uid != uid
-            || file.metadata()?.len() != SEG_PAYLOAD_OFFSET as u64 + header.payload_bytes()
+            || file.file_len()? != SEG_PAYLOAD_OFFSET as u64 + header.payload_bytes()
         {
             return Err(Invalid("wrong segment identity or length"));
         }
@@ -445,19 +436,18 @@ impl SegmentReader {
     }
     fn load(
         &self,
-        last: &mut Option<(SegUid, File)>,
+        last: &mut Option<(SegUid, DirectFile)>,
         r: &ManifestPageRef,
         dst: &mut [u8],
     ) -> StoreResult<()> {
         if last.as_ref().is_none_or(|(uid, _)| *uid != r.seg_uid) {
-            *last = Some((r.seg_uid, File::open(&self.path)?));
+            *last = Some((r.seg_uid, DirectFile::open_read(&self.path)?));
         }
         let entry = &self.entries[r.slot_idx as usize];
         let compat = &self.header.compat;
         #[cfg(test)]
         PAYLOAD_READS.set(PAYLOAD_READS.get() + 1);
-        read_at(
-            &last.as_ref().unwrap().1,
+        last.as_ref().unwrap().1.pread_aligned(
             SEG_PAYLOAD_OFFSET as u64 + entry.rel_offset,
             dst,
         )?;
@@ -759,9 +749,9 @@ impl V2Store {
         let mut segments: Vec<PendingSegment> = vec![];
         let mut refs = Vec::with_capacity(count);
         let mut cache = HashMap::new();
-        let mut buffer = PageBuffer::new(&compat);
+        let mut buffer = AlignedBuf::new_zeroed(compat.stored_page_bytes as usize);
         for (logical, &page_id) in ids.iter().enumerate() {
-            let page = buffer.bytes();
+            let page = buffer.as_mut_slice();
             if let PageBackingState::Backed {
                 seg_uid,
                 slot_idx,
@@ -908,9 +898,9 @@ impl V2Store {
         let _guards = self.guards(&m, false)?;
         let cache = self.preflight(&m, false)?;
         let mut last = None;
-        let mut buffer = PageBuffer::new(&m.compat);
+        let mut buffer = AlignedBuf::new_zeroed(m.compat.stored_page_bytes as usize);
         for r in &m.page_refs {
-            cache[&r.seg_uid.0].load(&mut last, r, buffer.bytes())?;
+            cache[&r.seg_uid.0].load(&mut last, r, buffer.as_mut_slice())?;
         }
         Ok(V2VerifyReport {
             ckpt_id: id,
@@ -988,9 +978,9 @@ impl V2Store {
                     .map_err(Source)?;
                 check_ids(target.page_meta_table(), &ids, m.page_refs.len())?;
                 let mut reader = None;
-                let mut buffer = PageBuffer::new(&m.compat);
+                let mut buffer = AlignedBuf::new_zeroed(m.compat.stored_page_bytes as usize);
                 for (logical, (r, &page_id)) in m.page_refs.iter().zip(&ids).enumerate() {
-                    let page = buffer.bytes();
+                    let page = buffer.as_mut_slice();
                     cache[&r.seg_uid.0].load(&mut reader, r, page)?;
                     target.page_meta_table().backing(page_id)?;
                     target
@@ -1059,10 +1049,14 @@ impl V2Store {
             ) else {
                 return;
             };
-            if best
-                .as_ref()
-                .is_none_or(|b| (n, tier) > (b.matched_tokens, b.source_tier))
-            {
+            if best.as_ref().is_none_or(|b| {
+                (tier >= GuaranteeTier::KvRestore, n, tier)
+                    > (
+                        b.source_tier >= GuaranteeTier::KvRestore,
+                        b.matched_tokens,
+                        b.source_tier,
+                    )
+            }) {
                 best = Some(V2PrefixHit {
                     ckpt_id: (!lru).then_some(m.ckpt_id),
                     lru_id: lru.then_some(id),
@@ -1133,7 +1127,7 @@ impl V2Store {
             }
             let load = || -> StoreResult<LruEntry> {
                 let mut sha = [0; 32];
-                read_at(&File::open(&path)?, 92, &mut sha)?;
+                pread_aligned(&path, 92, &mut sha)?;
                 let (m, _) = read_manifest(&path, id, &sha)?;
                 self.preflight(&m, true)?;
                 Ok(LruEntry {
@@ -2029,13 +2023,24 @@ mod tests {
         assert!(store
             .best_prefix_match(&prompt[..6], &src.spec, KvRestore, false)
             .is_none());
-        assert_eq!(
-            store
-                .best_prefix_match(&prompt, &src.spec, KvRestore, true)
-                .unwrap()
-                .source_tier,
-            ContextOnly
-        );
+        // A KV-reusing hit always outranks a longer ContextOnly fallback.
+        let kv_hit = store
+            .best_prefix_match(&prompt, &src.spec, KvRestore, true)
+            .unwrap();
+        assert_eq!(kv_hit.lru_id, Some(lru));
+        assert_eq!(kv_hit.matched_tokens, 10);
+        assert_eq!(kv_hit.source_tier, KvRestore);
+        // When no checkpoint is KV-compatible, fallback selects the longest ContextOnly hit.
+        let mut foreign = src.spec.clone();
+        foreign.adapter_fp[0] = 2;
+        assert!(store
+            .best_prefix_match(&prompt, &foreign, KvRestore, false)
+            .is_none());
+        let fallback = store
+            .best_prefix_match(&prompt, &foreign, KvRestore, true)
+            .unwrap();
+        assert_eq!(fallback.matched_tokens, 14);
+        assert_eq!(fallback.source_tier, ContextOnly);
     }
 
     #[test]
