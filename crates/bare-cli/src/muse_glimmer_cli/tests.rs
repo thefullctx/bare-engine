@@ -556,10 +556,12 @@ fn muse_glimmer_e2e_tools_json_and_ssd_restore() {
         assert!(answer.content.contains("18"), "{}", answer.content);
         // The restored state is the cold state: both continue with the same tokens.
         backend.engine.reset_caches().unwrap();
-        backend.unsaved = None;
+        backend.unsaved = false;
         let restored_cache = std::mem::replace(&mut backend.cache, cold_cache(&backend.engine));
+        let v2_store = backend.v2_store.take();
         assert_eq!(turn(&mut backend, &p).ids, answer.ids);
         backend.cache = restored_cache;
+        backend.v2_store = v2_store;
 
         // A client that drops the reasoning still reuses everything before it.
         p.messages[1].as_object_mut().unwrap().remove("reasoning_content");
@@ -878,5 +880,579 @@ mod fused {
             assert!(got == want, "chunks of {size}");
         }
         println!("{}", tok.decode(&want[1].0, false).unwrap());
+    }
+}
+
+/// `.bssd` v2 checkpoints without a GPU: a fake engine with real files.
+mod checkpoints {
+    use super::super::v2::*;
+    use super::*;
+    use bare_model::muse_glimmer::v2_adapter::{
+        invalidate_page_meta_from_pos, muse_compat_spec, HybridPageSource, MuseV2Layout,
+    };
+    use bare_model::prefix_cache::ssd_cache::{
+        format::{
+            quant_flags, BareCompatSpec, CkptId, ExecModeWire, FormatError, GuaranteeTier, KvFormat, RngAlgo,
+        },
+        index::IndexError,
+        lock::LockError,
+        page_state::{PageBackingState, PageStateError, ScopedPageId},
+        sampler_bridge::{runtime_build_sha256, sampler_from_wire},
+        v2_store::{StoreError, V2RestoreReport, V2Selector},
+    };
+    use bare_model::sampling::Rng;
+    use CheckpointTierDto::{BitwiseContinuation, ContextOnly, KvRestore};
+
+    fn identity(options: &MuseOptions, drafter: Option<&str>) -> MuseCacheIdentity {
+        MuseCacheIdentity {
+            checkpoint: [7; 16],
+            max_seq_len: 4096,
+            local_capacity: 2175,
+            exec_mode: options.exec_mode,
+            nvfp4_kv: options.nvfp4_kv,
+            drafter: drafter.map(str::to_owned),
+        }
+    }
+
+    fn options(nvfp4_kv: bool, exec_mode: ExecMode) -> MuseOptions {
+        MuseOptions { nvfp4_kv, exec_mode, ..Default::default() }
+    }
+
+    fn spec(options: &MuseOptions) -> BareCompatSpec {
+        let layout = MuseV2Layout {
+            vocab_size: 11,
+            num_global_layers: 2,
+            num_local_layers: 3,
+            local_capacity: 100,
+            kv_heads: 2,
+            head_dim: 16,
+            page_size: MUSE_V2_PAGE_TOKENS,
+            nvfp4_kv: options.nvfp4_kv,
+            drafter: None,
+        };
+        muse_compat_spec(&layout, &compat_identity(&identity(options, None), options)).unwrap()
+    }
+
+    /// An engine whose pages and state are functions of its tokens.
+    struct Fake {
+        compat: BareCompatSpec,
+        tokens: Vec<u32>,
+        table: PageMetaTable,
+        sampler: Option<SamplerWire>,
+        /// Pages copied out so far.
+        gathered: std::cell::Cell<usize>,
+        scattered: Vec<Vec<u8>>,
+    }
+
+    impl Fake {
+        fn new(options: &MuseOptions, tokens: Vec<u32>) -> Self {
+            Self {
+                compat: spec(options),
+                tokens,
+                table: PageMetaTable::new(64),
+                sampler: None,
+                gathered: 0.into(),
+                scattered: Vec::new(),
+            }
+        }
+        fn page(&self, page: usize) -> Vec<u8> {
+            let tokens = &self.tokens[page * MUSE_V2_PAGE_TOKENS..][..MUSE_V2_PAGE_TOKENS];
+            let mut bytes: Vec<u8> =
+                tokens.iter().cycle().map(|&t| t as u8).take(self.compat.raw_page_bytes as usize).collect();
+            bytes.resize(self.compat.stored_page_bytes as usize, 0);
+            bytes
+        }
+        /// The segment of each full page, or `None` if it is not on disk.
+        fn segments(&self) -> Vec<Option<u128>> {
+            let segment = |page| match self.table.backing(self.table.current_id(page as u32).unwrap()).unwrap() {
+                PageBackingState::Backed { seg_uid, .. } => Some(seg_uid),
+                PageBackingState::Unbacked => None,
+            };
+            (0..self.full_page_count()).map(segment).collect()
+        }
+        fn extend(&mut self, tokens: impl IntoIterator<Item = u32>) {
+            self.tokens.extend(tokens);
+        }
+    }
+
+    impl HybridPageSource for Fake {
+        fn compat_spec(&self) -> BareCompatSpec {
+            self.compat.clone()
+        }
+        fn committed_tokens(&self) -> &[u32] {
+            &self.tokens
+        }
+        fn full_page_count(&self) -> usize {
+            self.tokens.len() / MUSE_V2_PAGE_TOKENS
+        }
+        fn tail_kv_tokens(&self) -> u16 {
+            (self.tokens.len() % MUSE_V2_PAGE_TOKENS) as u16
+        }
+        fn scoped_page_id(&self, page: usize) -> Result<ScopedPageId, String> {
+            self.table.current_id(page as u32).map_err(|e| e.to_string())
+        }
+        fn page_meta_table(&self) -> &PageMetaTable {
+            &self.table
+        }
+        fn page_meta_table_mut(&mut self) -> &mut PageMetaTable {
+            &mut self.table
+        }
+        fn gather_full_page(&self, page: usize, _: ScopedPageId, dst: &mut [u8]) -> Result<(), String> {
+            self.gathered.set(self.gathered.get() + 1);
+            dst.copy_from_slice(&self.page(page));
+            Ok(())
+        }
+        fn mutable_state_bytes(&self) -> usize {
+            5000
+        }
+        fn gather_mutable_state(&self, dst: &mut [u8]) -> Result<(), String> {
+            dst.fill(self.tokens.len() as u8);
+            Ok(())
+        }
+        fn export_sampler(&self) -> Option<SamplerWire> {
+            self.sampler.clone()
+        }
+        fn begin_restore(
+            &mut self,
+            tokens: &[u32],
+            pages: usize,
+            _: u16,
+            sampler: Option<&SamplerWire>,
+        ) -> Result<Vec<ScopedPageId>, String> {
+            self.table.reset_all();
+            self.tokens = tokens.to_vec();
+            self.sampler = sampler.cloned();
+            (0..pages).map(|page| self.scoped_page_id(page)).collect()
+        }
+        fn scatter_full_page(&mut self, _: usize, _: ScopedPageId, src: &[u8]) -> Result<(), String> {
+            self.scattered.push(src.to_vec());
+            Ok(())
+        }
+        fn scatter_mutable_state(&mut self, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn finish_restore(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn abort_and_invalidate(&mut self) {
+            self.table.reset_all();
+            self.tokens.clear();
+        }
+    }
+
+    fn open(dir: &TestDir, options: &MuseOptions, lanes: usize) -> V2Cache {
+        let cfg = SsdCacheConfig::new(&dir.0, 1 << 30);
+        V2Cache::open(&cfg, compat_identity(&identity(options, None), options), spec(options), lanes).unwrap()
+    }
+
+    /// Wait until the spills of `lane` are on disk.
+    fn settle(cache: &mut V2Cache, lane: usize) {
+        for _ in 0..2000 {
+            // Asking for another lane reports whether anything is still being written.
+            if cache.ready_for(lane + 1).unwrap() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the spill never finished");
+    }
+
+    fn save(tag: Option<&str>, tier: CheckpointTierDto) -> SaveCheckpointRequest {
+        SaveCheckpointRequest { tag: tag.map(str::to_owned), tier, pin: true }
+    }
+
+    fn greedy(prompt: &[u32]) -> Option<SamplerWire> {
+        turn_sampler(&SamplingParams::default(), &SamplingParams::default(), prompt, &[])
+    }
+
+    #[test]
+    fn identities_follow_the_kv_format_and_mode() {
+        for nvfp4 in [false, true] {
+            for (mode, wire) in [(ExecMode::Exact, ExecModeWire::Exact), (ExecMode::Fast, ExecModeWire::Fast)] {
+                let options = options(nvfp4, mode);
+                let id = compat_identity(&identity(&options, None), &options);
+                assert_eq!(id.quant_flags, if nvfp4 { quant_flags::NVFP4_KV } else { 0 });
+                assert_eq!((id.exec_mode, id.sm_arch_code), (wire, 1210));
+                assert_eq!((id.model_fingerprint, id.adapter_fp, id.drafter_fp), ([7; 16], [0; 16], [0; 16]));
+                assert_eq!(id.runtime_build_sha256, runtime_build_sha256());
+                assert_eq!(id, compat_identity(&identity(&options, None), &options));
+                let format = if nvfp4 { KvFormat::Nvfp4 } else { KvFormat::Bf16 };
+                assert_eq!(spec(&options).kv_format, format);
+            }
+        }
+        // A drafter keeps rings of its own.
+        let options = options(true, ExecMode::Exact);
+        let with = |drafter| compat_identity(&identity(&options, Some(drafter)), &options);
+        assert_eq!(with("a").quant_flags, quant_flags::NVFP4_KV | quant_flags::HAS_DRAFTER);
+        assert_ne!(with("a").drafter_fp, [0; 16]);
+        assert_ne!(with("a").drafter_fp, with("b").drafter_fp);
+        assert_eq!(with("a"), with("a"));
+    }
+
+    #[test]
+    fn tiers_convert_both_ways() {
+        for (dto, tier) in [
+            (ContextOnly, GuaranteeTier::ContextOnly),
+            (KvRestore, GuaranteeTier::KvRestore),
+            (BitwiseContinuation, GuaranteeTier::BitwiseContinuation),
+        ] {
+            assert_eq!((tier_from_dto(dto), tier_to_dto(tier)), (tier, dto));
+        }
+    }
+
+    #[test]
+    fn selectors_reject_id_zero_and_bad_tags() {
+        for dto in [CheckpointSelectorDto::Id(1), CheckpointSelectorDto::Id(u64::MAX), CheckpointSelectorDto::Tag("a b".into())] {
+            assert_eq!(selector_to_dto(selector_from_dto(&dto).unwrap()), dto);
+        }
+        let error = |dto| selector_from_dto(&dto).unwrap_err();
+        assert!(matches!(error(CheckpointSelectorDto::Id(0)), CheckpointError::NotFound(_)));
+        for tag in ["", " a", "a/b", "..", "a\0", &"a".repeat(48)] {
+            let error = error(CheckpointSelectorDto::Tag(tag.into()));
+            assert!(matches!(error, CheckpointError::InvalidTag(_)), "{tag:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn every_store_error_has_a_checkpoint_error() {
+        let io = || std::io::Error::other("disk");
+        let kind = |e: StoreError| {
+            let (text, error) = (e.to_string(), checkpoint_error(e));
+            let (kind, message) = match error {
+                CheckpointError::Unsupported => ("unsupported", String::new()),
+                CheckpointError::InvalidTag(m) => ("tag", m),
+                CheckpointError::NotFound(m) => ("missing", m),
+                CheckpointError::Incompatible(m) => ("incompatible", m),
+                CheckpointError::Integrity(m) => ("integrity", m),
+                CheckpointError::Io(m) => ("io", m),
+                CheckpointError::Busy(m) => ("busy", m),
+            };
+            assert_eq!(message, text);
+            kind
+        };
+        for (error, expected) in [
+            (LockError::AlreadyLocked("state.lock".into()), "busy"),
+            (LockError::Io(io()), "busy"),
+        ] {
+            assert_eq!(kind(error.into()), expected);
+        }
+        for (error, expected) in [
+            (IndexError::StoreLocked, "busy"),
+            (IndexError::NeedsRecovery, "busy"),
+            (IndexError::CommitOutcomeUnknown("x".into()), "busy"),
+            (IndexError::SegmentInUse(1), "busy"),
+            (IndexError::CorruptLog("x".into()), "integrity"),
+            (IndexError::DurableManifestInvalid { ckpt_id: 1, reason: "x".into() }, "integrity"),
+            (IndexError::CheckpointNotFound, "missing"),
+            (IndexError::InvalidTag("x".into()), "tag"),
+            (IndexError::InvalidState("x".into()), "io"),
+            (IndexError::Io(io()), "io"),
+        ] {
+            assert_eq!(kind(error.into()), expected);
+        }
+        for (error, expected) in [
+            (FormatError::BadMagic, "integrity"),
+            (FormatError::UnsupportedVersion, "integrity"),
+            (FormatError::NonZeroReserved, "integrity"),
+            (FormatError::Truncated, "integrity"),
+            (FormatError::TrailingBytes, "integrity"),
+            (FormatError::InvalidField("x"), "integrity"),
+            (FormatError::CrcMismatch, "integrity"),
+            (FormatError::Sha256Mismatch, "integrity"),
+            (FormatError::Incompatible { reason: "x".into() }, "incompatible"),
+            (FormatError::Io(io()), "io"),
+        ] {
+            assert_eq!(kind(error.into()), expected);
+        }
+        assert_eq!(kind(PageStateError::ZeroSegUid.into()), "io");
+        assert_eq!(kind(io().into()), "io");
+        assert_eq!(kind(StoreError::Source("x".into())), "io");
+        assert_eq!(kind(StoreError::Invalid("x")), "integrity");
+    }
+
+    #[test]
+    fn cut_and_replaced_pages_expire() {
+        let backed = || {
+            let mut table = PageMetaTable::new(4);
+            for slot in 0..4 {
+                table.mark_backed(table.current_id(slot).unwrap(), 64, 64, 9, slot, 0).unwrap();
+            }
+            table
+        };
+        let kept = |table: &PageMetaTable| -> Vec<bool> {
+            let live = |slot| {
+                let id = table.current_id(slot).unwrap();
+                let backed = table.backing(id).unwrap() != PageBackingState::Unbacked;
+                // A page keeps its generation exactly if it keeps its copy.
+                assert_eq!(id.gen == 1, backed);
+                backed
+            };
+            (0..4).map(live).collect()
+        };
+        for (pos, expected) in [
+            (0, [false; 4]),
+            (63, [false; 4]),
+            (64, [true, false, false, false]),
+            (130, [true, true, false, false]),
+            (256, [true; 4]),
+            (9999, [true; 4]),
+        ] {
+            let mut table = backed();
+            invalidate_page_meta_from_pos(&mut table, pos);
+            assert_eq!(kept(&table), expected, "{pos}");
+        }
+        let held: Vec<u32> = (0..256).collect();
+        let mut other = held.clone();
+        other[130] = 7;
+        for (now, expected) in [
+            (&held[..], [true; 4]),
+            (&[&held[..], &[1, 2]].concat(), [true; 4]),
+            (&held[..200], [true, true, true, false]),
+            (&other, [true, true, false, false]),
+            (&[], [false; 4]),
+        ] {
+            let mut table = backed();
+            expire_replaced(&mut table, &held, now);
+            assert_eq!(kept(&table), expected);
+        }
+    }
+
+    #[test]
+    fn checkpoints_are_saved_listed_verified_and_unpinned() {
+        for nvfp4 in [false, true] {
+            let (dir, options) = (TestDir::new("muse-v2"), options(nvfp4, ExecMode::Exact));
+            let mut cache = open(&dir, &options, 1);
+            assert_eq!(cache.list(), Ok(vec![]));
+            let mut source = Fake::new(&options, (0..150).collect());
+            // Without a sampler there is nothing to continue bit for bit.
+            let error = cache.save_from(0, &mut source, &save(None, BitwiseContinuation)).unwrap_err();
+            assert!(matches!(error, CheckpointError::Incompatible(_)), "{error}");
+            let error = cache.save_from(0, &mut source, &save(Some("a/b"), KvRestore)).unwrap_err();
+            assert!(matches!(error, CheckpointError::InvalidTag(_)), "{error}");
+            source.sampler = greedy(&source.tokens);
+            let first = cache.save_from(0, &mut source, &save(Some("main"), BitwiseContinuation)).unwrap();
+            let c = first.checkpoint.clone();
+            assert_eq!((c.id > 0, c.parent_id, c.tag.as_deref()), (true, None, Some("main")));
+            assert_eq!((c.tier, c.committed_tokens, c.pinned), (BitwiseContinuation, 150, true));
+            let pages = 2 * u64::from(source.compat.stored_page_bytes);
+            assert!(c.stored_bytes > pages && first.written_bytes > pages);
+            assert_eq!(source.gathered.get(), 2);
+
+            // The next turn writes only its new page. Both checkpoints count the shared ones.
+            source.extend(150..200);
+            let second = cache.save_from(0, &mut source, &save(None, KvRestore)).unwrap();
+            assert_eq!(source.gathered.get(), 3);
+            assert_eq!((second.checkpoint.tag.as_deref(), second.checkpoint.tier), (None, KvRestore));
+            assert!(second.checkpoint.stored_bytes > 3 * pages / 2);
+            assert_eq!(cache.list(), Ok(vec![c.clone(), second.checkpoint.clone()]));
+
+            let tag = |tag: &str| CheckpointSelectorDto::Tag(tag.into());
+            let ok = cache.verify(&tag("main")).unwrap();
+            assert_eq!((ok.id, ok.valid, ok.pages_checked, ok.error), (c.id, true, 2, None));
+            assert_eq!(ok.bytes_checked, c.stored_bytes);
+            for selector in [tag("other"), CheckpointSelectorDto::Id(0), CheckpointSelectorDto::Id(99)] {
+                assert!(matches!(cache.verify(&selector), Err(CheckpointError::NotFound(_))), "{selector:?}");
+                assert!(matches!(cache.unpin(&selector), Err(CheckpointError::NotFound(_))), "{selector:?}");
+            }
+
+            cache.unpin(&tag("main")).unwrap();
+            assert_eq!(cache.list(), Ok(vec![second.checkpoint.clone()]));
+            assert!(matches!(cache.verify(&tag("main")), Err(CheckpointError::NotFound(_))));
+
+            // All of it survives a restart, and damage is reported rather than failing.
+            drop(cache);
+            let cache = open(&dir, &options, 1);
+            let id = CheckpointSelectorDto::Id(second.checkpoint.id);
+            assert!(cache.verify(&id).unwrap().valid);
+            for file in std::fs::read_dir(dir.0.join("seg")).unwrap() {
+                let path = file.unwrap().path();
+                let mut bytes = std::fs::read(&path).unwrap();
+                let last = bytes.len() - source.compat.stored_page_bytes as usize;
+                bytes[last] ^= 1;
+                std::fs::write(&path, bytes).unwrap();
+            }
+            let bad = cache.verify(&id).unwrap();
+            assert!(!bad.valid && bad.error.is_some(), "{bad:?}");
+            std::fs::remove_dir_all(dir.0.join("seg")).unwrap();
+            let bad = cache.verify(&id).unwrap();
+            assert!(!bad.valid && bad.error.is_some(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn fast_mode_has_no_bitwise_checkpoints() {
+        let (dir, options) = (TestDir::new("muse-v2-fast"), options(false, ExecMode::Fast));
+        let mut source = Fake::new(&options, (0..70).collect());
+        source.sampler = greedy(&source.tokens);
+        let mut cache = open(&dir, &options, 1);
+        let error = cache.save_from(0, &mut source, &save(None, BitwiseContinuation)).unwrap_err();
+        assert!(error.to_string().contains("--mode exact"), "{error}");
+        cache.save_from(0, &mut source, &save(None, KvRestore)).unwrap();
+    }
+
+    #[test]
+    fn turns_spill_only_new_pages_and_are_found_after_a_restart() {
+        let (dir, options) = (TestDir::new("muse-v2-lru"), options(false, ExecMode::Exact));
+        let mut cache = open(&dir, &options, 1);
+        let mut source = Fake::new(&options, (0..130).collect());
+        assert!(cache.spill_from(0, &mut source).unwrap());
+        settle(&mut cache, 0);
+        assert_eq!(source.segments(), [None, None], "the lane learns of it with its next spill");
+        source.extend(130..200);
+        assert!(cache.spill_from(0, &mut source).unwrap());
+        assert_eq!(source.gathered.get(), 3);
+        settle(&mut cache, 0);
+        // Spills are not checkpoints.
+        assert_eq!(cache.list(), Ok(vec![]));
+        let prompt: Vec<u32> = (0..300).collect();
+        for _ in 0..2 {
+            let hit = cache.lookup(&prompt, 0).unwrap();
+            assert_eq!((hit.matched_tokens, hit.ckpt_id, hit.lru_id.is_some()), (200, None, true));
+            assert!(cache.lookup(&prompt, 200).is_none(), "memory already has as much");
+            assert_eq!(cache.lookup(&prompt[..150], 0).unwrap().matched_tokens, 130);
+            // At least one token has to run.
+            assert!(cache.lookup(&prompt[..130], 0).is_none());
+            drop(cache);
+            cache = open(&dir, &options, 1);
+        }
+        drop(cache);
+        // Another format shares the directory but not the entries.
+        let other = MuseOptions { nvfp4_kv: true, ..options };
+        assert!(open(&dir, &other, 1).lookup(&prompt, 0).is_none());
+    }
+
+    /// The store marks pages by slot and generation, which are the same in every lane.
+    #[test]
+    fn lanes_never_take_over_the_pages_of_another_one() {
+        let (dir, options) = (TestDir::new("muse-v2-lanes"), options(false, ExecMode::Exact));
+        let mut cache = open(&dir, &options, 2);
+        let mut lanes = [Fake::new(&options, (0..130).collect()), Fake::new(&options, (1000..1130).collect())];
+        for round in 0..3 {
+            for (i, lane) in lanes.iter_mut().enumerate() {
+                assert!(cache.spill_from(i, lane).unwrap(), "{round}");
+                let next = lane.tokens[0] + lane.tokens.len() as u32;
+                lane.extend(next..next + 64);
+            }
+        }
+        settle(&mut cache, 1);
+        for (i, lane) in lanes.iter_mut().enumerate() {
+            cache.spill_from(i, lane).unwrap();
+        }
+        settle(&mut cache, 1);
+        let segments = lanes.each_ref().map(Fake::segments);
+        assert!(segments[0][0].is_some() && segments[1][0].is_some());
+        assert!(segments[0].iter().flatten().all(|uid| !segments[1].contains(&Some(*uid))));
+        // Each page was copied about once, and what a checkpoint gathers is the lane's own.
+        for (i, lane) in lanes.iter_mut().enumerate() {
+            assert!(lane.gathered.get() <= 2 * lane.full_page_count(), "{}", lane.gathered.get());
+            let id = cache.save_from(i, lane, &save(None, KvRestore)).unwrap().checkpoint.id;
+            assert!(cache.verify(&CheckpointSelectorDto::Id(id)).unwrap().valid);
+        }
+        drop(cache);
+        let store = bare_model::prefix_cache::ssd_cache::v2_store::V2Store::open(&dir.0).unwrap();
+        for (id, lane) in [1, 2].into_iter().zip(&lanes) {
+            let mut target = Fake::new(&options, Vec::new());
+            let tier = GuaranteeTier::KvRestore;
+            store.restore_by_selector(V2Selector::Id(CkptId(id)), &mut target, tier, false).unwrap();
+            assert_eq!(target.tokens, lane.tokens);
+            let pages: Vec<_> = (0..lane.full_page_count()).map(|page| lane.page(page)).collect();
+            assert!(target.scattered == pages, "checkpoint {id} holds foreign pages");
+        }
+    }
+
+    #[test]
+    fn a_page_replaced_during_its_spill_stays_unmarked() {
+        let (dir, options) = (TestDir::new("muse-v2-stale"), options(false, ExecMode::Exact));
+        let mut cache = open(&dir, &options, 1);
+        let mut source = Fake::new(&options, (0..130).collect());
+        assert!(cache.spill_from(0, &mut source).unwrap());
+        // The next prompt drops the second page.
+        let held = source.tokens.clone();
+        source.tokens.truncate(100);
+        source.extend(500..530);
+        expire_replaced(&mut source.table, &held, &source.tokens);
+        settle(&mut cache, 0);
+        assert!(cache.spill_from(0, &mut source).unwrap());
+        assert_eq!(source.gathered.get(), 3);
+        assert_eq!((source.segments()[0].is_some(), source.segments()[1]), (true, None));
+    }
+
+    #[test]
+    fn restore_reports_tell_what_was_prefilled() {
+        let report = |tier, restored_tokens| V2RestoreReport {
+            ckpt_id: CkptId(3),
+            achieved_tier: tier,
+            restored_tokens,
+            restored_pages: 0,
+            tail_kv_tokens: 0,
+            committed_tokens: vec![1; 99],
+            sampler: None,
+        };
+        let r = restore_response(&report(GuaranteeTier::KvRestore, 99));
+        assert_eq!((r.id, r.tier, r.restored_tokens, r.reprefill_tokens), (3, KvRestore, 99, 0));
+        let r = restore_response(&report(GuaranteeTier::ContextOnly, 0));
+        assert_eq!((r.id, r.tier, r.restored_tokens, r.reprefill_tokens), (3, ContextOnly, 0, 99));
+        assert_eq!(check_reprefill(&[1; 99], 99), Ok(()));
+        for (tokens, capacity) in [(&[][..], 99), (&[1; 100], 99), (&[1, 0x8000_0001], 99)] {
+            assert!(matches!(check_reprefill(tokens, capacity), Err(CheckpointError::Incompatible(_))));
+        }
+    }
+
+    /// Picking the last token again from the saved sampler gives the same token and leaves the
+    /// generator where it was.
+    #[test]
+    fn a_saved_sampler_picks_the_last_token_again() {
+        const VOCAB: usize = 50;
+        let logits = |n: usize| -> Vec<f32> { (0..VOCAB).map(|i| ((i * 31 + n * 17) % 23) as f32 / 5.).collect() };
+        let prompt = [3, 4, 5];
+        for seed in [Some(42), None] {
+            for (temperature, repetition_penalty) in [(0.8, 1.0), (0.8, 1.2), (0.0, 1.2)] {
+                let sampling = SamplingParams { temperature, repetition_penalty, seed, ..Default::default() };
+                let seeded = fixed_seed(&sampling);
+                assert!(seeded.seed.is_some());
+                let (mut rng, mut history) = (Rng::from_seed(seeded.seed), sampling.history(&prompt));
+                let mut reply = Vec::new();
+                for n in 0..12 {
+                    reply.push(seeded.sample(&logits(n), VOCAB, &history, &mut rng));
+                    history.push(reply[n]);
+                }
+                // The engine never ran the last token.
+                let pos = prompt.len() + reply.len() - 1;
+                let wire = reply_sampler(&sampling, &seeded, &prompt, &reply, false, pos).unwrap();
+                assert_eq!((wire.initial_seed, wire.prompt_len, wire.rng_algo), (seed, 3, RngAlgo::SplitMix64));
+                let restored = sampler_from_wire(&wire).unwrap();
+                let mut again = restored.rng.unwrap();
+                let last = restored.params.sample(&logits(11), VOCAB, &restored.history, &mut again);
+                assert_eq!((last, again.raw_state()), (reply[11], rng.raw_state()));
+                // A constraint or a reply that ended elsewhere cannot be continued.
+                assert!(reply_sampler(&sampling, &seeded, &prompt, &reply, true, pos).is_none());
+                assert!(reply_sampler(&sampling, &seeded, &prompt, &reply, false, pos + 1).is_none());
+            }
+        }
+        assert_eq!(greedy(&prompt).unwrap().rng_algo, RngAlgo::GreedyNone);
+    }
+
+    #[test]
+    fn run_rejects_checkpoints_that_cannot_work_before_loading() {
+        let p = prompt("hi".into(), true, None, None, 8);
+        let ssd = MuseOptions { ssd_cache: Some(SsdCacheConfig::new("/x", 1)), ..options(false, ExecMode::Exact) };
+        let ask = |save: Option<&str>, restore: Option<&str>| RunCheckpoints {
+            save_checkpoint: save.map(str::to_owned),
+            restore_checkpoint: restore.map(str::to_owned),
+        };
+        let none = options(false, ExecMode::Exact);
+        assert_eq!(RunCheckpoints::default().check(&none, &p), Ok(None));
+        assert!(ask(Some("a"), None).check(&none, &p).unwrap_err().contains("--ssd-cache-dir"));
+        assert_eq!(ask(Some("a"), None).check(&ssd, &p), Ok(None));
+        assert_eq!(ask(None, Some("id:7")).check(&ssd, &p), Ok(Some(CheckpointSelectorDto::Id(7))));
+        assert_eq!(ask(Some("a"), Some("b")).check(&ssd, &p), Ok(Some(CheckpointSelectorDto::Tag("b".into()))));
+        for bad in [ask(Some("a/b"), None), ask(None, Some("id:0")), ask(None, Some("a/b")), ask(None, Some(""))] {
+            bad.check(&ssd, &p).unwrap_err();
+        }
+        let fast = MuseOptions { exec_mode: ExecMode::Fast, ..ssd.clone() };
+        assert!(ask(Some("a"), None).check(&fast, &p).unwrap_err().contains("--mode exact"));
+        assert!(ask(None, Some("a")).check(&fast, &p).is_ok());
+        let json = GenerateParams { response_format: ResponseFormat::JsonObject, ..p };
+        assert!(ask(Some("a"), None).check(&ssd, &json).unwrap_err().contains("constrained"));
     }
 }

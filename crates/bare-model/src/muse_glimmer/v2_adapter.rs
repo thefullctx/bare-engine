@@ -565,6 +565,12 @@ fn bump_from_pos(meta: &mut PageMetaTable, new_pos: usize, page_size: usize) {
     }
 }
 
+/// Expires every page that a cut to `new_pos` tokens shortens or drops, for a table that no
+/// adapter holds at the moment.
+pub fn invalidate_page_meta_from_pos(meta: &mut PageMetaTable, new_pos: usize) {
+    bump_from_pos(meta, new_pos, MUSE_V2_PAGE_TOKENS);
+}
+
 fn current_page_id(
     meta: &PageMetaTable,
     logical_page: usize,
