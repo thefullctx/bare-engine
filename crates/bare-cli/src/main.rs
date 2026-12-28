@@ -1295,6 +1295,8 @@ fn build_multimodal_prompt(
     Ok((ids, bufs, spans))
 }
 
+const RUN_USAGE: &str = "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--prompt-file <path>] [--image <path_or_url>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7> (Muse Glimmer: 1..=15)] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--top-k <N>] [--presence-penalty <F>] [--repetition-penalty <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--spec | --drafter <dflash2|dspark|solospec[:dir]|path>] [--fp8-dense] [--mode <exact|fast>] [--shortlist-len <N> (default: 65536 Qwen4, 131072 Inkling, full 202048 head Muse Glimmer)] [--no-shortlist] [--prefix-slots <auto|N>] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--save-checkpoint <tag>] [--restore-checkpoint <id:N|tag>] [--nvfp4-kv] [--show-thinking] [--adapter <local-file> (Muse Glimmer projection)] [--workspace-index <path[,path]>] [--codrafter] [--codrafter-calib] [--no-codrafter] [--verify-width <16|32|48|64>] [--dump-dflash-features <dir> [--dump-corpus <jsonl>] [--dump-shard-tokens <N> (default 32768)] [--dump-top-k <K> (default 16; 0 disables logits)]]";
+
 fn run_inference(args: &[String]) -> Result<(), String> {
     let mut adapter = None;
     let mut model_dir: Option<PathBuf> = None;
@@ -1323,6 +1325,8 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let mut muse_prefix_slots: Option<usize> = None;
     let mut muse_ssd_dir: Option<PathBuf> = None;
     let mut muse_ssd_bytes: Option<u64> = None;
+    let mut save_checkpoint: Option<String> = None;
+    let mut restore_checkpoint: Option<String> = None;
     let mut nvfp4_kv = false;
     let mut show_thinking = false;
     let mut dump_flags = DumpFlags::default();
@@ -1423,15 +1427,19 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             "--ssd-cache-gb" => {
                 muse_ssd_bytes = Some(parse_ssd_gib(&parse_str_flag(args, &mut i, "--ssd-cache-gb")?)?)
             }
+            "--save-checkpoint" => {
+                save_checkpoint = Some(parse_str_flag(args, &mut i, "--save-checkpoint")?);
+            }
+            "--restore-checkpoint" => {
+                restore_checkpoint = Some(parse_str_flag(args, &mut i, "--restore-checkpoint")?);
+            }
             "--nvfp4-kv" => nvfp4_kv = true,
             "--show-thinking" => show_thinking = true,
             "--system" => system = Some(parse_str_flag(args, &mut i, "--system")?),
             "--json-schema" => json_schema = Some(parse_str_flag(args, &mut i, "--json-schema")?),
             "--spec" => use_spec = true,
             "-h" | "--help" => {
-                println!(
-                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--prompt-file <path>] [--image <path_or_url>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7> (Muse Glimmer: 1..=15)] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--top-k <N>] [--presence-penalty <F>] [--repetition-penalty <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--spec | --drafter <dflash2|dspark|solospec[:dir]|path>] [--fp8-dense] [--mode <exact|fast>] [--shortlist-len <N> (default: 65536 Qwen4, 131072 Inkling, full 202048 head Muse Glimmer)] [--no-shortlist] [--prefix-slots <auto|N>] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--nvfp4-kv] [--show-thinking] [--adapter <local-file> (Muse Glimmer projection)] [--workspace-index <path[,path]>] [--codrafter] [--codrafter-calib] [--no-codrafter] [--verify-width <16|32|48|64>] [--dump-dflash-features <dir> [--dump-corpus <jsonl>] [--dump-shard-tokens <N> (default 32768)] [--dump-top-k <K> (default 16; 0 disables logits)]]"
-                );
+                println!("{RUN_USAGE}");
                 println!(
                     "Muse Glimmer feature dump: --dump-dflash-features requires --drafter dflash2 (or an assistant checkpoint path), teacher-forces --prompt, --prompt-file or --dump-corpus JSONL lines ({{\"text\": \"...\"}} or {{\"token_ids\": [...]}}), resets KV per document, and writes atomic BAREDF2 v1 shards + manifest.json with taps [1, 13, 25, 37, 49] and post-softcap FP32 top-k logits."
                 );
@@ -1449,6 +1457,10 @@ fn run_inference(args: &[String]) -> Result<(), String> {
         return Err("--prompt and --prompt-file cannot be combined".into());
     }
     dump_flags.validate_common()?;
+    let (save_checkpoint, _restore_parsed) = chat_checkpoints::parse_run_checkpoint_flags(
+        save_checkpoint.as_deref(),
+        restore_checkpoint.as_deref(),
+    )?;
     if let Some(path) = &prompt_file {
         prompt = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     }
@@ -1508,9 +1520,25 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             let request = if dump.corpus.is_some() { None } else { Some(request) };
             return muse_glimmer_cli::dump_features(&dir, options, draft, dump, request);
         }
+        if save_checkpoint.is_some() || restore_checkpoint.is_some() {
+            return muse_glimmer_cli::run_with_checkpoints(
+                &dir,
+                options,
+                draft,
+                request,
+                &sampling,
+                muse_glimmer_cli::RunCheckpoints {
+                    save_checkpoint,
+                    restore_checkpoint,
+                },
+            );
+        }
         return muse_glimmer_cli::run(&dir, options, draft, request, &sampling);
     }
     if kind == ModelKind::Qwen35 {
+        if save_checkpoint.is_some() || restore_checkpoint.is_some() {
+            return Err("--save-checkpoint and --restore-checkpoint require Muse Glimmer or Qwen4".into());
+        }
         qwen35_flags.check()?;
         let accelerator = qwen_accelerator(&drafter_choice, use_spec, mtp)?;
         if raw_prompt && reasoning_effort.is_some() {
@@ -1549,6 +1577,21 @@ fn run_inference(args: &[String]) -> Result<(), String> {
         opts.lora_flags = lora_flags;
         opts.reasoning_effort = Some(reasoning_effort.to_string());
         opts.exec_mode = exec_mode;
+        let ssd = if muse_ssd_dir.is_none() && muse_ssd_bytes.is_none() {
+            None
+        } else {
+            let path = muse_ssd_dir
+                .clone()
+                .or_else(ssd_dir_from_env)
+                .ok_or("SSD cache options require --ssd-cache-dir or BARE_SSD_CACHE_DIR")?;
+            Some(SsdCacheConfig::new(
+                path,
+                muse_ssd_bytes.unwrap_or_else(ssd_budget_from_env),
+            ))
+        };
+        opts.ssd_cache = ssd;
+        opts.save_checkpoint = save_checkpoint;
+        opts.restore_checkpoint = restore_checkpoint;
         let req = qwen4_cli::RunRequest {
             prompt: prompt.clone(),
             raw: raw_prompt,
@@ -1557,6 +1600,9 @@ fn run_inference(args: &[String]) -> Result<(), String> {
         return qwen4_cli::run_qwen4(&dir, &opts, &req);
     }
     if kind == ModelKind::Qwen3Moe {
+        if save_checkpoint.is_some() || restore_checkpoint.is_some() {
+            return Err("--save-checkpoint and --restore-checkpoint require Muse Glimmer or Qwen4".into());
+        }
         warn_no_spec(use_spec, draft_steps);
         let opts = qwen_cli::QwenOpts {
             max_seq_len,
@@ -1574,6 +1620,9 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             &sampling,
             reasoning_effort,
         );
+    }
+    if save_checkpoint.is_some() || restore_checkpoint.is_some() {
+        return Err("--save-checkpoint and --restore-checkpoint require Muse Glimmer or Qwen4".into());
     }
     let t_load = Instant::now();
 
@@ -6308,5 +6357,34 @@ mod dump_features_cli_tests {
         let error = run_inference(&args).unwrap_err();
         assert_eq!(error, "--dump-dflash-features requires Muse Glimmer");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod run_checkpoint_flag_tests {
+    use super::*;
+
+    #[test]
+    fn run_help_succeeds_with_checkpoint_flags() {
+        assert!(run_inference(&["--help".into()]).is_ok());
+        assert!(RUN_USAGE.contains("[--save-checkpoint <tag>] [--restore-checkpoint <id:N|tag>]"));
+        assert!(RUN_USAGE.contains("--save-checkpoint"));
+        assert!(RUN_USAGE.contains("--restore-checkpoint"));
+    }
+
+    #[test]
+    fn run_rejects_invalid_save_tag_and_restore_selector_before_loading_model() {
+        let err = run_inference(&["--save-checkpoint".into(), "a/b".into()]).unwrap_err();
+        assert!(err.contains("invalid checkpoint tag"), "{err}");
+        let err = run_inference(&["--restore-checkpoint".into(), "id:0".into()]).unwrap_err();
+        assert!(err.contains("checkpoint id must be >= 1"), "{err}");
+    }
+
+    #[test]
+    fn run_rejects_checkpoint_flags_on_missing_value() {
+        let err = run_inference(&["--save-checkpoint".into()]).unwrap_err();
+        assert!(err.contains("missing value for --save-checkpoint"), "{err}");
+        let err = run_inference(&["--restore-checkpoint".into()]).unwrap_err();
+        assert!(err.contains("missing value for --restore-checkpoint"), "{err}");
     }
 }
