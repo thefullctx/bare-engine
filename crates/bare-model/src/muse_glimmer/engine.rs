@@ -1348,11 +1348,34 @@ impl KvLayout {
     }
     /// `(offset, bytes)` pieces of a plane that hold slots `0..rows`.
     pub fn parts(&self, rows: usize) -> Vec<(usize, usize)> {
-        let pieces = self.format.slot_parts(0, self.rows).into_iter();
+        self.parts_range(0, rows)
+    }
+    /// `(offset, bytes)` pieces of a plane that hold slots `start_slot..start_slot + rows`,
+    /// cut off at the plane's capacity.
+    pub fn parts_range(&self, start_slot: usize, rows: usize) -> Vec<(usize, usize)> {
+        let start = start_slot.min(self.rows);
+        let rows = rows.min(self.rows - start);
+        let pieces = self.format.slot_parts(start, self.rows).into_iter();
         pieces
-            .map(|(offset, n)| (offset, n * rows.min(self.rows)))
+            .map(|(offset, n)| (offset, n * rows))
             .filter(|&(_, n)| n > 0)
             .collect()
+    }
+    pub fn is_nvfp4(&self) -> bool {
+        self.format == KvFormat::Nvfp4
+    }
+    /// The `.bssd` v2 name of this plane's format.
+    pub fn kv_format_wire(&self) -> crate::prefix_cache::ssd_cache::format::KvFormat {
+        use crate::prefix_cache::ssd_cache::format::KvFormat as Wire;
+        match self.format {
+            KvFormat::Bf16 => Wire::Bf16,
+            KvFormat::Nvfp4 => Wire::Nvfp4,
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn for_test(keys: u64, values: u64, rows: usize, global: bool, nvfp4: bool) -> Self {
+        let format = if nvfp4 { KvFormat::Nvfp4 } else { KvFormat::Bf16 };
+        Self { keys, values, rows, global, format }
     }
 }
 
