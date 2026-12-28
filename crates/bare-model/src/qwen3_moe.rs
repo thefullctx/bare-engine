@@ -1243,6 +1243,27 @@ impl Qwen3MoeEngine {
         compute_prefix_reuse_len(&self.resident_tokens, false, self.pos, prompt, false)
     }
 
+    pub fn committed_tokens(&self) -> &[u32] {
+        &self.resident_tokens
+    }
+
+    pub(crate) fn v2_planes(&self) -> impl Iterator<Item = u64> + '_ {
+        self.k_caches.iter().zip(&self.v_caches).flat_map(|(&k, &v)| [k, v])
+    }
+
+    pub(crate) fn v2_logits_ptr(&self) -> u64 {
+        self.logits_host.as_device_ptr()
+    }
+
+    pub(crate) fn v2_stream(&self) -> &CudaStream {
+        &self.stream
+    }
+
+    pub(crate) fn adopt_v2(&mut self, tokens: Vec<u32>) {
+        self.pos = tokens.len();
+        self.resident_tokens = tokens;
+    }
+
     pub fn ctx(&self) -> &CudaContext {
         &self.ctx
     }
