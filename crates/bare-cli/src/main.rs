@@ -4200,11 +4200,6 @@ fn load_inkling_backend(
         options.use_spec,
         &options.drafter_choice,
     );
-    if v2_ssd.is_some() {
-        // `PrefixCache` would open a v1 tier in this directory. Do this before CUDA starts
-        // threads that may read the environment.
-        env::remove_var("BARE_SSD_CACHE_DIR");
-    }
     let cfg = InklingModelConfig::from_file(dir.join("config.json"))?;
     let quant = QuantConfig::from_file(dir.join("hf_quant_config.json"))?;
     let main_st = SafetensorsArchive::open(dir.join("model-00001-of-00001.safetensors"))?;
@@ -4291,8 +4286,11 @@ fn load_inkling_backend(
     }
 
     startup::step(Step::Cache);
-    let prefix =
-        PrefixCache::new_with_ssd_config(prefix_slots, &engine, dspark.as_ref(), &guard, ssd)?;
+    let prefix = if v2_ssd.is_some() {
+        PrefixCache::new_ram_only(prefix_slots, &engine, dspark.as_ref(), &guard)?
+    } else {
+        PrefixCache::new_with_ssd_config(prefix_slots, &engine, dspark.as_ref(), &guard, ssd)?
+    };
     let v2 = match v2_ssd {
         Some(ssd) => {
             let identity = || {
