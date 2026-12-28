@@ -59,6 +59,7 @@ pub struct CheckpointHttpClient {
     host: String,
     port: u16,
     authority: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     base_url: String,
     api_key: Option<String>,
     timeout: Duration,
@@ -89,11 +90,13 @@ impl CheckpointHttpClient {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn base_url(&self) -> &str {
         &self.base_url
     }

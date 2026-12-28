@@ -53,11 +53,7 @@ mod workspace_index;
 mod xray_cli;
 mod xray_tap;
 mod cache_v2_cli;
-// INTEGRATE: remove allow(dead_code) when wiring into chat_cli
-#[allow(dead_code)]
 mod checkpoint_http;
-// INTEGRATE: remove allow(dead_code) when wiring into chat_cli
-#[allow(dead_code)]
 mod chat_checkpoints;
 use workspace_index::CodrafterFlags;
 

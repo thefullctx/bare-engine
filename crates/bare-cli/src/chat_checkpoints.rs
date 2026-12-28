@@ -23,6 +23,7 @@ Startup flags:
 Defaults: tier=bitwise, min-tier=kv, pin=on. Tiers: bitwise, kv, context."#;
 
 /// Longest help line, shared with the unit test.
+#[cfg(test)]
 const HELP_LINE_LIMIT: usize = 86;
 
 /// One parsed chat checkpoint command.
@@ -133,6 +134,12 @@ pub fn parse_chat_checkpoint_command(line: &str) -> Result<Option<ChatCheckpoint
                 i += 1;
             }
             let selector = selector.ok_or("missing selector: /load needs id:<n> or <tag>")?;
+            if allow_context_fallback && min_tier == CheckpointTierDto::BitwiseContinuation {
+                return Err(
+                    "--allow-context-fallback cannot be combined with --min-tier bitwise"
+                        .to_string(),
+                );
+            }
             Ok(Some(ChatCheckpointCmd::Load { selector, min_tier, allow_context_fallback }))
         }
         "/checkpoints" => {
@@ -152,6 +159,8 @@ pub fn parse_chat_checkpoint_command(line: &str) -> Result<Option<ChatCheckpoint
 }
 
 /// Validates the two run flags; returns the owned save tag and the restore selector.
+// `bare run` flag parsing lands in the follow-up once the Qwen4 and Muse PRs merge.
+#[allow(dead_code)]
 pub fn parse_run_checkpoint_flags(
     save_checkpoint: Option<&str>,
     restore_checkpoint: Option<&str>,
@@ -411,6 +420,10 @@ mod tests {
         assert!(parse_chat_checkpoint_command("/load main --min-tier").is_err());
         assert!(parse_chat_checkpoint_command("/load main --min-tier weird").is_err());
         assert!(parse_chat_checkpoint_command("/load main --no-pin").is_err());
+        assert!(parse_chat_checkpoint_command(
+            "/load main --min-tier bitwise --allow-context-fallback"
+        )
+        .is_err());
     }
 
     #[test]
