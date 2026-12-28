@@ -37,6 +37,7 @@ pub mod lock;
 pub mod page_state;
 pub mod format;
 pub mod index;
+pub mod direct_io;
 #[cfg(test)]
 mod v2_tests;
 
