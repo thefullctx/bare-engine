@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bare_cuda::ffi::memory::RegisteredStagingBuffer;
 use bare_runtime::mem_guard::MemoryGuard;
 
-#[path = "ssd_cache.rs"]
+#[path = "ssd_cache/mod.rs"]
 pub mod ssd_cache;
 
 use crate::dflash2::{SpecDrafter, SpecSnapshot};

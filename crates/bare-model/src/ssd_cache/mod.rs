@@ -32,6 +32,14 @@
 //! deleted (at startup and when a restore detects them). Disk usage is capped by evicting
 //! the least recently used entries.
 
+pub mod crc;
+pub mod lock;
+pub mod page_state;
+pub mod format;
+pub mod index;
+#[cfg(test)]
+mod v2_tests;
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
