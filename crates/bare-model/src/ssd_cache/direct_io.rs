@@ -8,7 +8,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(not(target_os = "linux"))]
 use std::io::Seek;
@@ -255,6 +255,98 @@ pub fn pread_aligned(path: &Path, offset: u64, buf: &mut [u8]) -> io::Result<boo
     }
 }
 
+/// Cached read handle that keeps a single descriptor open across positional reads.
+///
+/// On Linux it opens with `O_DIRECT | O_CLOEXEC` when supported by the filesystem
+/// and otherwise opens a normal buffered descriptor so repeated reads never reopen
+/// the file.
+#[derive(Debug)]
+pub struct DirectFile {
+    path: PathBuf,
+    file: File,
+    direct: bool,
+}
+
+impl DirectFile {
+    /// Open `path` for read-only positional access, preferring `O_DIRECT` on Linux.
+    pub fn open_read(path: &Path) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            match OpenOptions::new()
+                .read(true)
+                .custom_flags(O_DIRECT_FLAG | libc::O_CLOEXEC)
+                .open(path)
+            {
+                Ok(file) => {
+                    return Ok(Self {
+                        path: path.to_path_buf(),
+                        file,
+                        direct: true,
+                    });
+                }
+                Err(err) if is_direct_unsupported(&err) => {}
+                Err(err) => return Err(err),
+            }
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_CLOEXEC)
+                .open(path)?;
+            Ok(Self {
+                path: path.to_path_buf(),
+                file,
+                direct: false,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let file = File::open(path)?;
+            Ok(Self {
+                path: path.to_path_buf(),
+                file,
+                direct: false,
+            })
+        }
+    }
+
+    /// Whether the cached descriptor was opened with `O_DIRECT`.
+    pub fn is_direct(&self) -> bool {
+        self.direct
+    }
+
+    /// Length of the underlying file in bytes.
+    pub fn file_len(&self) -> io::Result<u64> {
+        Ok(self.file.metadata()?.len())
+    }
+
+    /// Positional read at `offset`, filling `buf`, reusing the open descriptor on
+    /// aligned `O_DIRECT` reads and on non-`O_DIRECT` filesystems.
+    ///
+    /// Returns `Ok(true)` when read via `O_DIRECT`, or `Ok(false)` when buffered.
+    pub fn pread_aligned(&self, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
+        #[cfg(target_os = "linux")]
+        {
+            if self.direct && is_direct_aligned(offset, buf) {
+                match self.file.read_exact_at(buf, offset) {
+                    Ok(()) => return Ok(true),
+                    Err(err) if is_direct_unsupported(&err) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            if !self.direct {
+                self.file.read_exact_at(buf, offset)?;
+                return Ok(false);
+            }
+            let file = File::open(&self.path)?;
+            file.read_exact_at(buf, offset)?;
+            Ok(false)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            pread_aligned(&self.path, offset, buf)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,5 +477,41 @@ mod tests {
         let data = pattern(5000);
         assert!(!write_aligned_file(&path, &data, true).expect("unaligned write"));
         assert_eq!(std::fs::read(&path).expect("read back"), data);
+    }
+
+    #[test]
+    fn direct_file_reuses_handle_for_aligned_and_unaligned_reads() {
+        let dir = TempDir::new();
+        let path = dir.file("cached.bin");
+        let expected = pattern(32 * 1024);
+        let mut src = AlignedBuf::new_zeroed(expected.len());
+        src.as_mut_slice().copy_from_slice(&expected);
+        assert!(write_aligned_file(&path, src.as_slice(), false).is_ok());
+
+        let file = DirectFile::open_read(&path).expect("open_read");
+        assert_eq!(file.file_len().expect("file_len"), expected.len() as u64);
+        let _ = file.is_direct();
+
+        let mut buf = AlignedBuf::new_zeroed(8192);
+        let _ = file
+            .pread_aligned(0, buf.as_mut_slice())
+            .expect("first aligned read");
+        assert_eq!(buf.as_slice(), &expected[..8192]);
+        let _ = file
+            .pread_aligned(8192, buf.as_mut_slice())
+            .expect("second aligned read");
+        assert_eq!(buf.as_slice(), &expected[8192..16384]);
+
+        let mut unaligned = vec![0u8; 4096];
+        assert!(!file
+            .pread_aligned(4097, &mut unaligned)
+            .expect("unaligned fallback"));
+        assert_eq!(&unaligned[..], &expected[4097..8193]);
+
+        let mut eof = AlignedBuf::new_zeroed(4096);
+        let err = file
+            .pread_aligned(expected.len() as u64, eof.as_mut_slice())
+            .expect_err("EOF read");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 }

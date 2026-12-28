@@ -81,13 +81,12 @@ struct LogCkpt {
     parent_ckpt_id: u64,
     created_unix_ms: u64,
     manifest_sha256: [u8; 32],
-    tags: Vec<String>,
 }
 
 /// A decoded `pins.log` record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LogRecord {
-    Pin(u64, LogCkpt),
+    Pin(u64, LogCkpt, Option<String>),
     Bind(u64, String),
     Unbind(String),
     Unpin(u64),
@@ -108,10 +107,19 @@ pub fn inspect_v2_store(dir: &Path) -> Result<V2StoreStatus, String> {
     status.has_pins_log = log_path.try_exists().map_err(|e| format!("{}: {e}", log_path.display()))?;
     if let Some(bytes) = read_if_present(&log_path)? {
         match parse_pins_log(&bytes) {
-            Ok(live) => {
+            Ok(parsed) => {
                 status.pins_log_valid = true;
-                status.checkpoints =
-                    live.iter().map(|(id, entry)| checkpoint_info(dir, *id, entry)).collect();
+                let mut by_ckpt: Map<u64, Vec<String>> = Map::new();
+                for (tag, id) in parsed.tags {
+                    by_ckpt.entry(id).or_default().push(tag);
+                }
+                status.checkpoints = parsed
+                    .live
+                    .iter()
+                    .map(|(id, entry)| {
+                        checkpoint_info(dir, *id, entry, by_ckpt.remove(id).unwrap_or_default())
+                    })
+                    .collect();
             }
             Err(reason) => status.pins_log_error = Some(reason),
         }
@@ -119,11 +127,19 @@ pub fn inspect_v2_store(dir: &Path) -> Result<V2StoreStatus, String> {
         status.pins_log_error = Some(format!("{LOG_NAME} is missing"));
     }
 
-    let (seg_files, seg_bytes) = sum_files(&top_level_files(&dir.join(SEG_DIR)));
-    status.segment_file_count = seg_files;
+    let seg_files: Vec<_> = top_level_files(&dir.join(SEG_DIR))
+        .into_iter()
+        .filter(|(name, _)| name.ends_with(".bseg"))
+        .collect();
+    let (seg_count, seg_bytes) = sum_files(&seg_files);
+    status.segment_file_count = seg_count;
     status.segment_total_bytes = seg_bytes;
-    let (ckpt_files, ckpt_bytes) = sum_files(&top_level_files(&dir.join(CKPT_DIR)));
-    status.ckpt_file_count = ckpt_files;
+    let ckpt_files: Vec<_> = top_level_files(&dir.join(CKPT_DIR))
+        .into_iter()
+        .filter(|(name, _)| name.ends_with(".bckpt"))
+        .collect();
+    let (ckpt_count, ckpt_bytes) = sum_files(&ckpt_files);
+    status.ckpt_file_count = ckpt_count;
     status.ckpt_total_bytes = ckpt_bytes;
 
     for (name, len) in top_level_files(dir) {
@@ -175,8 +191,14 @@ fn read_if_present(path: &Path) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(bytes))
 }
 
-/// Folds `pins.log` into the live checkpoint map, mirroring the writer's replay rules.
-fn parse_pins_log(bytes: &[u8]) -> Result<Map<u64, LogCkpt>, String> {
+struct ParsedLog {
+    live: Map<u64, LogCkpt>,
+    tags: Map<String, u64>,
+}
+
+/// Folds `pins.log` into the live checkpoint map and 1-to-1 tag map, mirroring the
+/// writer's replay rules.
+fn parse_pins_log(bytes: &[u8]) -> Result<ParsedLog, String> {
     if bytes.len() < FRAME {
         return Err(format!("{LOG_NAME} is shorter than one {FRAME}-byte frame"));
     }
@@ -197,6 +219,7 @@ fn parse_pins_log(bytes: &[u8]) -> Result<Map<u64, LogCkpt>, String> {
 
     let mut seq = number(header, 24);
     let mut live: Map<u64, LogCkpt> = Map::new();
+    let mut tags: Map<String, u64> = Map::new();
     let mut deleting: Set<u128> = Set::new();
     let mut deleted: Set<u128> = Set::new();
     let mut pos = FRAME;
@@ -211,42 +234,43 @@ fn parse_pins_log(bytes: &[u8]) -> Result<Map<u64, LogCkpt>, String> {
             Err(_) if is_last => break,
             Err(reason) => return Err(reason),
         };
-        fold_record(&mut live, &mut deleting, &mut deleted, record)?;
+        fold_record(&mut live, &mut tags, &mut deleting, &mut deleted, record)?;
         seq += 1;
     }
-    Ok(live)
+    Ok(ParsedLog { live, tags })
 }
 
 /// Applies one record to the folded state, with the same checks as the writer.
 fn fold_record(
     live: &mut Map<u64, LogCkpt>,
+    tags: &mut Map<String, u64>,
     deleting: &mut Set<u128>,
     deleted: &mut Set<u128>,
     record: LogRecord,
 ) -> Result<(), String> {
     match record {
-        LogRecord::Pin(id, ckpt) => {
+        LogRecord::Pin(id, ckpt, tag) => {
             if live.insert(id, ckpt).is_some() {
                 return Err("duplicate checkpoint".to_string());
             }
+            if let Some(t) = tag {
+                tags.insert(t, id);
+            }
         }
         LogRecord::Bind(id, tag) => {
-            let Some(entry) = live.get_mut(&id) else {
+            if !live.contains_key(&id) {
                 return Err(format!("tag {tag} binds missing checkpoint {id}"));
-            };
-            if !entry.tags.contains(&tag) {
-                entry.tags.push(tag);
             }
+            tags.insert(tag, id);
         }
         LogRecord::Unbind(tag) => {
-            for entry in live.values_mut() {
-                entry.tags.retain(|t| *t != tag);
-            }
+            tags.remove(&tag);
         }
         LogRecord::Unpin(id) => {
             if live.remove(&id).is_none() {
                 return Err(format!("unpin of missing checkpoint {id}"));
             }
+            tags.retain(|_, v| *v != id);
         }
         LogRecord::Deleting(uid) => {
             if deleted.contains(&uid) || !deleting.insert(uid) {
@@ -283,11 +307,11 @@ fn decode_record(frame: &[u8], prev: u64) -> Result<LogRecord, String> {
         1 if number(frame, 24) < id => {
             let mut manifest_sha256 = [0u8; 32];
             manifest_sha256.copy_from_slice(&frame[32..64]);
-            let tags = if frame[72] == 0 {
+            let tag = if frame[72] == 0 {
                 require_zeros(&frame[73..120], "tag padding")?;
-                Vec::new()
+                None
             } else {
-                vec![read_tag(frame, 72)?]
+                Some(read_tag(frame, 72)?)
             };
             Ok(LogRecord::Pin(
                 id,
@@ -295,8 +319,8 @@ fn decode_record(frame: &[u8], prev: u64) -> Result<LogRecord, String> {
                     parent_ckpt_id: number(frame, 24),
                     created_unix_ms: number(frame, 64),
                     manifest_sha256,
-                    tags,
                 },
+                tag,
             ))
         }
         2 if id != 0 => Ok(LogRecord::Bind(id, read_tag(frame, 24)?)),
@@ -329,9 +353,12 @@ fn read_tag(frame: &[u8], i: usize) -> Result<String, String> {
     }
     let end = i + 1 + len;
     require_zeros(&frame[end..120], "tag tail")?;
-    std::str::from_utf8(&frame[i + 1..end])
-        .map(|s| s.to_string())
-        .map_err(|_| "tag is not UTF-8".to_string())
+    let tag = std::str::from_utf8(&frame[i + 1..end])
+        .map_err(|_| "tag is not UTF-8".to_string())?;
+    if tag.contains(['/', '\0']) || tag.contains("..") || tag.trim() != tag {
+        return Err(format!("invalid tag {tag:?}"));
+    }
+    Ok(tag.to_string())
 }
 
 fn check_crc(frame: &[u8], what: &str) -> Result<(), String> {
@@ -353,12 +380,18 @@ fn number(frame: &[u8], i: usize) -> u64 {
     u64::from_le_bytes(frame[i..i + 8].try_into().unwrap())
 }
 
-/// Reads the `.bckpt` of one live checkpoint and merges it with the index entry.
-fn checkpoint_info(dir: &Path, ckpt_id: u64, entry: &LogCkpt) -> V2CheckpointInfo {
+/// Reads only the `.bckpt` header block of one live checkpoint and validates its
+/// SHA-256 and padded file length without loading `mutable_state` into memory.
+fn checkpoint_info(
+    dir: &Path,
+    ckpt_id: u64,
+    entry: &LogCkpt,
+    tags: Vec<String>,
+) -> V2CheckpointInfo {
     let mut info = V2CheckpointInfo {
         ckpt_id,
         parent_ckpt_id: entry.parent_ckpt_id,
-        tags: entry.tags.clone(),
+        tags,
         created_unix_ms: entry.created_unix_ms,
         token_count: 0,
         page_count: 0,
@@ -367,19 +400,47 @@ fn checkpoint_info(dir: &Path, ckpt_id: u64, entry: &LogCkpt) -> V2CheckpointInf
         missing_segments: 0,
     };
     let path = dir.join(CKPT_DIR).join(ckpt_filename(ckpt_id));
-    let Some(bytes) = read_if_present(&path).ok().flatten() else {
+    let Ok(mut file) = File::open(&path) else {
         return info;
     };
-    let Ok((manifest, _state)) = format::decode_checkpoint_file(&bytes) else {
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return info;
+    };
+    let mut block = vec![0u8; format::PAGE_ALIGN];
+    if file.read_exact(&mut block).is_err() {
+        return info;
+    }
+    let Ok(header_len) = format::peek_header_block_bytes(&block) else {
+        return info;
+    };
+    if header_len < format::PAGE_ALIGN || header_len as u64 > file_len {
+        return info;
+    }
+    if header_len > format::PAGE_ALIGN {
+        block.resize(header_len, 0);
+        if file.read_exact(&mut block[format::PAGE_ALIGN..]).is_err() {
+            return info;
+        }
+    }
+    let Ok(manifest) = format::decode_checkpoint_header_block(&block) else {
         return info;
     };
     if manifest.ckpt_id.0 != ckpt_id {
         return info;
     }
-    let Some(sha) = bytes.get(MANIFEST_SHA_OFFSET..MANIFEST_SHA_OFFSET + 32) else {
+    let Some(sha) = block.get(MANIFEST_SHA_OFFSET..MANIFEST_SHA_OFFSET + 32) else {
         return info;
     };
     if sha != entry.manifest_sha256 {
+        return info;
+    }
+    let Some(padded_state) = manifest
+        .mutable_state_bytes
+        .checked_next_multiple_of(format::PAGE_ALIGN as u64)
+    else {
+        return info;
+    };
+    if (header_len as u64).checked_add(padded_state) != Some(file_len) {
         return info;
     }
     let seg_dir = dir.join(SEG_DIR);
@@ -730,6 +791,63 @@ mod tests {
         assert!(prune_legacy_bssd(&dir).is_err());
         fs::create_dir_all(&dir).unwrap();
         assert_eq!(prune_legacy_bssd(&dir).expect("prune empty"), LegacyPruneReport::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_rebinds_tags_ignores_tmp_and_works_under_store_lock() {
+        let dir = scratch("rebind-lock");
+        let spec = compat();
+        let mut index = PinIndex::open_and_recover(&dir, validate).unwrap();
+        let id1 = index.allocate_ckpt_id().unwrap();
+        let (seg_bytes, ckpt1_bytes, sha1) = fixture(id1, SEG_UID, &spec);
+        index
+            .publish_pinned_checkpoint(
+                Checkpoint {
+                    ckpt_id: id1,
+                    parent_ckpt_id: 0,
+                    manifest_sha256: sha1,
+                    created_unix_ms: 1_798_000_000_000,
+                },
+                Some("latest"),
+                &ckpt1_bytes,
+                &[SEG_UID],
+                &[(SEG_UID, &seg_bytes)],
+            )
+            .unwrap();
+        let id2 = index.allocate_ckpt_id().unwrap();
+        let (_, ckpt2_bytes, sha2) = fixture(id2, SEG_UID, &spec);
+        index
+            .publish_pinned_checkpoint(
+                Checkpoint {
+                    ckpt_id: id2,
+                    parent_ckpt_id: id1,
+                    manifest_sha256: sha2,
+                    created_unix_ms: 1_798_000_000_001,
+                },
+                Some("latest"),
+                &ckpt2_bytes,
+                &[SEG_UID],
+                &[],
+            )
+            .unwrap();
+        drop(index);
+
+        fs::write(dir.join(SEG_DIR).join("partial.bseg.tmp"), b"wip-seg").unwrap();
+        fs::write(dir.join(CKPT_DIR).join("partial.bckpt.tmp"), b"wip-ckpt").unwrap();
+
+        let _held = super::super::lock::StoreLock::acquire_exclusive(&dir).expect("hold lock");
+        let status = inspect_v2_store(&dir).expect("inspect while StoreLock is held");
+        assert!(status.pins_log_valid);
+        assert_eq!(status.segment_file_count, 1);
+        assert_eq!(status.ckpt_file_count, 2);
+        assert_eq!(status.checkpoints.len(), 2);
+        assert!(status.checkpoints[0].tags.is_empty());
+        assert_eq!(status.checkpoints[1].tags, vec!["latest".to_string()]);
+        assert!(status.checkpoints[0].manifest_valid);
+        assert!(status.checkpoints[1].manifest_valid);
+        drop(_held);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
