@@ -12,6 +12,8 @@
 use super::gate::{LaneEngine, LaneRequest};
 use super::*;
 use crate::muse_glimmer::cache::{MuseCacheIdentity, MusePrefixCache};
+use crate::muse_glimmer::v2_adapter::{invalidate_page_meta_from_pos, MUSE_V2_PAGE_TOKENS};
+use crate::prefix_cache::ssd_cache::page_state::PageMetaTable;
 use crate::prefix_cache::ssd_cache::{SsdCacheConfig, SsdPrefixTier};
 use std::collections::HashMap;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -43,6 +45,22 @@ pub(super) struct Lane {
     visual: Vec<VisualRows>,
     global_kv: UnifiedArena,
     _arena: UnifiedArena,
+    /// Which full pages of the global KV are on disk. No page past `resident` counts as backed.
+    page_meta: PageMetaTable,
+    /// `MuseLanes::clock` when the lane last ran. Zero if it never did.
+    last_used: u64,
+}
+
+/// The most recently used lane that holds tokens. Takes `(tokens, last_used)` in lane order.
+fn newest_lane(lanes: impl Iterator<Item = (usize, u64)>) -> Option<usize> {
+    let held = lanes.enumerate().filter(|(_, (tokens, _))| *tokens > 0);
+    held.max_by_key(|&(i, (_, used))| (used, std::cmp::Reverse(i))).map(|(i, _)| i)
+}
+
+/// The first empty lane, else the least recently used one.
+fn oldest_lane(lanes: impl Iterator<Item = (usize, u64)>) -> usize {
+    let used = lanes.map(|(tokens, used)| (tokens > 0).then_some(used));
+    used.enumerate().min_by_key(|&(i, used)| (used, i)).map_or(0, |(i, _)| i)
 }
 
 fn taps_bytes() -> usize {
@@ -167,6 +185,8 @@ pub struct MuseLanes {
     prompt_taps: u64,
     lane_taps: Vec<u64>,
     rounds: LaneRounds,
+    /// Counts uses of lanes.
+    clock: u64,
     engine: MuseGlimmerEngine,
 }
 
@@ -280,6 +300,8 @@ impl MuseLanes {
                 visual: Vec::new(),
                 global_kv,
                 _arena: arena,
+                page_meta: PageMetaTable::new(engine.max_seq_len.div_ceil(MUSE_V2_PAGE_TOKENS)),
+                last_used: 0,
             };
             if first {
                 engine.exchange(&mut lane);
@@ -310,6 +332,7 @@ impl MuseLanes {
             prompt_taps,
             lane_taps,
             rounds: LaneRounds::default(),
+            clock: 0,
             engine,
         };
         let mut ssd = ssd;
@@ -331,10 +354,21 @@ impl MuseLanes {
     /// `enter` with a view of the lanes, of which only lane `i` is not in place.
     fn enter_beside<R>(&mut self, i: usize, f: impl FnOnce(&mut MuseGlimmerEngine, &[Lane]) -> R) -> R {
         let (engine, lanes) = (&mut self.engine, &mut self.lanes);
+        let held = lanes[i].resident.len();
         engine.exchange(&mut lanes[i]);
         let result = catch_unwind(AssertUnwindSafe(|| f(engine, lanes)));
         engine.exchange(&mut lanes[i]);
+        // Failed work resets the lane. `with_lane` also finds tokens that were replaced.
+        let left = if result.is_ok() { lanes[i].resident.len() } else { 0 };
+        if left < held {
+            invalidate_page_meta_from_pos(&mut lanes[i].page_meta, left);
+        }
         result.unwrap_or_else(|panic| resume_unwind(panic))
+    }
+
+    fn touch(&mut self, i: usize) {
+        self.clock += 1;
+        self.lanes[i].last_used = self.clock;
     }
 
     /// Run prompt or cache work on lane `i`. `f` may prefill but not decode.
@@ -346,6 +380,8 @@ impl MuseLanes {
         self.engine.ctx.set_current().map_err(|e| e.to_string())?;
         // The pending tile reads the lane's own features. Prompt tiles need more room.
         self.enter(i, MuseGlimmerEngine::flush_pending_settle)?;
+        self.touch(i);
+        let held = self.lanes[i].resident.clone();
         self.lanes[i].taps = self.prompt_taps;
         let mut cache = self.caches.swap_remove(i);
         cache.swap_ssd(&mut self.ssd);
@@ -354,8 +390,48 @@ impl MuseLanes {
         self.caches.push(cache);
         let last = self.caches.len() - 1;
         self.caches.swap(i, last);
-        self.lanes[i].taps = self.lane_taps[i];
+        let lane = &mut self.lanes[i];
+        lane.taps = self.lane_taps[i];
+        let kept = held.iter().zip(&lane.resident).take_while(|(a, b)| a == b).count();
+        if kept < held.len() {
+            invalidate_page_meta_from_pos(&mut lane.page_meta, kept);
+        }
         result.unwrap_or_else(|panic| resume_unwind(panic))
+    }
+
+    /// Run `.bssd` v2 work on lane `i`. `f` may prefill but not decode, and has to keep the page
+    /// table in step with what it does to the engine, as `MuseHybridAdapter` does.
+    ///
+    /// `with_lane` tells conversations apart by their tokens. If it swaps in a stored one, the
+    /// shared pages were computed separately, so expire them here if that matters.
+    pub fn with_lane_v2<R>(
+        &mut self,
+        i: usize,
+        f: impl FnOnce(&mut MuseGlimmerEngine, &mut PageMetaTable) -> Result<R, String>,
+    ) -> Result<R, String> {
+        self.engine.ctx.set_current().map_err(|e| e.to_string())?;
+        self.enter(i, MuseGlimmerEngine::flush_pending_settle)?;
+        self.touch(i);
+        self.lanes[i].taps = self.prompt_taps;
+        let mut meta = std::mem::replace(&mut self.lanes[i].page_meta, PageMetaTable::new(0));
+        let result = catch_unwind(AssertUnwindSafe(|| self.enter(i, |e| f(e, &mut meta))));
+        if result.is_err() {
+            meta.reset_all();
+        }
+        let lane = &mut self.lanes[i];
+        lane.page_meta = meta;
+        lane.taps = self.lane_taps[i];
+        result.unwrap_or_else(|panic| resume_unwind(panic))
+    }
+
+    /// The lane whose conversation a checkpoint saves: the last one in use that holds any.
+    pub fn best_save_lane(&self) -> Option<usize> {
+        newest_lane(self.lanes.iter().map(|l| (l.resident.len(), l.last_used)))
+    }
+
+    /// The lane that a checkpoint replaces: an empty one, else the one unused for longest.
+    pub fn restore_target_lane(&self) -> usize {
+        oldest_lane(self.lanes.iter().map(|l| (l.resident.len(), l.last_used)))
     }
 
     /// Tokens of `prompt` that lane `i` already holds, live or stored.
@@ -519,6 +595,9 @@ impl LaneEngine for MuseLanes {
         self.enter(lane, |e| e.follow(token))
     }
     fn verify(&mut self, requests: &[LaneRequest]) -> Result<Vec<u32>, String> {
+        for r in requests {
+            self.touch(r.lane);
+        }
         let result = match requests {
             [r] => {
                 self.rounds.solo += 1;
@@ -848,6 +927,19 @@ mod tests {
         // Plain decoding stays on the narrow EXACT kernels.
         assert_eq!((chain_width(1, 16), padded(ExecMode::Exact, 8)), (1, 8));
         assert_eq!(padded(ExecMode::Exact, 48), 64);
+    }
+
+    #[test]
+    fn checkpoints_pick_lanes_by_use() {
+        let newest = |lanes: &[(usize, u64)]| newest_lane(lanes.iter().copied());
+        let oldest = |lanes: &[(usize, u64)]| oldest_lane(lanes.iter().copied());
+        assert_eq!((newest(&[]), oldest(&[])), (None, 0));
+        assert_eq!((newest(&[(0, 0), (0, 9)]), oldest(&[(0, 9), (0, 3)])), (None, 0));
+        // The lane used last is empty again.
+        let lanes = [(10, 4), (20, 7), (0, 9)];
+        assert_eq!((newest(&lanes), oldest(&lanes)), (Some(1), 2));
+        let lanes = [(10, 4), (20, 7), (5, 2)];
+        assert_eq!((newest(&lanes), oldest(&lanes)), (Some(1), 2));
     }
 
     #[test]

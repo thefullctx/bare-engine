@@ -4,12 +4,12 @@
 //! their prompt chunks and lets one pass over the weights verify the tiles of all of them.
 use super::*;
 use bare_model::engine::argmax_f32;
-use bare_model::muse_glimmer::cache::{Finished, LaneEngine, LaneGate, MuseLanes, Prepared};
+use bare_model::muse_glimmer::cache::{LaneEngine, LaneGate, MuseLanes, Prepared};
 use bare_server::{BatchInferenceBackend, BatchRequest};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc, MutexGuard, OnceLock};
 use std::time::Duration;
 
 /// Lanes that no request holds, and when each was last used.
@@ -84,6 +84,11 @@ pub(crate) struct MultiLaneBackend {
     decoded: DecodedImages,
     /// Where each lane leaves its verified tiles.
     taps: Vec<Tap>,
+    /// The only user of the SSD directory. The lanes keep to memory. Whoever holds this must not
+    /// wait for the gate, as lanes lock it during a turn.
+    v2_store: Option<Mutex<V2Cache>>,
+    /// Continue the conversation of each lane, unless something else ran on it since.
+    samplers: Mutex<Vec<Option<SamplerWire>>>,
 }
 
 impl Drop for MultiLaneBackend {
@@ -106,8 +111,8 @@ impl MultiLaneBackend {
         let Loaded { engine, tok, guard, identity } = Loaded::new(dir, &options, &draft, lanes)?;
         let capacity = engine.max_seq_len();
         let slots = options.prefix_slots.unwrap_or(1);
-        let ssd = options.ssd_cache.clone();
-        let engine = MuseLanes::new(engine, lanes, &guard, identity, slots, ssd)?;
+        let v2_store = V2Cache::for_engine(&engine, &identity, &options, lanes)?;
+        let engine = MuseLanes::new(engine, lanes, &guard, identity, slots, None)?;
         Ok(Self {
             vision: Mutex::new(None),
             gate: LaneGate::new(engine),
@@ -123,6 +128,8 @@ impl MultiLaneBackend {
             vocabulary: OnceLock::new(),
             decoded: DecodedImages::default(),
             taps: vec![Tap::default(); lanes],
+            v2_store: v2_store.map(Mutex::new),
+            samplers: Mutex::new(vec![None; lanes]),
         })
     }
 
@@ -150,15 +157,37 @@ impl MultiLaneBackend {
         Ok(Held { pool: &self.pool, lane })
     }
 
-    /// `Backend::generate` on one of the lanes. Also returns the lane, and whether its reply
-    /// contains reasoning, if the lane has something to store.
+    fn v2(&self) -> Option<MutexGuard<'_, V2Cache>> {
+        self.v2_store.as_ref().map(|v2| v2.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn checkpoints(&self) -> Result<MutexGuard<'_, V2Cache>, CheckpointError> {
+        self.v2().ok_or(CheckpointError::Unsupported)
+    }
+
+    fn set_sampler(&self, lane: usize, sampler: Option<SamplerWire>) {
+        self.samplers.lock().unwrap_or_else(|e| e.into_inner())[lane] = sampler;
+    }
+
+    /// Store the finished turn of `lane` on SSD.
+    fn spill(&self, lane: usize) -> Result<bool, String> {
+        // Let the other lanes decode while the spill of one of them is being written.
+        while !self.v2().map_or(Ok(true), |mut v2| v2.ready_for(lane))? {
+            std::thread::sleep(SPILL_POLL);
+        }
+        self.gate.turn().run(|e| {
+            e.with_lane_v2(lane, |e, table| self.v2().map_or(Ok(false), |mut v2| v2.spill(lane, e, table)))
+        })
+    }
+
+    /// `Backend::generate` on one of the lanes. Also returns the lane.
     fn generate(
         &self,
         p: &GenerateParams,
         wire: Option<&WireChat>,
         cancelled: &dyn Fn() -> bool,
         event: &mut dyn FnMut(StreamEvent) -> bool,
-    ) -> Result<(GenerateStats, Held<'_>, bool), String> {
+    ) -> Result<(GenerateStats, Held<'_>), String> {
         let started = Instant::now();
         let sampling = crate::sampling_params(p);
         let Prompt { ids, images } = self.prompt(p, wire)?;
@@ -172,18 +201,31 @@ impl MultiLaneBackend {
         }
         let held = self.hold(&ids)?;
         let lane = held.lane;
+        self.set_sampler(lane, None);
+        // Reads the headers of the stored conversations, so do it before taking a turn.
+        let stored = self.v2().and_then(|mut v2| v2.lookup(&ids, 0));
         let gone = || Err("request cancelled".to_owned());
         let mut turn = self.gate.turn();
         let mut read = None;
-        let pick = loop {
+        let mut pick = loop {
             if cancelled() {
                 return gone();
             }
-            let prepared = turn.run(|e| e.with_lane(lane, |e, cache| {
-                // A request that was cancelled may have left some.
-                e.set_visual_rows(Vec::new())?;
-                cache.prepare_step(e, &ids, read.take())
-            }))?;
+            let prepared = turn.run(|e| {
+                let prepared = e.with_lane(lane, |e, cache| {
+                    // A request that was cancelled may have left some.
+                    e.set_visual_rows(Vec::new())?;
+                    cache.prepare_step(e, &ids, read.take())
+                })?;
+                if matches!(&prepared, Prepared::Ready(pick) if pick.restored_slot.is_some()) {
+                    // Pages that both conversations share were still computed separately.
+                    e.with_lane_v2(lane, |_, table| {
+                        table.reset_all();
+                        Ok(())
+                    })?;
+                }
+                Ok(prepared)
+            })?;
             match prepared {
                 Prepared::Ready(pick) => break pick,
                 Prepared::Read(mut next) => {
@@ -195,6 +237,19 @@ impl MultiLaneBackend {
                 }
             }
         };
+        if let Some(hit) = stored.filter(|hit| hit.matched_tokens > pick.reuse) {
+            // Holds up the other lanes for the time it takes to read the pages.
+            pick.reuse = turn.run(|e| {
+                let restored = e.with_lane_v2(lane, |e, table| {
+                    self.v2().ok_or("no SSD cache")?.restore_hit(e, table, &hit)
+                });
+                match restored {
+                    Ok(()) => pick.ssd_restored = true,
+                    Err(e) => eprintln!("[muse-prefix-cache] SSD restore failed: {e}"),
+                }
+                Ok(e.pos(lane))
+            })?;
+        }
         let cached_tokens = pick.reuse;
         if cancelled() || !event(StreamEvent::Start { prompt_tokens: ids.len(), cached_tokens }) {
             return gone();
@@ -268,16 +323,29 @@ impl MultiLaneBackend {
         if !event(StreamEvent::PrefillTokens(last.len())) {
             return gone();
         }
-        let replied = Replied::generate(
-            &mut model, &self.tok, &ids, first, p, &sampling, guide.as_mut(), (tools, choice),
+        let seeded = v2::fixed_seed(&sampling);
+        let mut replied = Replied::generate(
+            &mut model, &self.tok, &ids, first, p, &seeded, guide.as_mut(), (tools, choice),
             &self.taps[lane], cancelled, event, started,
         );
+        if self.v2_store.is_some() && replied.is_ok() {
+            // Greedy replies leave the last logits on the device, where the next round of any
+            // lane overwrites them. A checkpoint needs them.
+            if let Err(e) = model.sync_logits() {
+                replied = Err(e);
+            }
+        }
+        let pos = model.pos();
         // Other lanes need not wait for this one any longer.
         drop(model);
         let replied = replied?;
-        let (_, reply) = replied.result?;
+        let (gen, reply) = replied.result?;
+        if self.v2_store.is_some() {
+            let guided = guide.is_some();
+            self.set_sampler(lane, v2::reply_sampler(&sampling, &seeded, &ids, &gen.token_ids, guided, pos));
+        }
         let after = self.gate.peek(|e| e.draft_counts(lane));
-        Ok((request_stats(reply, ids.len(), &pick, before, after), held, replied.reasoning))
+        Ok((request_stats(reply, ids.len(), &pick, before, after), held))
     }
 
     /// Serve one choice. Returns false if the rest of the job's choices are pointless.
@@ -293,27 +361,13 @@ impl MultiLaneBackend {
         let result = catch_unwind(AssertUnwindSafe(run))
             .unwrap_or_else(|_| Err("the Muse Glimmer lane panicked".into()));
         let (result, held) = match result {
-            Ok((stats, held, reasoning)) => (Ok(stats), Some((held, reasoning))),
+            Ok((stats, held)) => (Ok(stats), Some(held)),
             Err(e) => (Err(e), None),
         };
         let delivered = job.finish(index, result);
-        let Some((held, reasoning)) = held else { return false };
-        if self.options.ssd_cache.is_some() {
-            let store = || -> Result<bool, String> {
-                let mut pages = None;
-                loop {
-                    let finished = self.gate.turn().run(|e| {
-                        e.with_lane(held.lane, |e, cache| cache.finish_step(e, reasoning, pages.take()))
-                    })?;
-                    match finished {
-                        Finished::Stored(stored) => return Ok(stored),
-                        Finished::Allocate(mut next) => {
-                            next.fault_in();
-                            pages = Some(next);
-                        }
-                    }
-                }
-            };
+        let Some(held) = held else { return false };
+        if self.v2_store.is_some() {
+            let store = || self.spill(held.lane);
             let stored = catch_unwind(AssertUnwindSafe(store)).unwrap_or_else(|_| Err("panic".into()));
             job.record_post_turn_spill(stored.unwrap_or_else(|e| {
                 eprintln!("[muse-prefix-cache] SSD spill failed: {e}");
@@ -324,7 +378,53 @@ impl MultiLaneBackend {
     }
 }
 
+/// How often a finished lane checks whether the disk is done with another one.
+const SPILL_POLL: Duration = Duration::from_millis(10);
+
 impl BatchInferenceBackend for MultiLaneBackend {
+    /// Saves the conversation of the lane that was used last.
+    fn save_checkpoint(&mut self, req: &SaveCheckpointRequest) -> Result<SaveCheckpointResponse, CheckpointError> {
+        drop(self.checkpoints()?);
+        let lane = self.gate.peek(|e| e.best_save_lane()).ok_or_else(v2::nothing_to_save)?;
+        let sampler = self.samplers.lock().unwrap_or_else(|e| e.into_inner())[lane].clone();
+        let saved = self.gate.turn().run(|e| {
+            e.with_lane_v2(lane, |e, table| Ok(self.checkpoints().and_then(|mut v2| v2.save(lane, e, table, sampler, req))))
+        });
+        saved.map_err(CheckpointError::Io)?
+    }
+    /// Replaces the conversation of an empty lane, else of the one unused for longest. The next
+    /// prompt that continues the checkpoint finds it there. See [`V2Cache::restore`] for
+    /// checkpoints that only restore their context.
+    fn restore_checkpoint(
+        &mut self,
+        req: &RestoreCheckpointRequest,
+    ) -> Result<RestoreCheckpointResponse, CheckpointError> {
+        drop(self.checkpoints()?);
+        let lane = self.gate.peek(|e| e.restore_target_lane());
+        let chunk = self.options.prefill_chunk;
+        let restored = self.gate.turn().run(|e| {
+            e.with_lane_v2(lane, |e, table| {
+                let held = e.resident().to_vec();
+                let restored = self.checkpoints().and_then(|mut v2| v2.restore(e, table, req, chunk));
+                if restored.is_ok() || e.resident() != held {
+                    self.set_sampler(lane, None);
+                }
+                Ok(restored)
+            })
+        });
+        let (response, sampler) = restored.map_err(CheckpointError::Io)??;
+        self.set_sampler(lane, sampler);
+        Ok(response)
+    }
+    fn list_checkpoints(&self) -> Result<Vec<CheckpointSummaryDto>, CheckpointError> {
+        self.checkpoints()?.list()
+    }
+    fn verify_checkpoint(&self, selector: &CheckpointSelectorDto) -> Result<VerifyCheckpointResponse, CheckpointError> {
+        self.checkpoints()?.verify(selector)
+    }
+    fn unpin_checkpoint(&mut self, selector: &CheckpointSelectorDto) -> Result<(), CheckpointError> {
+        self.checkpoints()?.unpin(selector)
+    }
     fn set_xray_active(&mut self, active: Arc<AtomicUsize>) {
         self.taps = self.gate.peek(|e| e.set_xray(&active));
     }
