@@ -39,6 +39,7 @@ pub mod format;
 pub mod index;
 pub mod direct_io;
 pub mod inspect_v2;
+pub mod v2_store;
 #[cfg(test)]
 mod v2_tests;
 
