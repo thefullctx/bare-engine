@@ -1054,8 +1054,22 @@ pub(crate) mod tests {
                 engine.store_prefix().unwrap();
                 let tag = format!("mtp-{with_mtp}-{to}");
                 let tier = GuaranteeTier::BitwiseContinuation;
+                let sampler = SamplerWire {
+                    rng_algo: crate::prefix_cache::ssd_cache::format::RngAlgo::SplitMix64,
+                    rng_state: 0,
+                    initial_seed: None,
+                    temperature_bits: 0.0f32.to_bits(),
+                    top_p_bits: 1.0f32.to_bits(),
+                    top_k: 0,
+                    presence_penalty_bits: 0.0f32.to_bits(),
+                    repetition_penalty_bits: 1.0f32.to_bits(),
+                    prompt_len: to as u32,
+                    history_enabled: false,
+                    prompt_only_tokens: Vec::new(),
+                    generated_tokens: Vec::new(),
+                };
                 let report = engine
-                    .save_v2_checkpoint(&mut store, parent, Some(&tag), None, tier)
+                    .save_v2_checkpoint(&mut store, parent, Some(&tag), Some(sampler), tier)
                     .unwrap();
                 assert_eq!(report.reused_pages, from / 64, "{tag}");
                 assert_eq!(report.written_pages, to / 64 - from / 64, "{tag}");

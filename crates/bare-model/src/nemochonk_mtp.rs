@@ -860,7 +860,7 @@ mod tests {
     /// sparse (40) history.
     fn logits_match_the_reference(graph: bool, vmm: bool) {
         let dir = realdims_dir();
-        let mut reference = NemoChonkRefEngine::load(&dir, RefOptions::default()).unwrap();
+        let mut reference = NemoChonkRefEngine::load(&dir, RefOptions { load_mtp: true, ..Default::default() }).unwrap();
         let target = target(graph, vmm);
         let mut mtp = NemoChonkMtpDrafter::load(&dir, &target).unwrap();
         for n in [4, 40] {
