@@ -72,6 +72,14 @@ sharing the target embeddings and LM head. Single residual stream, DSA
 attention with BF16 KV and FP8 indexer, Shortcut-MoE FFN. It is a
 speculative drafter, not a second model.
 
+By default, the drafter builds a GPU-quantized symmetric group-32 Q4 copy of
+the full 262,144-token LM head (~432 MiB, quantized on the GPU at load time)
+while the target still verifies with untouched BF16 `output.weight` (**100%
+lossless**). Overrides: `--shortlist-len <N>` (BF16 shortlist),
+`BARE_NEMOCHONK_Q4_MTP_HEAD=0` (65,536 BF16 shortlist fallback),
+`BARE_NEMOCHONK_FULL_MTP_HEAD=1` or `--no-shortlist` (full BF16 head), and
+`--drafter none` (plain decode).
+
 ### Checkpoint quirks
 
 - For `E` blocks, all FFN-side tensors (`ffn_norm`, `ffn_connection`,
@@ -88,7 +96,7 @@ speculative drafter, not a second model.
 ## Inspecting a checkpoint
 
 ```sh
-bare inspect --model /home/spark/NemoChonk-Nano-95B-A7B-Preview
+bare inspect /home/spark/NemoChonk-Nano-95B-A7B-Preview
 ```
 
 Prints the block/mixer/FFN census, active params, the weight breakdown
@@ -99,7 +107,7 @@ requires the hybrid GDP + wide-residual triple in `params.json`.
 ## Serving on GB10
 
 ```sh
-bare serve --model /home/spark/NemoChonk-Nano-95B-A7B-Preview \
+bare serve /home/spark/NemoChonk-Nano-95B-A7B-Preview --drafter mtp --vmm-kv \
   --default-temperature 1.0 --default-top-p 1.0 --default-min-p 0.005
 ```
 
@@ -120,10 +128,28 @@ scripts/verify_nemochonk_gpu.sh --only synth
 scripts/verify_nemochonk_gpu.sh --only real --model-dir /home/spark/NemoChonk-Nano-95B-A7B-Preview
 ```
 
-Targets: `synth` (CPU config/KV tests), `real` (inspect + params parse),
-`mtp`, `vmm`, `checkpoints`, `serve`. Execute mode serialises behind
-`flock -x /tmp/bare-gpu.lock` and refuses to run over a live `bare serve`
-unless `--allow-live-serve` is given. `--dry-run` never takes the lock.
+Targets: `synth` (GB10 CUDA kernel + engine parity `--ignored` tests), `real`
+(inspect + params parse), `mtp` (MTP + lossless speculation `--ignored` GPU
+tests), `vmm` (VMM slab `--ignored` GPU test), `checkpoints` (`.bssd` v2
+bitwise continuation `--ignored` GPU test), `serve`. Execute mode serialises
+behind `flock -x /tmp/bare-gpu.lock` and refuses to run over a live
+`bare serve` unless `--allow-live-serve` is given. `--dry-run` never takes the
+lock.
+
+## Measured GB10 Performance
+
+Measured on `d381` (NVIDIA GB10, `NemoChonk-Nano-95B-A7B-Preview`, BF16 trunk,
+MXFP4 routed experts):
+
+| Metric | Value |
+|---|---|
+| Cold load (56 GiB, windowed `pread` + pinned staging) | `17.2 s` plain / `19.8 s` with MTP (down from `282.6 s`) |
+| Plain decode (`--drafter none`) | `24.4 tok/s` (`664 tok/s` prefill @ 506 ctx, `655 tok/s` @ 4,052 ctx) |
+| MTP-3 Q4 full-262K (`2+2`, 30 → 96 tok, bit-exact) | `45.5 tok/s` (`1.76` accepted/round) |
+| MTP-3 Q4 full-262K (Rust CSV coding, 38 → 256 tok, bit-exact) | `37.4 tok/s` (`1.26` accepted/round) |
+| MTP-3 Q4 full-262K (`bare bench`, 506 → 634 tok, bit-exact) | `61.5 tok/s` (`2.74` accepted/round, `1.57` GPU tok/J) |
+| Unified memory / VMM KV | `62.2 / 121.6 GiB` (`59.4 GiB` free); KV `36 MiB` @ 506 / `56 MiB` @ 4,052 |
+| Exact 4-token PyTorch oracle parity (`[1, 3, 19227, 4]`) | Top-1 `id=34 [THINK]` (`19.1790` vs `19.1738`, `abs_diff = 0.0052`, `19/20` overlap) |
 
 ## Invariants
 
