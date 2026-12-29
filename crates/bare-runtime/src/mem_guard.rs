@@ -150,6 +150,26 @@ impl MemoryGuard {
         Self { config }
     }
 
+    pub fn config(&self) -> &MemoryGuardConfig {
+        &self.config
+    }
+
+    /// Returns `(profile, effective_total_bytes, os_reserve_bytes)` for `info`, using the
+    /// same rules as `compute_budget_from_info`. The profile ceiling is
+    /// `effective_total_bytes.saturating_sub(os_reserve_bytes)`.
+    pub fn resolve_profile_and_limits(&self, info: &HostMemInfo) -> (MemoryProfile, u64, u64) {
+        let effective_total_bytes = match self.config.max_mem_bytes {
+            Some(cap) => cap.min(info.mem_total_bytes),
+            None => info.mem_total_bytes,
+        };
+        let profile = if effective_total_bytes <= 72 * GIB {
+            MemoryProfile::Spark64GB
+        } else {
+            MemoryProfile::Spark128GB
+        };
+        (profile, effective_total_bytes, self.resolve_os_reserve(info))
+    }
+
     pub fn compute_budget(&self, weights_bytes: u64) -> Result<MemoryBudget, MemoryGuardError> {
         let info =
             HostMemInfo::read_proc_meminfo().map_err(|e| MemoryGuardError::Io(e.to_string()))?;
