@@ -95,78 +95,139 @@ __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* p) {
                  : "r"(a));
 }
 
-// Prefill linear on tensor cores: a block computes a 64 x 128 tile over K in steps of 32,
-// a warp a 32 x 32 part of it. The next K step is loaded while the current one multiplies.
+// Prefill linear on tensor cores: a block computes a 64 x 128 tile over K in steps of 32.
+// Tiles travel through a 3-stage cp.async pipeline into XOR-swizzled shared memory
+// (32 BF16 = 64 B per row). When the live M tile is at most 32 rows, all 8 warps split N
+// and each computes a 32 x 16 part; otherwise a warp owns a 32 x 32 part.
 #define NC_MM 64
 #define NC_MN 128
 #define NC_MK 32
-#define NC_MS 40 // row stride of the shared tiles: 80 bytes keep ldmatrix free of bank conflicts
+#define NC_STAGES 3
+
+// 16-byte chunk c of row r, XOR-swizzled so ldmatrix.x4 is bank-conflict free.
+__device__ __forceinline__ int nc_swz(int r, int c) { return r * NC_MK + ((((c >> 3) ^ ((r >> 1) & 3)) << 3)); }
+
+__device__ __forceinline__ void nc_cp_async16(void* smem, const void* gmem, int src_bytes) {
+    const uint32_t a = (uint32_t)__cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(a), "l"(gmem), "r"(src_bytes));
+}
+__device__ __forceinline__ void nc_cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+template <int N>
+__device__ __forceinline__ void nc_cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+}
 
 // K is a multiple of 32, ldx of 8. grid (ceil(N / 128), ceil(B / 64)), block 256.
 extern "C" __global__ void __launch_bounds__(256)
     nemochonk_dense_gemm_mma(const bf16* __restrict__ x, long long ldx, const bf16* __restrict__ W, void* y,
                              long long ldy, int B, int N, int K, int mode, float clamp) {
-    __shared__ __align__(16) bf16 As[2][NC_MM * NC_MS];
-    __shared__ __align__(16) bf16 Ws[2][NC_MN * NC_MS];
+    __shared__ __align__(16) bf16 As[NC_STAGES][NC_MM * NC_MK];
+    __shared__ __align__(16) bf16 Ws[NC_STAGES][NC_MN * NC_MK];
     // Row tiles that share a weight tile run together, so the weights hit in L2.
     const int cta = blockIdx.y * gridDim.x + blockIdx.x;
     const int m0 = (cta % (int)gridDim.y) * NC_MM, n0 = (cta / (int)gridDim.y) * NC_MN;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int wm = (warp >> 2) * 32, wn = (warp & 3) * 32;
     const int tr = tid >> 2, tc = (tid & 3) * 8;
+    const int live_m = B - m0;
+    const bool short_m = live_m <= 32;
+    const int a_rows = short_m ? 32 : NC_MM;
+    const int steps = K / NC_MK;
 
-    uint4 a, w[2];
-    auto fetch = [&](int k) {
-        const uint4 zero = make_uint4(0, 0, 0, 0);
-        a = m0 + tr < B ? *reinterpret_cast<const uint4*>(x + (m0 + tr) * ldx + k + tc) : zero;
+    auto issue = [&](int stage, int k0) {
+        if (tr < a_rows) {
+            const bool inb = m0 + tr < B;
+            const bf16* src = inb ? x + (m0 + tr) * ldx + k0 + tc : x;
+            nc_cp_async16(&As[stage][nc_swz(tr, tc)], src, inb ? 16 : 0);
+        }
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int n = n0 + tr + 64 * i;
-            w[i] = n < N ? __ldg(reinterpret_cast<const uint4*>(W + (long long)n * K + k + tc)) : zero;
+            const bool inb = n < N;
+            const bf16* src = inb ? W + (long long)n * K + k0 + tc : W;
+            nc_cp_async16(&Ws[stage][nc_swz(tr + 64 * i, tc)], src, inb ? 16 : 0);
         }
-    };
-    auto stage = [&](int buf) {
-        *reinterpret_cast<uint4*>(&As[buf][tr * NC_MS + tc]) = a;
-#pragma unroll
-        for (int i = 0; i < 2; ++i) *reinterpret_cast<uint4*>(&Ws[buf][(tr + 64 * i) * NC_MS + tc]) = w[i];
     };
 
-    float acc[2][4][4] = {};
-    fetch(0);
-    stage(0);
-    __syncthreads();
-    const int steps = K / NC_MK;
-    for (int s = 0; s < steps; ++s) {
-        const int buf = s & 1;
-        if (s + 1 < steps) fetch((s + 1) * NC_MK);
 #pragma unroll
-        for (int k = 0; k < NC_MK; k += 16) {
-            uint32_t af[2][4], wf[2][4];
+    for (int s = 0; s < NC_STAGES; ++s) {
+        if (s < steps) issue(s, s * NC_MK);
+        nc_cp_async_commit();
+    }
+
+    if (short_m) {
+        // 8 warps split N: warp w owns columns [16 w, 16 w + 16) of the 32 live rows.
+        const int wn = warp * 16;
+        float acc[2][2][4] = {};
+        for (int s = 0; s < steps; ++s) {
+            nc_cp_async_wait<NC_STAGES - 1>();
+            __syncthreads();
+            const int buf = s % NC_STAGES;
 #pragma unroll
-            for (int i = 0; i < 2; ++i)
-                ldmatrix_x4(af[i], &As[buf][(wm + i * 16 + (lane & 15)) * NC_MS + k + (lane >> 4) * 8]);
+            for (int k = 0; k < NC_MK; k += 16) {
+                uint32_t af[2][4], wf[4];
+#pragma unroll
+                for (int i = 0; i < 2; ++i)
+                    ldmatrix_x4(af[i], &As[buf][nc_swz(i * 16 + (lane & 15), k + (lane >> 4) * 8)]);
+                ldmatrix_x4(wf, &Ws[buf][nc_swz(wn + (lane & 7) + (lane >> 4) * 8, k + ((lane >> 3) & 1) * 8)]);
+#pragma unroll
+                for (int i = 0; i < 2; ++i)
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) mma_bf16(acc[i][j], af[i], wf[(j & 1) * 2], wf[(j & 1) * 2 + 1]);
+            }
+            __syncthreads();
+            const int next = s + NC_STAGES;
+            if (next < steps) issue(next % NC_STAGES, next * NC_MK);
+            nc_cp_async_commit();
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
 #pragma unroll
             for (int j = 0; j < 2; ++j)
-                ldmatrix_x4(wf[j], &Ws[buf][(wn + j * 16 + (lane & 7) + (lane >> 4) * 8) * NC_MS + k +
-                                            ((lane >> 3) & 1) * 8]);
 #pragma unroll
-            for (int i = 0; i < 2; ++i)
+                for (int e = 0; e < 4; ++e) {
+                    const int r = m0 + i * 16 + (e >> 1) * 8 + (lane >> 2);
+                    const int n = n0 + wn + j * 8 + (lane & 3) * 2 + (e & 1);
+                    if (r < B && n < N) dense_store(y, r * ldy + n, acc[i][j][e], mode, clamp);
+                }
+    } else {
+        const int wm = (warp >> 2) * 32, wn = (warp & 3) * 32;
+        float acc[2][4][4] = {};
+        for (int s = 0; s < steps; ++s) {
+            nc_cp_async_wait<NC_STAGES - 1>();
+            __syncthreads();
+            const int buf = s % NC_STAGES;
 #pragma unroll
-                for (int j = 0; j < 4; ++j) mma_bf16(acc[i][j], af[i], wf[j >> 1][(j & 1) * 2], wf[j >> 1][(j & 1) * 2 + 1]);
-        }
-        if (s + 1 < steps) stage(buf ^ 1);
-        __syncthreads();
-    }
+            for (int k = 0; k < NC_MK; k += 16) {
+                uint32_t af[2][4], wf[2][4];
 #pragma unroll
-    for (int i = 0; i < 2; ++i)
+                for (int i = 0; i < 2; ++i)
+                    ldmatrix_x4(af[i], &As[buf][nc_swz(wm + i * 16 + (lane & 15), k + (lane >> 4) * 8)]);
 #pragma unroll
-        for (int j = 0; j < 4; ++j)
+                for (int j = 0; j < 2; ++j)
+                    ldmatrix_x4(wf[j], &Ws[buf][nc_swz(wn + j * 16 + (lane & 7) + (lane >> 4) * 8,
+                                                      k + ((lane >> 3) & 1) * 8)]);
 #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const int r = m0 + wm + i * 16 + (e >> 1) * 8 + (lane >> 2);
-                const int n = n0 + wn + j * 8 + (lane & 3) * 2 + (e & 1);
-                if (r < B && n < N) dense_store(y, r * ldy + n, acc[i][j][e], mode, clamp);
+                for (int i = 0; i < 2; ++i)
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        mma_bf16(acc[i][j], af[i], wf[j >> 1][(j & 1) * 2], wf[j >> 1][(j & 1) * 2 + 1]);
             }
+            __syncthreads();
+            const int next = s + NC_STAGES;
+            if (next < steps) issue(next % NC_STAGES, next * NC_MK);
+            nc_cp_async_commit();
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int r = m0 + wm + i * 16 + (e >> 1) * 8 + (lane >> 2);
+                    const int n = n0 + wn + j * 8 + (lane & 3) * 2 + (e & 1);
+                    if (r < B && n < N) dense_store(y, r * ldy + n, acc[i][j][e], mode, clamp);
+                }
+    }
 }
 
 // {id, max} of one logits row; the lowest index wins ties. With `ids` the row is a shortlist and
