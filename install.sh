@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${BARE_VERSION:-v0.13.0}"
+VERSION="${BARE_VERSION:-v0.14.0}"
 DEFAULT_URL="https://github.com/thefullctx/bare-engine/releases/download/${VERSION}/bare-${VERSION}-linux-aarch64-gb10.tar.gz"
 LOCAL_TARBALL=""
 PREFIX=""

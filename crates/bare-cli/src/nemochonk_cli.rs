@@ -4,8 +4,9 @@
 //! Tekken [`DraftShortlist`], L1 prefix reuse, and zero-reprefill `.bssd` v2 checkpoints.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bare_cuda::vmm::VmmSlabStats;
 use bare_model::model_engine::BareModelEngine;
@@ -609,6 +610,22 @@ fn constraints_for(format: &ResponseFormat) -> Result<Option<Constraints>, Strin
     }
 }
 
+fn next_tool_call_seq() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn process_call_nonce() -> u64 {
+    static NONCE: OnceLock<u64> = OnceLock::new();
+    *NONCE.get_or_init(|| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        nanos ^ ((std::process::id() as u64) << 32)
+    })
+}
+
 pub fn map_stream_event(event: NemoChonkStreamEvent, tool_index: &mut usize) -> StreamEvent {
     match event {
         NemoChonkStreamEvent::Reasoning(text) => StreamEvent::Reasoning(text),
@@ -618,7 +635,7 @@ pub fn map_stream_event(event: NemoChonkStreamEvent, tool_index: &mut usize) -> 
             *tool_index += 1;
             StreamEvent::ToolCall {
                 index,
-                id: format!("nemochonk-call-{index}"),
+                id: format!("nemochonk-{:x}-{}", process_call_nonce(), next_tool_call_seq()),
                 name,
                 arguments,
             }
@@ -1887,6 +1904,37 @@ mod tests {
             StreamEvent::ToolCall { name, arguments, .. }
                 if name == "lookup" && arguments.contains("Paris")
         )));
+    }
+
+    #[test]
+    fn tool_call_ids_are_unique_across_requests() {
+        let make = || {
+            let mut idx = 0usize;
+            map_stream_event(
+                NemoChonkStreamEvent::ToolCall {
+                    name: "fn".into(),
+                    arguments: "{}".into(),
+                },
+                &mut idx,
+            )
+        };
+        let (first, second) = (make(), make());
+        match (first, second) {
+            (
+                StreamEvent::ToolCall {
+                    index: i1, id: id1, ..
+                },
+                StreamEvent::ToolCall {
+                    index: i2, id: id2, ..
+                },
+            ) => {
+                assert_eq!((i1, i2), (0, 0));
+                assert_ne!(id1, id2);
+                assert!(id1.starts_with("nemochonk-"));
+                assert!(id2.starts_with("nemochonk-"));
+            }
+            other => panic!("expected tool calls, got {other:?}"),
+        }
     }
 
     #[test]
