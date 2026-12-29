@@ -11,6 +11,9 @@ pub mod lookup;
 pub mod lora;
 pub mod model_engine;
 pub mod muse_glimmer;
+pub mod nemochonk_config;
+pub mod nemochonk_protocol;
+pub mod nemochonk_weights;
 pub mod prefix_cache;
 pub mod qwen3_moe;
 pub mod qwen3_moe_v2;
@@ -29,6 +32,7 @@ pub mod safetensors;
 pub mod sampling;
 pub mod startup;
 pub mod structured;
+pub mod tekken;
 pub mod tokenizer;
 pub mod vision;
 pub mod weights;
@@ -63,6 +67,19 @@ pub use muse_glimmer::{
     render_muse_glimmer_chat, MuseGlimmerBinding, MuseGlimmerChatOptions, MuseGlimmerConfig, MuseGlimmerEngine,
     MuseGlimmerLayerNames,
 };
+pub use nemochonk_config::{
+    is_nemochonk_dir, parse_hybrid_layer_pattern, NemoChonkBlockSpec, NemoChonkConfig, NemoChonkDsaConfig,
+    NemoChonkFfnKind, NemoChonkGdpConfig, NemoChonkInspect, NemoChonkMixerKind, NemoChonkMoeConfig,
+    NemoChonkMtpConfig, NemoChonkQuantConfig, NemoChonkWeightBytes, NemoChonkWideResidualConfig,
+};
+pub use nemochonk_protocol::{
+    dumps_python, render_nemochonk_prompt_tokens, sampling_defaults, NemoChonkChatMessage, NemoChonkChatOptions,
+    NemoChonkReasoningEffort, NemoChonkStreamEvent, NemoChonkStreamParser, NemoChonkToolCall,
+};
+pub use nemochonk_weights::{
+    FfnViews, MixerViews, NemoChonkDenseFfnViews, NemoChonkDsaViews, NemoChonkExpertViews, NemoChonkGdpViews,
+    NemoChonkMoeViews, NemoChonkMtpViews, NemoChonkTopLevelViews, NemoChonkWeightMap,
+};
 pub use prefix_cache::{PrefixCache, PrefixLru, PrefixPick, PrefixStore, QwenPrefixCache};
 pub use qwen3_moe::{
     render_qwen_chat, Qwen3MoeConfig, Qwen3MoeEngine, QwenBinding, QwenSnapshot, ShardedSafetensors,
@@ -88,6 +105,7 @@ pub use sampling::{
     apply_penalties, apply_top_k, find_stop_suffix, logits_to_probs, penalized_argmax, sample_from_probs, Rng,
     SamplingParams, TokenHistory,
 };
+pub use tekken::{TekkenStreamDecoder, TekkenTokenizer, TEKKEN_V15_PATTERN};
 pub use tokenizer::{
     format_chat_prompt, parse_reasoning_effort, parse_reasoning_effort_str, render_chat_prompt,
     BareTokenizer, InklingStreamParser, ParsedDelta,

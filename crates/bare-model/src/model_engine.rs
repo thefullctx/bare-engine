@@ -333,6 +333,7 @@ pub enum ModelKind {
     Qwen35,
     Qwen4Moe,
     MuseGlimmer,
+    NemoChonk,
 }
 
 impl ModelKind {
@@ -343,14 +344,21 @@ impl ModelKind {
             "qwen3_5" => Ok(Self::Qwen35),
             "qwen4_moe" | "qwen4_moe_text" => Ok(Self::Qwen4Moe),
             "muse_glimmer" | "muse_glimmer_text" => Ok(Self::MuseGlimmer),
+            "nemochonk" | "nemochonk_nano" => Ok(Self::NemoChonk),
             other => Err(format!(
-                "unsupported model_type {other:?} (supported: inkling2_loop, qwen3_moe, qwen3_5, qwen4_moe, qwen4_moe_text, muse_glimmer)"
+                "unsupported model_type {other:?} (supported: inkling2_loop, qwen3_moe, qwen3_5, qwen4_moe, qwen4_moe_text, muse_glimmer, nemochonk)"
             )),
         }
     }
 
     /// Reads `model_type` (top level, else `text_config.model_type`) from `config.json`.
+    /// NemoChonk checkpoints are identified from `params.json` first: they ship
+    /// `hybrid_layer_pattern`, `gdp`, and `residual.wide_residual`, and may lack a
+    /// usable `config.json`.
     pub fn detect(dir: &Path) -> Result<Self, String> {
+        if crate::nemochonk_config::is_nemochonk_dir(dir) {
+            return Ok(Self::NemoChonk);
+        }
         let p = dir.join("config.json");
         let text = std::fs::read_to_string(&p).map_err(|e| format!("failed to read {}: {e}", p.display()))?;
         Self::detect_json(&text)
@@ -803,6 +811,31 @@ mod tests {
             )
             .unwrap(),
             ModelKind::MuseGlimmer
+        );
+    }
+
+    #[test]
+    fn detects_nemochonk_from_params_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "nemochonk-kind-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("params.json"),
+            r#"{"hybrid_layer_pattern":"M-","gdp":{},"residual":{"wide_residual":{}}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("config.json"), "Entry not found").unwrap();
+        assert_eq!(ModelKind::detect(&dir).unwrap(), ModelKind::NemoChonk);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            ModelKind::from_model_type("nemochonk").unwrap(),
+            ModelKind::NemoChonk
         );
     }
 }
