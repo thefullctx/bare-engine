@@ -748,6 +748,21 @@ fn generate(
     })
 }
 
+/// Keeps Tekken protocol delimiters visible to [`NemoChonkStreamParser`] and
+/// `print_split_output` while still skipping `</s>` and all other special tokens.
+fn decode_output_token(
+    decoder: &mut TekkenStreamDecoder,
+    tokenizer: &TekkenTokenizer,
+    token: u32,
+) -> Result<String, String> {
+    let keep = tokenizer.is_special_id(token)
+        && matches!(
+            tokenizer.id_to_token(token).ok().as_deref(),
+            Some("[THINK]" | "[/THINK]" | "[TOOL_CALLS]" | "[ARGS]")
+        );
+    decoder.push(tokenizer, token, !keep)
+}
+
 fn generate_speculative(
     loaded: &mut Loaded,
     prompt: &[u32],
@@ -766,7 +781,7 @@ fn generate_speculative(
     let out = loaded.engine.generate_speculative(prompt, max_new, sampling, &mut |tokens| {
         for &token in tokens {
             first.get_or_insert_with(Instant::now);
-            let piece = match decoder.push(tokenizer, token, true) {
+            let piece = match decode_output_token(&mut decoder, tokenizer, token) {
                 Ok(piece) => piece,
                 Err(err) => {
                     stream_err = Some(err);
@@ -870,7 +885,7 @@ fn generate_plain(
         first.get_or_insert_with(Instant::now);
         token_ids.push(token);
         history.push(token);
-        let piece = decoder.push(&loaded.tokenizer, token, true)?;
+        let piece = decode_output_token(&mut decoder, &loaded.tokenizer, token)?;
         text.push_str(&piece);
         if !on_token(token, &piece)? {
             break;
@@ -1374,6 +1389,8 @@ impl NemoChonkBackend {
         }
         if cancelled {
             stats.finish_reason = "cancelled".into();
+        } else if tool_index > 0 {
+            stats.finish_reason = "tool_calls".into();
         } else if result.token_ids.len() < params.max_tokens {
             stats.finish_reason = "stop".into();
         }
@@ -1992,5 +2009,70 @@ mod tests {
         };
         assert_eq!(stats.mean_accepted_per_round(), 2.0);
         assert!(format_mtp_stats(stats).contains("mean accepted/round 2.00"));
+    }
+
+    #[test]
+    fn decode_output_token_preserves_protocol_delimiters_and_skips_eos() {
+        const B64: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let b64_byte = |b: u8| {
+            let a = (b >> 2) as usize;
+            let c = ((b & 0x03) << 4) as usize;
+            format!("{}{}==", B64[a] as char, B64[c] as char)
+        };
+        let mut vocab: Vec<String> = (0u8..=255)
+            .map(|b| {
+                format!(
+                    r#"{{"rank":{b},"token_bytes":"{}","token_str":null}}"#,
+                    b64_byte(b)
+                )
+            })
+            .collect();
+        vocab.push(r#"{"rank":256,"token_bytes":"aGk=","token_str":"hi"}"#.into());
+        vocab.push(r#"{"rank":257,"token_bytes":"Zm4=","token_str":"fn"}"#.into());
+        vocab.push(r#"{"rank":258,"token_bytes":"e30=","token_str":"{}"}"#.into());
+        let json = format!(
+            r#"{{
+              "config": {{
+                "pattern": {pattern},
+                "num_vocab_tokens": 299,
+                "default_num_special_tokens": 40,
+                "version": "v15"
+              }},
+              "special_tokens": [
+                {{"rank": 0, "token_str": "<unk>", "is_control": true}},
+                {{"rank": 1, "token_str": "<s>", "is_control": true}},
+                {{"rank": 2, "token_str": "</s>", "is_control": true}},
+                {{"rank": 9, "token_str": "[TOOL_CALLS]", "is_control": true}},
+                {{"rank": 32, "token_str": "[ARGS]", "is_control": true}},
+                {{"rank": 34, "token_str": "[THINK]", "is_control": true}},
+                {{"rank": 35, "token_str": "[/THINK]", "is_control": true}}
+              ],
+              "vocab": [{vocab}]
+            }}"#,
+            pattern = serde_json::to_string(bare_model::tekken::TEKKEN_V15_PATTERN).unwrap(),
+            vocab = vocab.join(","),
+        );
+        let tok = TekkenTokenizer::from_json(&json).unwrap();
+        let mut decoder = TekkenStreamDecoder::new();
+        let mut parser = NemoChonkStreamParser::new();
+        let mut events = Vec::new();
+        assert_eq!(decode_output_token(&mut decoder, &tok, 1).unwrap(), "");
+        for id in [34u32, 40 + 256, 35, 9, 40 + 257, 32, 40 + 258] {
+            let piece = decode_output_token(&mut decoder, &tok, id).unwrap();
+            events.extend(parser.push(&piece));
+        }
+        assert_eq!(decode_output_token(&mut decoder, &tok, 2).unwrap(), "");
+        events.extend(parser.finish());
+        assert_eq!(
+            events,
+            vec![
+                NemoChonkStreamEvent::Reasoning("hi".into()),
+                NemoChonkStreamEvent::ToolCall {
+                    name: "fn".into(),
+                    arguments: "{}".into(),
+                },
+            ]
+        );
     }
 }
