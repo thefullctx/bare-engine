@@ -49,6 +49,7 @@ pub(super) struct GlobalKvStorage {
     slabs: VmmSlabGroup,
     budget: Arc<VmmBudgetTracker>,
     _reservation: Option<VmmReservationHandle>,
+    charged_bytes: u64,
     committed_tokens: usize,
     format: KvFormat,
     capacity: usize,
@@ -108,7 +109,8 @@ impl GlobalKvStorage {
                     VmmSlabConfig {
                         device_ordinal: ordinal,
                         max_bytes: plane_bytes,
-                        initial_bytes,
+                        // Reserve VA only; initial physical commits go through the budget guard below.
+                        initial_bytes: 0,
                         granularity_bytes: None,
                         zero_on_commit: true,
                         allow_fallback: true,
@@ -118,25 +120,34 @@ impl GlobalKvStorage {
                 .map_err(|e| e.to_string())?,
             );
         }
-        let slabs = VmmSlabGroup::new(slabs);
-        let stats = slabs.stats();
-        let reservation = budget
-            .register_reservation(stats.reserved_bytes as u64)
-            .map_err(|e| e.to_string())?;
-        // `VmmSlab::new` commits `initial_bytes` (and the eager fallback commits the
-        // whole plane) without the budget tracker, so charge that physical memory now.
-        if stats.committed_bytes > 0 {
-            budget
-                .try_reserve_commit(stats.committed_bytes as u64)
-                .map_err(|e| e.to_string())?
-                .confirm();
-        }
+        let mut slabs = VmmSlabGroup::new(slabs);
         let mode = slabs
             .slab(0)
             .map(|s| s.mode())
             .unwrap_or(VmmBackingMode::Vmm);
-        let committed_tokens = if format == KvFormat::Nvfp4 || stats.committed_bytes >= plane_bytes
-        {
+        let reservation = if mode == VmmBackingMode::Vmm {
+            Some(
+                budget
+                    .register_reservation(slabs.stats().reserved_bytes as u64)
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+        let mut charged_bytes = 0u64;
+        if mode == VmmBackingMode::Vmm && initial_bytes > 0 {
+            // Check and reserve budget before physical allocation so /proc/meminfo is not double-counted.
+            let grown = slabs
+                .ensure_all_committed_guarded(
+                    initial_bytes,
+                    stream,
+                    |delta| budget.try_reserve_commit(delta as u64),
+                    VmmCommitGuard::confirm,
+                )
+                .map_err(|e| e.to_string())?;
+            charged_bytes = grown as u64;
+        }
+        let committed_tokens = if mode != VmmBackingMode::Vmm || format == KvFormat::Nvfp4 {
             capacity
         } else {
             0
@@ -144,7 +155,8 @@ impl GlobalKvStorage {
         Ok(Self {
             slabs,
             budget,
-            _reservation: Some(reservation),
+            _reservation: reservation,
+            charged_bytes,
             committed_tokens,
             format,
             capacity,
@@ -158,6 +170,7 @@ impl GlobalKvStorage {
             slabs: VmmSlabGroup::new(Vec::new()),
             budget,
             _reservation: None,
+            charged_bytes: 0,
             committed_tokens: 0,
             format,
             capacity,
@@ -205,6 +218,7 @@ impl GlobalKvStorage {
                 VmmCommitGuard::confirm,
             )
             .map_err(|e| e.to_string())?;
+        self.charged_bytes += delta as u64;
         self.committed_tokens = needed_tokens;
         Ok(delta)
     }
@@ -212,6 +226,7 @@ impl GlobalKvStorage {
     pub(super) fn reserved_bytes(&self) -> usize {
         self.slabs.stats().reserved_bytes
     }
+    #[cfg(test)]
     pub(super) fn committed_bytes(&self) -> usize {
         self.slabs.stats().committed_bytes
     }
@@ -234,11 +249,11 @@ impl GlobalKvStorage {
 
 impl Drop for GlobalKvStorage {
     fn drop(&mut self) {
-        let freed = self.committed_bytes();
         // Unmap and release granules before returning them to the budget.
         self.slabs = VmmSlabGroup::new(Vec::new());
-        if freed > 0 {
-            self.budget.record_decommit(freed as u64);
+        if self.charged_bytes > 0 {
+            self.budget.record_decommit(self.charged_bytes);
+            self.charged_bytes = 0;
         }
     }
 }
