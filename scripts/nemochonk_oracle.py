@@ -85,7 +85,7 @@ def dequant_mxfp4(packed: torch.Tensor, scale_bytes: torch.Tensor) -> torch.Tens
     lo = (packed & 0x0F).to(torch.int64)
     hi = ((packed >> 4) & 0x0F).to(torch.int64)
     codes = torch.stack([lo, hi], dim=2).reshape(rows, cols)  # even col = lo
-    mag = E2M1_MAG[codes & 7].to(packed.device)
+    mag = E2M1_MAG.to(packed.device)[codes & 7]
     vals = torch.where((codes >> 3) & 1 == 1, -mag, mag)
     scales = _ue8m0_decode(scale_bytes)  # [rows, cols//32]
     return vals * scales.repeat_interleave(32, dim=1)
