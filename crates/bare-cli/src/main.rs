@@ -599,7 +599,7 @@ fn load_drafter(
     }
 }
 
-pub(crate) fn nemochonk_mtp(choice: &DrafterChoice, use_spec: bool) -> Result<bool, String> {
+pub(crate) fn nemochonk_mtp(choice: &DrafterChoice, _use_spec: bool) -> Result<bool, String> {
     match choice {
         DrafterChoice::Dflash2(Some(path)) => {
             let name = path.to_string_lossy();
@@ -613,7 +613,7 @@ pub(crate) fn nemochonk_mtp(choice: &DrafterChoice, use_spec: bool) -> Result<bo
                 ))
             }
         }
-        DrafterChoice::Auto if !use_spec => Ok(false),
+        // Load built-in MTP by default; `--drafter none` / `--no-mtp` turn it off.
         DrafterChoice::Auto => Ok(true),
         _ => Err("NemoChonk --drafter must be mtp or none".into()),
     }
@@ -632,6 +632,8 @@ fn nemochonk_opts(
     json_schema: Option<String>,
     warmup: usize,
     iters: usize,
+    shortlist_len: Option<usize>,
+    no_shortlist: bool,
 ) -> nemochonk_cli::NemoChonkCliOptions {
     let mut opts = nemochonk_cli::NemoChonkCliOptions::from_vmm_env();
     opts.max_seq_len = max_seq_len;
@@ -647,6 +649,8 @@ fn nemochonk_opts(
     opts.json_schema = json_schema;
     opts.warmup = warmup;
     opts.iters = iters;
+    opts.shortlist_len = shortlist_len;
+    opts.no_shortlist = no_shortlist;
     opts
 }
 
@@ -1497,6 +1501,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let mut exec_mode = ExecMode::default();
     let mut use_spec = false;
     let mut drafter_choice = DrafterChoice::Auto;
+    let mut no_mtp = false;
     let mut sampling = SamplingParams::default();
     let mut reasoning_effort = None;
     let mut reasoning_raw: Option<String> = None;
@@ -1539,6 +1544,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
         }
         match args[i].as_str() {
             "--mtp" | "-mtp" => mtp = parse_mtp_flag(args, &mut i)?,
+            "--no-mtp" => no_mtp = true,
             "--prompt" => {
                 prompt = parse_str_flag(args, &mut i, "--prompt")?;
                 prompt_given = true;
@@ -1834,7 +1840,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
         if fp8_dense {
             return Err("--fp8-dense does not apply to NemoChonk; use --fp8-trunk".into());
         }
-        let use_mtp = nemochonk_mtp(&drafter_choice, use_spec)?;
+        let use_mtp = nemochonk_mtp(&drafter_choice, use_spec)? && !no_mtp;
         let ssd = if muse_ssd_dir.is_none() && muse_ssd_bytes.is_none() {
             None
         } else {
@@ -1859,6 +1865,8 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             json_schema,
             0,
             1,
+            shortlist.len,
+            shortlist.disabled,
         );
         let req = nemochonk_cli::RunRequest {
             prompt: &prompt,
@@ -2148,6 +2156,7 @@ fn is_local_engine_flag(flag: &str) -> bool {
             | "--mode"
             | "--mtp"
             | "-mtp"
+            | "--no-mtp"
             | "--spec"
             | "--drafter"
             | "--exact-prefill"
@@ -2210,6 +2219,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
     let mut exec_mode = ExecMode::default();
     let mut use_spec = false;
     let mut drafter_choice = DrafterChoice::Auto;
+    let mut no_mtp = false;
     let mut mem_cfg = MemoryGuardConfig::default();
     let mut warmup: usize = 0;
     let mut iters: usize = 1;
@@ -2314,6 +2324,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
             "--nvfp4-kv" => nvfp4_kv = true,
             "--show-thinking" => show_thinking = true,
             "--mtp" | "-mtp" => mtp = parse_mtp_flag(args, &mut i)?,
+            "--no-mtp" => no_mtp = true,
             "--max-seq-len" => {
                 max_seq_len = Some(parse_context_tokens(args, &mut i)?);
             }
@@ -2559,7 +2570,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
         if fp8_dense {
             return Err("--fp8-dense does not apply to NemoChonk; use --fp8-trunk".into());
         }
-        let use_mtp = nemochonk_mtp(&drafter_choice, use_spec)?;
+        let use_mtp = nemochonk_mtp(&drafter_choice, use_spec)? && !no_mtp;
         let ssd = ssd_dir.map(|dir| SsdCacheConfig::new(dir, ssd_gb.unwrap_or_else(ssd_budget_from_env)));
         let effort = if chat {
             nemochonk_cli::parse_reasoning_effort(reasoning_raw.as_deref())?
@@ -2578,6 +2589,8 @@ fn bench_output(args: &[String]) -> Result<String, String> {
             json_schema,
             warmup,
             iters.max(1),
+            shortlist.len,
+            shortlist.disabled,
         );
         let req = nemochonk_cli::RunRequest {
             prompt: &prompt,
@@ -4380,6 +4393,7 @@ struct EngineOptions {
     draft_steps: usize,
     use_spec: bool,
     drafter_choice: DrafterChoice,
+    no_mtp: bool,
     mem_cfg: MemoryGuardConfig,
     shortlist_len: Option<usize>,
     no_shortlist: bool,
@@ -4403,6 +4417,7 @@ impl Default for EngineOptions {
             draft_steps: DRAFT_STEPS_AUTO,
             use_spec: false,
             drafter_choice: DrafterChoice::Auto,
+            no_mtp: false,
             mem_cfg: MemoryGuardConfig::default(),
             shortlist_len: None,
             no_shortlist: false,
@@ -4454,6 +4469,11 @@ impl EngineOptions {
             "--drafter" => {
                 parse_drafter_flag(args, i, &mut self.drafter_choice)?;
                 self.use_spec = true;
+            }
+            "--no-mtp" => {
+                self.no_mtp = true;
+                // `bare chat` reads `drafter_choice` through `nemochonk_mtp`.
+                self.drafter_choice = DrafterChoice::Dflash2(Some("none".into()));
             }
             "--spec" => self.use_spec = true,
             "--ssd-cache-dir" => {
@@ -4952,7 +4972,8 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             return Err("--fp8-dense does not apply to NemoChonk; use --fp8-trunk".into());
         }
         ui.single_lane(false);
-        let use_mtp = nemochonk_mtp(&engine_options.drafter_choice, engine_options.use_spec)?;
+        let use_mtp =
+            nemochonk_mtp(&engine_options.drafter_choice, engine_options.use_spec)? && !engine_options.no_mtp;
         let opts = nemochonk_opts(
             engine_options.max_seq_len,
             &engine_options.mem_cfg,
@@ -4965,6 +4986,8 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             None,
             0,
             1,
+            engine_options.shortlist_len,
+            engine_options.no_shortlist,
         );
         let model_id = model_spec
             .to_string_lossy()

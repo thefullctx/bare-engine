@@ -1,33 +1,29 @@
 //! `bare run` / `bench` / `chat` / `serve` for NemoChonk (`params.json` hybrid GDP+DSA).
 //!
-//! Built against [`NemoChonkCudaEngine`]. Speculative MTP stays behind [`MtpHook`] so
-//! Wave 3A can plug `NemoChonkMtpDrafter` in with a small integration diff.
+//! Built against [`NemoChonkEngine`]: built-in MTP (`depth=3`) speculative decoding,
+//! Tekken [`DraftShortlist`], L1 prefix reuse, and zero-reprefill `.bssd` v2 checkpoints.
 
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 
 use bare_cuda::vmm::VmmSlabStats;
-use bare_model::nemochonk_cuda::{GdpStatePtrs, NemoChonkCudaEngine, NemoChonkCudaOptions};
+use bare_model::model_engine::BareModelEngine;
+use bare_model::nemochonk_cuda::NemoChonkCudaOptions;
 use bare_model::prefix_cache::ssd_cache::{
-    format::{CkptId, ExecModeWire, FormatError, GuaranteeTier},
+    format::{CkptId, FormatError, GuaranteeTier},
     index::{ckpt_filename, IndexError},
     inspect_v2::inspect_v2_store,
-    page_state::PageMetaTable,
-    sampler_bridge::runtime_build_sha256,
     v2_store::{StoreError, V2Store, V2StoreConfig},
     SsdCacheConfig,
 };
 use bare_model::sampling::Rng;
 use bare_model::structured::{Constraints, Schema, StructuredEvent, StructuredSampler, TokenVocabulary};
 use bare_model::{
-    find_stop_suffix, nemochonk_checkpoint_fingerprint, reject_multimodal_inputs,
-    render_nemochonk_prompt_tokens, sampling_defaults, NemoChonkChatMessage, NemoChonkChatOptions,
-    NemoChonkCompatIdentity, NemoChonkConfig, NemoChonkGdpSnapshot, NemoChonkHybridAdapter,
-    NemoChonkKvLayout, NemoChonkPrefixCache, NemoChonkReasoningEffort, NemoChonkSnapshot,
-    NemoChonkStateDevice, NemoChonkStreamEvent, NemoChonkStreamParser, NemoChonkToolCall,
-    SamplingParams, TekkenStreamDecoder, TekkenTokenizer, NEMOCHONK_PAGE_TOKENS,
+    find_stop_suffix, reject_multimodal_inputs, render_nemochonk_prompt_tokens, sampling_defaults,
+    DraftShortlist, NemoChonkChatMessage, NemoChonkChatOptions, NemoChonkConfig, NemoChonkEngine,
+    NemoChonkEngineOptions, NemoChonkMtpStats, NemoChonkReasoningEffort, NemoChonkStreamEvent,
+    NemoChonkStreamParser, NemoChonkToolCall, SamplingParams, TekkenStreamDecoder, TekkenTokenizer,
 };
 use bare_server::checkpoints::{
     validate_checkpoint_tag, CheckpointError, CheckpointSelectorDto, CheckpointSummaryDto,
@@ -42,24 +38,83 @@ use serde_json::Value;
 
 const DEFAULT_MAX_SEQ_LEN: usize = 32_768;
 const DEFAULT_L1_BYTES: usize = 512 * 1024 * 1024;
+/// Tekken draft shortlist for the published 95B vocabulary.
+pub const DEFAULT_NEMOCHONK_SHORTLIST: usize = 16_384;
+/// Vocabularies at or below this size draft from the full LM head.
+pub const NEMOCHONK_SHORTLIST_VOCAB_GATE: usize = 32_768;
+/// Built-in MTP depth on NemoChonk-Nano-95B-A7B.
+pub const NEMOCHONK_MTP_DEPTH: usize = 3;
 const TEXT_ONLY_REJECT: &str =
     "NemoChonk vision/image inputs are not supported in BARE text-only v1";
 
-/// Wave 3A fills this with `NemoChonkMtpDrafter`. Until then `--drafter mtp` still
-/// runs the target path; the generate loop already calls [`MtpHook::after_target`].
-#[derive(Debug, Default)]
-pub struct MtpHook {
-    pub enabled: bool,
+/// Shortlist cap for MTP drafts. `None` means the drafter scans the full head.
+pub fn nemochonk_shortlist_cap(
+    vocab_size: usize,
+    shortlist_len: Option<usize>,
+    no_shortlist: bool,
+    full_mtp_head: bool,
+) -> Option<usize> {
+    if no_shortlist || full_mtp_head || vocab_size <= NEMOCHONK_SHORTLIST_VOCAB_GATE {
+        return None;
+    }
+    let cap = shortlist_len.unwrap_or(DEFAULT_NEMOCHONK_SHORTLIST);
+    if cap == 0 || cap >= vocab_size {
+        None
+    } else {
+        Some(cap)
+    }
 }
 
-impl MtpHook {
-    pub fn after_target(&mut self, _token: u32) -> Result<(), String> {
-        if !self.enabled {
-            return Ok(());
-        }
-        // Wave 3A replaces this no-op with `NemoChonkMtpDrafter` proposals.
-        Ok(())
+fn full_mtp_head_from_env() -> bool {
+    std::env::var("BARE_NEMOCHONK_FULL_MTP_HEAD").ok().as_deref() == Some("1")
+}
+
+fn mtp_stats_delta(before: NemoChonkMtpStats, after: NemoChonkMtpStats) -> NemoChonkMtpStats {
+    NemoChonkMtpStats {
+        drafted_tokens: after.drafted_tokens.saturating_sub(before.drafted_tokens),
+        accepted_tokens: after.accepted_tokens.saturating_sub(before.accepted_tokens),
+        rounds: after.rounds.saturating_sub(before.rounds),
     }
+}
+
+fn format_mtp_stats(stats: NemoChonkMtpStats) -> String {
+    format!(
+        "drafted {} accepted {} rounds {} mean accepted/round {:.2}",
+        stats.drafted_tokens,
+        stats.accepted_tokens,
+        stats.rounds,
+        stats.mean_accepted_per_round()
+    )
+}
+
+/// Rank the first-step FP32 logits and keep the top `k` `(token_id, logit)` pairs.
+pub fn top_k_logits(logits: &[f32], vocab: usize, k: usize) -> Vec<(u32, f32)> {
+    let n = vocab.min(logits.len());
+    let mut ranked: Vec<(u32, f32)> = logits
+        .iter()
+        .take(n)
+        .enumerate()
+        .map(|(i, &v)| (i as u32, v))
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.cmp(&b.0))
+    });
+    ranked.truncate(k);
+    ranked
+}
+
+fn dump_first_step_logits(logits: &[f32], vocab: usize) -> Result<(), String> {
+    let Some(path) = std::env::var_os("BARE_NEMOCHONK_DUMP_LOGITS") else {
+        return Ok(());
+    };
+    let top = top_k_logits(logits, vocab, 20);
+    let body = serde_json::json!({
+        "top20": top.iter().map(|(id, logit)| serde_json::json!({"id": id, "logit": logit})).collect::<Vec<_>>(),
+    });
+    std::fs::write(&path, serde_json::to_vec_pretty(&body).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("{}: {e}", Path::new(&path).display()))
 }
 
 #[derive(Clone, Debug)]
@@ -77,6 +132,8 @@ pub struct NemoChonkCliOptions {
     pub json_schema: Option<String>,
     pub warmup: usize,
     pub iters: usize,
+    pub shortlist_len: Option<usize>,
+    pub no_shortlist: bool,
 }
 
 impl Default for NemoChonkCliOptions {
@@ -87,7 +144,7 @@ impl Default for NemoChonkCliOptions {
             use_vmm_kv: true,
             vmm_shrink: false,
             fp8_trunk: false,
-            use_mtp: false,
+            use_mtp: true,
             prefix_slots: None,
             ssd_cache: None,
             reasoning_effort: NemoChonkReasoningEffort::High,
@@ -95,6 +152,8 @@ impl Default for NemoChonkCliOptions {
             json_schema: None,
             warmup: 0,
             iters: 1,
+            shortlist_len: None,
+            no_shortlist: false,
         }
     }
 }
@@ -117,13 +176,10 @@ pub struct RunRequest<'a> {
 }
 
 struct Loaded {
-    engine: NemoChonkCudaEngine,
+    engine: NemoChonkEngine,
     tokenizer: TekkenTokenizer,
-    cfg: NemoChonkConfig,
-    tokens: Vec<u32>,
     load_ms: f64,
     opts: NemoChonkCliOptions,
-    mtp: MtpHook,
 }
 
 impl Loaded {
@@ -144,55 +200,66 @@ impl Loaded {
             vmm_shrink: opts.vmm_shrink,
             use_cuda_graph: true,
             max_mem_gb: opts.max_mem_gb,
+            ..NemoChonkCudaOptions::default()
         };
-        let engine = NemoChonkCudaEngine::load(dir, cuda_opts)?;
+        let mut engine = NemoChonkEngine::load(
+            dir,
+            NemoChonkEngineOptions {
+                cuda: cuda_opts,
+                load_mtp: opts.use_mtp,
+                draft_depth: opts.use_mtp.then_some(NEMOCHONK_MTP_DEPTH),
+                prefix_cache_bytes: l1_bytes(opts.prefix_slots),
+                prefix_store: None,
+            },
+        )?;
+        attach_shortlist(&mut engine, dir, opts)?;
         Ok(Self {
             engine,
             tokenizer,
-            cfg,
-            tokens: Vec::new(),
             load_ms: t0.elapsed().as_secs_f64() * 1000.0,
             opts: opts.clone(),
-            mtp: MtpHook {
-                enabled: opts.use_mtp,
-            },
         })
     }
 
     fn reset(&mut self) -> Result<(), String> {
-        self.engine.reset_caches()?;
-        self.tokens.clear();
-        Ok(())
+        self.engine.reset_caches()
     }
 
-    fn prefix_reuse_len(&self, prompt: &[u32]) -> usize {
-        let n = self
-            .tokens
-            .iter()
-            .zip(prompt)
-            .take_while(|(a, b)| a == b)
-            .count();
-        if n == self.tokens.len() && n < prompt.len() {
-            n
-        } else {
-            0
+    fn store_prefix(&mut self) -> Result<(), String> {
+        if l1_bytes(self.opts.prefix_slots) == 0 || self.engine.resident_tokens().is_empty() {
+            return Ok(());
         }
+        self.engine.store_prefix()
     }
+}
 
-    fn prefill_from(&mut self, prompt: &[u32], reuse: usize) -> Result<(), String> {
-        if reuse == 0 {
-            self.reset()?;
-        } else if reuse != self.tokens.len() {
-            self.reset()?;
-            return self.prefill_from(prompt, 0);
-        }
-        if reuse >= prompt.len() {
-            return Err("prompt leaves no suffix after prefix reuse".into());
-        }
-        self.engine.prefill(&prompt[reuse..])?;
-        self.tokens = prompt.to_vec();
-        Ok(())
+fn l1_bytes(prefix_slots: Option<usize>) -> usize {
+    match prefix_slots {
+        Some(0) => 0,
+        Some(n) => DEFAULT_L1_BYTES.saturating_mul(n.max(1)),
+        None => DEFAULT_L1_BYTES,
     }
+}
+
+fn attach_shortlist(
+    engine: &mut NemoChonkEngine,
+    dir: &Path,
+    opts: &NemoChonkCliOptions,
+) -> Result<(), String> {
+    if !engine.has_mtp() {
+        return Ok(());
+    }
+    let Some(cap) = nemochonk_shortlist_cap(
+        engine.vocab_size(),
+        opts.shortlist_len,
+        opts.no_shortlist,
+        full_mtp_head_from_env(),
+    ) else {
+        engine.set_shortlist(None)?;
+        return Ok(());
+    };
+    let shortlist = DraftShortlist::for_nemochonk(dir, cap)?;
+    engine.set_shortlist(Some(shortlist.token_ids()))
 }
 
 /// SHA-256 over little-endian generated token ids, hex-encoded.
@@ -562,6 +629,7 @@ struct GenResult {
     decode_ms: f64,
     decode_tok_s: f64,
     ttft_ms: f64,
+    mtp: NemoChonkMtpStats,
 }
 
 fn argmax_token(logits: &[f32], vocab: usize) -> u32 {
@@ -584,13 +652,104 @@ fn generate(
     sampling: &SamplingParams,
     schema: Option<&Constraints>,
     allow_thinking: bool,
+    on_token: impl FnMut(u32, &str) -> Result<bool, String>,
+) -> Result<GenResult, String> {
+    let before = loaded.engine.mtp_stats();
+    let dump = std::env::var_os("BARE_NEMOCHONK_DUMP_LOGITS").is_some();
+    let result = if schema.is_none() && !dump {
+        generate_speculative(loaded, prompt, max_new, sampling, on_token)?
+    } else {
+        generate_plain(loaded, prompt, max_new, sampling, schema, allow_thinking, on_token)?
+    };
+    loaded.store_prefix()?;
+    Ok(GenResult {
+        mtp: mtp_stats_delta(before, loaded.engine.mtp_stats()),
+        ..result
+    })
+}
+
+fn generate_speculative(
+    loaded: &mut Loaded,
+    prompt: &[u32],
+    max_new: usize,
+    sampling: &SamplingParams,
     mut on_token: impl FnMut(u32, &str) -> Result<bool, String>,
 ) -> Result<GenResult, String> {
-    let reuse = loaded.prefix_reuse_len(prompt);
     let t_pre = Instant::now();
-    loaded.prefill_from(prompt, reuse)?;
+    let eos = loaded.tokenizer.eos_id()?;
+    let mut decoder = TekkenStreamDecoder::new();
+    let mut text = String::new();
+    let mut stop_tail = String::new();
+    let mut first: Option<Instant> = None;
+    let mut stream_err: Option<String> = None;
+    let tokenizer = &loaded.tokenizer;
+    let out = loaded.engine.generate_speculative(prompt, max_new, sampling, &mut |tokens| {
+        for &token in tokens {
+            first.get_or_insert_with(Instant::now);
+            let piece = match decoder.push(tokenizer, token, true) {
+                Ok(piece) => piece,
+                Err(err) => {
+                    stream_err = Some(err);
+                    return false;
+                }
+            };
+            text.push_str(&piece);
+            match on_token(token, &piece) {
+                Ok(true) => {}
+                Ok(false) => return false,
+                Err(err) => {
+                    stream_err = Some(err);
+                    return false;
+                }
+            }
+            if token == eos {
+                return false;
+            }
+            if !sampling.stop.is_empty() {
+                stop_tail.push_str(&piece);
+                if find_stop_suffix(&stop_tail, &sampling.stop).is_some() {
+                    return false;
+                }
+            }
+        }
+        true
+    })?;
+    if let Some(err) = stream_err {
+        return Err(err);
+    }
+    text.push_str(&decoder.flush());
+    let ttft_ms = first
+        .map(|t| t.duration_since(t_pre).as_secs_f64() * 1000.0)
+        .unwrap_or(out.prefill_ms);
+    Ok(GenResult {
+        token_ids: out.token_ids,
+        text,
+        prefill_ms: out.prefill_ms,
+        decode_ms: out.decode_ms,
+        decode_tok_s: out.decode_tok_s,
+        ttft_ms,
+        mtp: NemoChonkMtpStats::default(),
+    })
+}
+
+fn generate_plain(
+    loaded: &mut Loaded,
+    prompt: &[u32],
+    max_new: usize,
+    sampling: &SamplingParams,
+    schema: Option<&Constraints>,
+    allow_thinking: bool,
+    mut on_token: impl FnMut(u32, &str) -> Result<bool, String>,
+) -> Result<GenResult, String> {
+    let t_pre = Instant::now();
+    let reuse = loaded.engine.prepare_prompt(prompt)?;
+    if reuse >= prompt.len() {
+        return Err("prompt leaves no suffix after prefix reuse".into());
+    }
+    loaded.engine.prefill(&prompt[reuse..])?;
     let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
     let vocab = loaded.engine.vocab_size();
+    dump_first_step_logits(loaded.engine.logits(), vocab)?;
     let eos = loaded.tokenizer.eos_id()?;
     let mut rng = Rng::from_seed(sampling.seed);
     let mut history = sampling.history(prompt);
@@ -631,7 +790,6 @@ fn generate(
         first.get_or_insert_with(Instant::now);
         token_ids.push(token);
         history.push(token);
-        loaded.mtp.after_target(token)?;
         let piece = decoder.push(&loaded.tokenizer, token, true)?;
         text.push_str(&piece);
         if !on_token(token, &piece)? {
@@ -655,7 +813,6 @@ fn generate(
             break;
         }
         loaded.engine.decode_step(token)?;
-        loaded.tokens.push(token);
     }
     text.push_str(&decoder.flush());
     let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
@@ -674,6 +831,7 @@ fn generate(
         decode_ms,
         decode_tok_s,
         ttft_ms,
+        mtp: NemoChonkMtpStats::default(),
     })
 }
 
@@ -738,6 +896,9 @@ pub fn run_nemochonk(dir: &Path, opts: &NemoChonkCliOptions, req: &RunRequest<'_
     );
     println!("TTFT       : {:.1} ms", result.ttft_ms);
     println!("Total toks : {}", prompt.len() + result.token_ids.len());
+    if loaded.engine.has_mtp() {
+        println!("MTP        : {}", format_mtp_stats(result.mtp));
+    }
     print_vmm(loaded.engine.vmm_stats());
     println!("Output Hash: {}", output_hash(&result.token_ids));
     Ok(())
@@ -767,6 +928,8 @@ pub fn bench_nemochonk(
     }
     let mut samples = Vec::new();
     let mut hashes = Vec::new();
+    let mut mtp_rounds = 0.0;
+    let mut mtp_accepted = 0.0;
     let iters = opts.iters.max(1);
     for _ in 0..iters {
         loaded.reset()?;
@@ -782,6 +945,13 @@ pub fn bench_nemochonk(
         )?;
         hashes.push(output_hash(&result.token_ids));
         let prefill_tok_s = prompt.len() as f64 / (result.prefill_ms / 1000.0).max(f64::EPSILON);
+        let accept_rate_pct = if result.mtp.drafted_tokens > 0 {
+            100.0 * result.mtp.accepted_tokens as f64 / result.mtp.drafted_tokens as f64
+        } else {
+            0.0
+        };
+        mtp_rounds += result.mtp.rounds as f64;
+        mtp_accepted += result.mtp.accepted_tokens as f64;
         samples.push(crate::bench_cli::IterStat {
             solospec: None,
             prompt_tokens: prompt.len(),
@@ -791,8 +961,8 @@ pub fn bench_nemochonk(
             ttft_ms: result.ttft_ms,
             took_ms: t.elapsed().as_secs_f64() * 1000.0,
             prefill_tok_s,
-            accept_rate_pct: 0.0,
-            mean_k: 0.0,
+            accept_rate_pct,
+            mean_k: result.mtp.mean_accepted_per_round(),
             decode_gpu_joules: None,
             decode_gpu_watts: None,
             gpu_tok_per_j: None,
@@ -805,16 +975,24 @@ pub fn bench_nemochonk(
         "varies".into()
     };
     let stats = loaded.engine.vmm_stats();
+    let prefill_tok_s = samples.iter().map(|s| s.prefill_tok_s).sum::<f64>() / iters as f64;
+    let decode_tok_s = samples.iter().map(|s| s.decode_tok_s).sum::<f64>() / iters as f64;
+    let mtp_mean = if mtp_rounds > 0.0 {
+        mtp_accepted / mtp_rounds
+    } else {
+        0.0
+    };
     let json = serde_json::json!({
         "model": dir.to_string_lossy(),
-        "spec": opts.use_mtp,
+        "spec": loaded.engine.has_mtp(),
         "fp8_trunk": opts.fp8_trunk,
         "prompt_tokens": prompt.len(),
         "completion_tokens": samples.last().map(|s| s.output_tokens).unwrap_or(0),
         "cold_load_ms": loaded.load_ms,
         "ttft_ms": samples.iter().map(|s| s.ttft_ms).sum::<f64>() / iters as f64,
-        "prefill_tok_s": samples.iter().map(|s| s.prefill_tok_s).sum::<f64>() / iters as f64,
-        "decode_tok_s": samples.iter().map(|s| s.decode_tok_s).sum::<f64>() / iters as f64,
+        "prefill_tok_s": prefill_tok_s,
+        "decode_tok_s": decode_tok_s,
+        "mtp_mean_accepted": mtp_mean,
         "output_hash": hash,
         "vmm_committed_bytes": stats.committed_bytes,
         "vmm_reserved_bytes": stats.reserved_bytes,
@@ -822,7 +1000,17 @@ pub fn bench_nemochonk(
         "warmup": opts.warmup,
         "iters": iters,
     });
-    let prefix = format!("Output Hash: {hash}\n");
+    let mut prefix = format!(
+        "Prefill tok/s: {prefill_tok_s:.2}\nDecode tok/s: {decode_tok_s:.2}\n"
+    );
+    if loaded.engine.has_mtp() {
+        prefix.push_str(&format!("MTP mean accepted: {mtp_mean:.2}\n"));
+    }
+    prefix.push_str(&format!(
+        "Output Hash: {hash}\nVMM committed/peak: {} / {}\n",
+        crate::vmm_cli::format_bytes_human(stats.committed_bytes as u64),
+        crate::vmm_cli::format_bytes_human(stats.peak_committed_bytes as u64),
+    ));
     let report = crate::bench_cli::LocalReport {
         model_id: crate::bench_cli::path_label(dir),
         mode_summary: crate::bench_cli::join_mode("local", &[], opts.warmup, iters),
@@ -838,138 +1026,6 @@ pub fn bench_nemochonk(
         None => crate::bench_cli::render_local(report),
     };
     Ok(prefix + &report)
-}
-
-/// Device bridge over the public CUDA engine pointers. Wave 3A can replace this
-/// with `impl NemoChonkStateDevice for NemoChonkCudaEngine`.
-pub struct CudaEngineStateBridge<'a> {
-    engine: &'a mut NemoChonkCudaEngine,
-    layout: NemoChonkKvLayout,
-    fingerprint: [u8; 32],
-    planes: Vec<(u64, usize)>,
-    gdp: Vec<GdpStatePtrs>,
-}
-
-impl<'a> CudaEngineStateBridge<'a> {
-    pub fn new(
-        engine: &'a mut NemoChonkCudaEngine,
-        cfg: &NemoChonkConfig,
-        fp8_trunk: bool,
-        include_mtp: bool,
-    ) -> Result<Self, String> {
-        let layout = NemoChonkKvLayout::from_config(cfg, engine.max_seq_len(), include_mtp)?;
-        let fingerprint = nemochonk_checkpoint_fingerprint(cfg, fp8_trunk, include_mtp);
-        let planes = engine.kv_plane_ptrs();
-        let gdp = engine.gdp_state_ptrs();
-        Ok(Self {
-            engine,
-            layout,
-            fingerprint,
-            planes,
-            gdp,
-        })
-    }
-
-    fn engine_plane(&self, layout_plane: usize) -> Result<(u64, usize), String> {
-        let n = self.layout.num_dsa;
-        let engine_plane = if layout_plane < n {
-            layout_plane * 2
-        } else if layout_plane < n * 2 {
-            (layout_plane - n) * 2 + 1
-        } else {
-            return Err(format!("NemoChonk plane {layout_plane} is out of range"));
-        };
-        self.planes
-            .get(engine_plane)
-            .copied()
-            .ok_or_else(|| format!("missing NemoChonk engine plane {engine_plane}"))
-    }
-}
-
-impl NemoChonkStateDevice for CudaEngineStateBridge<'_> {
-    fn layout(&self) -> &NemoChonkKvLayout {
-        &self.layout
-    }
-
-    fn fingerprint(&self) -> [u8; 32] {
-        self.fingerprint
-    }
-
-    fn commit_through(&mut self, token_count: usize) -> Result<(), String> {
-        if token_count > self.layout.max_seq_len {
-            return Err("NemoChonk commit_through exceeds max_seq_len".into());
-        }
-        // Wave 3A: map restored VMM rows here, then set engine pos via adopt_restored.
-        Ok(())
-    }
-
-    fn mapped_tokens(&self) -> usize {
-        self.engine.pos()
-    }
-
-    fn read_plane(
-        &self,
-        plane: usize,
-        start_token: usize,
-        tokens: usize,
-        dst: &mut [u8],
-    ) -> Result<(), String> {
-        let (ptr, row) = self.engine_plane(plane)?;
-        if dst.len() != tokens * row {
-            return Err("NemoChonk plane read length mismatch".into());
-        }
-        if tokens == 0 {
-            return Ok(());
-        }
-        if start_token + tokens > self.mapped_tokens() {
-            return Err("NemoChonk plane read exceeds mapped tokens".into());
-        }
-        let offset = (start_token * row) as u64;
-        bare_cuda::copy_from_device_sync(dst, ptr + offset).map_err(|e| e.to_string())
-    }
-
-    fn write_plane(
-        &mut self,
-        plane: usize,
-        start_token: usize,
-        tokens: usize,
-        src: &[u8],
-    ) -> Result<(), String> {
-        let (ptr, row) = self.engine_plane(plane)?;
-        if src.len() != tokens * row {
-            return Err("NemoChonk plane write length mismatch".into());
-        }
-        if tokens == 0 {
-            return Ok(());
-        }
-        let offset = (start_token * row) as u64;
-        bare_cuda::copy_to_device_sync(ptr + offset, src).map_err(|e| e.to_string())
-    }
-
-    fn snapshot_gdp(&self) -> Result<NemoChonkGdpSnapshot, String> {
-        let mut snap = NemoChonkGdpSnapshot::zeroed(&self.layout);
-        if self.gdp.len() != self.layout.num_gdp {
-            return Err("NemoChonk GDP layer count mismatch".into());
-        }
-        for (i, ptrs) in self.gdp.iter().enumerate() {
-            snap.conv[i].resize(ptrs.conv_bytes, 0);
-            snap.ssm[i].resize(ptrs.recurrent_bytes, 0);
-            bare_cuda::copy_from_device_sync(&mut snap.conv[i], ptrs.conv).map_err(|e| e.to_string())?;
-            bare_cuda::copy_from_device_sync(&mut snap.ssm[i], ptrs.recurrent)
-                .map_err(|e| e.to_string())?;
-        }
-        snap.check(&self.layout)?;
-        Ok(snap)
-    }
-
-    fn restore_gdp(&mut self, snap: &NemoChonkGdpSnapshot) -> Result<(), String> {
-        snap.check(&self.layout)?;
-        for (i, ptrs) in self.gdp.iter().enumerate() {
-            bare_cuda::copy_to_device_sync(ptrs.conv, &snap.conv[i]).map_err(|e| e.to_string())?;
-            bare_cuda::copy_to_device_sync(ptrs.recurrent, &snap.ssm[i]).map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    }
 }
 
 fn checkpoint_error(error: StoreError) -> CheckpointError {
@@ -1053,12 +1109,10 @@ fn checkpoint_summary(
 struct Checkpoints {
     store: Mutex<V2Store>,
     dir: PathBuf,
-    identity: NemoChonkCompatIdentity,
-    meta: PageMetaTable,
 }
 
 impl Checkpoints {
-    fn open(cfg: &SsdCacheConfig, fp8_trunk: bool, capacity: usize) -> Result<Self, String> {
+    fn open(cfg: &SsdCacheConfig) -> Result<Self, String> {
         let store = V2Store::open_with_config(V2StoreConfig {
             dir: cfg.dir.clone(),
             max_bytes: cfg.max_bytes,
@@ -1068,14 +1122,6 @@ impl Checkpoints {
         Ok(Self {
             store: Mutex::new(store),
             dir: cfg.dir.clone(),
-            identity: NemoChonkCompatIdentity {
-                exec_mode: ExecModeWire::Exact,
-                fp8_trunk,
-                sm_arch_code: 1210,
-                adapter_fp: [0; 16],
-                runtime_build_sha256: runtime_build_sha256(),
-            },
-            meta: PageMetaTable::new(capacity.div_ceil(NEMOCHONK_PAGE_TOKENS)),
         })
     }
 }
@@ -1084,9 +1130,6 @@ impl Checkpoints {
 pub struct NemoChonkBackend {
     loaded: Loaded,
     model_id: String,
-    prefix: NemoChonkPrefixCache,
-    /// Token prefixes kept for ContextOnly L1 reuse until Wave 3A can adopt restored KV.
-    l1_prefixes: VecDeque<Vec<u32>>,
     v2: Option<Checkpoints>,
     pending_checkpoint: bool,
 }
@@ -1094,24 +1137,13 @@ pub struct NemoChonkBackend {
 impl NemoChonkBackend {
     pub fn load(dir: &Path, model_id: String, opts: &NemoChonkCliOptions) -> Result<Self, String> {
         let loaded = Loaded::load(dir, opts)?;
-        let fingerprint =
-            nemochonk_checkpoint_fingerprint(&loaded.cfg, opts.fp8_trunk, opts.use_mtp);
-        let l1_bytes = match opts.prefix_slots {
-            Some(0) => 1,
-            Some(n) => DEFAULT_L1_BYTES.saturating_mul(n.max(1)),
-            None => DEFAULT_L1_BYTES,
-        };
         let v2 = match &opts.ssd_cache {
-            Some(ssd) => Some(Checkpoints::open(ssd, opts.fp8_trunk, loaded.engine.max_seq_len())?),
+            Some(ssd) => Some(Checkpoints::open(ssd)?),
             None => None,
         };
-        let l2 = None;
-        let prefix = NemoChonkPrefixCache::new(l1_bytes, fingerprint, l2)?;
         Ok(Self {
             loaded,
             model_id,
-            prefix,
-            l1_prefixes: VecDeque::new(),
             v2,
             pending_checkpoint: false,
         })
@@ -1152,94 +1184,6 @@ impl NemoChonkBackend {
         }
     }
 
-    fn l1_enabled(&self) -> bool {
-        self.loaded.opts.prefix_slots != Some(0)
-    }
-
-    fn l1_capacity(&self) -> usize {
-        self.loaded.opts.prefix_slots.unwrap_or(8).max(1)
-    }
-
-    fn remember_l1_tokens(&mut self) {
-        if !self.l1_enabled() || self.loaded.tokens.is_empty() {
-            return;
-        }
-        let tokens = self.loaded.tokens.clone();
-        if let Some(pos) = self.l1_prefixes.iter().position(|entry| entry == &tokens) {
-            if let Some(hit) = self.l1_prefixes.remove(pos) {
-                self.l1_prefixes.push_back(hit);
-            }
-            return;
-        }
-        self.l1_prefixes.push_back(tokens);
-        while self.l1_prefixes.len() > self.l1_capacity() {
-            self.l1_prefixes.pop_front();
-        }
-    }
-
-    fn best_l1_tokens(&self, prompt: &[u32]) -> Option<Vec<u32>> {
-        self.l1_prefixes
-            .iter()
-            .filter(|tokens| {
-                !tokens.is_empty() && prompt.len() > tokens.len() && prompt.starts_with(tokens)
-            })
-            .max_by_key(|tokens| tokens.len())
-            .cloned()
-    }
-
-    fn maybe_restore_l1(&mut self, prompt: &[u32]) -> Result<usize, String> {
-        let live = self.loaded.prefix_reuse_len(prompt);
-        if live > 0 {
-            return Ok(live);
-        }
-        if !self.l1_enabled() {
-            return Ok(0);
-        }
-        if let Some((index, _)) = self.prefix.best(prompt) {
-            let include_mtp = self.loaded.opts.use_mtp;
-            let fp8 = self.loaded.opts.fp8_trunk;
-            let cfg = self.loaded.cfg.clone();
-            if let Ok(mut bridge) =
-                CudaEngineStateBridge::new(&mut self.loaded.engine, &cfg, fp8, include_mtp)
-            {
-                if let Ok((tokens, n)) = self.prefix.restore(index, &mut bridge) {
-                    if n > 0 && prompt.starts_with(&tokens) {
-                        // Engine pos cannot be adopted yet; reprefill keeps decode correct.
-                        self.loaded.reset()?;
-                        self.loaded.prefill_from(&tokens, 0)?;
-                        return Ok(n.min(prompt.len().saturating_sub(1)));
-                    }
-                }
-            }
-        }
-        if let Some(tokens) = self.best_l1_tokens(prompt) {
-            let n = tokens.len();
-            self.loaded.reset()?;
-            self.loaded.prefill_from(&tokens, 0)?;
-            return Ok(n.min(prompt.len().saturating_sub(1)));
-        }
-        Ok(0)
-    }
-
-    fn capture_l1(&mut self) {
-        self.remember_l1_tokens();
-        if self.loaded.tokens.is_empty() {
-            return;
-        }
-        let include_mtp = self.loaded.opts.use_mtp;
-        let fp8 = self.loaded.opts.fp8_trunk;
-        let cfg = self.loaded.cfg.clone();
-        let fingerprint = self.prefix.fingerprint();
-        let tokens = self.loaded.tokens.clone();
-        if let Ok(bridge) =
-            CudaEngineStateBridge::new(&mut self.loaded.engine, &cfg, fp8, include_mtp)
-        {
-            if let Ok(snap) = NemoChonkSnapshot::capture(&bridge, &tokens, fingerprint) {
-                let _ = self.prefix.put(snap);
-            }
-        }
-    }
-
     fn run_wire(
         &mut self,
         params: &GenerateParams,
@@ -1258,11 +1202,7 @@ impl NemoChonkBackend {
                 self.loaded.engine.max_seq_len()
             ));
         }
-        let mut reuse = self.maybe_restore_l1(&prompt)?;
-        if reuse == 0 {
-            self.loaded.reset()?;
-        }
-        reuse = self.loaded.prefix_reuse_len(&prompt);
+        let reuse = self.loaded.engine.prepare_prompt(&prompt)?;
         let mut stats = GenerateStats {
             prompt_tokens: prompt.len(),
             cached_tokens: reuse,
@@ -1333,6 +1273,15 @@ impl NemoChonkBackend {
         stats.completion_tokens = result.token_ids.len();
         stats.decode_tok_s = Some(result.decode_tok_s);
         stats.reasoning_tokens = chat.then_some(reasoning_tokens);
+        if result.mtp.rounds > 0 {
+            stats.accept_rate_pct = Some(if result.mtp.drafted_tokens > 0 {
+                100.0 * result.mtp.accepted_tokens as f64 / result.mtp.drafted_tokens as f64
+            } else {
+                0.0
+            });
+            stats.mean_k = Some(result.mtp.drafted_tokens as f64 / result.mtp.rounds as f64);
+            stats.accepted_per_round = Some(result.mtp.mean_accepted_per_round());
+        }
         if cancelled {
             stats.finish_reason = "cancelled".into();
         } else if result.token_ids.len() < params.max_tokens {
@@ -1377,39 +1326,26 @@ impl InferenceBackend for NemoChonkBackend {
         if !std::mem::take(&mut self.pending_checkpoint) {
             return false;
         }
-        self.capture_l1();
+        let _ = self.loaded.store_prefix();
         let Some(v2) = self.v2.as_mut() else {
             return false;
         };
-        if self.loaded.tokens.is_empty() {
+        if self.loaded.engine.resident_tokens().is_empty() {
             return false;
         }
-        let include_mtp = self.loaded.opts.use_mtp;
-        let fp8 = self.loaded.opts.fp8_trunk;
-        let cfg = self.loaded.cfg.clone();
-        let tokens = self.loaded.tokens.clone();
-        let identity = v2.identity.clone();
-        let Ok(bridge) = CudaEngineStateBridge::new(&mut self.loaded.engine, &cfg, fp8, include_mtp)
-        else {
+        let Ok(mut store) = v2.store.lock() else {
             return false;
         };
-        let Ok(adapter) = NemoChonkHybridAdapter::new(
-            bridge,
-            &cfg,
-            &identity,
-            tokens,
-            v2.meta.clone(),
-        ) else {
-            return false;
-        };
-        let spilled = v2
-            .store
-            .lock()
-            .ok()
-            .and_then(|mut store| store.enqueue_lru_spill(&adapter).ok())
-            .unwrap_or(false);
-        v2.meta = adapter.into_page_meta();
-        spilled
+        self.loaded
+            .engine
+            .save_v2_checkpoint(
+                &mut store,
+                None,
+                None,
+                None,
+                GuaranteeTier::BitwiseContinuation,
+            )
+            .is_ok()
     }
 
     fn multimodal_rejection(&self) -> Option<&'static str> {
@@ -1468,26 +1404,18 @@ impl InferenceBackend for NemoChonkBackend {
         if let Some(tag) = &req.tag {
             validate_checkpoint_tag(tag)?;
         }
-        if self.loaded.tokens.is_empty() {
+        if self.loaded.engine.resident_tokens().is_empty() {
             return Err(CheckpointError::NotFound("no committed conversation".into()));
         }
-        let include_mtp = self.loaded.opts.use_mtp;
-        let fp8 = self.loaded.opts.fp8_trunk;
-        let cfg = self.loaded.cfg.clone();
-        let tokens = self.loaded.tokens.clone();
-        let identity = v2.identity.clone();
-        let bridge = CudaEngineStateBridge::new(&mut self.loaded.engine, &cfg, fp8, include_mtp)
-            .map_err(CheckpointError::Io)?;
-        let mut adapter = NemoChonkHybridAdapter::new(bridge, &cfg, &identity, tokens, v2.meta.clone())
-            .map_err(CheckpointError::Io)?;
         let mut store = v2
             .store
             .lock()
             .map_err(|_| CheckpointError::Busy("checkpoint store unavailable".into()))?;
-        let report = store
-            .save_pinned(&mut adapter, None, req.tag.as_deref(), model_tier(req.tier))
-            .map_err(checkpoint_error)?;
-        v2.meta = adapter.into_page_meta();
+        let report = self
+            .loaded
+            .engine
+            .save_v2_checkpoint(&mut store, None, req.tag.as_deref(), None, model_tier(req.tier))
+            .map_err(CheckpointError::Io)?;
         Ok(SaveCheckpointResponse {
             checkpoint: checkpoint_summary(&store, &v2.dir, report.ckpt_id, req.tag.clone())?,
             written_bytes: report.bytes_written,
@@ -1502,67 +1430,20 @@ impl InferenceBackend for NemoChonkBackend {
             return Err(CheckpointError::Unsupported);
         };
         let sel = selector(&req.selector)?;
-        let include_mtp = self.loaded.opts.use_mtp;
-        let fp8 = self.loaded.opts.fp8_trunk;
-        let cfg = self.loaded.cfg.clone();
-        let identity = v2.identity.clone();
-        let tokens = self.loaded.tokens.clone();
-        let bridge = CudaEngineStateBridge::new(&mut self.loaded.engine, &cfg, fp8, include_mtp)
-            .map_err(CheckpointError::Io)?;
-        let mut adapter = NemoChonkHybridAdapter::new(bridge, &cfg, &identity, tokens, v2.meta.clone())
-            .map_err(CheckpointError::Io)?;
-        let mut store = v2
+        let store = v2
             .store
             .lock()
             .map_err(|_| CheckpointError::Busy("checkpoint store unavailable".into()))?;
-        let allow_fallback = req.allow_context_fallback
-            || req.min_tier != CheckpointTierDto::BitwiseContinuation;
-        let requested = model_tier(req.min_tier);
-        let report = match store.restore_by_selector(sel, &mut adapter, requested, allow_fallback) {
-            Ok(report) => report,
-            Err(_) if allow_fallback && requested != GuaranteeTier::ContextOnly => {
-                drop(store);
-                v2.meta = adapter.into_page_meta();
-                let tokens = self.loaded.tokens.clone();
-                let bridge =
-                    CudaEngineStateBridge::new(&mut self.loaded.engine, &cfg, fp8, include_mtp)
-                        .map_err(CheckpointError::Io)?;
-                adapter = NemoChonkHybridAdapter::new(
-                    bridge,
-                    &cfg,
-                    &identity,
-                    tokens,
-                    v2.meta.clone(),
-                )
-                .map_err(CheckpointError::Io)?;
-                store = v2
-                    .store
-                    .lock()
-                    .map_err(|_| CheckpointError::Busy("checkpoint store unavailable".into()))?;
-                store
-                    .restore_by_selector(
-                        selector(&req.selector)?,
-                        &mut adapter,
-                        GuaranteeTier::ContextOnly,
-                        true,
-                    )
-                    .map_err(checkpoint_error)?
-            }
-            Err(err) => return Err(checkpoint_error(err)),
-        };
-        drop(store);
-        v2.meta = adapter.into_page_meta();
-        let committed = report.committed_tokens.clone();
-        // Wave 3A: replace this reprefill with engine.adopt_restored(committed).
-        self.loaded
-            .reset()
-            .and_then(|_| self.loaded.prefill_from(&committed, 0))
+        let report = self
+            .loaded
+            .engine
+            .restore_v2_checkpoint(&store, sel, model_tier(req.min_tier))
             .map_err(CheckpointError::Io)?;
         Ok(RestoreCheckpointResponse {
             id: report.ckpt_id.0,
-            tier: CheckpointTierDto::ContextOnly,
-            restored_tokens: 0,
-            reprefill_tokens: committed.len() as u32,
+            tier: wire_tier(report.achieved_tier),
+            restored_tokens: report.restored_tokens as u32,
+            reprefill_tokens: 0,
         })
     }
 
@@ -1899,5 +1780,71 @@ mod tests {
             StreamEvent::ToolCall { name, arguments, .. }
                 if name == "lookup" && arguments.contains("Paris")
         )));
+    }
+
+    #[test]
+    fn default_drafter_loads_mtp_unless_disabled() {
+        fn requested(drafter_none: bool, no_mtp: bool) -> bool {
+            !drafter_none && !no_mtp
+        }
+        assert!(requested(false, false));
+        assert!(!requested(true, false));
+        assert!(!requested(false, true));
+        assert!(!requested(true, true));
+        let opts = NemoChonkCliOptions::default();
+        assert!(opts.use_mtp);
+        assert_eq!(NEMOCHONK_MTP_DEPTH, 3);
+        assert!(!opts.no_shortlist);
+        assert_eq!(opts.shortlist_len, None);
+        assert!(crate::nemochonk_mtp(&crate::DrafterChoice::Auto, false).unwrap());
+        assert!(!crate::nemochonk_mtp(
+            &crate::DrafterChoice::Dflash2(Some("none".into())),
+            false
+        )
+        .unwrap());
+        assert!(crate::nemochonk_mtp(
+            &crate::DrafterChoice::Dflash2(Some("mtp".into())),
+            false
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn shortlist_sizing_caps_real_vocab_and_skips_tiny() {
+        assert_eq!(
+            nemochonk_shortlist_cap(131_072, None, false, false),
+            Some(DEFAULT_NEMOCHONK_SHORTLIST)
+        );
+        assert_eq!(
+            nemochonk_shortlist_cap(131_072, Some(8_192), false, false),
+            Some(8_192)
+        );
+        assert_eq!(nemochonk_shortlist_cap(131_072, None, true, false), None);
+        assert_eq!(nemochonk_shortlist_cap(131_072, None, false, true), None);
+        assert_eq!(nemochonk_shortlist_cap(512, None, false, false), None);
+        assert_eq!(
+            nemochonk_shortlist_cap(NEMOCHONK_SHORTLIST_VOCAB_GATE, None, false, false),
+            None
+        );
+        assert_eq!(
+            nemochonk_shortlist_cap(NEMOCHONK_SHORTLIST_VOCAB_GATE + 1, None, false, false),
+            Some(DEFAULT_NEMOCHONK_SHORTLIST)
+        );
+        assert_eq!(nemochonk_shortlist_cap(131_072, Some(131_072), false, false), None);
+        assert_eq!(nemochonk_shortlist_cap(131_072, Some(0), false, false), None);
+    }
+
+    #[test]
+    fn first_step_top20_logits_rank_descending() {
+        let logits = [0.1, 3.5, -1.0, 3.5, 2.0];
+        let top = top_k_logits(&logits, 5, 3);
+        assert_eq!(top, vec![(1, 3.5), (3, 3.5), (4, 2.0)]);
+        let stats = NemoChonkMtpStats {
+            drafted_tokens: 9,
+            accepted_tokens: 6,
+            rounds: 3,
+        };
+        assert_eq!(stats.mean_accepted_per_round(), 2.0);
+        assert!(format_mtp_stats(stats).contains("mean accepted/round 2.00"));
     }
 }
