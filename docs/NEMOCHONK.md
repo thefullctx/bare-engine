@@ -136,6 +136,25 @@ behind `flock -x /tmp/bare-gpu.lock` and refuses to run over a live
 `bare serve` unless `--allow-live-serve` is given. `--dry-run` never takes the
 lock.
 
+### Benchmarking prefill & TTFT
+
+`scripts/bench_nemochonk_prefill.sh` runs `bare bench` once per requested
+prompt length and drafter mode (`none`, then `mtp` for `--drafter both`),
+parses each run's `--json-out` JSON with `python3`, and prints a summary
+table (`Prompt | Mode | TTFT (ms) | Prefill (tok/s) | Decode (tok/s) |
+Acc/Rd | Hash`). Prompts are deterministic synthetic text passed via
+`--prompt` (the word `hello ` repeated the requested number of times);
+`bare bench` has no `--prompt-file`, `--raw`, or `--max-tokens`, and the
+actual `prompt_tokens` is taken from the bench JSON output. Execute mode
+serialises behind `/tmp/bare-gpu.lock` and refuses to run while a live
+`bare serve` holds the GPU unless `--allow-live-serve` is given.
+
+```sh
+scripts/bench_nemochonk_prefill.sh --dry-run
+scripts/bench_nemochonk_prefill.sh --dry-run --allow-live-serve --lengths 30,506 --drafter mtp
+scripts/bench_nemochonk_prefill.sh --lengths 30,128,506,2048,4052,8192 --drafter both --json-out /tmp/nemochonk-prefill.json
+```
+
 ## Measured GB10 Performance
 
 Measured on `d381` (NVIDIA GB10, `NemoChonk-Nano-95B-A7B-Preview`, BF16 trunk,
