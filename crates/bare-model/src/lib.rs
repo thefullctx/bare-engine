@@ -13,6 +13,7 @@ pub mod model_engine;
 pub mod muse_glimmer;
 pub mod nemochonk_cache;
 pub mod nemochonk_config;
+pub mod nemochonk_cuda;
 pub mod nemochonk_kv;
 pub mod nemochonk_mxfp8;
 pub mod nemochonk_protocol;
