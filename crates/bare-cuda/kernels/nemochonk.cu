@@ -1,5 +1,6 @@
 // NemoChonk-Nano kernels for GB10 (sm_121a): this file holds the wide residual and the norms;
-// the headers hold the linears, the Gated DeltaProduct and sparse-attention mixers, and the MoE.
+// the headers hold the linears, the Gated DeltaProduct and sparse-attention mixers, the MoE
+// and the MTP drafter's extras.
 //
 // Conventions:
 // - Activations and dense weights are BF16. Norm weights, convolution taps, gate logits and
@@ -14,6 +15,7 @@
 #include "nemochonk_dsa.cuh"
 #include "nemochonk_gdp.cuh"
 #include "nemochonk_moe.cuh"
+#include "nemochonk_mtp.cuh"
 
 #define NC_MAX_STREAMS 4
 

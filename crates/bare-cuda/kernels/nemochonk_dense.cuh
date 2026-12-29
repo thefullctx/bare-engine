@@ -159,7 +159,8 @@ extern "C" __global__ void __launch_bounds__(256)
             }
 }
 
-// {id, max} of one logits row; the lowest index wins ties. Blocks merge their results in
+// {id, max} of one logits row; the lowest index wins ties. With `ids` the row is a shortlist and
+// the winner's ids[index] is written, so ascending ids keep the lowest token. Blocks merge their results in
 // `scratch` (u64 best, u32 blocks done), which starts zeroed; the last block writes `out` and
 // zeroes it again. grid ceil(V / 4096), block 256.
 struct NcArgmax {
@@ -172,7 +173,7 @@ struct NcArgmaxScratch {
 };
 
 extern "C" __global__ void nemochonk_argmax_f32(const float* __restrict__ logits, int V, NcArgmaxScratch* scratch,
-                                                NcArgmax* out) {
+                                                NcArgmax* out, const int* ids) {
     __shared__ unsigned long long red[32];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int base = blockIdx.x * 4096, end = min(base + 4096, V);
@@ -198,7 +199,7 @@ extern "C" __global__ void nemochonk_argmax_f32(const float* __restrict__ logits
     __threadfence();
     best = *const_cast<volatile unsigned long long*>(&scratch->best);
     const int id = best ? (int)~(uint32_t)best : 0;
-    out->id = id;
+    out->id = ids ? ids[id] : id;
     out->value = logits[id];
     scratch->best = 0;
     scratch->done = 0;
