@@ -374,8 +374,8 @@ def build_tekken(vocab_size: int) -> dict:
     num_special = 100
     special = []
     for i in range(num_special):
-        special.append({"id": i, "token": SPECIAL_TOKENS.get(i, f"<SPECIAL_{i}>"),
-                        "is_control": True})
+        special.append({"rank": i, "token_str": SPECIAL_TOKENS.get(i, f"<SPECIAL_{i}>"),
+                        "is_control": i not in (34, 35)})
     num_regular = vocab_size - num_special
     vocab = []
     for r in range(num_regular):
@@ -389,7 +389,8 @@ def build_tekken(vocab_size: int) -> dict:
     return {
         "config": {
             "pattern": r"(?s:\S+)",
-            "num_vocab_tokens": num_regular,
+            "num_vocab_tokens": vocab_size,
+            "default_vocab_size": vocab_size,
             "default_num_special_tokens": num_special,
             "version": "v15",
         },
