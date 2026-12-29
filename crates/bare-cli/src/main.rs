@@ -68,6 +68,9 @@ mod xray_tap;
 mod cache_v2_cli;
 mod checkpoint_http;
 mod chat_checkpoints;
+#[allow(dead_code)]
+#[path = "vmm_cli.rs"]
+mod vmm_cli;
 use workspace_index::CodrafterFlags;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
