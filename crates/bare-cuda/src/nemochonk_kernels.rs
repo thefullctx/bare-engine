@@ -353,7 +353,9 @@ pub struct NemoChonkKernels {
     indexer_score: *mut c_void,
     indexer_topk: *mut c_void,
     attn_fp8: *mut c_void,
+    attn_fp8_tc: *mut c_void,
     attn_bf16: *mut c_void,
+    attn_bf16_tc: *mut c_void,
     router: *mut c_void,
     moe_align: *mut c_void,
     moe_align_n: *mut c_void,
@@ -413,7 +415,9 @@ impl NemoChonkKernels {
             indexer_score: get("indexer_score")?,
             indexer_topk: get("indexer_topk")?,
             attn_fp8: get("dsa_mqa_attn_fp8")?,
+            attn_fp8_tc: get("dsa_mqa_attn_fp8_tc")?,
             attn_bf16: get("dsa_mqa_attn_bf16")?,
+            attn_bf16_tc: get("dsa_mqa_attn_bf16_tc")?,
             router: get("router_topk_sigmoid_bias")?,
             moe_align: get("moe_align")?,
             moe_align_n: get("moe_align_n")?,
@@ -1081,7 +1085,7 @@ impl NemoChonkKernels {
         y: u64,
         rows: usize,
     ) -> Result<(), CudaError> {
-        self.attn(stream, self.attn_fp8, input, pos, y, rows)
+        self.attn(stream, self.attn_fp8, self.attn_fp8_tc, input, pos, y, rows)
     }
 
     /// Multi-query attention over a BF16 cache, `y [rows, heads, head_dim]`.
@@ -1093,13 +1097,22 @@ impl NemoChonkKernels {
         y: u64,
         rows: usize,
     ) -> Result<(), CudaError> {
-        self.attn(stream, self.attn_bf16, input, pos, y, rows)
+        self.attn(
+            stream,
+            self.attn_bf16,
+            self.attn_bf16_tc,
+            input,
+            pos,
+            y,
+            rows,
+        )
     }
 
     fn attn(
         &self,
         stream: &CudaStream,
         func: *mut c_void,
+        func_tc: *mut c_void,
         input: MqaIn,
         pos: u64,
         y: u64,
@@ -1112,10 +1125,16 @@ impl NemoChonkKernels {
             head_dim <= MAX_HEAD_DIM && head_dim.is_multiple_of(8) && input.ld_q.is_multiple_of(8),
             || format!("attn: {input:?}"),
         )?;
+        let use_tc = rows > GEMV_ROWS && heads == 16 && head_dim.is_multiple_of(16);
+        let (target, grid) = if use_tc {
+            (func_tc, (rows as u32, 1))
+        } else {
+            (func, (heads as u32, rows as u32))
+        };
         self.launch(
             stream,
-            func,
-            (heads as u32, rows as u32),
+            target,
+            grid,
             256,
             0,
             [
@@ -2372,6 +2391,118 @@ mod tests {
             assert_eq!(argmax(&full), Some(winner), "{vocab} rows: BF16");
             assert_eq!(argmax(&q4), Some(winner), "{vocab} rows: Q4");
             assert_eq!(q4[zero], 0.0, "{vocab} rows: zero row");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_dsa_mqa_attn_tc_matches_scalar() {
+        let g = Gpu::new();
+        let (heads, hd, rows, topk, prefix) = (16, 256, 24, 32, 40);
+        let mut next = random(11);
+        let mut noise = |n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|_| f32::from_bits((bf16((next() % 4096) as f32 / 2048.0 - 1.0) as u32) << 16))
+                .collect()
+        };
+        let total = prefix + rows;
+        let (k, v, q) = (
+            noise(total * hd),
+            noise(total * hd),
+            noise(rows * heads * hd),
+        );
+        let [d_k, d_v, d_q] = [&k, &v, &q].map(|x| g.upload_bf16(x));
+        let pos_all = g.upload([0i32.to_le_bytes()].into_iter());
+        let ptr = DeviceBuffer::as_device_ptr;
+        let pick = |r: usize, i: usize| (i * 3 + r) % (prefix + r + 1);
+        let selected = (0..rows).flat_map(|r| (0..topk).map(move |i| pick(r, i) as i32));
+        let selected = g.upload(selected.map(i32::to_le_bytes));
+        let pos_sparse = g.upload([(prefix as i32).to_le_bytes()].into_iter());
+        let scale = (hd as f64).powf(-0.5) as f32;
+
+        // BF16 cache
+        let bf16_cache = DeviceBuffer::alloc(total * 4 * hd).unwrap();
+        g.k.kv_write_bf16(
+            &g.st,
+            ptr(&d_k),
+            ptr(&d_v),
+            hd,
+            ptr(&bf16_cache),
+            ptr(&pos_all),
+            total,
+            hd,
+        )
+        .unwrap();
+        // FP8 cache
+        let fp8_cache = DeviceBuffer::alloc(total * fp8_kv_row_bytes(hd)).unwrap();
+        g.k.kv_write_fp8(
+            &g.st,
+            ptr(&d_k),
+            ptr(&d_v),
+            hd,
+            ptr(&fp8_cache),
+            ptr(&pos_all),
+            total,
+            hd,
+        )
+        .unwrap();
+        g.st.synchronize().unwrap();
+
+        for (label, cache, scalar_fn, tc_fn) in [
+            ("bf16", ptr(&bf16_cache), g.k.attn_bf16, g.k.attn_bf16_tc),
+            ("fp8", ptr(&fp8_cache), g.k.attn_fp8, g.k.attn_fp8_tc),
+        ] {
+            for (regime, pos, n_rows) in [
+                ("dense", ptr(&pos_all), rows),
+                ("sparse", ptr(&pos_sparse), rows),
+            ] {
+                let out_scalar = DeviceBuffer::alloc(n_rows * heads * hd * 2).unwrap();
+                let out_tc = DeviceBuffer::alloc(n_rows * heads * hd * 2).unwrap();
+                let make_args = |y: u64| {
+                    [
+                        Arg::P(ptr(&d_q)),
+                        long(heads * hd),
+                        Arg::P(cache),
+                        Arg::P(ptr(&selected)),
+                        int(topk),
+                        Arg::P(pos),
+                        Arg::P(y),
+                        int(n_rows),
+                        int(heads),
+                        int(hd),
+                        Arg::F(scale),
+                    ]
+                };
+                g.k.launch(
+                    &g.st,
+                    scalar_fn,
+                    (heads as u32, n_rows as u32),
+                    256,
+                    0,
+                    make_args(ptr(&out_scalar)),
+                )
+                .unwrap();
+                g.k.launch(
+                    &g.st,
+                    tc_fn,
+                    (n_rows as u32, 1),
+                    256,
+                    0,
+                    make_args(ptr(&out_tc)),
+                )
+                .unwrap();
+                let (got_scalar, got_tc) = (g.download_bf16(&out_scalar), g.download_bf16(&out_tc));
+                let worst = got_scalar
+                    .iter()
+                    .zip(&got_tc)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                eprintln!("dsa mqa {label} {regime}: max |diff| {worst:.6}");
+                assert!(
+                    worst < 5e-3,
+                    "dsa mqa {label} {regime}: max |diff| {worst}"
+                );
+            }
         }
     }
 }
