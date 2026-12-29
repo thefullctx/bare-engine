@@ -19,7 +19,9 @@ use crate::nemochonk_cache::{checkpoint_fingerprint, NemoChonkPrefixCache, NemoC
 use crate::nemochonk_config::NemoChonkConfig;
 use crate::nemochonk_cuda::{NemoChonkCudaEngine, NemoChonkCudaOptions, PREFILL_ROWS};
 use crate::nemochonk_kv::{NemoChonkGdpSnapshot, NemoChonkKvLayout, NEMOCHONK_PAGE_TOKENS};
-use crate::nemochonk_mtp::{accepted_drafts, verify_row, NemoChonkMtpDrafter, MAX_DRAFT_DEPTH};
+use crate::nemochonk_mtp::{
+    accepted_drafts, verify_row, DraftHeadRef, NemoChonkMtpDrafter, Q4DraftHead, MAX_DRAFT_DEPTH,
+};
 use crate::nemochonk_v2::{NemoChonkCompatIdentity, NemoChonkHybridAdapter, NemoChonkStateDevice};
 use crate::prefix_cache::ssd_cache::format::{CkptId, ExecModeWire, GuaranteeTier, SamplerWire};
 use crate::prefix_cache::ssd_cache::page_state::PageMetaTable;
@@ -127,7 +129,9 @@ pub struct NemoChonkEngine {
     drafter: Option<NemoChonkMtpDrafter>,
     tokenizer: TekkenTokenizer,
     depth: usize,
+    /// At most one of `shortlist` and `q4_head` is set.
     shortlist: Option<DeviceBuffer>,
+    q4_head: Option<Q4DraftHead>,
     layout: NemoChonkKvLayout,
     fingerprint: [u8; 32],
     cache: Option<NemoChonkPrefixCache>,
@@ -192,6 +196,7 @@ impl NemoChonkEngine {
             tokenizer,
             depth,
             shortlist: None,
+            q4_head: None,
             fingerprint,
             cache,
             pages: page_table(max_seq_len),
@@ -246,17 +251,42 @@ impl NemoChonkEngine {
 
     /// Limits drafts to `token_ids` (ascending), which makes the drafter's LM head cheaper.
     /// `None` drafts from the whole vocabulary. The output does not depend on it: the target
-    /// always verifies over the whole vocabulary.
+    /// always verifies over the whole vocabulary. A shortlist replaces the Q4 draft head.
     pub fn set_shortlist(&mut self, token_ids: Option<&[u32]>) -> Result<(), String> {
         let drafter = self.drafter.as_ref();
         self.shortlist = match token_ids {
             None => None,
             Some(ids) => {
                 let drafter = drafter.ok_or("a draft shortlist needs the MTP drafter")?;
-                Some(drafter.upload_shortlist(ids)?)
+                let ids = drafter.upload_shortlist(ids)?;
+                self.q4_head = None;
+                Some(ids)
             }
         };
         Ok(())
+    }
+
+    /// Drafts with a Q4 copy of the LM head over the whole vocabulary, quantized here on the
+    /// GPU, or stops doing so. It replaces a shortlist. The output does not depend on it: the
+    /// target always verifies with its own BF16 head.
+    pub fn set_q4_draft_head(&mut self, enabled: bool) -> Result<(), String> {
+        if !enabled {
+            self.q4_head = None;
+            return Ok(());
+        }
+        // The head depends on the weights alone, so one that exists is still right.
+        if self.q4_head.is_none() {
+            let drafter = self.drafter.as_ref();
+            let drafter = drafter.ok_or("a Q4 draft head needs the MTP drafter")?;
+            self.q4_head = Some(drafter.build_q4_head()?);
+        }
+        self.shortlist = None;
+        Ok(())
+    }
+
+    /// Whether drafts come from the Q4 head.
+    pub fn has_q4_draft_head(&self) -> bool {
+        self.q4_head.is_some()
     }
 
     // ------------------------------------------------------------------------ steps
@@ -302,7 +332,12 @@ impl NemoChonkEngine {
     fn draft(&mut self, anchor: u32, depth: usize) -> Result<Vec<u32>, String> {
         let drafter = self.drafter.as_mut().ok_or("no MTP drafter")?;
         let hidden = self.target.last_hidden_device_ptr();
-        drafter.draft_chain(anchor, hidden, depth, self.shortlist.as_ref())
+        let head = match (&self.q4_head, &self.shortlist) {
+            (Some(head), _) => DraftHeadRef::Q4(head),
+            (None, Some(ids)) => DraftHeadRef::Shortlist(ids),
+            (None, None) => DraftHeadRef::Full,
+        };
+        drafter.draft_chain_with_head(anchor, hidden, depth, head)
     }
 
     /// Feeds one token without drafting. Expects a settled state.
@@ -924,9 +959,19 @@ pub(crate) mod tests {
     // --- GPU ---
 
     fn load(load_mtp: bool, prefix_cache_bytes: usize) -> NemoChonkEngine {
+        let use_cuda_graph = NemoChonkCudaOptions::default().use_cuda_graph;
+        load_with(load_mtp, prefix_cache_bytes, use_cuda_graph)
+    }
+
+    fn load_with(
+        load_mtp: bool,
+        prefix_cache_bytes: usize,
+        use_cuda_graph: bool,
+    ) -> NemoChonkEngine {
         let opts = NemoChonkEngineOptions {
             cuda: NemoChonkCudaOptions {
                 max_seq_len: 1024,
+                use_cuda_graph,
                 ..Default::default()
             },
             load_mtp,
@@ -991,6 +1036,51 @@ pub(crate) mod tests {
             stats.mean_accepted_per_round()
         );
         assert!(stats.accepted_tokens > 0, "no draft was ever accepted");
+    }
+
+    /// Drafting with the Q4 head changes no token, with and without captured graphs, and also
+    /// right after another head was in use.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_engine_q4_draft_head_is_lossless_realdims() {
+        let mut plain = load(false, 0);
+        assert!(plain.set_q4_draft_head(true).is_err());
+        assert!(!plain.has_q4_draft_head());
+        let greedy = SamplingParams::default();
+        let prompts = [1, 7, 60, 530].map(prompt);
+        let want = prompts
+            .each_ref()
+            .map(|prompt| generate(&mut plain, prompt, &greedy));
+        for use_cuda_graph in [false, true] {
+            let mut mtp = load_with(true, 0, use_cuda_graph);
+            let mut q4_rounds = 0;
+            for (prompt, want) in prompts.iter().zip(&want) {
+                let label = format!("graph={use_cuda_graph}, {} prompt tokens", prompt.len());
+                mtp.set_q4_draft_head(true).unwrap();
+                assert!(mtp.has_q4_draft_head() && mtp.shortlist.is_none());
+                let before = mtp.mtp_stats().rounds;
+                assert_eq!(&generate(&mut mtp, prompt, &greedy), want, "{label}: Q4");
+                q4_rounds += mtp.mtp_stats().rounds - before;
+
+                mtp.set_shortlist(Some(&want[..1])).unwrap();
+                assert!(!mtp.has_q4_draft_head() && mtp.shortlist.is_some());
+                let got = generate(&mut mtp, prompt, &greedy);
+                assert_eq!(&got, want, "{label}: shortlist");
+
+                mtp.set_q4_draft_head(true).unwrap();
+                assert_eq!(
+                    &generate(&mut mtp, prompt, &greedy),
+                    want,
+                    "{label}: Q4 again"
+                );
+
+                mtp.set_q4_draft_head(false).unwrap();
+                assert!(!mtp.has_q4_draft_head() && mtp.shortlist.is_none());
+                assert_eq!(&generate(&mut mtp, prompt, &greedy), want, "{label}: BF16");
+            }
+            eprintln!("graph={use_cuda_graph}: {:?}", mtp.mtp_stats());
+            assert!(q4_rounds > 0, "graph={use_cuda_graph}: nothing was drafted");
+        }
     }
 
     /// The logits and the position follow the consumed tokens, also in the middle of a round,

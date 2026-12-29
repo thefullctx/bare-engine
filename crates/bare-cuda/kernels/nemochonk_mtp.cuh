@@ -113,3 +113,74 @@ extern "C" __global__ void __launch_bounds__(256)
         if (lane == 0 && s0 + i < S) y[s0 + i] = v;
     }
 }
+
+// Symmetric Q4 of W [V, K] in groups of 32 columns: q = clamp(rint(w / scale), -7, 7) + 8 with
+// scale = bf16(max|w| / 7), and 0 for a group of zeros. packed [V, K / 2] holds element 2j in
+// the low nibble of byte j and 2j + 1 in the high one; scales is [V, K / 32]. A warp does one
+// group. grid ceil(V * (K / 32) / 8), block 256.
+extern "C" __global__ void __launch_bounds__(256)
+    nemochonk_quantize_lm_head_q4(const bf16* __restrict__ W, uint8_t* __restrict__ packed, bf16* __restrict__ scales,
+                                  int V, int K) {
+    const int l = threadIdx.x & 31, G = K / 32;
+    const long long idx = (long long)blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (idx >= (long long)V * G) return;
+    const long long v = idx / G;
+    const int g = (int)(idx % G);
+    const float w = bf(W[v * K + g * 32 + l]);
+    const bf16 sc_bf = f2bf(warp_max(fabsf(w)) / 7.0f);
+    const float sc = bf(sc_bf);
+    const float inv = sc > 0.0f ? 1.0f / sc : 0.0f;
+    const int q = max(-7, min(7, (int)rintf(w * inv))) + 8;
+    const int q_hi = __shfl_down_sync(0xFFFFFFFFu, q, 1);
+    if ((l & 1) == 0) packed[v * (K / 2) + g * 16 + (l >> 1)] = (uint8_t)((q & 0xF) | ((q_hi & 0xF) << 4));
+    if (l == 0) scales[idx] = sc_bf;
+}
+
+// y[v] = W[v] . h in FP32 for one hidden state h [K], with W from nemochonk_quantize_lm_head_q4.
+// A warp takes 4 rows, a lane every 32nd group. Shared memory: 4 K bytes. grid ceil(V / 32),
+// block 256.
+extern "C" __global__ void __launch_bounds__(256)
+    nemochonk_lm_head_q4_f32(const bf16* __restrict__ h, const uint8_t* __restrict__ packed,
+                             const bf16* __restrict__ scales, float* __restrict__ y, int V, int K) {
+    extern __shared__ __align__(16) float hs[];
+    for (int k = threadIdx.x * 8; k < K; k += blockDim.x * 8) {
+        float f[8];
+        load8(h + k, f);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) hs[k + i] = f[i];
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31, v0 = blockIdx.x * 32 + (threadIdx.x >> 5) * 4, G = K / 32;
+    if (v0 >= V) return;
+    float acc[4] = {};
+    for (int g = lane; g < G; g += 32) {
+        uint4 p[4];
+        float sc[4], dot[4] = {};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const long long v = v0 + i;
+            const bool live = v < V;
+            p[i] = live ? __ldg(reinterpret_cast<const uint4*>(packed + v * (K / 2) + g * 16)) : make_uint4(0, 0, 0, 0);
+            sc[i] = live ? bf(__ldg(scales + v * G + g)) : 0.0f;
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const float x = hs[g * 32 + j * 8 + t];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t word = j == 0 ? p[i].x : j == 1 ? p[i].y : j == 2 ? p[i].z : p[i].w;
+                    dot[i] = fmaf((float)((int)((word >> (4 * t)) & 0xFu) - 8), x, dot[i]);
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[i] = fmaf(dot[i], sc[i], acc[i]);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float v = warp_sum(acc[i]);
+        if (lane == 0 && v0 + i < V) y[v0 + i] = v;
+    }
+}

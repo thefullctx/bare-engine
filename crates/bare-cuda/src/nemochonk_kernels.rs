@@ -38,6 +38,8 @@ pub const ARGMAX_SCRATCH_BYTES: usize = 16;
 pub const MOE_JOB_BYTES: usize = 16;
 
 const MOE_JOB_PAIRS: usize = 8;
+/// Columns that share a scale in the Q4 LM head.
+const Q4_GROUP: usize = 32;
 /// Rows (or pairs per job) that each size of the decode kernels handles.
 const ROW_SIZES: [usize; 3] = [1, 4, 8];
 /// SMs of a GB10.
@@ -54,6 +56,11 @@ pub const fn fp8_kv_row_bytes(head_dim: usize) -> usize {
 /// Bytes of one FP8 indexer row: `[K e4m3 | scale f32]`.
 pub const fn indexer_row_bytes(index_dim: usize) -> usize {
     index_dim + 4
+}
+
+/// Bytes of a Q4 LM head's `(packed, scales)`: a nibble per weight, and a BF16 scale per 32.
+pub const fn q4_head_bytes(vocab: usize, dim: usize) -> (usize, usize) {
+    (vocab * (dim / 2), vocab * (dim / Q4_GROUP) * 2)
 }
 
 /// Most jobs [`NemoChonkKernels::moe_align`] can produce.
@@ -253,6 +260,12 @@ fn gemv_block(n: usize) -> usize {
     [256, 128].into_iter().find(fills).unwrap_or(64)
 }
 
+fn check_q4_head(what: &str, vocab: usize, dim: usize) -> Result<(), CudaError> {
+    ensure(vocab > 0 && dim > 0 && dim.is_multiple_of(Q4_GROUP), || {
+        format!("{what}: needs a vocabulary ({vocab}) and a dim ({dim}) in steps of {Q4_GROUP}")
+    })
+}
+
 fn ensure(ok: bool, what: impl FnOnce() -> String) -> Result<(), CudaError> {
     if ok {
         return Ok(());
@@ -294,6 +307,8 @@ pub struct NemoChonkKernels {
     mtp_concat_norm: *mut c_void,
     mtp_single_add: *mut c_void,
     lm_head_shortlist: *mut c_void,
+    quantize_lm_head_q4: *mut c_void,
+    lm_head_q4: *mut c_void,
     _module: CudaModule,
 }
 
@@ -345,6 +360,8 @@ impl NemoChonkKernels {
             mtp_concat_norm: get("mtp_concat_norm_bf16")?,
             mtp_single_add: get("mtp_single_add_rmsnorm_bf16")?,
             lm_head_shortlist: get("lm_head_shortlist_f32")?,
+            quantize_lm_head_q4: get("quantize_lm_head_q4")?,
+            lm_head_q4: get("lm_head_q4_f32")?,
             _module: module,
         })
     }
@@ -1296,6 +1313,55 @@ impl NemoChonkKernels {
         let grid = (blocks(n, 32), 1);
         self.launch(stream, self.lm_head_shortlist, grid, 256, 0, args)
     }
+
+    /// Quantizes the LM head `w_bf16 [vocab, dim]` to symmetric Q4 in groups of 32 columns:
+    /// `packed [vocab, dim / 2]` nibbles and `scales [vocab, dim / 32]`, [`q4_head_bytes`] in
+    /// all. `w_bf16` is only read.
+    pub fn quantize_lm_head_q4(
+        &self,
+        stream: &CudaStream,
+        w_bf16: u64,
+        packed: u64,
+        scales: u64,
+        vocab: usize,
+        dim: usize,
+    ) -> Result<(), CudaError> {
+        check_q4_head("quantize_lm_head_q4", vocab, dim)?;
+        let args = [
+            Arg::P(w_bf16),
+            Arg::P(packed),
+            Arg::P(scales),
+            int(vocab),
+            int(dim),
+        ];
+        let grid = (blocks(vocab * (dim / Q4_GROUP), 8), 1);
+        self.launch(stream, self.quantize_lm_head_q4, grid, 256, 0, args)
+    }
+
+    /// `y [vocab]` FP32: approximate logits of one hidden state `h [dim]` from a head that
+    /// [`Self::quantize_lm_head_q4`] wrote. For drafting only.
+    pub fn lm_head_q4(
+        &self,
+        stream: &CudaStream,
+        h: u64,
+        packed: u64,
+        scales: u64,
+        y: u64,
+        vocab: usize,
+        dim: usize,
+    ) -> Result<(), CudaError> {
+        check_q4_head("lm_head_q4", vocab, dim)?;
+        let args = [
+            Arg::P(h),
+            Arg::P(packed),
+            Arg::P(scales),
+            Arg::P(y),
+            int(vocab),
+            int(dim),
+        ];
+        let grid = (blocks(vocab, 32), 1);
+        self.launch(stream, self.lm_head_q4, grid, 256, dim * 4, args)
+    }
 }
 
 #[cfg(test)]
@@ -1308,6 +1374,15 @@ mod tests {
         assert_eq!(fp8_kv_row_bytes(256), 528);
         assert_eq!(fp8_kv_row_bytes(64), 136);
         assert_eq!(indexer_row_bytes(128), 132);
+    }
+
+    #[test]
+    fn q4_head_shapes() {
+        assert_eq!(q4_head_bytes(4096, 3072), (4096 * 1536, 4096 * 192));
+        assert!(check_q4_head("test", 1, 32).is_ok());
+        for (vocab, dim) in [(0, 32), (1, 0), (1, 48)] {
+            assert!(check_q4_head("test", vocab, dim).is_err(), "{vocab} {dim}");
+        }
     }
 
     #[test]
@@ -1880,5 +1955,58 @@ mod tests {
             .reduce(|a, b| if logit(b) > logit(a) { b } else { a })
             .unwrap();
         assert_eq!(u32::from_le_bytes(g.download::<4>(&best)[0]), want);
+    }
+    /// Q4 logits point the same way as the BF16 head's and choose the same token, also when the
+    /// last warp has fewer than 4 rows.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_q4_lm_head_matches_bf16_closely() {
+        let g = Gpu::new();
+        let (most, k, winner, zero) = (4096, 3072, 2741, 17);
+        let mut next = random(8);
+        let mut noise = |n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|_| (next() % 4096) as f32 / 1024.0 - 2.0)
+                .collect()
+        };
+        // One row leans towards the hidden state, enough to win clearly but too little to
+        // dominate the cosine. Another is zero, and so are its scales.
+        let (mut weight, h) = (noise(most * k), noise(k));
+        for (w, h) in weight[winner * k..][..k].iter_mut().zip(&h) {
+            *w += 0.2 * h;
+        }
+        weight[zero * k..][..k].fill(0.0);
+        let (d_weight, d_h) = (g.upload_bf16(&weight), g.upload_bf16(&h));
+        let ptr = DeviceBuffer::as_device_ptr;
+        let argmax = |y: &[f32]| (0..y.len()).max_by(|&a, &b| y[a].total_cmp(&y[b]));
+        for vocab in [most, most - 3] {
+            let (packed, scales) = q4_head_bytes(vocab, k);
+            let packed = DeviceBuffer::alloc(packed).unwrap();
+            let scales = DeviceBuffer::alloc(scales).unwrap();
+            let full = DeviceBuffer::alloc(vocab * 4).unwrap();
+            let q4 = DeviceBuffer::alloc(vocab * 4).unwrap();
+            let (x, y) = ((ptr(&d_h), k), (ptr(&full), vocab));
+            g.k.dense(&g.st, x, ptr(&d_weight), y, 1, vocab, k, DenseOut::F32)
+                .unwrap();
+            let (p, s) = (ptr(&packed), ptr(&scales));
+            g.k.quantize_lm_head_q4(&g.st, ptr(&d_weight), p, s, vocab, k)
+                .unwrap();
+            g.k.lm_head_q4(&g.st, ptr(&d_h), p, s, ptr(&q4), vocab, k)
+                .unwrap();
+            let floats = |buffer| -> Vec<f32> {
+                let bytes = g.download::<4>(buffer).into_iter();
+                bytes.map(f32::from_le_bytes).collect()
+            };
+            let (full, q4) = (floats(&full), floats(&q4));
+            let dot = |a: &[f32], b: &[f32]| -> f64 {
+                a.iter().zip(b).map(|(a, b)| *a as f64 * *b as f64).sum()
+            };
+            let cosine = dot(&full, &q4) / (dot(&full, &full) * dot(&q4, &q4)).sqrt();
+            eprintln!("{vocab} rows: cosine {cosine:.6}");
+            assert!(cosine > 0.995, "{vocab} rows: cosine {cosine}");
+            assert_eq!(argmax(&full), Some(winner), "{vocab} rows: BF16");
+            assert_eq!(argmax(&q4), Some(winner), "{vocab} rows: Q4");
+            assert_eq!(q4[zero], 0.0, "{vocab} rows: zero row");
+        }
     }
 }
