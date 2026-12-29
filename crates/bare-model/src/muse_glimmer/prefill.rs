@@ -1,11 +1,15 @@
 //! Wide prefill tiles, execution modes and the KV format of the global layers.
 use super::*;
 use bare_cuda::muse_glimmer_kernels::{Attention, FastProjection};
+use bare_cuda::vmm::{VmmBackingMode, VmmSlab, VmmSlabConfig, VmmSlabGroup, VmmSlabStats};
+use bare_cuda::{CudaDevice, CudaStream};
+use bare_runtime::vmm_budget::{VmmBudgetTracker, VmmCommitGuard, VmmReservationHandle};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Rows per prefill tile. Every tile reads all packed weights from DRAM once
 /// (14 GB), so this bounds the bandwidth cost per token.
@@ -39,12 +43,212 @@ enum WideTail {
     AllRows,
 }
 
+/// One VMM slab per global K plane and V plane. Pointers stay valid for the
+/// lifetime of the reservation; physical granules grow with the live prefix.
+pub(super) struct GlobalKvStorage {
+    slabs: VmmSlabGroup,
+    budget: Arc<VmmBudgetTracker>,
+    _reservation: Option<VmmReservationHandle>,
+    committed_tokens: usize,
+    format: KvFormat,
+    capacity: usize,
+    mode: VmmBackingMode,
+}
+
+/// Bytes of one BF16 global K or V row: two 128-wide heads.
+const BF16_GLOBAL_ROW_BYTES: usize = 512;
+/// Global K/V planes: one K and one V for each of the `L/4` NoPE layers.
+const GLOBAL_KV_PLANES: usize = 2 * (L / 4);
+
+/// Initial physical commit of one plane. BF16 rows occupy a contiguous prefix, so
+/// demand paging can start empty. NVFP4 stores E2M1 nibbles at `[0 .. pos * 128)`
+/// and E4M3 scales at `[capacity * 128 .. capacity * 128 + pos * 16)`; a prefix-only
+/// commit would fault on token 0, so the whole plane is committed up front.
+pub(super) fn global_kv_initial_bytes(format: KvFormat, plane_bytes: usize) -> usize {
+    match format {
+        KvFormat::Bf16 => 0,
+        KvFormat::Nvfp4 => plane_bytes,
+    }
+}
+
+/// Tokens a `.bssd` v2 restore writes: every full page plus the tail.
+#[cfg(test)]
+pub(super) fn restore_commit_tokens(
+    full_pages: usize,
+    page_tokens: usize,
+    tail_tokens: usize,
+) -> usize {
+    full_pages
+        .saturating_mul(page_tokens)
+        .saturating_add(tail_tokens)
+}
+
+impl GlobalKvStorage {
+    pub(super) fn allocate(
+        device: &CudaDevice,
+        format: KvFormat,
+        capacity: usize,
+        budget: Arc<VmmBudgetTracker>,
+        stream: Option<&CudaStream>,
+    ) -> Result<Self, String> {
+        if capacity == 0 {
+            return Err("Muse Glimmer global KV capacity must be at least 1".into());
+        }
+        let plane_bytes = format.plane_bytes(capacity);
+        if plane_bytes == 0 {
+            return Err("Muse Glimmer global KV plane is empty".into());
+        }
+        let initial_bytes = global_kv_initial_bytes(format, plane_bytes);
+        let ordinal = device.info().map_err(|e| e.to_string())?.ordinal;
+        let mut slabs = Vec::with_capacity(GLOBAL_KV_PLANES);
+        for _ in 0..GLOBAL_KV_PLANES {
+            slabs.push(
+                VmmSlab::new(
+                    device,
+                    VmmSlabConfig {
+                        device_ordinal: ordinal,
+                        max_bytes: plane_bytes,
+                        initial_bytes,
+                        granularity_bytes: None,
+                        zero_on_commit: true,
+                        allow_fallback: true,
+                    },
+                    stream,
+                )
+                .map_err(|e| e.to_string())?,
+            );
+        }
+        let slabs = VmmSlabGroup::new(slabs);
+        let stats = slabs.stats();
+        let reservation = budget
+            .register_reservation(stats.reserved_bytes as u64)
+            .map_err(|e| e.to_string())?;
+        // `VmmSlab::new` commits `initial_bytes` (and the eager fallback commits the
+        // whole plane) without the budget tracker, so charge that physical memory now.
+        if stats.committed_bytes > 0 {
+            budget
+                .try_reserve_commit(stats.committed_bytes as u64)
+                .map_err(|e| e.to_string())?
+                .confirm();
+        }
+        let mode = slabs
+            .slab(0)
+            .map(|s| s.mode())
+            .unwrap_or(VmmBackingMode::Vmm);
+        let committed_tokens = if format == KvFormat::Nvfp4 || stats.committed_bytes >= plane_bytes
+        {
+            capacity
+        } else {
+            0
+        };
+        Ok(Self {
+            slabs,
+            budget,
+            _reservation: Some(reservation),
+            committed_tokens,
+            format,
+            capacity,
+            mode,
+        })
+    }
+
+    /// Non-allocating placeholder so lane 0 can swap with the engine without a dummy slab.
+    pub(super) fn empty(format: KvFormat, capacity: usize, budget: Arc<VmmBudgetTracker>) -> Self {
+        Self {
+            slabs: VmmSlabGroup::new(Vec::new()),
+            budget,
+            _reservation: None,
+            committed_tokens: 0,
+            format,
+            capacity,
+            mode: VmmBackingMode::Vmm,
+        }
+    }
+
+    /// Stable `(k_ptr, v_ptr)` pairs, one per global layer.
+    pub(super) fn plane_ptrs(&self) -> Vec<[u64; 2]> {
+        self.slabs
+            .device_ptrs()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| [pair[0], pair[1]])
+            .collect()
+    }
+
+    pub(super) fn ensure_committed_tokens(
+        &mut self,
+        needed_tokens: usize,
+        stream: Option<&CudaStream>,
+    ) -> Result<usize, String> {
+        if needed_tokens > self.capacity {
+            return Err(format!(
+                "Muse Glimmer global KV needs {needed_tokens} tokens, capacity is {}",
+                self.capacity
+            ));
+        }
+        if self.format == KvFormat::Nvfp4 {
+            return Ok(0);
+        }
+        if needed_tokens <= self.committed_tokens || self.slabs.is_empty() {
+            return Ok(0);
+        }
+        let needed_bytes = needed_tokens
+            .checked_mul(BF16_GLOBAL_ROW_BYTES)
+            .ok_or("Muse Glimmer global KV commit size overflow")?;
+        let delta = self
+            .slabs
+            .ensure_all_committed_guarded(
+                needed_bytes,
+                stream,
+                |delta| self.budget.try_reserve_commit(delta as u64),
+                VmmCommitGuard::confirm,
+            )
+            .map_err(|e| e.to_string())?;
+        self.committed_tokens = needed_tokens;
+        Ok(delta)
+    }
+
+    pub(super) fn reserved_bytes(&self) -> usize {
+        self.slabs.stats().reserved_bytes
+    }
+    pub(super) fn committed_bytes(&self) -> usize {
+        self.slabs.stats().committed_bytes
+    }
+    pub(super) fn stats(&self) -> VmmSlabStats {
+        self.slabs.stats()
+    }
+    pub(super) fn mode(&self) -> VmmBackingMode {
+        self.mode
+    }
+    pub(super) fn format(&self) -> KvFormat {
+        self.format
+    }
+    pub(super) fn capacity(&self) -> usize {
+        self.capacity
+    }
+    pub(super) fn budget(&self) -> &Arc<VmmBudgetTracker> {
+        &self.budget
+    }
+}
+
+impl Drop for GlobalKvStorage {
+    fn drop(&mut self) {
+        let freed = self.committed_bytes();
+        // Unmap and release granules before returning them to the budget.
+        self.slabs = VmmSlabGroup::new(Vec::new());
+        if freed > 0 {
+            self.budget.record_decommit(freed as u64);
+        }
+    }
+}
+
 pub(super) struct PrefillOptions {
     pub(super) mode: ExecMode,
     format: KvFormat,
     /// K and V planes of the global layers. The rings stay in the main arena.
-    pub(super) global_kv: UnifiedArena,
-    guard: MemoryGuard,
+    pub(super) global_kv: GlobalKvStorage,
+    device_ordinal: i32,
 }
 
 pub(super) fn global_kv_bytes(format: KvFormat, capacity: usize) -> usize {
@@ -52,21 +256,31 @@ pub(super) fn global_kv_bytes(format: KvFormat, capacity: usize) -> usize {
 }
 
 impl PrefillOptions {
-    pub(super) fn allocate(guard: &MemoryGuard, capacity: usize) -> Result<Self, String> {
+    pub(super) fn allocate(
+        device: &CudaDevice,
+        capacity: usize,
+        budget: Arc<VmmBudgetTracker>,
+        stream: Option<&CudaStream>,
+    ) -> Result<Self, String> {
         let format = KvFormat::default();
+        let device_ordinal = device.info().map_err(|e| e.to_string())?.ordinal;
         Ok(Self {
             mode: ExecMode::default(),
             format,
-            global_kv: UnifiedArena::allocate_device(global_kv_bytes(format, capacity), guard)
-                .map_err(|e| e.to_string())?,
-            guard: guard.clone(),
+            global_kv: GlobalKvStorage::allocate(device, format, capacity, budget, stream)?,
+            device_ordinal,
         })
     }
     pub(super) fn format(&self) -> KvFormat {
         self.format
     }
+    /// Eager arena bytes that `MuseGlimmerConfig::arena_bytes` included for global KV.
+    /// This is the 256-byte aligned plane size, not the 2 MiB VMM reservation.
     pub(super) fn global_kv_bytes(&self) -> usize {
-        self.global_kv.capacity_bytes()
+        global_kv_bytes(self.global_kv.format(), self.global_kv.capacity())
+    }
+    pub(super) fn device_ordinal(&self) -> i32 {
+        self.device_ordinal
     }
 }
 
@@ -111,22 +325,47 @@ impl MuseGlimmerEngine {
         self.reset_caches()?;
         // Graphs hold the addresses of the old planes.
         self.drop_graphs()?;
-        let bytes = global_kv_bytes(format, capacity(self.max_seq_len, 0.));
-        let mut arena =
-            UnifiedArena::allocate_device(bytes, &self.prefill.guard).map_err(|e| e.to_string())?;
+        let cap = capacity(self.max_seq_len, 0.);
+        let device = CudaDevice::get(self.prefill.device_ordinal()).map_err(|e| e.to_string())?;
+        let budget = self.prefill.global_kv.budget().clone();
+        let storage = GlobalKvStorage::allocate(&device, format, cap, budget, Some(&self.stream))?;
+        let ptrs = storage.plane_ptrs();
+        let mut planes = ptrs.into_iter();
         for l in self.layers.iter_mut().filter(|l| l.theta == 0.) {
-            for plane in [&mut l.keys, &mut l.values] {
-                *plane = arena
-                    .alloc_aligned(format.plane_bytes(l.capacity as usize), DEFAULT_ARENA_ALIGN)
-                    .map_err(|e| e.to_string())?
-                    .device_ptr;
-            }
+            let [keys, values] = planes
+                .next()
+                .ok_or("Muse Glimmer global KV is missing a plane")?;
+            l.keys = keys;
+            l.values = values;
         }
-        self.prefill.global_kv = arena;
+        if planes.next().is_some() {
+            return Err("Muse Glimmer global KV has extra planes".into());
+        }
+        self.prefill.global_kv = storage;
         self.prefill.format = format;
         let table = ring_table(&self.layers, format);
         bare_cuda::copy_to_device_sync(self.rings, &table).map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Commit global KV through `needed_tokens` before a kernel or restore writes those rows.
+    pub(crate) fn ensure_global_kv_committed(
+        &mut self,
+        needed_tokens: usize,
+    ) -> Result<(), String> {
+        self.prefill
+            .global_kv
+            .ensure_committed_tokens(needed_tokens, Some(&self.stream))?;
+        Ok(())
+    }
+
+    pub(crate) fn vmm_commit_error(message: String) -> CudaError {
+        CudaError {
+            code: 1,
+            name: "CUDA_ERROR_INVALID_VALUE".into(),
+            message,
+            op: "ensure_global_kv_committed",
+        }
     }
 
     pub fn nvfp4_kv(&self) -> bool {
@@ -256,9 +495,7 @@ impl MuseGlimmerEngine {
         // NVFP4 dequantization amortizes across rows. The specialized BF16
         // split16 remains faster on local rings. Graphs must never select
         // a kernel using the capture-time position.
-        if format == KvFormat::Nvfp4 && (10..=16).contains(&rows)
-            && (a.step != 0 || a.pos > 512)
-        {
+        if format == KvFormat::Nvfp4 && (10..=16).contains(&rows) && (a.step != 0 || a.pos > 512) {
             return mg.gqa_tree(s, &a, format, rows);
         }
         mg.gqa_attention(s, &a, format, rows, !is_wide(rows))
@@ -308,12 +545,7 @@ impl MuseGlimmerEngine {
         )
     }
 
-    fn forward_wide_rows(
-        &self,
-        tokens: &[u32],
-        pos: u32,
-        tail: WideTail,
-    ) -> Result<(), CudaError> {
+    fn forward_wide_rows(&self, tokens: &[u32], pos: u32, tail: WideTail) -> Result<(), CudaError> {
         let rows = tokens.len() as u32;
         let [x, norm, tmp, q, k, v, gate, attn, ff, up, quant, _] = self.scratch;
         let row = |p: u64, width: usize, i: u32| p + (i as usize * width * 2) as u64;
@@ -365,9 +597,7 @@ impl MuseGlimmerEngine {
                 out.tap = 0;
             } else {
                 out.w = self.layers[index + 1].norms[0];
-                if let (Some(d), Some(tap)) =
-                    (&self.draft, TAPS.iter().position(|&i| i == index))
-                {
+                if let (Some(d), Some(tap)) = (&self.draft, TAPS.iter().position(|&i| i == index)) {
                     out.tap = d.taps + (tap * H * 2) as u64;
                 }
             }
@@ -404,7 +634,17 @@ impl MuseGlimmerEngine {
             mg.embed_norm(s, 0, tile, w, sc, g, x, out, ids.len() as u32)?;
         }
         self.splice_at(x, pos as usize, tokens.len())?;
-        mg.norm(s, x, first, norm, H as u32, tokens.len() as u32, 1e-5, true, false)
+        mg.norm(
+            s,
+            x,
+            first,
+            norm,
+            H as u32,
+            tokens.len() as u32,
+            1e-5,
+            true,
+            false,
+        )
     }
 
     /// Finish the last layer and the output norm for the token at `pos`, whose hidden state
@@ -526,11 +766,7 @@ fn baredf2_header(num_tokens: u32, top_k: u32, flags: u32) -> [u8; DF2_HEADER_BY
     header
 }
 
-fn write_hashed<W: Write>(
-    writer: &mut W,
-    hasher: &mut Sha256,
-    bytes: &[u8],
-) -> Result<(), String> {
+fn write_hashed<W: Write>(writer: &mut W, hasher: &mut Sha256, bytes: &[u8]) -> Result<(), String> {
     writer
         .write_all(bytes)
         .map_err(|e| format!("BAREDF2 write failed: {e}"))?;
@@ -538,11 +774,7 @@ fn write_hashed<W: Write>(
     Ok(())
 }
 
-fn write_u32s<W: Write>(
-    writer: &mut W,
-    hasher: &mut Sha256,
-    values: &[u32],
-) -> Result<(), String> {
+fn write_u32s<W: Write>(writer: &mut W, hasher: &mut Sha256, values: &[u32]) -> Result<(), String> {
     let mut bytes = Vec::with_capacity(values.len().min(4096) * 4);
     for chunk in values.chunks(4096) {
         bytes.clear();
@@ -554,11 +786,7 @@ fn write_u32s<W: Write>(
     Ok(())
 }
 
-fn write_f32s<W: Write>(
-    writer: &mut W,
-    hasher: &mut Sha256,
-    values: &[f32],
-) -> Result<(), String> {
+fn write_f32s<W: Write>(writer: &mut W, hasher: &mut Sha256, values: &[f32]) -> Result<(), String> {
     let mut bytes = Vec::with_capacity(values.len().min(4096) * 4);
     for chunk in values.chunks(4096) {
         bytes.clear();
@@ -615,8 +843,7 @@ impl ShardWriter {
         if flags & !3 != 0 {
             return Err(format!("invalid BAREDF2 flags {flags}"));
         }
-        std::fs::create_dir_all(out_dir)
-            .map_err(|e| format!("{}: {e}", out_dir.display()))?;
+        std::fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
         let taps_path = out_dir.join(".shard_000000.taps.part");
         let taps_file = BufWriter::with_capacity(
             1 << 20,
@@ -656,9 +883,7 @@ impl ShardWriter {
         if taps_le.len() != TAP_ROW_BYTES {
             return Err("BAREDF2 tap row has the wrong byte length".into());
         }
-        if self.top_k > 0
-            && (topk_ids.len() != self.top_k || topk_logits.len() != self.top_k)
-        {
+        if self.top_k > 0 && (topk_ids.len() != self.top_k || topk_logits.len() != self.top_k) {
             return Err("BAREDF2 top-k row has the wrong length".into());
         }
         self.taps_file
@@ -692,8 +917,7 @@ impl ShardWriter {
             .join(format!("shard_{:06}.dflash2.part", self.shard_index));
         let final_name = format!("shard_{:06}.dflash2", self.shard_index);
         let final_path = self.out_dir.join(&final_name);
-        let file =
-            File::create(&part_path).map_err(|e| format!("{}: {e}", part_path.display()))?;
+        let file = File::create(&part_path).map_err(|e| format!("{}: {e}", part_path.display()))?;
         let mut out = BufWriter::with_capacity(1 << 20, file);
         let mut hasher = Sha256::new();
         let header = baredf2_header(
@@ -815,7 +1039,13 @@ fn select_top_k(
         return;
     }
     scratch.clear();
-    scratch.extend(logits.iter().copied().enumerate().map(|(i, v)| (v, i as u32)));
+    scratch.extend(
+        logits
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, v)| (v, i as u32)),
+    );
     let cmp = |a: &(f32, u32), b: &(f32, u32)| match b.0.total_cmp(&a.0) {
         Ordering::Equal => a.1.cmp(&b.1),
         order => order,
@@ -917,8 +1147,8 @@ impl MuseGlimmerEngine {
             return Err(format!("--dump-top-k must be at most {V}"));
         }
         self.ctx.set_current().map_err(|e| e.to_string())?;
-        let flags = u32::from(self.exec_mode() == ExecMode::Fast)
-            | (u32::from(self.nvfp4_kv()) << 1);
+        let flags =
+            u32::from(self.exec_mode() == ExecMode::Fast) | (u32::from(self.nvfp4_kv()) << 1);
         let mut writer = ShardWriter::new(out_dir, shard_tokens, top_k, flags, model_path)?;
         let mut seq_id: u32 = 0;
         let mut tap_buf = vec![0u8; TILE_ROWS * TAP_ROW_BYTES];
@@ -946,6 +1176,7 @@ impl MuseGlimmerEngine {
                 return Err(format!("invalid Muse Glimmer token {id}"));
             }
             self.reset_caches()?;
+            self.ensure_global_kv_committed(ids.len())?;
             let mut offset = 0;
             while offset < ids.len() {
                 let width = tile_rows(self.prefill.mode, ids.len() - offset);
@@ -973,8 +1204,7 @@ impl MuseGlimmerEngine {
                 .map_err(|e| e.to_string())?;
                 for first in (0..width).step_by(head_batch) {
                     let rows = head_batch.min(width - first);
-                    self.output(first, rows as u32)
-                        .map_err(|e| e.to_string())?;
+                    self.output(first, rows as u32).map_err(|e| e.to_string())?;
                     for sub in (0..rows).step_by(DRAFT_B) {
                         let count = DRAFT_B.min(rows - sub);
                         self.mg
@@ -1247,10 +1477,7 @@ mod tests {
             .collect();
         let mut engine = load(512, true);
         engine.set_exec_mode(ExecMode::Fast).unwrap();
-        let out_dir = std::env::temp_dir().join(format!(
-            "bare-dump-gpu-{}",
-            std::process::id()
-        ));
+        let out_dir = std::env::temp_dir().join(format!("bare-dump-gpu-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&out_dir);
         let taps = engine.draft.as_ref().unwrap().taps;
 
@@ -1281,10 +1508,9 @@ mod tests {
             elapsed.as_secs_f64() * 1000.
         );
 
-        let manifest: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(out_dir.join("manifest.json")).unwrap(),
-        )
-        .unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(out_dir.join("manifest.json")).unwrap())
+                .unwrap();
         assert_eq!(manifest["format"], "BAREDF2");
         assert_eq!(manifest["version"], 1);
         assert_eq!(manifest["mode"], "fast");
@@ -1401,8 +1627,7 @@ mod tests {
             );
         }
         assert_eq!(seq_ids, [vec![0u32; 128], vec![1u32; 128]].concat());
-        let expected_pos: Vec<u32> =
-            (0..128u32).chain(0..128u32).collect();
+        let expected_pos: Vec<u32> = (0..128u32).chain(0..128u32).collect();
         assert_eq!(positions, expected_pos);
         assert_eq!(taps_out.len(), expected_taps.len());
         let differing_bits: usize = expected_taps
@@ -1422,5 +1647,85 @@ mod tests {
             assert!(topk_logits[base].is_finite() && topk_logits[base].abs() <= 20.0001);
         }
         std::fs::remove_dir_all(&out_dir).unwrap();
+    }
+
+    fn test_budget() -> Arc<VmmBudgetTracker> {
+        use bare_runtime::mem_guard::MemoryGuardConfig;
+        use bare_runtime::vmm_budget::VmmBudgetPolicy;
+        Arc::new(
+            VmmBudgetTracker::new(VmmBudgetPolicy::from_guard_config(
+                &MemoryGuardConfig::default(),
+                0,
+            ))
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn muse_global_kv_commit_bytes_policy() {
+        use crate::kv_slab::{align_up_granule, DEFAULT_VMM_GRANULE_BYTES};
+        let cap = 4096;
+        let bf16_plane = KvFormat::Bf16.plane_bytes(cap);
+        let nvfp4_plane = KvFormat::Nvfp4.plane_bytes(cap);
+        assert_eq!(global_kv_initial_bytes(KvFormat::Bf16, bf16_plane), 0);
+        assert_eq!(
+            global_kv_initial_bytes(KvFormat::Nvfp4, nvfp4_plane),
+            nvfp4_plane
+        );
+        // NVFP4 scales sit at capacity*128, so token 0 already touches the end of the plane.
+        let scale = KvFormat::Nvfp4.slot_parts(0, cap)[1];
+        assert_eq!(scale, (cap * 128, 16));
+        assert!(scale.0 + scale.1 <= nvfp4_plane);
+
+        let needed_tokens = 100;
+        let needed_bytes = needed_tokens * BF16_GLOBAL_ROW_BYTES;
+        assert_eq!(needed_bytes, 100 * 512);
+        let committed = align_up_granule(needed_bytes, DEFAULT_VMM_GRANULE_BYTES).unwrap();
+        assert_eq!(committed, DEFAULT_VMM_GRANULE_BYTES);
+        assert!(committed >= needed_bytes);
+
+        let budget = test_budget();
+        let mut empty = GlobalKvStorage::empty(KvFormat::Bf16, cap, budget.clone());
+        assert!(empty.plane_ptrs().is_empty());
+        assert_eq!(empty.committed_bytes(), 0);
+        assert_eq!(
+            empty.ensure_committed_tokens(needed_tokens, None).unwrap(),
+            0
+        );
+        assert!(empty.ensure_committed_tokens(cap + 1, None).is_err());
+        let mut nvfp4 = GlobalKvStorage::empty(KvFormat::Nvfp4, cap, budget);
+        assert_eq!(nvfp4.ensure_committed_tokens(1, None).unwrap(), 0);
+        assert_eq!(nvfp4.format(), KvFormat::Nvfp4);
+        let _ = (
+            empty.reserved_bytes(),
+            empty.stats(),
+            empty.mode(),
+            empty.budget(),
+        );
+    }
+
+    #[test]
+    fn muse_global_kv_bytes_match_arena_without_vmm_rounding() {
+        use crate::kv_slab::{align_up_granule, DEFAULT_VMM_GRANULE_BYTES};
+        let cfg = MuseGlimmerConfig::default();
+        let max_seq_len = 4096;
+        let cap = capacity(max_seq_len, 0.);
+        let eager = global_kv_bytes(KvFormat::Bf16, cap);
+        let arena = cfg.arena_bytes(max_seq_len).unwrap();
+        assert!(eager > 0 && arena > eager);
+        let without_global = arena - eager;
+        assert_eq!(without_global + eager, arena);
+
+        let plane = KvFormat::Bf16.plane_bytes(cap);
+        let reserved = 2 * (L / 4) * align_up_granule(plane, DEFAULT_VMM_GRANULE_BYTES).unwrap();
+        assert!(reserved >= eager);
+        // Subtracting the 2 MiB reservation from the eager arena would under-count or underflow.
+        if reserved > eager {
+            assert_ne!(arena - reserved.min(arena), without_global);
+        }
+        let nvfp4 = global_kv_bytes(KvFormat::Nvfp4, cap);
+        assert!(nvfp4 < eager);
+        assert_eq!(restore_commit_tokens(2, 64, 17), 145);
+        assert_eq!(restore_commit_tokens(0, 64, 5), 5);
     }
 }

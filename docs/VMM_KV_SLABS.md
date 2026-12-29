@@ -96,17 +96,54 @@ If step 2 fails, the restore aborts with the same tier semantics as
 `docs/CHECKPOINTS.md` (`kv_restore` may downgrade to `context_only` only when
 `allow_context_fallback` is set; `bitwise_continuation` is honoured or refused).
 
-## 6. Controls
+## 6. Engine status (Wave 2)
+
+Wave 2 wires demand-paged global KV into the engines that already own independent
+planes:
+
+- **Qwen4**: single-lane QSA planes and `Qwen4PagedKvPool`.
+- **Muse Glimmer**: single-lane and multi-lane BF16 global KV (`2 * 13` planes).
+  Local SWA rings stay in the eager arena.
+
+Muse `--nvfp4-kv` commits each global plane **up front**. `KvFormat::slot_parts`
+stores E2M1 nibbles at `[0 .. pos * 128)` and E4M3 scales at
+`[capacity * 128 .. capacity * 128 + pos * 16)`. A prefix-only commit would raise
+`CUDA_ERROR_ILLEGAL_ADDRESS` on token 0, so NVFP4 uses `initial_bytes = plane_bytes`
+while still accounting through `VmmBudgetTracker` and `VmmSlabGroup`. BF16 rows are a
+contiguous prefix, so those planes start at `initial_bytes = 0` and grow with
+`ensure_all_committed_guarded`.
+
+`.bssd` v2 restore commits `full_pages * page_tokens + tail_tokens` before scatter.
+
+## 7. Controls
 
 | Control | Effect |
 | --- | --- |
-| `BARE_DISABLE_VMM=1` | Kill-switch: forces the eager `cuMemAlloc_v2` path. Truthy values: `1`, `true`, `yes`, `on` (case-insensitive); anything else is falsy. |
+| `BARE_DISABLE_VMM=1` | Live kill-switch: forces the eager `cuMemAlloc_v2` path. Truthy values: `1`, `true`, `yes`, `on` (case-insensitive); anything else is falsy. |
 
-Planned for **Wave 2** (not yet live in v0.12.0): the CLI flags `--vmm-kv`,
-`--no-vmm-kv`, `--vmm-shrink` and the per-engine wiring that selects the allocator per
-model. Until then the env kill-switch above is the only user-facing control.
+Upcoming **Wave 2b** CLI wiring (not live yet): `--vmm-kv`, `--no-vmm-kv`,
+`--vmm-shrink`. Until then `BARE_DISABLE_VMM=1` is the only user-facing control.
 
-## 7. Verification
+## 8. GB10 RSS measurement (read-only)
+
+Compare idle and side-by-side `:8080` + `:8082` residency before vs after the
+kill-switch. These commands only read process and host counters:
+
+```bash
+# Live servers, if present. Do not stop them for this measurement.
+pgrep -af 'bare serve'
+ps -o pid,rss,vsz,cmd -p <pid8080>,<pid8082>
+grep -E 'MemTotal|MemAvailable' /proc/meminfo
+
+# After a restart with BARE_DISABLE_VMM=1, repeat the same three reads.
+# RSS is KiB; MemAvailable is the host headroom both processes share.
+```
+
+Record idle RSS with one server, then both, then the same pair under
+`BARE_DISABLE_VMM=1`. Demand paging should keep short-context RSS well below the
+eager `--max-seq-len` arena.
+
+## 9. Verification
 
 Use the CPU-safe checks first, then the locked GPU run:
 
@@ -128,6 +165,8 @@ Targets:
   `BARE_DISABLE_VMM=1`), needs `QWEN4_SYNTH_DIR` (default `/tmp/qwen4-synth`)
 - `muse` -> `muse_glimmer::v2_adapter::tests::muse_hybrid_adapter_gpu_roundtrip` twice
   (VMM on, then `BARE_DISABLE_VMM=1`), needs `MUSE_GLIMMER_DIR`
+- `qwen35` / `inkling2` / `qwen3_moe` -> optional Wave 2 runner targets; skipped in
+  `all` when `BARE_QWEN35_MODEL`, `BARE_MODEL_DIR`, or `BARE_QWEN3_MODEL_DIR` is unset
 
 Every executed command runs under `flock -x /tmp/bare-gpu.lock`, so the runner coexists
 with `scripts/verify_bssd_v2_gpu.sh` on the same machine. Exit codes: `0` all checks ran

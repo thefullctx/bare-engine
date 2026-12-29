@@ -17,21 +17,25 @@ usage() {
   cat <<'EOF'
 USAGE
   scripts/verify_vmm_gpu.sh [--dry-run] [--allow-live-serve]
-                            [--only cuda|qwen4|muse|all]
+                            [--only cuda|qwen4|muse|qwen35|inkling2|qwen3_moe|all]
                             [--lock-file <path>]
 
 FLAGS
   --dry-run             Print the planned checks and commands, then exit 0 without
                         taking the lock or running cargo.
   --allow-live-serve    Continue even when a live `bare serve` holds the GPU.
-  --only <name>         Run one target: cuda, qwen4, muse, or all (default: all).
+  --only <name>         Run one target: cuda, qwen4, muse, qwen35, inkling2,
+                        qwen3_moe, or all (default: all).
   --lock-file <path>    flock file for GPU serialization (default: /tmp/bare-gpu.lock).
   -h, --help            Show this help and exit 0.
 
 ENVIRONMENT
-  QWEN4_SYNTH_DIR     Synthetic Qwen4 dir (default /tmp/qwen4-synth).
-  MUSE_GLIMMER_DIR    Muse Glimmer model dir (required for the muse target).
-  BARE_DISABLE_VMM    Engine kill-switch for the VMM path (truthy: 1, true, yes, on).
+  QWEN4_SYNTH_DIR       Synthetic Qwen4 dir (default /tmp/qwen4-synth).
+  MUSE_GLIMMER_DIR      Muse Glimmer model dir (required for the muse target).
+  BARE_QWEN35_MODEL     Qwen3.5 model dir (alias: QWEN35_DIR).
+  BARE_MODEL_DIR        Inkling-2 Loop model dir (alias: INKLING_DIR).
+  BARE_QWEN3_MODEL_DIR  Qwen3-MoE model dir (alias: QWEN3_MOE_DIR).
+  BARE_DISABLE_VMM      Engine kill-switch for the VMM path (truthy: 1, true, yes, on).
 
 EXIT CODES
   0  every planned check ran, or was skipped with a printed reason
@@ -70,8 +74,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$ONLY" in
-  cuda|qwen4|muse|all) ;;
-  *) die "--only must be one of cuda, qwen4, muse, all (got: $ONLY)" ;;
+  cuda|qwen4|muse|qwen35|inkling2|qwen3_moe|all) ;;
+  *) die "--only must be one of cuda, qwen4, muse, qwen35, inkling2, qwen3_moe, all (got: $ONLY)" ;;
 esac
 
 if [[ "$DRY_RUN" == "1" ]]; then
@@ -149,14 +153,53 @@ target_muse() {
     muse_glimmer::v2_adapter::tests::muse_hybrid_adapter_gpu_roundtrip --locked -- --ignored --nocapture
 }
 
+target_qwen35() {
+  echo "target qwen35: Qwen3.5 v2 adapter GPU roundtrip"
+  local dir="${BARE_QWEN35_MODEL:-${QWEN35_DIR:-}}"
+  if [[ -z "$dir" ]]; then
+    skip qwen35 "BARE_QWEN35_MODEL (or QWEN35_DIR) is not set"
+    return 0
+  fi
+  run_cmd qwen35-adapter env BARE_QWEN35_MODEL="$dir" cargo test -p bare-model --lib \
+    qwen35::v2_adapter::tests::qwen35_hybrid_adapter_gpu_roundtrip --locked -- --ignored --nocapture
+}
+
+target_inkling2() {
+  echo "target inkling2: Inkling-2 Loop v2 adapter GPU roundtrip"
+  local dir="${BARE_MODEL_DIR:-${INKLING_DIR:-}}"
+  if [[ -z "$dir" ]]; then
+    skip inkling2 "BARE_MODEL_DIR (or INKLING_DIR) is not set"
+    return 0
+  fi
+  run_cmd inkling2 env BARE_MODEL_DIR="$dir" cargo test -p bare-model --lib \
+    inkling2_v2::tests::gpu_roundtrip --locked -- --ignored --nocapture
+}
+
+target_qwen3_moe() {
+  echo "target qwen3_moe: Qwen3-MoE v2 adapter GPU roundtrip"
+  local dir="${BARE_QWEN3_MODEL_DIR:-${QWEN3_MOE_DIR:-}}"
+  if [[ -z "$dir" ]]; then
+    skip qwen3_moe "BARE_QWEN3_MODEL_DIR (or QWEN3_MOE_DIR) is not set"
+    return 0
+  fi
+  run_cmd qwen3_moe env BARE_QWEN3_MODEL_DIR="$dir" cargo test -p bare-model --lib \
+    qwen3_moe_v2::tests::gpu_roundtrip --locked -- --ignored --nocapture
+}
+
 case "$ONLY" in
   cuda) target_cuda ;;
   qwen4) target_qwen4 ;;
   muse) target_muse ;;
+  qwen35) target_qwen35 ;;
+  inkling2) target_inkling2 ;;
+  qwen3_moe) target_qwen3_moe ;;
   all)
     target_cuda
     target_qwen4
     target_muse
+    target_qwen35
+    target_inkling2
+    target_qwen3_moe
     ;;
 esac
 

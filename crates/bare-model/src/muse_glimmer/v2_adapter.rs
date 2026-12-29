@@ -523,7 +523,11 @@ fn with_copies(
     copies: &[u64],
 ) -> Result<(Vec<KvLayout>, Option<DraftLayout>), String> {
     let rings = draft.as_mut().map_or(&mut [][..], |d| &mut d.rings);
-    expect_eq("saved planes", copies.len(), 2 * (layers.len() + rings.len()))?;
+    expect_eq(
+        "saved planes",
+        copies.len(),
+        2 * (layers.len() + rings.len()),
+    )?;
     let planes = layers
         .iter_mut()
         .map(|l| (&mut l.keys, &mut l.values))
@@ -535,7 +539,11 @@ fn with_copies(
             }
         }
     }
-    if layers.iter().zip(copies.as_chunks::<2>().0).any(|(l, copy)| !l.global && copy.contains(&0)) {
+    if layers
+        .iter()
+        .zip(copies.as_chunks::<2>().0)
+        .any(|(l, copy)| !l.global && copy.contains(&0))
+    {
         return Err("Muse v2 prompt boundary lacks a local ring".into());
     }
     Ok((layers, draft))
@@ -884,6 +892,10 @@ impl HybridPageSource for MuseHybridAdapter<'_> {
             self.engine.max_seq_len(),
         )?;
         muse_mutable_state_bytes(&self.layout, rows)?;
+        // Demand-paged BF16 planes must be backed before scatter writes K/V rows.
+        // NVFP4 planes are committed up front because scales sit at capacity*128.
+        // `check_restore_shape` already proved `rows == full_pages * page_size + tail`.
+        self.engine.ensure_global_kv_committed(rows)?;
 
         // The planes are about to be overwritten, so neither the engine nor the page table
         // may keep trusting them, even if this adapter is dropped halfway.
@@ -996,7 +1008,10 @@ pub struct MusePromptSource<'b, 'a> {
 const READ_ONLY: &str = "Muse v2 prompt boundary cannot be restored into";
 
 impl<'b, 'a> MusePromptSource<'b, 'a> {
-    pub fn new(adapter: &'b mut MuseHybridAdapter<'a>, boundary: PromptBoundary) -> Result<Self, String> {
+    pub fn new(
+        adapter: &'b mut MuseHybridAdapter<'a>,
+        boundary: PromptBoundary,
+    ) -> Result<Self, String> {
         let held = &adapter.committed_tokens;
         if boundary.tokens.is_empty()
             || boundary.tokens.len() >= held.len()
@@ -1019,10 +1034,16 @@ impl HybridPageSource for MusePromptSource<'_, '_> {
         self.boundary.tokens.len() / self.adapter.layout.page_size
     }
     fn tail_kv_tokens(&self) -> u16 {
-        self.adapter.layout.tail_kv_tokens(self.boundary.tokens.len())
+        self.adapter
+            .layout
+            .tail_kv_tokens(self.boundary.tokens.len())
     }
     fn scoped_page_id(&self, logical_page: usize) -> Result<ScopedPageId, String> {
-        current_page_id(&self.adapter.page_meta, logical_page, self.full_page_count())
+        current_page_id(
+            &self.adapter.page_meta,
+            logical_page,
+            self.full_page_count(),
+        )
     }
     fn page_meta_table(&self) -> &PageMetaTable {
         self.adapter.page_meta_table()
@@ -1037,7 +1058,8 @@ impl HybridPageSource for MusePromptSource<'_, '_> {
         dst_aligned: &mut [u8],
     ) -> Result<(), String> {
         self.scoped_page_id(logical_page)?;
-        self.adapter.gather_full_page(logical_page, expected_id, dst_aligned)
+        self.adapter
+            .gather_full_page(logical_page, expected_id, dst_aligned)
     }
     fn mutable_state_bytes(&self) -> usize {
         // Shorter than the live conversation, which fits.
@@ -1045,10 +1067,14 @@ impl HybridPageSource for MusePromptSource<'_, '_> {
     }
     fn gather_mutable_state(&self, dst: &mut [u8]) -> Result<(), String> {
         let (engine, pos) = (&*self.adapter.engine, self.boundary.tokens.len());
-        let (layers, draft) =
-            with_copies(engine.kv_layout(), engine.draft_layout(), &self.boundary.copies)?;
+        let (layers, draft) = with_copies(
+            engine.kv_layout(),
+            engine.draft_layout(),
+            &self.boundary.copies,
+        )?;
         let planes = state_planes(&layers, draft.as_ref(), pos, self.adapter.layout.page_size);
-        self.adapter.gather_state(pos, &self.boundary.logits, planes, dst)
+        self.adapter
+            .gather_state(pos, &self.boundary.logits, planes, dst)
     }
     fn begin_restore(
         &mut self,
@@ -1659,6 +1685,18 @@ mod tests {
     }
 
     #[test]
+    fn muse_v2_restore_precommit_covers_pages_and_tail() {
+        for (pages, tail) in [(1usize, 0usize), (2, 17), (0, 5), (39, 4)] {
+            let tokens = pages * MUSE_V2_PAGE_TOKENS + tail;
+            check_restore_shape(tokens, pages, tail as u16, MUSE_V2_PAGE_TOKENS, 4096).unwrap();
+            // `begin_restore` commits this many global-KV tokens before scatter.
+            assert_eq!(tokens, pages * MUSE_V2_PAGE_TOKENS + tail);
+        }
+        assert!(check_restore_shape(64, 1, 0, MUSE_V2_PAGE_TOKENS, 4096).is_ok());
+        assert!(check_restore_shape(65, 1, 1, MUSE_V2_PAGE_TOKENS, 4096).is_ok());
+    }
+
+    #[test]
     fn muse_v2_cpu_store_incremental_lifecycle() {
         const TIER: GuaranteeTier = GuaranteeTier::BitwiseContinuation;
         for nvfp4 in [false, true] {
@@ -1775,7 +1813,13 @@ mod tests {
                 KvLayout::for_test(3000, 4000, 256, true, false),
             ]
         };
-        let draft = || Some(DraftLayout { rings: vec![(5000, 6000)], rows: 40, row_bytes: 16 });
+        let draft = || {
+            Some(DraftLayout {
+                rings: vec![(5000, 6000)],
+                rows: 40,
+                row_bytes: 16,
+            })
+        };
         let copies = [10, 20, 0, 0, 50, 60];
         let (saved, rings) = with_copies(layers(), draft(), &copies).unwrap();
         assert_eq!([saved[0].keys, saved[0].values], [10, 20]);
@@ -1783,7 +1827,10 @@ mod tests {
         assert_eq!(rings.as_ref().unwrap().rings, [(50, 60)]);
         // Only the addresses differ, so the state has the size and order of a live one.
         let sizes = |planes: Vec<Vec<(u64, usize)>>| -> Vec<Vec<usize>> {
-            planes.iter().map(|p| p.iter().map(|piece| piece.1).collect()).collect()
+            planes
+                .iter()
+                .map(|p| p.iter().map(|piece| piece.1).collect())
+                .collect()
         };
         let live = state_planes(&layers(), draft().as_ref(), 70, 64);
         let boundary = state_planes(&saved, rings.as_ref(), 70, 64);
