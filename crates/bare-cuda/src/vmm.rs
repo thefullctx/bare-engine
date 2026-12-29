@@ -31,6 +31,27 @@ pub fn vmm_disabled_by_env() -> bool {
     parse_vmm_disabled_env(std::env::var(BARE_DISABLE_VMM_ENV).ok().as_deref())
 }
 
+extern "C" {
+    fn cuCtxGetDevice(device: *mut CUdevice) -> CUresult;
+}
+
+/// Ordinal of the calling thread's current device, where slabs must be created.
+pub fn current_device_ordinal() -> Result<i32, CudaError> {
+    let mut handle: CUdevice = 0;
+    check(unsafe { cuCtxGetDevice(&mut handle) }, "cuCtxGetDevice")?;
+    for ordinal in 0..CudaDevice::count()? {
+        if CudaDevice::get(ordinal)?.handle() == handle {
+            return Ok(ordinal);
+        }
+    }
+    Err(CudaError {
+        code: 101,
+        name: "CUDA_ERROR_INVALID_DEVICE".into(),
+        message: format!("no ordinal for current device {handle}"),
+        op: "cuCtxGetDevice",
+    })
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct VmmCapabilities {
     pub device_ordinal: i32,
@@ -408,9 +429,9 @@ impl<O: VmmOps> VmmSlabCore<O> {
         F: FnOnce(usize) -> Result<G, E>,
         E: fmt::Display,
     {
-        grow(
+        grow_each(
             std::slice::from_mut(self),
-            needed_bytes,
+            |_| needed_bytes,
             stream,
             acquire,
             confirm,
@@ -517,15 +538,16 @@ impl<O: VmmOps> Drop for VmmSlabCore<O> {
 
 // The handle vector doubles as the undo log. Until publication, committed_bytes
 // is the exact rollback boundary for each slab, even for heterogeneous groups.
-fn grow<O: VmmOps, G, E: fmt::Display>(
+// `needed(i)` is the byte target of slab `i`.
+fn grow_each<O: VmmOps, G, E: fmt::Display>(
     slabs: &mut [VmmSlabCore<O>],
-    n: usize,
+    needed: impl Fn(usize) -> usize,
     stream: Option<&CudaStream>,
     acquire: impl FnOnce(usize) -> Result<G, E>,
     confirm: impl FnOnce(G),
 ) -> SlabResult<usize> {
-    let total = slabs.iter().try_fold(0usize, |sum, s| {
-        sum.checked_add(s.delta(n)?)
+    let total = slabs.iter().enumerate().try_fold(0usize, |sum, (i, s)| {
+        sum.checked_add(s.delta(needed(i))?)
             .ok_or(VmmSlabError::ArithmeticOverflow)
     })?;
     if total == 0 {
@@ -537,7 +559,7 @@ fn grow<O: VmmOps, G, E: fmt::Display>(
     }
     for i in 0..slabs.len() {
         let s = &mut slabs[i];
-        let delta = s.delta(n)?;
+        let delta = s.delta(needed(i))?;
         if delta == 0 {
             continue;
         }
@@ -624,9 +646,53 @@ impl<O: VmmOps> VmmSlabGroupCore<O> {
         F: FnOnce(usize) -> Result<G, E>,
         E: fmt::Display,
     {
-        grow(
+        grow_each(
             &mut self.slabs,
+            |_| needed_bytes_per_slab,
+            stream,
+            acquire,
+            confirm,
+        )
+    }
+    fn check_slab_count(&self, given: usize) -> SlabResult<()> {
+        if given != self.slabs.len() {
+            return Err(VmmSlabError::InvalidConfig(format!(
+                "{given} byte counts for a group of {} slabs",
+                self.slabs.len()
+            )));
+        }
+        Ok(())
+    }
+    /// Like [`Self::ensure_all_committed`], with a separate byte target per slab.
+    pub fn ensure_each_committed(
+        &mut self,
+        needed_bytes_per_slab: &[usize],
+        stream: Option<&CudaStream>,
+    ) -> SlabResult<usize> {
+        self.ensure_each_committed_guarded(
             needed_bytes_per_slab,
+            stream,
+            |_| Ok::<_, std::convert::Infallible>(()),
+            drop,
+        )
+    }
+    /// Grows every slab to its own target, or none of them. `acquire` admits the summed
+    /// growth and is skipped when there is none; `confirm` runs once all slabs succeed.
+    pub fn ensure_each_committed_guarded<G, F, E>(
+        &mut self,
+        needed_bytes_per_slab: &[usize],
+        stream: Option<&CudaStream>,
+        acquire: F,
+        confirm: impl FnOnce(G),
+    ) -> SlabResult<usize>
+    where
+        F: FnOnce(usize) -> Result<G, E>,
+        E: fmt::Display,
+    {
+        self.check_slab_count(needed_bytes_per_slab.len())?;
+        grow_each(
+            &mut self.slabs,
+            |i| needed_bytes_per_slab[i],
             stream,
             acquire,
             confirm,
@@ -637,6 +703,18 @@ impl<O: VmmOps> VmmSlabGroupCore<O> {
             sum.checked_add(s.shrink_to(keep_bytes_per_slab)?)
                 .ok_or(VmmSlabError::ArithmeticOverflow)
         })
+    }
+    /// Shrinks every slab to its own size. Slabs before a failing one stay shrunk, as in
+    /// [`Self::shrink_all_to`]; compare [`Self::stats`] to see what was released.
+    pub fn shrink_each_to(&mut self, keep_bytes_per_slab: &[usize]) -> SlabResult<usize> {
+        self.check_slab_count(keep_bytes_per_slab.len())?;
+        self.slabs
+            .iter_mut()
+            .zip(keep_bytes_per_slab)
+            .try_fold(0usize, |sum, (s, &keep)| {
+                sum.checked_add(s.shrink_to(keep)?)
+                    .ok_or(VmmSlabError::ArithmeticOverflow)
+            })
     }
 }
 
@@ -1010,6 +1088,105 @@ mod tests {
         assert_eq!(confirmed, 5 * G);
         assert_eq!(group.shrink_all_to(1).unwrap(), 4 * G);
         assert_eq!(group.device_ptrs(), ptrs);
+    }
+    fn group3() -> VmmSlabGroupCore<MockVmmOps> {
+        VmmSlabGroupCore::new(
+            [0x10000000, 0x20000000, 0x30000000]
+                .map(|base| mock(base, CAPS, CONFIG).unwrap())
+                .into(),
+        )
+    }
+    fn committed(group: &VmmSlabGroupCore<MockVmmOps>) -> Vec<usize> {
+        group.slabs.iter().map(|s| s.committed_bytes() / G).collect()
+    }
+    #[test]
+    fn group_each_grows_and_shrinks_heterogeneously() {
+        let mut group = group3();
+        let ptrs = group.device_ptrs();
+        let mut confirmed = 0;
+        let grown = group.ensure_each_committed_guarded(
+            &[2 * G, 0, 1],
+            None,
+            Ok::<_, &str>,
+            |n| confirmed = n,
+        );
+        assert_eq!(grown.unwrap(), 3 * G);
+        assert_eq!(confirmed, 3 * G);
+        assert_eq!(committed(&group), [2, 0, 1]);
+        assert_eq!(group.slabs[1].stats().commit_calls, 0);
+
+        // Smaller targets neither shrink a slab nor offset another's growth.
+        assert_eq!(group.ensure_each_committed(&[G, G, G], None).unwrap(), G);
+        assert_eq!(committed(&group), [2, 1, 1]);
+        for s in &mut group.slabs {
+            s.ops.calls.clear();
+        }
+        let covered = group.ensure_each_committed_guarded(
+            &[2 * G, 0, G],
+            None,
+            |_| -> Result<(), &str> { panic!("acquired without growth") },
+            |_| panic!("confirmed without growth"),
+        );
+        assert_eq!(covered.unwrap(), 0);
+        assert!(group.slabs.iter().all(|s| s.ops.calls.is_empty()));
+
+        assert_eq!(group.shrink_each_to(&[1, 0, 5 * G]).unwrap(), 2 * G);
+        assert_eq!(committed(&group), [1, 0, 1]);
+        assert_eq!(group.device_ptrs(), ptrs);
+    }
+    #[test]
+    fn group_each_rejects_bad_targets_before_acquiring() {
+        let mut group = group3();
+        for needed in [&[][..], &[G, G], &[G; 4]] {
+            let result = group.ensure_each_committed_guarded(
+                needed,
+                None,
+                |_| -> Result<(), &str> { panic!("acquired") },
+                |_| panic!("confirmed"),
+            );
+            assert!(matches!(result, Err(VmmSlabError::InvalidConfig(_))));
+            assert!(matches!(
+                group.shrink_each_to(needed),
+                Err(VmmSlabError::InvalidConfig(_))
+            ));
+        }
+        assert!(matches!(
+            group.ensure_each_committed(&[G, G, 5 * G + 1], None),
+            Err(VmmSlabError::ExceedsReservation { .. })
+        ));
+        assert!(matches!(
+            group.ensure_each_committed_guarded(&[G, 0, 0], None, |_| Err::<(), _>("full"), drop),
+            Err(VmmSlabError::BudgetDenied(_))
+        ));
+        assert_eq!(committed(&group), [0, 0, 0]);
+    }
+    #[test]
+    fn group_each_rolls_back_earlier_slabs() {
+        for op in ["create", "map", "access", "zero"] {
+            let mut group = group3();
+            group.ensure_each_committed(&[G, 0, 0], None).unwrap();
+            let before = group.stats();
+            group.slabs[2].ops.fault = Some((op, 2));
+            let dropped = Cell::new(false);
+            let result = group.ensure_each_committed_guarded(
+                &[3 * G, G, 2 * G],
+                None,
+                |n| {
+                    assert_eq!(n, 5 * G);
+                    Ok::<_, &str>(Guard(&dropped))
+                },
+                |_| panic!("confirmed on failure"),
+            );
+            assert!(matches!(result, Err(VmmSlabError::Cuda(e)) if e.op == op));
+            assert!(dropped.get());
+            assert_eq!(group.stats(), before);
+            for (s, count) in group.slabs.iter().zip([1, 0, 0]) {
+                assert_eq!(s.ops.live.len(), count);
+                assert_eq!(s.ops.mapped.len(), count);
+            }
+            let grown = group.ensure_each_committed(&[3 * G, G, 2 * G], None);
+            assert_eq!(grown.unwrap(), 5 * G);
+        }
     }
     #[test]
     fn eager_fallback() {

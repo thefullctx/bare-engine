@@ -9,7 +9,14 @@ use std::time::Instant;
 
 use bare_cuda::ffi::memory::STAGING_ALIGN;
 use bare_cuda::qwen4_kernels::QsaCache;
-use bare_cuda::{copy_device_async, CudaStream, DeviceBuffer};
+use bare_cuda::vmm::{
+    current_device_ordinal, VmmBackingMode, VmmSlab, VmmSlabConfig, VmmSlabGroup, VmmSlabStats,
+};
+use bare_cuda::{copy_device_async, CudaDevice, CudaStream, DeviceBuffer};
+use bare_runtime::mem_guard::MemoryGuardConfig;
+use bare_runtime::vmm_budget::{
+    VmmBudgetPolicy, VmmBudgetTracker, VmmCommitGuard, VmmReservationHandle,
+};
 use serde_json::Value;
 
 use self::schedule::{LaneSchedule, LaneWork, ScheduledLane};
@@ -67,6 +74,7 @@ fn checked_size(factors: &[usize]) -> Result<usize, String> {
         .ok_or_else(|| "Qwen4 buffer size overflow".into())
 }
 
+/// Contiguous staging for one layer's K and V rows.
 struct KvPair {
     k: DeviceBuffer,
     v: DeviceBuffer,
@@ -79,6 +87,186 @@ impl KvPair {
             v: buffer(bytes)?,
         })
     }
+}
+
+/// Physical bytes charged to a budget, returned to it on drop.
+struct CommitCharge {
+    tracker: Arc<VmmBudgetTracker>,
+    bytes: u64,
+}
+
+impl CommitCharge {
+    fn release(&mut self, bytes: u64) {
+        let freed = bytes.min(self.bytes);
+        self.tracker.record_decommit(freed);
+        self.bytes -= freed;
+    }
+}
+
+impl Drop for CommitCharge {
+    fn drop(&mut self) {
+        self.release(self.bytes);
+    }
+}
+
+/// Demand-paged KV slabs together with the budget that admits their growth.
+///
+/// Without VMM the slabs are allocated in full here, and are not charged: the startup
+/// headroom check already covered them. Drop only after all GPU work on them finished.
+pub(crate) struct BudgetedKvSlabs {
+    // Dropped in this order, so the budget sees the memory go only once it is released.
+    slabs: VmmSlabGroup,
+    charge: CommitCharge,
+    _reservation: Option<VmmReservationHandle>,
+    max_bytes: Vec<usize>,
+}
+
+impl BudgetedKvSlabs {
+    /// One slab per entry of `max_bytes`, on the current context's device.
+    pub(crate) fn new(
+        max_bytes: Vec<usize>,
+        tracker: Arc<VmmBudgetTracker>,
+    ) -> Result<Self, String> {
+        let device_ordinal = current_device_ordinal().map_err(cuda_error)?;
+        let device = CudaDevice::get(device_ordinal).map_err(cuda_error)?;
+        let slabs = max_bytes
+            .iter()
+            .map(|&max_bytes| {
+                let config = VmmSlabConfig {
+                    device_ordinal,
+                    max_bytes,
+                    initial_bytes: 0,
+                    granularity_bytes: None,
+                    zero_on_commit: true,
+                    allow_fallback: true,
+                };
+                VmmSlab::new(&device, config, None).map_err(|e| e.to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut this = Self {
+            slabs: VmmSlabGroup::new(slabs),
+            charge: CommitCharge { tracker, bytes: 0 },
+            _reservation: None,
+            max_bytes,
+        };
+        if this.mode() == VmmBackingMode::Vmm {
+            let reserved = this.stats().reserved_bytes as u64;
+            let handle = this.charge.tracker.register_reservation(reserved);
+            this._reservation = Some(handle.map_err(|e| e.to_string())?);
+        }
+        Ok(this)
+    }
+
+    /// Commits `needed[i]` bytes of slab `i`, for every slab or for none. New memory is
+    /// zeroed on `stream`, so other users must wait for it.
+    pub(crate) fn ensure_each(
+        &mut self,
+        needed: &[usize],
+        stream: &CudaStream,
+    ) -> Result<usize, String> {
+        let tracker = &self.charge.tracker;
+        let grown = self
+            .slabs
+            .ensure_each_committed_guarded(
+                needed,
+                Some(stream),
+                |delta| tracker.try_reserve_commit(delta as u64),
+                VmmCommitGuard::confirm,
+            )
+            .map_err(|e| e.to_string())?;
+        self.charge.bytes += grown as u64;
+        Ok(grown)
+    }
+
+    pub(crate) fn ensure_all(&mut self, needed: usize, stream: &CudaStream) -> Result<usize, String> {
+        let tracker = &self.charge.tracker;
+        let grown = self
+            .slabs
+            .ensure_all_committed_guarded(
+                needed,
+                Some(stream),
+                |delta| tracker.try_reserve_commit(delta as u64),
+                VmmCommitGuard::confirm,
+            )
+            .map_err(|e| e.to_string())?;
+        self.charge.bytes += grown as u64;
+        Ok(grown)
+    }
+
+    /// Releases memory above `keep[i]` bytes of slab `i`. `stream` must be the only one
+    /// with work on the slabs.
+    pub(crate) fn shrink_each(
+        &mut self,
+        keep: &[usize],
+        stream: &CudaStream,
+    ) -> Result<usize, String> {
+        stream.synchronize().map_err(cuda_error)?;
+        let before = self.stats().committed_bytes;
+        let result = self.slabs.shrink_each_to(keep);
+        // A failed shrink can still have released some slabs.
+        self.charge.release((before - self.stats().committed_bytes) as u64);
+        result.map_err(|e| e.to_string())
+    }
+
+    /// The most bytes that may be requested of each slab, without granule padding.
+    pub(crate) fn max_bytes(&self) -> &[usize] {
+        &self.max_bytes
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.slabs.len()
+    }
+
+    /// Fixed device address of slab `i`.
+    pub(crate) fn ptr(&self, i: usize) -> Option<u64> {
+        self.slabs.slab(i).map(VmmSlab::device_ptr)
+    }
+
+    pub(crate) fn committed(&self, i: usize) -> usize {
+        self.slabs.slab(i).map_or(0, VmmSlab::committed_bytes)
+    }
+
+    pub(crate) fn granularity(&self) -> Option<usize> {
+        self.slabs.slab(0).map(VmmSlab::granularity_bytes)
+    }
+
+    pub(crate) fn stats(&self) -> VmmSlabStats {
+        self.slabs.stats()
+    }
+
+    pub(crate) fn mode(&self) -> VmmBackingMode {
+        self.slabs
+            .slab(0)
+            .map_or(VmmBackingMode::EagerFallbackUnsupported, VmmSlab::mode)
+    }
+}
+
+/// Physical pages that must be committed once a lane owns `new_pages`.
+fn pages_to_commit(high_water: usize, new_pages: &[i32]) -> usize {
+    new_pages
+        .iter()
+        .fold(high_water, |pages, &phys| pages.max(phys as usize + 1))
+}
+
+/// Assigns pages to `lane` and has `commit` back every physical page below the new
+/// high-water mark. If that fails, the lane and the mark are as before.
+fn reserve_committed(
+    slots: &mut PageSlots,
+    high_water: &mut usize,
+    lane: usize,
+    needed: usize,
+    commit: impl FnOnce(usize) -> Result<(), String>,
+) -> Result<usize, String> {
+    let old = slots.reserve(lane, needed)?;
+    if needed > old {
+        let pages = pages_to_commit(*high_water, &slots.lanes[lane][old..]);
+        if let Err(error) = commit(pages) {
+            slots.truncate(lane, old);
+            return Err(error);
+        }
+        *high_water = pages;
+    }
+    Ok(old)
 }
 
 pub(crate) struct PageSlots {
@@ -168,8 +356,13 @@ fn checkpoint_page_runs(
 /// One physical page rectangle per QSA layer. Each token consumes one row in
 /// the lane's persistent table. Unassigned logical context consumes no pages.
 /// Construct and operate this pool under the adapter's current CUDA context.
+///
+/// Slab `2 * l` holds the K pages of layer `l`, slab `2 * l + 1` its V pages. Only
+/// physical pages below `high_water_pages` are backed by memory; [`Self::reserve`]
+/// raises the mark before any block table names a new page.
 pub struct Qwen4PagedKvPool {
-    layers: Vec<KvPair>,
+    kv_slabs: BudgetedKvSlabs,
+    high_water_pages: usize,
     slots: PageSlots,
     d_block_tables: Vec<DeviceBuffer>,
     page_size: usize,
@@ -177,12 +370,34 @@ pub struct Qwen4PagedKvPool {
 }
 
 impl Qwen4PagedKvPool {
+    /// A pool under the default memory limits; see [`Self::new_with_budget`].
     pub fn new(
         qsa_layers: usize,
         num_pages: usize,
         page_size: usize,
         lanes: usize,
         max_seq_len: usize,
+    ) -> Result<Self, String> {
+        let policy = VmmBudgetPolicy::from_guard_config(&MemoryGuardConfig::default(), 0);
+        let budget = VmmBudgetTracker::new(policy).map_err(|e| e.to_string())?;
+        Self::new_with_budget(
+            qsa_layers,
+            num_pages,
+            page_size,
+            lanes,
+            max_seq_len,
+            Arc::new(budget),
+        )
+    }
+
+    /// A pool whose physical memory is admitted by `budget` as lanes grow.
+    pub fn new_with_budget(
+        qsa_layers: usize,
+        num_pages: usize,
+        page_size: usize,
+        lanes: usize,
+        max_seq_len: usize,
+        budget: Arc<VmmBudgetTracker>,
     ) -> Result<Self, String> {
         if !matches!(page_size, 64 | 256)
             || !(1..=MAX_QWEN4_LANES).contains(&lanes)
@@ -195,14 +410,13 @@ impl Qwen4PagedKvPool {
         let count = i32::try_from(num_pages).map_err(|_| "too many Qwen4 KV pages")?;
         let per_lane = max_seq_len.div_ceil(page_size);
         let bytes = checked_size(&[num_pages, page_size, KV_ROW_BYTES])?;
-        let layers = (0..qsa_layers)
-            .map(|_| KvPair::new(bytes))
-            .collect::<Result<_, _>>()?;
+        let kv_slabs = BudgetedKvSlabs::new(vec![bytes; checked_size(&[2, qsa_layers])?], budget)?;
         let d_block_tables = (0..lanes)
             .map(|_| buffer(per_lane * 4))
             .collect::<Result<_, _>>()?;
         Ok(Self {
-            layers,
+            kv_slabs,
+            high_water_pages: 0,
             slots: PageSlots::new(count, lanes, per_lane),
             d_block_tables,
             page_size,
@@ -215,19 +429,29 @@ impl Qwen4PagedKvPool {
     }
 
     /// Ensure capacity before forwarding prefill, decode, or tentative verify
-    /// rows. Upload completes before the block table can be consumed.
+    /// rows. Upload completes before the block table can be consumed. The new pages
+    /// are backed by memory first, or the lane keeps exactly the pages it had.
     pub fn reserve(&mut self, lane: usize, rows: usize, stream: &CudaStream) -> Result<(), String> {
         if rows > self.max_seq_len {
             return Err("Qwen4 context capacity exceeded".into());
         }
         let needed = rows.div_ceil(self.page_size);
-        let old = self.slots.reserve(lane, needed)?;
+        let page_bytes = self.page_size * KV_ROW_BYTES;
+        let old = reserve_committed(
+            &mut self.slots,
+            &mut self.high_water_pages,
+            lane,
+            needed,
+            |pages| self.kv_slabs.ensure_all(pages * page_bytes, stream).map(|_| ()),
+        )?;
         if needed <= old {
             return Ok(());
         }
         let table = &self.slots.lanes[lane];
         let bytes: Vec<_> = table.iter().flat_map(|page| page.to_ne_bytes()).collect();
         let copy = self.d_block_tables[lane].copy_from_host(&bytes, stream);
+        // This also waits for the zeroing of new granules, whose other pages may go to
+        // lanes on other streams.
         let synced = stream.synchronize();
         if let Err(error) = copy.and(synced) {
             self.slots.truncate(lane, old);
@@ -257,7 +481,16 @@ impl Qwen4PagedKvPool {
     }
 
     pub fn num_layers(&self) -> usize {
-        self.layers.len()
+        self.kv_slabs.len() / 2
+    }
+
+    /// Reserved and committed bytes of the K and V slabs.
+    pub fn vmm_stats(&self) -> VmmSlabStats {
+        self.kv_slabs.stats()
+    }
+
+    pub fn backing_mode(&self) -> VmmBackingMode {
+        self.kv_slabs.mode()
     }
 
     /// Bytes of one token's K row (or V row) in one QSA layer.
@@ -290,16 +523,15 @@ impl Qwen4PagedKvPool {
 
     /// Device base addresses of the K and V page arrays of one QSA layer.
     pub fn layer_kv_ptrs(&self, layer: usize) -> Option<(u64, u64)> {
-        let pair = self.layers.get(layer)?;
-        Some((pair.k.as_device_ptr(), pair.v.as_device_ptr()))
+        Some((self.kv_slabs.ptr(2 * layer)?, self.kv_slabs.ptr(2 * layer + 1)?))
     }
 
     pub fn qsa_cache(&self, lane: usize, layer: usize) -> Option<QsaCache> {
-        let kv = self.layers.get(layer)?;
+        let (k, v) = self.layer_kv_ptrs(layer)?;
         let table = self.d_block_tables.get(lane)?;
         Some(QsaCache {
-            k: kv.k.as_device_ptr(),
-            v: kv.v.as_device_ptr(),
+            k,
+            v,
             block_table: table.as_device_ptr(),
             page_size: self.page_size as i32,
         })
@@ -316,13 +548,14 @@ impl Qwen4PagedKvPool {
         let rows = view.pos;
         let pages = self.slots.lanes.get(lane).ok_or("invalid Qwen4 lane index")?;
         let count = rows.div_ceil(self.page_size);
-        if count > pages.len() || view.num_qsa != self.layers.len() {
+        if count > pages.len() || view.num_qsa != self.num_layers() {
             return Err("invalid Qwen4 checkpoint page geometry".into());
         }
         let pages = &pages[..count];
+        let kv: Vec<_> = (0..self.num_layers()).filter_map(|l| self.layer_kv_ptrs(l)).collect();
         Qwen4Snapshot::capture_paged_on_stream(view, tokens, metadata, stream, |layer, value| {
-            let pair = &self.layers[layer];
-            let ptr = if value { &pair.v } else { &pair.k }.as_device_ptr();
+            let (k, v) = kv[layer];
+            let ptr = if value { v } else { k };
             checkpoint_page_runs(pages, rows, self.page_size)
                 .map(move |(physical, logical, bytes)| (ptr + physical as u64, logical, bytes))
         })
@@ -342,16 +575,17 @@ impl Qwen4PagedKvPool {
             .get(lane)
             .ok_or("invalid Qwen4 lane index")?;
         let page_count = rows.div_ceil(self.page_size);
-        if page_count > pages.len() || self.layers.len() != linear.len() {
+        if page_count > pages.len() || self.num_layers() != linear.len() {
             return Err("invalid Qwen4 checkpoint page geometry".into());
         }
         let queued = (|| {
-            for (paged, contiguous) in self.layers.iter().zip(linear) {
+            for (layer, contiguous) in linear.iter().enumerate() {
+                let (k, v) = self.layer_kv_ptrs(layer).ok_or("invalid Qwen4 QSA layer")?;
                 for (physical_offset, logical_offset, bytes) in
                     checkpoint_page_runs(&pages[..page_count], rows, self.page_size)
                 {
-                    for (gpu, stage) in [(&paged.k, &contiguous.k), (&paged.v, &contiguous.v)] {
-                        let physical = gpu.as_device_ptr() + physical_offset as u64;
+                    for (gpu, stage) in [(k, &contiguous.k), (v, &contiguous.v)] {
+                        let physical = gpu + physical_offset as u64;
                         let logical = stage.as_device_ptr() + logical_offset as u64;
                         let (dst, src) = if restore {
                             (physical, logical)
@@ -2249,11 +2483,11 @@ impl<E: Qwen4PagedEngine> Qwen4PagedLane<E> {
         let qsa = {
             let pool = pool.lock().map_err(|_| "Qwen4 KV pool is unavailable")?;
             if capacity > pool.max_seq_len
-                || pool.layers.len() != config.full_attention_layers().len()
+                || pool.num_layers() != config.full_attention_layers().len()
             {
                 return Err("Qwen4 lane differs from its KV pool".into());
             }
-            (0..pool.layers.len())
+            (0..pool.num_layers())
                 .map(|layer| {
                     pool.qsa_cache(slot, layer)
                         .ok_or_else(|| "invalid Qwen4 KV slot".to_owned())
@@ -2532,6 +2766,77 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_pool_commits_up_to_the_highest_assigned_page() {
+        assert_eq!(pages_to_commit(0, &[]), 0);
+        assert_eq!(pages_to_commit(0, &[0]), 1);
+        assert_eq!(pages_to_commit(3, &[1, 0]), 3);
+        assert_eq!(pages_to_commit(3, &[2, 7, 4]), 8);
+
+        let mut slots = PageSlots::new(6, 2, 4);
+        let mut high = 0;
+        let mut asked = Vec::new();
+        let mut reserve = |slots: &mut PageSlots, high: &mut usize, lane, needed| {
+            reserve_committed(slots, high, lane, needed, |pages| {
+                asked.push(pages);
+                Ok(())
+            })
+            .unwrap()
+        };
+        assert_eq!(reserve(&mut slots, &mut high, 0, 2), 0);
+        assert_eq!(reserve(&mut slots, &mut high, 1, 1), 0);
+        // Nothing new to back.
+        assert_eq!(reserve(&mut slots, &mut high, 0, 1), 2);
+        slots.truncate(0, 0);
+        // Freed pages are reused before the mark rises again.
+        assert_eq!(reserve(&mut slots, &mut high, 1, 3), 1);
+        assert_eq!(reserve(&mut slots, &mut high, 1, 4), 3);
+        assert_eq!(high, 4);
+        assert_eq!(asked, [2, 3, 3, 4]);
+    }
+
+    #[test]
+    fn qwen4_pool_commit_failure_restores_the_lane() {
+        let mut slots = PageSlots::new(6, 2, 4);
+        let mut high = 0;
+        reserve_committed(&mut slots, &mut high, 0, 1, |_| Ok(())).unwrap();
+        let (free, lanes) = (slots.free.clone(), slots.lanes.clone());
+        let kept = slots.meta.current_id(lanes[0][0] as u32).unwrap();
+
+        let denied = reserve_committed(&mut slots, &mut high, 0, 4, |pages| {
+            assert_eq!(pages, 4);
+            Err("denied".into())
+        });
+        assert_eq!(denied.unwrap_err(), "denied");
+        assert_eq!((&slots.free, &slots.lanes, high), (&free, &lanes, 1));
+        assert_eq!(slots.meta.current_id(kept.slot).unwrap(), kept);
+
+        // Running out of pages is found before any memory is requested.
+        assert!(reserve_committed(&mut slots, &mut high, 0, 5, |_| panic!("commit")).is_err());
+        assert_eq!(reserve_committed(&mut slots, &mut high, 0, 4, |_| Ok(())).unwrap(), 1);
+        assert_eq!(high, 4);
+    }
+
+    #[test]
+    fn qwen4_commit_charge_returns_exactly_what_it_took() {
+        let policy = VmmBudgetPolicy {
+            max_mem_bytes: None,
+            os_reserve_bytes: Some(0),
+            fixed_resident_bytes: 0,
+            max_virtual_bytes: None,
+            check_live_meminfo: false,
+        };
+        let tracker = Arc::new(VmmBudgetTracker::new(policy).unwrap());
+        // Another owner's commit must survive this one's drop.
+        tracker.try_reserve_commit(10).unwrap().confirm();
+        tracker.try_reserve_commit(70).unwrap().confirm();
+        let mut charge = CommitCharge { tracker: Arc::clone(&tracker), bytes: 70 };
+        charge.release(30);
+        assert_eq!(tracker.snapshot().committed_physical_bytes, 50);
+        drop(charge);
+        assert_eq!(tracker.snapshot().committed_physical_bytes, 10);
+    }
+
+    #[test]
     fn qwen4_checkpoint_transfer_coalesces_adjacent_pages_in_logical_order() {
         let runs: Vec<_> = checkpoint_page_runs(&[20, 21, 22, 7, 8, 44], 357, 64).collect();
         assert_eq!(
@@ -2591,6 +2896,9 @@ mod tests {
         let layers = config.full_attention_layers().len();
         let mut pp = Qwen4PagedKvPool::new(layers, 4, 64, 2, 192).unwrap();
         assert_eq!(pp.free_pages(), 4);
+        if pp.backing_mode() == VmmBackingMode::Vmm {
+            assert_eq!(pp.vmm_stats().committed_bytes, 0);
+        }
         pp.reserve(0, 64, &stream).unwrap();
         pp.reserve(1, 64, &stream).unwrap();
         pp.reserve(0, 65, &stream).unwrap();
