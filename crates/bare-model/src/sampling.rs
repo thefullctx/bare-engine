@@ -7,6 +7,8 @@ pub struct SamplingParams {
     pub top_p: f32,
     /// Keep only the `top_k` most likely tokens before `top_p`; `0` disables it.
     pub top_k: usize,
+    /// Keep tokens with `p >= min_p * max_p` after temperature / `top_k`; `0.0` disables it.
+    pub min_p: f32,
     /// Subtracted from the logit of every token already generated (OpenAI / vLLM semantics).
     pub presence_penalty: f32,
     /// Divides positive and multiplies negative logits of every token already seen in the
@@ -22,6 +24,7 @@ impl Default for SamplingParams {
             temperature: 0.0,
             top_p: 1.0,
             top_k: 0,
+            min_p: 0.0,
             presence_penalty: 0.0,
             repetition_penalty: 1.0,
             seed: None,
@@ -46,7 +49,7 @@ impl SamplingParams {
 
     /// Whether any logit processing beyond temperature / `top_p` is requested.
     pub fn has_logit_processing(&self) -> bool {
-        self.top_k > 0 || self.has_penalties()
+        self.top_k > 0 || self.has_penalties() || self.min_p > 0.0
     }
 
     /// Token history used by penalties; empty and free when penalties are off.
@@ -54,10 +57,10 @@ impl SamplingParams {
         TokenHistory::new(self.has_penalties(), context)
     }
 
-    /// The target distribution after penalties, `top_k`, temperature and `top_p`.
+    /// The target distribution after penalties, `top_k`, temperature, `min_p` and `top_p`.
     /// `pending` are tokens appended after `history` (e.g. accepted draft tokens in a
-    /// speculative verify block) and count as generated output. With default penalties and
-    /// `top_k` this is bit-identical to [`logits_to_probs`]. At temperature zero it is a
+    /// speculative verify block) and count as generated output. With default penalties,
+    /// `top_k` and `min_p` this is bit-identical to [`logits_to_probs`]. At temperature zero it is a
     /// one-hot distribution on [`penalized_argmax`].
     pub fn probs(&self, logits: &[f32], unpadded_vocab: usize, history: &TokenHistory, pending: &[u32]) -> Vec<f32> {
         let n = unpadded_vocab.min(logits.len());
@@ -76,7 +79,17 @@ impl SamplingParams {
             apply_penalties(&mut buf, history, pending, self.presence_penalty, self.repetition_penalty);
         }
         apply_top_k(&mut buf, self.top_k);
-        logits_to_probs(&buf, n, self.temperature, self.top_p)
+        let mut probs = Vec::new();
+        logits_to_probs_into(
+            &buf,
+            n,
+            self.temperature,
+            self.min_p,
+            self.top_p,
+            &mut probs,
+            &mut Vec::new(),
+        );
+        probs
     }
 
     /// Samples the next token with [`SamplingParams::probs`].
@@ -307,8 +320,39 @@ impl Rng {
 /// using temperature scaling and optional nucleus (`top_p`) filtering.
 pub fn logits_to_probs(logits: &[f32], unpadded_vocab: usize, temperature: f32, top_p: f32) -> Vec<f32> {
     let mut probs = Vec::new();
-    logits_to_probs_into(logits, unpadded_vocab, temperature, top_p, &mut probs, &mut Vec::new());
+    logits_to_probs_into(logits, unpadded_vocab, temperature, 0.0, top_p, &mut probs, &mut Vec::new());
     probs
+}
+
+/// Keep tokens with `p >= min_p * max_p` and renormalize. `min_p <= 0` is a no-op.
+pub fn apply_min_p(probs: &mut [f32], min_p: f32) {
+    if min_p <= 0.0 || probs.is_empty() {
+        return;
+    }
+    let mut max_p = 0.0f32;
+    for &p in probs.iter() {
+        if p > max_p {
+            max_p = p;
+        }
+    }
+    if max_p <= 0.0 {
+        return;
+    }
+    let thresh = min_p * max_p;
+    let mut sum = 0.0f32;
+    for p in probs.iter_mut() {
+        if *p < thresh {
+            *p = 0.0;
+        } else {
+            sum += *p;
+        }
+    }
+    if sum > 0.0 {
+        let inv = 1.0 / sum;
+        for p in probs.iter_mut() {
+            *p *= inv;
+        }
+    }
 }
 
 /// [`logits_to_probs`] into caller-owned buffers (`probs` is resized to the vocabulary).
@@ -316,6 +360,7 @@ fn logits_to_probs_into(
     logits: &[f32],
     unpadded_vocab: usize,
     temperature: f32,
+    min_p: f32,
     top_p: f32,
     probs: &mut Vec<f32>,
     candidates: &mut Vec<(usize, f32)>,
@@ -353,6 +398,7 @@ fn logits_to_probs_into(
     for p in probs.iter_mut() {
         *p *= inv_sum;
     }
+    apply_min_p(probs, min_p);
 
     // top_p <= 0 keeps only the most likely token (nearly greedy), never the whole vocabulary.
     if top_p < 1.0 {
@@ -802,19 +848,20 @@ impl SamplingScratch {
             }
             return TargetProbs::Sparse { n, entries: sparse };
         }
-        if params.top_k > 0 && params.top_k <= SPARSE_TOP_K_MAX {
+        if params.top_k > 0 && params.top_k <= SPARSE_TOP_K_MAX && params.min_p <= 0.0 {
             sparse_top_k_probs(src, params.top_k, params.temperature, params.top_p, heap, sparse);
             return TargetProbs::Sparse { n, entries: sparse };
         }
+        // `min_p` needs the dense softmax, so the sparse top-k shortcut stays off.
         if params.top_k > 0 {
             if !penalties {
                 buf.clear();
                 buf.extend_from_slice(&logits[..n]);
             }
             apply_top_k_with(buf, params.top_k, sorted);
-            logits_to_probs_into(buf, n, params.temperature, params.top_p, probs, cand);
+            logits_to_probs_into(buf, n, params.temperature, params.min_p, params.top_p, probs, cand);
         } else {
-            logits_to_probs_into(src, n, params.temperature, params.top_p, probs, cand);
+            logits_to_probs_into(src, n, params.temperature, params.min_p, params.top_p, probs, cand);
         }
         TargetProbs::Dense(probs)
     }
@@ -1329,5 +1376,84 @@ mod tests {
             let emp = counts[i] as f32 / trials as f32;
             assert!((emp - p[i]).abs() < 0.006, "bin {i}: expected {}, got {emp}", p[i]);
         }
+    }
+
+    #[test]
+    fn min_p_defaults_off_and_filters_relative_to_the_mode() {
+        let d = SamplingParams::default();
+        assert_eq!(d.min_p, 0.0);
+        assert!(!d.has_logit_processing());
+        let with_min_p = SamplingParams { temperature: 1.0, min_p: 0.05, ..Default::default() };
+        assert!(with_min_p.has_logit_processing());
+        assert!(!with_min_p.is_greedy());
+
+        // Equal logits: every token survives any min_p <= 1, then renormalize.
+        let mut flat = [0.25f32, 0.25, 0.25, 0.25];
+        apply_min_p(&mut flat, 0.5);
+        assert_eq!(flat, [0.25, 0.25, 0.25, 0.25]);
+        apply_min_p(&mut flat, 0.0);
+        assert_eq!(flat, [0.25, 0.25, 0.25, 0.25]);
+
+        // max_p = 0.7, min_p = 0.2 keeps p >= 0.14.
+        let mut p = [0.70f32, 0.20, 0.09, 0.01];
+        apply_min_p(&mut p, 0.2);
+        assert_eq!(p[2], 0.0);
+        assert_eq!(p[3], 0.0);
+        assert!((p[0] + p[1] - 1.0).abs() < 1e-6);
+        assert!((p[0] - 0.70 / 0.90).abs() < 1e-6);
+        assert!((p[1] - 0.20 / 0.90).abs() < 1e-6);
+
+        // min_p >= 1 keeps only tokens tied at the mode.
+        let mut peaked = [0.1f32, 0.8, 0.1];
+        apply_min_p(&mut peaked, 1.0);
+        assert_eq!(peaked, [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn min_p_applies_after_temperature_and_top_k_before_top_p() {
+        let logits = [4.0f32, 3.0, 2.0, 0.0, -1.0];
+        let history = TokenHistory::default();
+        let base = logits_to_probs(&logits, 5, 1.0, 1.0);
+        let max_p = base.iter().copied().fold(0.0f32, f32::max);
+        let min_p = 0.15;
+        let thresh = min_p * max_p;
+        let mut expect = base.clone();
+        apply_min_p(&mut expect, min_p);
+        assert!(expect.iter().zip(base.iter()).any(|(&e, &b)| e == 0.0 && b < thresh && b > 0.0));
+
+        let sp = SamplingParams { temperature: 1.0, min_p, ..Default::default() };
+        let got = sp.probs(&logits, 5, &history, &[]);
+        assert_eq!(bits(&got), bits(&expect));
+        assert!(got.contains(&0.0), "min_p should drop the tail: {got:?}");
+        assert!((got.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+
+        // top_k first: k=2 already drops the tail, then min_p on the survivors.
+        let sp_k = SamplingParams { temperature: 1.0, top_k: 2, min_p: 0.5, ..Default::default() };
+        let after_k = SamplingParams { temperature: 1.0, top_k: 2, ..Default::default() }
+            .probs(&logits, 5, &history, &[]);
+        let mut expect_k = after_k.clone();
+        apply_min_p(&mut expect_k, 0.5);
+        assert_eq!(bits(&sp_k.probs(&logits, 5, &history, &[])), bits(&expect_k));
+        assert_eq!((expect_k[2], expect_k[3], expect_k[4]), (0.0, 0.0, 0.0));
+
+        // min_p before top_p: a nucleus that would keep 3 tokens after min_p keeps fewer.
+        let sp_p = SamplingParams { temperature: 1.0, min_p: 0.2, top_p: 0.8, ..Default::default() };
+        let mut after_min = base.clone();
+        apply_min_p(&mut after_min, 0.2);
+        let got_p = sp_p.probs(&logits, 5, &history, &[]);
+        assert!(got_p.iter().zip(after_min.iter()).all(|(&g, &m)| g == 0.0 || m > 0.0));
+        assert!((got_p.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+
+        // Temperature zero stays one-hot on the argmax; min_p never moves greedy.
+        let greedy = SamplingParams { temperature: 0.0, min_p: 0.5, ..Default::default() };
+        assert_eq!(greedy.probs(&logits, 5, &history, &[]), [1.0, 0.0, 0.0, 0.0, 0.0]);
+
+        // Scratch stays bit-identical when min_p forces the dense path.
+        let mut scratch = SamplingScratch::default();
+        let target = scratch.target_probs(&sp_k, &logits, 5, &history, &[]);
+        assert_eq!(bits(&target.to_dense()), bits(&sp_k.probs(&logits, 5, &history, &[])));
+        assert!(matches!(target, TargetProbs::Dense(_)));
+        let dense = scratch.target_probs(&sp, &logits, 5, &history, &[]);
+        assert_eq!(bits(&dense.to_dense()), bits(&got));
     }
 }

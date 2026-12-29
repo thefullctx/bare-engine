@@ -675,6 +675,7 @@ fn production_sampled(seed: u64) -> SamplingParams {
         temperature: 0.2,
         top_p: 0.8,
         top_k: 8,
+        min_p: 0.0,
         presence_penalty: 0.0,
         repetition_penalty: 1.0,
         seed: Some(seed),

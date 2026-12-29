@@ -2614,6 +2614,7 @@ pub(crate) fn sampling_params(params: &GenerateParams) -> SamplingParams {
         temperature: params.temperature,
         top_p: params.top_p,
         top_k: params.top_k,
+        min_p: 0.0,
         presence_penalty: params.presence_penalty,
         repetition_penalty: params.repetition_penalty,
         seed: params.seed,

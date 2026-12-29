@@ -290,6 +290,9 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                     max_seq_len,
                 )
             }
+            ModelKind::NemoChonk => {
+                return Err("NemoChonk engine not yet wired".into());
+            }
             ModelKind::Qwen4Moe => {
                 let mut q4_opts = crate::qwen4_cli_opts(
                     engine.fp8_dense,

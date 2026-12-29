@@ -85,6 +85,7 @@ impl DraftShortlist {
             ModelKind::Qwen3Moe => Err("Qwen3-MoE draft shortlists are unsupported".into()),
             ModelKind::Qwen35 => Err("Qwen3.5 draft shortlists are unsupported".into()),
             ModelKind::MuseGlimmer => Err("Muse Glimmer draft shortlists are unsupported".into()),
+            ModelKind::NemoChonk => Err("NemoChonk engine not yet wired".into()),
         }
     }
 
