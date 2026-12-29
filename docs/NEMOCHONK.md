@@ -136,6 +136,25 @@ behind `flock -x /tmp/bare-gpu.lock` and refuses to run over a live
 `bare serve` unless `--allow-live-serve` is given. `--dry-run` never takes the
 lock.
 
+### Benchmarking prefill & TTFT
+
+`scripts/bench_nemochonk_prefill.sh` runs `bare bench` once per requested
+prompt length and drafter mode (`none`, then `mtp` for `--drafter both`),
+parses each run's `--json-out` JSON with `python3`, and prints a summary
+table (`Prompt | Mode | TTFT (ms) | Prefill (tok/s) | Decode (tok/s) |
+Acc/Rd | Hash`). Prompts are deterministic synthetic text passed via
+`--prompt` (the word `hello ` repeated the requested number of times);
+`bare bench` has no `--prompt-file`, `--raw`, or `--max-tokens`, and the
+actual `prompt_tokens` is taken from the bench JSON output. Execute mode
+serialises behind `/tmp/bare-gpu.lock` and refuses to run while a live
+`bare serve` holds the GPU unless `--allow-live-serve` is given.
+
+```sh
+scripts/bench_nemochonk_prefill.sh --dry-run
+scripts/bench_nemochonk_prefill.sh --dry-run --allow-live-serve --lengths 30,506 --drafter mtp
+scripts/bench_nemochonk_prefill.sh --lengths 30,128,506,2048,4052,8192 --drafter both --json-out /tmp/nemochonk-prefill.json
+```
+
 ## Measured GB10 Performance
 
 Measured on `d381` (NVIDIA GB10, `NemoChonk-Nano-95B-A7B-Preview`, BF16 trunk,
@@ -144,12 +163,36 @@ MXFP4 routed experts):
 | Metric | Value |
 |---|---|
 | Cold load (56 GiB, windowed `pread` + pinned staging) | `17.2 s` plain / `19.8 s` with MTP (down from `282.6 s`) |
-| Plain decode (`--drafter none`) | `24.4 tok/s` (`664 tok/s` prefill @ 506 ctx, `655 tok/s` @ 4,052 ctx) |
+| Plain decode (`--drafter none`) | `24.2–24.4 tok/s` |
 | MTP-3 Q4 full-262K (`2+2`, 30 → 96 tok, bit-exact) | `45.5 tok/s` (`1.76` accepted/round) |
 | MTP-3 Q4 full-262K (Rust CSV coding, 38 → 256 tok, bit-exact) | `37.4 tok/s` (`1.26` accepted/round) |
 | MTP-3 Q4 full-262K (`bare bench`, 506 → 634 tok, bit-exact) | `61.5 tok/s` (`2.74` accepted/round, `1.57` GPU tok/J) |
-| Unified memory / VMM KV | `62.2 / 121.6 GiB` (`59.4 GiB` free); KV `36 MiB` @ 506 / `56 MiB` @ 4,052 |
+| Unified memory / VMM KV | `62.8 / 121.6 GiB` (`58.9 GiB` free) @ 8,194 ctx |
 | Exact 4-token PyTorch oracle parity (`[1, 3, 19227, 4]`) | Top-1 `id=34 [THINK]` (`19.1790` vs `19.1738`, `abs_diff = 0.0052`, `19/20` overlap) |
+
+### Wave 1 prefill & TTFT (A/B vs `v0.14.0`, `--drafter none`)
+
+| Prompt (`actual`) | `v0.14.0` TTFT | Wave 1 TTFT | `v0.14.0` Prefill | Wave 1 Prefill | Speedup | Decode (`v0.14.0` → W1) | Output hash |
+|---|---|---|---|---|---|---|---|
+| `506` (`508` tok) | `701.2 ms` | `183.5 ms` | `724.6 tok/s` | `2,770.1 tok/s` | `3.82×` | `24.18 → 24.23 tok/s` | `aee3cca5...` exact match |
+| `4052` (`4054` tok) | `5,799.5 ms` | `1,294.0 ms` | `699.0 tok/s` | `3,133.3 tok/s` | `4.48×` | `23.60 → 23.59 tok/s` | `aee3cca5...` exact match |
+
+### Wave 1 full sweep (`none` / `mtp`, `aee3cca5...` 6/6 lossless `none == mtp`)
+
+| Prompt tokens | TTFT (ms) `none` / `mtp` | Prefill (tok/s) `none` / `mtp` | Decode (tok/s) `none` / `mtp` | Acc/Rd (`mtp`) |
+|---|---|---|---|---|
+| `32` | `84.60 / 85.74` | `378.82 / 373.82` | `24.36 / 34.61` | `1.00` |
+| `130` | `104.03 / 103.48` | `1,251.22 / 1,258.05` | `24.42 / 45.74` | `1.70` |
+| `508` | `183.51 / 183.72` | `2,770.11 / 2,767.12` | `24.23 / 47.29` | `1.74` |
+| `2050` | `671.91 / 672.48` | `3,051.62 / 3,049.07` | `23.60 / 48.45` | `1.95` |
+| `4054` | `1,293.97 / 1,301.30` | `3,133.31 / 3,115.66` | `23.59 / 48.45` | `1.95` |
+| `8194` | `2,760.23 / 2,774.89` | `2,968.72 / 2,953.05` | `23.42 / 48.19` | `1.95` (`1.77` GPU tok/J) |
+
+Prefill uses full BF16/FP32 precision with tensor-core MXFP4 MoE, WY chunk-16
+GDP recurrence, `cp.async` XOR-swizzled dense GEMM, and fused 16-head
+Flash-MQA DSA attention. Prefill splits cut at multiples of 16 tokens (`>= 16`
+per pass) are bit-exact; unaligned cuts differ only in low-order FP32
+summation bits (`max |diff| 0.01775`, cosine `0.9999773` on realdims).
 
 ## Invariants
 

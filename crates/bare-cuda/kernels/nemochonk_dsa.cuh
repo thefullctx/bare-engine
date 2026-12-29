@@ -84,7 +84,13 @@ extern "C" __global__ void __launch_bounds__(256)
 #pragma unroll
     for (int h = 0; h < NC_IDX_HEADS; ++h) {
         if (h >= heads) continue;
-        if (c < dim) load4(q + r * ldq + h * dim + c, qf[h]);
+        if (c < dim) {
+            const uint2 u = __ldg(reinterpret_cast<const uint2*>(q + r * ldq + h * dim + c));
+            qf[h][0] = __uint_as_float(u.x << 16);
+            qf[h][1] = __uint_as_float(u.x & 0xFFFF0000u);
+            qf[h][2] = __uint_as_float(u.y << 16);
+            qf[h][3] = __uint_as_float(u.y & 0xFFFF0000u);
+        }
         const float amax =
             fmaxf(fmaxf(fabsf(qf[h][0]), fabsf(qf[h][1])), fmaxf(fabsf(qf[h][2]), fabsf(qf[h][3])));
         float inverse;
@@ -93,9 +99,10 @@ extern "C" __global__ void __launch_bounds__(256)
 #pragma unroll
         for (int i = 0; i < 4; ++i) bits |= (uint32_t)fp8_quant(qf[h][i], inverse) << (8 * i);
         e4m3x4_to_f32(bits, qf[h]);
-        wh[h] = bf(weights[r * ldw + h]) * scale * gain;
+        wh[h] = bf(__ldg(weights + r * ldw + h)) * scale * gain;
     }
     const int stride = dim + 4, end = min(first + NC_IDX_BLOCK_KEYS / 8, n);
+#pragma unroll 4
     for (int j0 = first; j0 < end; j0 += 4) {
         uint32_t kb[4];
         float ks[4];
@@ -103,8 +110,8 @@ extern "C" __global__ void __launch_bounds__(256)
         for (int i = 0; i < 4; ++i) {
             const uint8_t* row = keys + (long long)(j0 + i) * stride;
             const bool live = j0 + i < end;
-            kb[i] = live && c < dim ? *reinterpret_cast<const uint32_t*>(row + c) : 0u;
-            ks[i] = live && lane == 0 ? *reinterpret_cast<const float*>(row + dim) : 0.0f;
+            kb[i] = live && c < dim ? __ldg(reinterpret_cast<const uint32_t*>(row + c)) : 0u;
+            ks[i] = live && lane == 0 ? __ldg(reinterpret_cast<const float*>(row + dim)) : 0.0f;
         }
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -356,4 +363,184 @@ extern "C" __global__ void __launch_bounds__(256)
     nemochonk_dsa_mqa_attn_bf16(const bf16* q, long long ldq, const uint8_t* cache, const int* selected, int topk,
                                 const int* d_pos, bf16* y, int B, int heads, int hd, float scale) {
     mqa_attn<false>(q, ldq, cache, selected, topk, d_pos, y, B, heads, hd, scale);
+}
+
+// Fused 16-head Flash-MQA on tensor cores. One CTA owns every query head of token r and
+// reads the shared MQA KV head once. Launch when heads == 16 && hd <= 256 && hd % 16 == 0:
+// grid (B, 1), block 256. `mma_bf16` comes from nemochonk_dense.cuh, included first.
+#define NC_DSA_HEADS 16
+#define NC_DSA_BK 32
+#define NC_DSA_HD 256
+#define NC_DSA_QS (NC_DSA_HD + 8)
+#define NC_DSA_PS 40
+
+__device__ __forceinline__ uint32_t dsa_pack_bf16(bf16 lo, bf16 hi) {
+    return (uint32_t)lo | ((uint32_t)hi << 16);
+}
+
+template <bool FP8>
+__device__ __forceinline__ void dsa_store_kv8(bf16* dst, const KvBits& bits, bool value) {
+    float f[8];
+    kv_decode<FP8>(value ? bits.v : bits.k, value ? bits.vs : bits.ks, f);
+#pragma unroll
+    for (int e = 0; e < 8; ++e) dst[e] = f2bf(f[e]);
+}
+
+template <bool FP8>
+__device__ __forceinline__ void mqa_attn_tc(const bf16* __restrict__ q, long long ldq, const uint8_t* __restrict__ cache,
+                                            const int* __restrict__ selected, int topk, const int* __restrict__ d_pos,
+                                            bf16* __restrict__ y, int B, int heads, int hd, float scale) {
+    __shared__ __align__(16) bf16 Qs[NC_DSA_HEADS * NC_DSA_QS];
+    __shared__ __align__(16) bf16 KVs[NC_DSA_BK * NC_DSA_QS];
+    __shared__ float Ss[NC_DSA_HEADS * NC_DSA_BK];
+    __shared__ __align__(16) bf16 Ps[NC_DSA_HEADS * NC_DSA_PS];
+    __shared__ float s_max[NC_DSA_HEADS], s_sum[NC_DSA_HEADS], s_alpha[NC_DSA_HEADS];
+
+    const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    if (r >= B) return;
+    const int visible = *d_pos + r + 1, n = min(visible, topk);
+    const int* sel = visible > topk ? selected + (long long)r * topk : nullptr;
+    const int QS = NC_DSA_QS;
+
+    for (int i = tid; i < NC_DSA_HEADS * hd; i += 256) {
+        const int h = i / hd, d = i - h * hd;
+        Qs[h * QS + d] = q[(long long)r * ldq + h * hd + d];
+    }
+    if (tid < NC_DSA_HEADS) {
+        s_max[tid] = -INFINITY;
+        s_sum[tid] = 0.0f;
+        s_alpha[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    const int wn = warp * 32;
+    float oacc[4][4] = {};
+    const int r0 = lane >> 2, k0 = (lane & 3) * 2;
+
+    for (int j0 = 0; j0 < n; j0 += NC_DSA_BK) {
+        for (int i = tid; i < NC_DSA_BK * (hd >> 3); i += 256) {
+            const int key = i / (hd >> 3), c = (i % (hd >> 3)) * 8;
+            bf16* dst = KVs + key * QS + c;
+            if (j0 + key < n) {
+                const int pos = sel ? sel[j0 + key] : j0 + key;
+                dsa_store_kv8<FP8>(dst, kv_load<FP8>(cache, pos, hd, c), false);
+            } else {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) dst[e] = 0;
+            }
+        }
+        __syncthreads();
+
+        if (warp < 4) {
+            const int n_base = warp * 8;
+            float sacc[4] = {};
+            for (int kk = 0; kk < hd; kk += 16) {
+                uint32_t af[4];
+                af[0] = dsa_pack_bf16(Qs[r0 * QS + kk + k0], Qs[r0 * QS + kk + k0 + 1]);
+                af[1] = dsa_pack_bf16(Qs[(r0 + 8) * QS + kk + k0], Qs[(r0 + 8) * QS + kk + k0 + 1]);
+                af[2] = dsa_pack_bf16(Qs[r0 * QS + kk + k0 + 8], Qs[r0 * QS + kk + k0 + 9]);
+                af[3] = dsa_pack_bf16(Qs[(r0 + 8) * QS + kk + k0 + 8], Qs[(r0 + 8) * QS + kk + k0 + 9]);
+                const int key = n_base + r0;
+                const uint32_t b0 = dsa_pack_bf16(KVs[key * QS + kk + k0], KVs[key * QS + kk + k0 + 1]);
+                const uint32_t b1 = dsa_pack_bf16(KVs[key * QS + kk + k0 + 8], KVs[key * QS + kk + k0 + 9]);
+                mma_bf16(sacc, af, b0, b1);
+            }
+            const int c0 = k0;
+            const int key_a = j0 + n_base + c0, key_b = key_a + 1;
+            Ss[r0 * NC_DSA_BK + n_base + c0] = key_a < n ? sacc[0] * scale : -INFINITY;
+            Ss[r0 * NC_DSA_BK + n_base + c0 + 1] = key_b < n ? sacc[1] * scale : -INFINITY;
+            Ss[(r0 + 8) * NC_DSA_BK + n_base + c0] = key_a < n ? sacc[2] * scale : -INFINITY;
+            Ss[(r0 + 8) * NC_DSA_BK + n_base + c0 + 1] = key_b < n ? sacc[3] * scale : -INFINITY;
+        }
+        __syncthreads();
+
+        for (int h = warp; h < NC_DSA_HEADS; h += 8) {
+            const float score = Ss[h * NC_DSA_BK + lane];
+            const float tile_max = warp_max(score);
+            const float m_old = s_max[h];
+            const float m_new = fmaxf(m_old, tile_max);
+            const float alpha = m_old == -INFINITY ? 0.0f : expf(m_old - m_new);
+            const float p = (j0 + lane < n && m_new != -INFINITY) ? expf(score - m_new) : 0.0f;
+            const float tile_sum = warp_sum(p);
+            if (lane == 0) {
+                s_alpha[h] = alpha;
+                s_max[h] = m_new;
+                s_sum[h] = s_sum[h] * alpha + tile_sum;
+            }
+            Ps[h * NC_DSA_PS + lane] = f2bf(p);
+        }
+        __syncthreads();
+
+        for (int i = tid; i < NC_DSA_BK * (hd >> 3); i += 256) {
+            const int key = i / (hd >> 3), c = (i % (hd >> 3)) * 8;
+            bf16* dst = KVs + key * QS + c;
+            if (j0 + key < n) {
+                const int pos = sel ? sel[j0 + key] : j0 + key;
+                dsa_store_kv8<FP8>(dst, kv_load<FP8>(cache, pos, hd, c), true);
+            } else {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) dst[e] = 0;
+            }
+        }
+        __syncthreads();
+
+        const float alpha0 = s_alpha[r0], alpha1 = s_alpha[r0 + 8];
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            oacc[t][0] *= alpha0;
+            oacc[t][1] *= alpha0;
+            oacc[t][2] *= alpha1;
+            oacc[t][3] *= alpha1;
+        }
+        if (wn < hd) {
+#pragma unroll
+            for (int kk = 0; kk < NC_DSA_BK; kk += 16) {
+                uint32_t pf[4];
+                pf[0] = dsa_pack_bf16(Ps[r0 * NC_DSA_PS + kk + k0], Ps[r0 * NC_DSA_PS + kk + k0 + 1]);
+                pf[1] = dsa_pack_bf16(Ps[(r0 + 8) * NC_DSA_PS + kk + k0], Ps[(r0 + 8) * NC_DSA_PS + kk + k0 + 1]);
+                pf[2] = dsa_pack_bf16(Ps[r0 * NC_DSA_PS + kk + k0 + 8], Ps[r0 * NC_DSA_PS + kk + k0 + 9]);
+                pf[3] = dsa_pack_bf16(Ps[(r0 + 8) * NC_DSA_PS + kk + k0 + 8], Ps[(r0 + 8) * NC_DSA_PS + kk + k0 + 9]);
+#pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    const int col = wn + t * 8 + r0;
+                    uint32_t b0 = 0, b1 = 0;
+                    if (col < hd) {
+                        // V is [BK, hd]; B is col-major with N = output channel, K = key.
+                        b0 = dsa_pack_bf16(KVs[(kk + k0) * QS + col], KVs[(kk + k0 + 1) * QS + col]);
+                        b1 = dsa_pack_bf16(KVs[(kk + k0 + 8) * QS + col], KVs[(kk + k0 + 9) * QS + col]);
+                    }
+                    mma_bf16(oacc[t], pf, b0, b1);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const float l0 = s_sum[r0], l1 = s_sum[r0 + 8];
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int d = wn + t * 8 + k0;
+        if (d < hd) {
+            const float inv0 = l0 > 0.0f ? 1.0f / l0 : 0.0f;
+            const float inv1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+            y[((long long)r * heads + r0) * hd + d] = f2bf(oacc[t][0] * inv0);
+            y[((long long)r * heads + r0) * hd + d + 1] = f2bf(oacc[t][1] * inv0);
+            y[((long long)r * heads + r0 + 8) * hd + d] = f2bf(oacc[t][2] * inv1);
+            y[((long long)r * heads + r0 + 8) * hd + d + 1] = f2bf(oacc[t][3] * inv1);
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+    nemochonk_dsa_mqa_attn_fp8_tc(const bf16* __restrict__ q, long long ldq, const uint8_t* __restrict__ cache,
+                                  const int* __restrict__ selected, int topk, const int* __restrict__ d_pos,
+                                  bf16* __restrict__ y, int B, int heads, int hd, float scale) {
+    mqa_attn_tc<true>(q, ldq, cache, selected, topk, d_pos, y, B, heads, hd, scale);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+    nemochonk_dsa_mqa_attn_bf16_tc(const bf16* __restrict__ q, long long ldq, const uint8_t* __restrict__ cache,
+                                   const int* __restrict__ selected, int topk, const int* __restrict__ d_pos,
+                                   bf16* __restrict__ y, int B, int heads, int hd, float scale) {
+    mqa_attn_tc<false>(q, ldq, cache, selected, topk, d_pos, y, B, heads, hd, scale);
 }
