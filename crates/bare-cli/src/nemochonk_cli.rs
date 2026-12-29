@@ -65,8 +65,44 @@ pub fn nemochonk_shortlist_cap(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MtpDraftHeadMode {
+    FullBf16,
+    ShortlistBf16(usize),
+    FullQ4,
+}
+
 fn full_mtp_head_from_env() -> bool {
     std::env::var("BARE_NEMOCHONK_FULL_MTP_HEAD").ok().as_deref() == Some("1")
+}
+
+fn q4_mtp_head_from_env() -> bool {
+    std::env::var("BARE_NEMOCHONK_Q4_MTP_HEAD").ok().as_deref() != Some("0")
+}
+
+pub fn nemochonk_mtp_head_mode(
+    vocab_size: usize,
+    shortlist_len: Option<usize>,
+    no_shortlist: bool,
+    full_mtp_head: bool,
+    q4_mtp_head: bool,
+) -> MtpDraftHeadMode {
+    if no_shortlist || full_mtp_head || vocab_size <= NEMOCHONK_SHORTLIST_VOCAB_GATE {
+        return MtpDraftHeadMode::FullBf16;
+    }
+    if let Some(cap) = shortlist_len {
+        return match nemochonk_shortlist_cap(vocab_size, Some(cap), false, false) {
+            Some(cap) => MtpDraftHeadMode::ShortlistBf16(cap),
+            None => MtpDraftHeadMode::FullBf16,
+        };
+    }
+    if q4_mtp_head {
+        return MtpDraftHeadMode::FullQ4;
+    }
+    match nemochonk_shortlist_cap(vocab_size, None, false, false) {
+        Some(cap) => MtpDraftHeadMode::ShortlistBf16(cap),
+        None => MtpDraftHeadMode::FullBf16,
+    }
 }
 
 fn mtp_stats_delta(before: NemoChonkMtpStats, after: NemoChonkMtpStats) -> NemoChonkMtpStats {
@@ -249,17 +285,24 @@ fn attach_shortlist(
     if !engine.has_mtp() {
         return Ok(());
     }
-    let Some(cap) = nemochonk_shortlist_cap(
+    match nemochonk_mtp_head_mode(
         engine.vocab_size(),
         opts.shortlist_len,
         opts.no_shortlist,
         full_mtp_head_from_env(),
-    ) else {
-        engine.set_shortlist(None)?;
-        return Ok(());
-    };
-    let shortlist = DraftShortlist::for_nemochonk(dir, cap)?;
-    engine.set_shortlist(Some(shortlist.token_ids()))
+        q4_mtp_head_from_env(),
+    ) {
+        MtpDraftHeadMode::FullBf16 => {
+            engine.set_shortlist(None)?;
+            engine.set_q4_draft_head(false)?;
+            Ok(())
+        }
+        MtpDraftHeadMode::ShortlistBf16(cap) => {
+            let shortlist = DraftShortlist::for_nemochonk(dir, cap)?;
+            engine.set_shortlist(Some(shortlist.token_ids()))
+        }
+        MtpDraftHeadMode::FullQ4 => engine.set_q4_draft_head(true),
+    }
 }
 
 /// SHA-256 over little-endian generated token ids, hex-encoded.
@@ -1907,6 +1950,34 @@ mod tests {
         );
         assert_eq!(nemochonk_shortlist_cap(131_072, Some(131_072), false, false), None);
         assert_eq!(nemochonk_shortlist_cap(131_072, Some(0), false, false), None);
+    }
+
+    #[test]
+    fn mtp_head_mode_prefers_q4_by_default_and_honors_overrides() {
+        assert_eq!(
+            nemochonk_mtp_head_mode(262_144, None, false, false, true),
+            MtpDraftHeadMode::FullQ4
+        );
+        assert_eq!(
+            nemochonk_mtp_head_mode(262_144, None, false, false, false),
+            MtpDraftHeadMode::ShortlistBf16(DEFAULT_NEMOCHONK_SHORTLIST)
+        );
+        assert_eq!(
+            nemochonk_mtp_head_mode(262_144, Some(32_768), false, false, true),
+            MtpDraftHeadMode::ShortlistBf16(32_768)
+        );
+        assert_eq!(
+            nemochonk_mtp_head_mode(262_144, None, true, false, true),
+            MtpDraftHeadMode::FullBf16
+        );
+        assert_eq!(
+            nemochonk_mtp_head_mode(262_144, None, false, true, true),
+            MtpDraftHeadMode::FullBf16
+        );
+        assert_eq!(
+            nemochonk_mtp_head_mode(NEMOCHONK_SHORTLIST_VOCAB_GATE, None, false, false, true),
+            MtpDraftHeadMode::FullBf16
+        );
     }
 
     #[test]
