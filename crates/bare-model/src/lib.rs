@@ -6,6 +6,7 @@ pub mod engine;
 pub mod inkling2_v2;
 pub mod exec_mode;
 pub mod gpu_weights;
+pub mod kv_slab;
 pub mod lookup;
 pub mod lora;
 pub mod model_engine;
