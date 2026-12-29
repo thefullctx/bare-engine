@@ -193,6 +193,27 @@ A zero-dependency Python 3 CLI over the same routes, for coding agents such as
 Claude Code and Hermes: `list`, `save`, `restore`, `verify` and `unpin`, with
 `--url`, `--api-key` / `BARE_API_KEY`, and `--json` for machine-readable output.
 
+### Pairing checkpoints with `git` (for coding harnesses)
+
+BARE owns GPU/KV/sampler state, not your working tree. Rewinding a model checkpoint
+while leaving half-refactored files on disk will desync the agent from the repo.
+A coding harness should snapshot and rewind the working tree and the BARE checkpoint
+together, using the commit SHA in the tag (`git-<40-hex>` is 44 bytes, within the
+47-byte tag limit):
+
+```bash
+# 1. Snapshot workspace + model KV together (commit or create a clean ref first)
+SHA=$(git rev-parse HEAD)
+python3 scripts/bare_checkpoint.py save "git-$SHA" --tier kv
+
+# 2. If the refactor goes sideways, rewind workspace and model KV together
+git checkout -- . && git checkout "$SHA"   # or reset/switch a dedicated worktree
+python3 scripts/bare_checkpoint.py restore "git-$SHA"
+```
+
+Keep uncommitted edits in a temporary commit or dedicated `git worktree` before
+saving so a rewind restores both files and KV state to the exact same point.
+
 ## 4. `bare chat` Slash Commands
 
 `/help checkpoints` prints the built-in help (`CHAT_CHECKPOINT_HELP`).
