@@ -2505,4 +2505,73 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_dense_gemm_short_m_matches_gemv() {
+        let g = Gpu::new();
+        let (k, n, max_rows) = (3072usize, 512usize, 85usize);
+        let mut next = random(19);
+        let mut noise = |len: usize, scale: f32| -> Vec<f32> {
+            (0..len)
+                .map(|_| ((next() % 65536) as f32 / 32768.0 - 1.0) * scale)
+                .collect()
+        };
+        let x = g.upload_bf16(&noise(max_rows * k, 1.0));
+        let w = g.upload_bf16(&noise(n * k, (k as f32).powf(-0.5)));
+        let ptr = DeviceBuffer::as_device_ptr;
+        let download_f32 = |buf: &DeviceBuffer| -> Vec<f32> {
+            g.download::<4>(buf)
+                .into_iter()
+                .map(f32::from_le_bytes)
+                .collect()
+        };
+        for (label, out, elem_bytes) in [
+            ("bf16", DenseOut::Bf16, 2usize),
+            ("f32", DenseOut::F32, 4usize),
+        ] {
+            let ref_buf = DeviceBuffer::alloc(max_rows * n * elem_bytes).unwrap();
+            for r in 0..max_rows {
+                let x_row = ptr(&x) + (r * k * 2) as u64;
+                let y_row = ptr(&ref_buf) + (r * n * elem_bytes) as u64;
+                g.k.dense(&g.st, (x_row, k), ptr(&w), (y_row, n), 1, n, k, out)
+                    .unwrap();
+            }
+            let want_all = if elem_bytes == 2 {
+                g.download_bf16(&ref_buf)
+            } else {
+                download_f32(&ref_buf)
+            };
+            for rows in [19usize, 21, 32, 64, 85] {
+                assert!(rows > GEMV_ROWS);
+                let got_buf = DeviceBuffer::alloc(rows * n * elem_bytes).unwrap();
+                g.k.dense(
+                    &g.st,
+                    (ptr(&x), k),
+                    ptr(&w),
+                    (ptr(&got_buf), n),
+                    rows,
+                    n,
+                    k,
+                    out,
+                )
+                .unwrap();
+                let got = if elem_bytes == 2 {
+                    g.download_bf16(&got_buf)
+                } else {
+                    download_f32(&got_buf)
+                };
+                let (worst, cosine) = difference(&got, &want_all[..rows * n]);
+                eprintln!("dense {label} rows={rows}: max |diff| {worst:.6}, cosine {cosine:.8}");
+                assert!(
+                    worst < 1e-2,
+                    "dense {label} rows={rows}: max |diff| {worst}"
+                );
+                assert!(
+                    cosine > 0.99999,
+                    "dense {label} rows={rows}: cosine {cosine}"
+                );
+            }
+        }
+    }
 }
