@@ -206,15 +206,20 @@ together, using the commit SHA in the tag (`git-<40-hex>` is 44 bytes, within th
 SHA=$(git rev-parse HEAD)
 python3 scripts/bare_checkpoint.py save "git-$SHA" --tier kv
 
-# 2. If the refactor goes sideways, rewind workspace (including untracked files) and model KV together
-git checkout -- . && git clean -fd && git checkout "$SHA"   # no -x: keep gitignored caches/.env
-python3 scripts/bare_checkpoint.py restore "git-$SHA"
+# 2. If the refactor goes sideways, restore model KV first so files stay intact if restore fails,
+#    then rewind tracked (staged + unstaged) and untracked files together on your branch/worktree
+git cat-file -e "$SHA^{commit}" \
+  && python3 scripts/bare_checkpoint.py restore "git-$SHA" \
+  && git reset --hard "$SHA" && git clean -fd   # no -x: keep gitignored caches/.env
 ```
 
 Keep uncommitted edits in a temporary commit or dedicated `git worktree` before
 saving so a rewind restores both files and KV state to the exact same point.
-`git clean -fd` removes untracked files created during the attempt without touching
-gitignored build caches or `.env` (preview with `git clean -fdn` first on a shared tree).
+Running `restore` before `git reset --hard "$SHA"` avoids rolling back files if the
+checkpoint cannot be loaded; `git reset --hard "$SHA"` clears both staged (`git add`)
+and unstaged edits and moves the current branch tip to `$SHA`, while `git clean -fd`
+removes untracked files created during the attempt without touching gitignored build
+caches or `.env` (preview with `git clean -fdn` first on a shared tree).
 
 ## 4. `bare chat` Slash Commands
 
