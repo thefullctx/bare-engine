@@ -275,8 +275,8 @@ class Model:
         kh = y[q_dim:q_dim + k_dim].reshape(n_qk, H, qk_d)
         vh = y[q_dim + k_dim:].reshape(n_v, H, v_d)
         beta = torch.sigmoid(beta_logits.float().reshape(n_v, H))
-        A_log = self.ck.get(f"{prefix}.A_log").float()
-        dt_bias = self.ck.get(f"{prefix}.dt_bias").float()
+        A_log = self.ck.get(f"{prefix}.decay.A_log").float()
+        dt_bias = self.ck.get(f"{prefix}.decay.dt_bias").float()
         gvec = -torch.exp(A_log) * softplus(decay.float() + dt_bias)
         S = state["S"]
         outs = []
@@ -289,7 +289,7 @@ class Model:
                 delta = (vh[h, r].float() - S[h] @ k_r) * beta[h, r]
                 S[h] += torch.outer(delta, k_r)
             outs.append(S[h] @ q_h)
-        o_norm = self.ck.get(f"{prefix}.o_norm.weight").float()
+        o_norm = self.ck.get(f"{prefix}.o_norm.weight").float().reshape(n_v, v_d)
         gate_h = gate.float().reshape(n_v, v_d)
         y_out = []
         for h in range(n_v):
