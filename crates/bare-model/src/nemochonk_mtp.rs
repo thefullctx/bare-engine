@@ -34,7 +34,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use bare_cuda::nemochonk_kernels::{DenseOut, ARGMAX_SCRATCH_BYTES};
+use bare_cuda::nemochonk_kernels::{q4_head_bytes, DenseOut, ARGMAX_SCRATCH_BYTES};
 use bare_cuda::vmm::VmmSlabStats;
 use bare_cuda::{
     copy_device_async, copy_from_device_on_stream, copy_to_device_sync, CudaContext, CudaDevice,
@@ -187,8 +187,72 @@ impl Parts {
     }
 }
 
-/// A shortlist as `(device address, tokens)`.
-type Shortlist = Option<(u64, usize)>;
+/// The target's LM head in symmetric Q4 with a BF16 scale per 32 weights, from
+/// [`NemoChonkMtpDrafter::build_q4_head`]. Only drafts read it; the target keeps its BF16 head.
+pub struct Q4DraftHead {
+    packed: DeviceBuffer,
+    scales: DeviceBuffer,
+    vocab: usize,
+    dim: usize,
+}
+
+impl Q4DraftHead {
+    pub fn vocab(&self) -> usize {
+        self.vocab
+    }
+
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// `[vocab, dim / 2]`: two weights per byte, the first in the low nibble.
+    pub fn packed_ptr(&self) -> u64 {
+        self.packed.as_device_ptr()
+    }
+
+    /// `[vocab, dim / 32]` BF16.
+    pub fn scales_ptr(&self) -> u64 {
+        self.scales.as_device_ptr()
+    }
+
+    /// Device memory it takes.
+    pub fn bytes(&self) -> usize {
+        self.packed.len_bytes() + self.scales.len_bytes()
+    }
+}
+
+/// The LM head that chooses drafts.
+#[derive(Clone, Copy)]
+pub enum DraftHeadRef<'a> {
+    /// The target's own BF16 head.
+    Full,
+    /// Its rows of these tokens, from [`NemoChonkMtpDrafter::upload_shortlist`].
+    Shortlist(&'a DeviceBuffer),
+    /// The whole vocabulary in Q4.
+    Q4(&'a Q4DraftHead),
+}
+
+/// A [`DraftHeadRef`] as the device addresses that a captured graph holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DraftHeadKey {
+    Full,
+    /// Token ids and their number.
+    Shortlist(u64, usize),
+    /// Packed weights and scales.
+    Q4(u64, u64),
+}
+
+impl From<DraftHeadRef<'_>> for DraftHeadKey {
+    fn from(head: DraftHeadRef<'_>) -> Self {
+        match head {
+            DraftHeadRef::Full => Self::Full,
+            DraftHeadRef::Shortlist(ids) => {
+                Self::Shortlist(ids.as_device_ptr(), ids.len_bytes() / 4)
+            }
+            DraftHeadRef::Q4(head) => Self::Q4(head.packed_ptr(), head.scales_ptr()),
+        }
+    }
+}
 
 fn empty_graphs() -> Vec<[GraphSlot; 2]> {
     (0..MAX_DRAFT_DEPTH)
@@ -245,7 +309,7 @@ impl Net {
     }
 
     /// `depth` chained steps. Depends only on its arguments, so it can be captured.
-    fn draft(&self, depth: usize, keys: usize, sparse: bool, shortlist: Shortlist) -> Launch {
+    fn draft(&self, depth: usize, keys: usize, sparse: bool, head: DraftHeadKey) -> Launch {
         let (l, w, io) = (&self.layers, &self.w, &self.io);
         let (k, st, c, s) = (&l.kernels, &l.stream, &l.cfg, &l.s);
         let add = |update, norm, out| {
@@ -273,12 +337,16 @@ impl Net {
             l.routed(&w.moe, 1)?;
             l.mlp(&w.moe.shared, 1)?;
             add((s.routed, s.ffn_out), w.norm, s.hidden)?;
-            let (ids, n) = match shortlist {
-                Some((ids, n)) => {
+            let (ids, n) = match head {
+                DraftHeadKey::Shortlist(ids, n) => {
                     k.lm_head_shortlist(st, s.hidden, self.output, ids, s.logits, n, c.dim)?;
                     (ids, n)
                 }
-                None => {
+                DraftHeadKey::Q4(packed, scales) => {
+                    k.lm_head_q4(st, s.hidden, packed, scales, s.logits, c.vocab, c.dim)?;
+                    (0, c.vocab)
+                }
+                DraftHeadKey::Full => {
                     let shape = (c.vocab, c.dim);
                     l.dense(1, s.hidden, self.output, shape, s.logits, DenseOut::F32)?;
                     (0, c.vocab)
@@ -334,8 +402,8 @@ pub struct NemoChonkMtpDrafter {
     // Fields drop in this order: graphs, then the memory they use, then the context.
     /// By depth, minus one: every key attended, and top-k selected.
     graphs: Vec<[GraphSlot; 2]>,
-    /// The shortlist the graphs were captured with.
-    graph_shortlist: Shortlist,
+    /// The head the graphs were captured with.
+    graph_head: DraftHeadKey,
     net: Net,
     planes: CachePlanes,
     state: Arena,
@@ -376,13 +444,7 @@ impl NemoChonkMtpDrafter {
             return Err("the MTP drafter and the target are from different models".into());
         }
         let planned = Self::planned_bytes(model_dir, max_seq_len, share.tracker.is_some())?;
-        let host = HostMemInfo::read_proc_meminfo().map_err(|e| e.to_string())?;
-        let guard = MemoryGuard::new(MemoryGuardConfig {
-            max_mem_bytes: None,
-            os_reserve_bytes: None,
-        });
-        plan_vmm_startup(&guard, &host, planned, 0, 0)
-            .map_err(|e| format!("NemoChonk MTP memory budget: {e}"))?;
+        check_budget(planned, "NemoChonk MTP")?;
 
         let device = CudaDevice::get(0).map_err(cuda)?;
         let ctx = CudaContext::primary(&device).map_err(cuda)?;
@@ -397,7 +459,7 @@ impl NemoChonkMtpDrafter {
         let planes = CachePlanes::new(planes, share.tracker)?;
         Ok(Self {
             graphs: empty_graphs(),
-            graph_shortlist: None,
+            graph_head: DraftHeadKey::Full,
             net: Net {
                 layers: Layers {
                     kernels: share.kernels,
@@ -451,8 +513,8 @@ impl NemoChonkMtpDrafter {
         self.net.layers.s.hidden
     }
 
-    /// FP32 logits of the last draft step over the whole vocabulary. Not meaningful after a
-    /// draft from a shortlist.
+    /// FP32 logits of the last draft step over the whole vocabulary, approximate after a draft
+    /// from a Q4 head. Not meaningful after a draft from a shortlist.
     pub fn logits(&self) -> Result<Vec<f32>, String> {
         self.ctx.set_current().map_err(cuda)?;
         let l = &self.net.layers;
@@ -469,6 +531,31 @@ impl NemoChonkMtpDrafter {
         Ok(buffer)
     }
 
+    /// Quantizes the target's LM head on the GPU, for [`DraftHeadRef::Q4`]. The target's own
+    /// head is only read.
+    pub fn build_q4_head(&self) -> Result<Q4DraftHead, String> {
+        let l = &self.net.layers;
+        let (vocab, dim) = (l.cfg.vocab, l.cfg.dim);
+        if !dim.is_multiple_of(32) {
+            return Err(format!("a Q4 draft head needs dim {dim} in steps of 32"));
+        }
+        let (packed, scales) = q4_head_bytes(vocab, dim);
+        check_budget((packed + scales) as u64, "NemoChonk Q4 draft head")?;
+        self.ctx.set_current().map_err(cuda)?;
+        let head = Q4DraftHead {
+            packed: DeviceBuffer::alloc(packed).map_err(cuda)?,
+            scales: DeviceBuffer::alloc(scales).map_err(cuda)?,
+            vocab,
+            dim,
+        };
+        let (packed, scales) = (head.packed_ptr(), head.scales_ptr());
+        l.kernels
+            .quantize_lm_head_q4(&l.stream, self.net.output, packed, scales, vocab, dim)
+            .map_err(cuda)?;
+        l.stream.synchronize().map_err(cuda)?;
+        Ok(head)
+    }
+
     /// Drafts `depth` tokens after `anchor_token`, which the target chose from the hidden state
     /// at `target_hidden_ptr` (`[dim]` BF16 on the device), and appends `depth` cache rows.
     ///
@@ -481,24 +568,42 @@ impl NemoChonkMtpDrafter {
         depth: usize,
         shortlist_ids: Option<&DeviceBuffer>,
     ) -> Result<Vec<u32>, String> {
+        let head = shortlist_ids.map_or(DraftHeadRef::Full, DraftHeadRef::Shortlist);
+        self.draft_chain_with_head(anchor_token, target_hidden_ptr, depth, head)
+    }
+
+    /// [`Self::draft_chain`] with any LM head.
+    pub fn draft_chain_with_head(
+        &mut self,
+        anchor_token: u32,
+        target_hidden_ptr: u64,
+        depth: usize,
+        head: DraftHeadRef<'_>,
+    ) -> Result<Vec<u32>, String> {
         self.check(&[anchor_token])?;
+        if let DraftHeadRef::Q4(q4) = head {
+            let c = &self.net.layers.cfg;
+            if (q4.vocab, q4.dim) != (c.vocab, c.dim) {
+                return Err("the Q4 draft head is from a different model".into());
+            }
+        }
         if depth == 0 || depth > MAX_DRAFT_DEPTH {
             return Err(format!(
                 "a draft has 1..={MAX_DRAFT_DEPTH} tokens, not {depth}"
             ));
         }
         self.map_rows(self.pos + depth)?;
-        let shortlist = shortlist_ids.map(|ids| (ids.as_device_ptr(), ids.len_bytes() / 4));
-        if shortlist != self.graph_shortlist {
+        let head = DraftHeadKey::from(head);
+        if head != self.graph_head {
             self.graphs = empty_graphs();
-            self.graph_shortlist = shortlist;
+            self.graph_head = head;
         }
         let pos: Vec<u8> = (self.pos..self.pos + depth)
             .flat_map(|p| (p as i32).to_le_bytes())
             .collect();
         self.broken = true;
         let end = self.pos + depth;
-        let enqueued = self.enqueue_draft(anchor_token, &pos, target_hidden_ptr, depth, shortlist);
+        let enqueued = self.enqueue_draft(anchor_token, &pos, target_hidden_ptr, depth, head);
         let stream = &self.net.layers.stream;
         stream.synchronize().map_err(cuda).and(enqueued)?;
         let mut bytes = vec![0u8; depth * 8];
@@ -517,7 +622,7 @@ impl NemoChonkMtpDrafter {
         pos: &[u8],
         hidden: u64,
         depth: usize,
-        shortlist: Shortlist,
+        head: DraftHeadKey,
     ) -> Result<(), String> {
         let (net, end) = (&self.net, self.pos + depth);
         let (st, c) = (&net.layers.stream, &net.layers.cfg);
@@ -531,7 +636,7 @@ impl NemoChonkMtpDrafter {
         } else {
             end
         };
-        let pass = || net.draft(depth, keys, sparse, shortlist);
+        let pass = || net.draft(depth, keys, sparse, head);
         if self.use_graph {
             self.graphs[depth - 1][usize::from(sparse)].run(st, pass)
         } else {
@@ -724,6 +829,18 @@ impl Drop for NemoChonkMtpDrafter {
         let _ = self.ctx.set_current();
         let _ = self.net.layers.stream.synchronize();
     }
+}
+
+/// Refuses to allocate `bytes` that do not fit the host's memory.
+fn check_budget(bytes: u64, what: &str) -> Result<(), String> {
+    let host = HostMemInfo::read_proc_meminfo().map_err(|e| e.to_string())?;
+    let guard = MemoryGuard::new(MemoryGuardConfig {
+        max_mem_bytes: None,
+        os_reserve_bytes: None,
+    });
+    plan_vmm_startup(&guard, &host, bytes, 0, 0)
+        .map(|_| ())
+        .map_err(|e| format!("{what} memory budget: {e}"))
 }
 
 /// The kernel reads the head at these rows unchecked, and ties go to the first.
