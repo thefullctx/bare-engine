@@ -1,0 +1,62 @@
+# BARE
+
+BARE v0.12.0 is a single-target Rust + raw CUDA (`sm_121a`) inference engine for
+NVIDIA DGX Spark / GB10, licensed under the BARE Community License 1.0. It serves
+OpenAI- and Anthropic-compatible HTTP APIs locally, with bit-identical EXACT
+output by default and lossless speculative decoding.
+
+## Start Here (Agents)
+
+- [CONTRIBUTING.md](CONTRIBUTING.md): invariants, Path A / Path B, pull-request rules.
+- [docs/agent/architecture.md](docs/agent/architecture.md): crate DAG and hard invariants.
+- [docs/agent/adding-a-model.md](docs/agent/adding-a-model.md): add a checkpoint or a new `model_type`.
+- [docs/agent/verification.md](docs/agent/verification.md): CPU-only and GB10 GPU verification commands.
+- [docs/CHECKPOINTS.md](docs/CHECKPOINTS.md): `.bssd` v2 checkpoint store, tiers, HTTP admin API.
+- [recipes/TEMPLATE.md](recipes/TEMPLATE.md): recipe template for a supported checkpoint.
+
+## Workspace Crates
+
+- `crates/bare-cuda`: raw CUDA kernels (`.cu`, `sm_121a` only) and typed Rust launch wrappers.
+- `crates/bare-runtime`: unified-memory sizing (`MemoryGuard`), arena, affinity, diagnostics.
+- `crates/bare-model`: model engines, config/quant parsing, prefix and `.bssd` v2 SSD cache.
+- `crates/bare-server`: transport-agnostic HTTP/SSE server logic; no CUDA, no `bare-model`.
+- `crates/bare-cli`: the `bare` binary: `inspect`, `run`, `bench`, `chat`, `serve`, `cache`, and more.
+
+## Key Source-of-Truth Files
+
+- `crates/bare-model/src/model_engine.rs`: `BareModelEngine` trait and `ModelKind::detect_json`.
+- `crates/bare-model/src/exec_mode.rs`: `ExecMode` (EXACT default, FAST opt-in).
+- `crates/bare-model/src/prefix_cache.rs`: in-memory prefix cache.
+- `crates/bare-model/src/ssd_cache/mod.rs`: SSD cache module root.
+- `crates/bare-model/src/ssd_cache/v2_store.rs`: `.bssd` v2 store and `HybridPageSource`.
+- `crates/bare-server/src/lib.rs`: server entry point and `InferenceBackend`.
+- `crates/bare-server/src/scheduler.rs`: request scheduling.
+- `crates/bare-server/src/checkpoints.rs`: checkpoint DTOs and HTTP handlers.
+- `crates/bare-server/src/anthropic.rs`: Anthropic `/v1/messages` API.
+- `crates/bare-server/src/responses.rs`: OpenAI `/v1/responses` API.
+- `crates/bare-cli/src/main.rs`: CLI dispatch and `InferenceBackend` implementations.
+- `scripts/bare_reference.py`: pinned-reference `check` and interleaved `ab` speed gate.
+- `scripts/bare_checkpoint.py`: zero-dependency checkpoint CLI over the HTTP admin API.
+- `scripts/verify_bssd_v2_gpu.sh`: ignored `.bssd` v2 GPU tests, serialized behind a lock.
+
+## Supported Model Families
+
+| Family | `model_type` | Engine | `.bssd` v2 adapter |
+| --- | --- | --- | --- |
+| Qwen4 MoE | `qwen4_moe`, `qwen4_moe_text` | `crates/bare-model/src/qwen4_engine.rs` | `crates/bare-model/src/qwen4_v2.rs` |
+| Muse Glimmer | `muse_glimmer`, `muse_glimmer_text` | `crates/bare-model/src/muse_glimmer/engine.rs` | `crates/bare-model/src/muse_glimmer/v2_adapter.rs` |
+| Qwen3.5 | `qwen3_5` | `crates/bare-model/src/qwen35/engine.rs` | `crates/bare-model/src/qwen35/v2_adapter.rs` |
+| Qwen3-MoE | `qwen3_moe` | `crates/bare-model/src/qwen3_moe.rs` | `crates/bare-model/src/qwen3_moe_v2.rs` |
+| Inkling-2 Loop | `inkling2_loop` | `crates/bare-model/src/engine.rs` | `crates/bare-model/src/inkling2_v2.rs` |
+
+All five families implement `HybridPageSource` for `.bssd` v2 checkpoints. See
+[docs/CHECKPOINTS.md](docs/CHECKPOINTS.md) for the support matrix and guarantee tiers.
+
+## Quick Commands
+
+- Inspect a checkpoint: `bare inspect <model>`.
+- CPU-only gate: `CUDA_VISIBLE_DEVICES="" cargo test -p bare-server --locked`.
+- GPU gate (serialized): `flock -x /tmp/bare-gpu.lock cargo test --workspace --locked`.
+- Pinned-reference gate: `python3 scripts/bare_reference.py check`.
+- Checkpoint admin: `python3 scripts/bare_checkpoint.py list` (see
+  [docs/CHECKPOINTS.md](docs/CHECKPOINTS.md) for `save`, `restore`, `verify`, `unpin`).
