@@ -99,7 +99,7 @@ If step 2 fails, the restore aborts with the same tier semantics as
 ## 6. Model coverage
 
 Per-plane geometry is planned in `crates/bare-model/src/kv_slab.rs`
-(`KvSlabLayout` constructors); the five served families split as follows:
+(`KvSlabLayout` constructors); the six served families split as follows:
 
 | Family | KV slab path | Paging |
 | --- | --- | --- |
@@ -108,6 +108,13 @@ Per-plane geometry is planned in `crates/bare-model/src/kv_slab.rs`
 | **Qwen3-MoE** | Contiguous per-layer K/V (`qwen3_moe`) | Demand-paged |
 | **Inkling-2 Loop** | Contiguous heterogeneous per-layer K/V (`inkling2`) and `PagedKvPool` (`crates/bare-model/src/paged_batch.rs`, 64-token pages) | Demand-paged |
 | **Qwen3.5** | Stays eager | Eager |
+| **NemoChonk-Nano-95B-A7B** | 8 DSA FP8 `fp8_ds_mla` KV planes (`528 B/tok` each) + 8 FP8 indexer K planes (`132 B/tok` each) = `5,280 B/tok` on `VmmSlabGroup` (`+ 1,156 B/tok` optional MTP BF16 KV + FP8 indexer); 32 Gated DeltaProduct fixed states (`~27.1 MiB`) | Demand-paged (`--vmm-kv`, `--vmm-shrink`) |
+
+NemoChonk's paged planes are built by `NemoChonkKvSlabs::allocate` in
+`crates/bare-model/src/nemochonk_kv.rs` (one `BudgetedKvSlabs` over a
+`VmmSlabGroup`, `initial_bytes = 0`); the 32 GDP conv+SSM states are fixed
+eager buffers, not demand-paged. Verify with
+`scripts/verify_nemochonk_gpu.sh` (`--only vmm`).
 
 Qwen3.5 stays eager because its kernels index a single flat KV base pointer with a
 layer stride, so there is no set of independent per-plane reservations to demand-page.
@@ -128,7 +135,7 @@ contiguous prefix, so those planes start at `initial_bytes = 0` and grow with
 | --- | --- |
 | `--vmm-kv` | Force-enable VMM KV slabs; overrides `BARE_DISABLE_VMM` |
 | `--no-vmm-kv` | Disable VMM KV slabs (eager `cuMemAlloc_v2` path) |
-| `--vmm-shrink` | Shrink VMM KV slabs on reset: releases unused 2 MiB physical granules back to the OS for per-lane / single-lane contiguous VMM slabs (Qwen4 single-lane, Muse BF16 single/multi-lane, Qwen3-MoE, Inkling-2 contiguous). Muse `--nvfp4-kv` split-scale planes and shared multi-lane paged pools stay mapped. `bare_vmm_peak_committed_bytes` stays at peak after a shrink. |
+| `--vmm-shrink` | Shrink VMM KV slabs on reset: releases unused 2 MiB physical granules back to the OS for per-lane / single-lane contiguous VMM slabs (Qwen4 single-lane, Muse BF16 single/multi-lane, Qwen3-MoE, Inkling-2 contiguous, NemoChonk). Muse `--nvfp4-kv` split-scale planes and shared multi-lane paged pools stay mapped. `bare_vmm_peak_committed_bytes` stays at peak after a shrink. |
 | `BARE_VMM_SHRINK=1` | Same shrink-on-reset behaviour as `--vmm-shrink`. Truthy values match `BARE_DISABLE_VMM` (`1`, `true`, `yes`, `on`, case-insensitive). |
 | `BARE_DISABLE_VMM=1` | Kill-switch in auto mode: forces the eager `cuMemAlloc_v2` path. Truthy values: `1`, `true`, `yes`, `on` (case-insensitive); anything else is falsy. An explicit `--vmm-kv` overrides it |
 
