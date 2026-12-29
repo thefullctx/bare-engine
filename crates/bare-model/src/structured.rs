@@ -218,11 +218,14 @@ impl Schema {
     }
 
     fn matches(&self, value: &Value) -> bool {
-        let rules = match self {
-            Self::Any => return true,
-            Self::Never => return false,
-            Self::Constraints(rules) => rules,
-        };
+        match self {
+            Self::Any => true,
+            Self::Never => false,
+            Self::Constraints(rules) => Self::match_constraints(rules, value),
+        }
+    }
+
+    fn match_constraints(rules: &Constraints, value: &Value) -> bool {
         let ty = match value {
             Value::Object(_) => OBJECT,
             Value::Array(_) => ARRAY,
@@ -279,12 +282,15 @@ impl Schema {
     }
 
     fn viable(&self, parser: &JsonState<'_>, at: usize) -> bool {
-        let rules = match self {
-            Self::Any => return true,
-            Self::Never => return false,
-            Self::Constraints(rules) => rules,
-        };
-        if self.type_viable(rules, parser, at)
+        match self {
+            Self::Any => true,
+            Self::Never => false,
+            Self::Constraints(rules) => Self::viable_constraints(rules, parser, at),
+        }
+    }
+
+    fn viable_constraints(rules: &Constraints, parser: &JsonState<'_>, at: usize) -> bool {
+        if Self::type_viable_rules(rules, parser, at)
             && rules
                 .constant
                 .as_ref()
@@ -301,7 +307,7 @@ impl Schema {
         }
     }
 
-    fn type_viable(&self, rules: &Constraints, parser: &JsonState<'_>, at: usize) -> bool {
+    fn type_viable_rules(rules: &Constraints, parser: &JsonState<'_>, at: usize) -> bool {
         match parser.frames.get(at) {
             Some(Frame::Object {
                 entries,
@@ -715,9 +721,38 @@ impl JsonString {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SchemaRoot<'a> {
+    Schema(&'a Schema),
+    Constraints(&'a Constraints),
+}
+
+impl SchemaRoot<'_> {
+    fn matches(self, value: &Value) -> bool {
+        match self {
+            Self::Schema(schema) => schema.matches(value),
+            Self::Constraints(rules) => Schema::match_constraints(rules, value),
+        }
+    }
+
+    fn viable(self, parser: &JsonState<'_>, at: usize) -> bool {
+        match self {
+            Self::Schema(schema) => schema.viable(parser, at),
+            Self::Constraints(rules) => Schema::viable_constraints(rules, parser, at),
+        }
+    }
+
+    fn string_limit(self, state: &JsonState<'_>, at: usize) -> Option<usize> {
+        match self {
+            Self::Schema(schema) => schema.string_limit(state, at),
+            Self::Constraints(rules) => Schema::string_limit_constraints(rules, state, at),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct JsonState<'a> {
-    schema: &'a Schema,
+    schema: SchemaRoot<'a>,
     frames: Vec<Frame<'a>>,
     lex: Lex,
     root: Option<Rc<Value>>,
@@ -725,6 +760,14 @@ pub struct JsonState<'a> {
 
 impl<'a> JsonState<'a> {
     pub fn new(schema: &'a Schema) -> Self {
+        Self::from_root(SchemaRoot::Schema(schema))
+    }
+
+    fn from_constraints(constraints: &'a Constraints) -> Self {
+        Self::from_root(SchemaRoot::Constraints(constraints))
+    }
+
+    fn from_root(schema: SchemaRoot<'a>) -> Self {
         Self {
             schema,
             frames: Vec::new(),
@@ -927,17 +970,29 @@ impl<'a> JsonState<'a> {
 
     /// Follow only unconditional property/item rules, never a union branch.
     fn object_member_rules(&self) -> Option<&'a Constraints> {
-        let mut schema = self.schema;
+        enum Cursor<'a> {
+            Schema(&'a Schema),
+            Rules(&'a Constraints),
+        }
+        let mut cursor = match self.schema {
+            SchemaRoot::Schema(schema) => Cursor::Schema(schema),
+            SchemaRoot::Constraints(rules) => Cursor::Rules(rules),
+        };
         for frame in &self.frames {
-            let Schema::Constraints(rules) = schema else { return None };
-            schema = match frame {
-                Frame::Object { key, .. } => rules.property(key.as_deref()?),
-                Frame::Array { .. } => &rules.items,
+            let rules = match cursor {
+                Cursor::Schema(Schema::Constraints(rules)) => rules.as_ref(),
+                Cursor::Rules(rules) => rules,
+                Cursor::Schema(_) => return None,
+            };
+            cursor = match frame {
+                Frame::Object { key, .. } => Cursor::Schema(rules.property(key.as_deref()?)),
+                Frame::Array { .. } => Cursor::Schema(&rules.items),
             };
         }
-        match schema {
-            Schema::Constraints(rules) => Some(rules),
-            _ => None,
+        match cursor {
+            Cursor::Schema(Schema::Constraints(rules)) => Some(rules.as_ref()),
+            Cursor::Rules(rules) => Some(rules),
+            Cursor::Schema(_) => None,
         }
     }
 
@@ -1086,10 +1141,29 @@ impl TokenVocabulary {
             vocabulary.is_qwen4 = true;
             return Ok(vocabulary);
         }
+        if !path.is_file() && dir.join("tekken.json").is_file() {
+            let tok = crate::tekken::TekkenTokenizer::from_dir(dir)?;
+            return Self::from_tekken(&tok);
+        }
         let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
         let json = serde_json::from_slice(&bytes)
             .map_err(|error| format!("{}: {error}", path.display()))?;
         Self::from_json(&json)
+    }
+
+    /// Build raw Tekken pieces. Special IDs stay non-text, matching Qwen4 / Muse.
+    pub fn from_tekken(tok: &crate::tekken::TekkenTokenizer) -> Result<Self, String> {
+        let mut pieces = Vec::with_capacity(tok.vocab_size());
+        for id in 0..tok.vocab_size() {
+            let id = u32::try_from(id).map_err(|_| "Tekken token id exceeds u32".to_string())?;
+            if tok.is_special_id(id) {
+                pieces.push(None);
+                continue;
+            }
+            let bytes = tok.token_bytes(id)?;
+            pieces.push((!bytes.is_empty()).then(|| bytes.to_vec().into_boxed_slice()));
+        }
+        Ok(Self::new(pieces))
     }
 
     fn from_json(json: &Value) -> Result<Self, String> {
@@ -1246,25 +1320,32 @@ impl JsonState<'_> {
 
 impl Schema {
     fn string_limit(&self, state: &JsonState<'_>, at: usize) -> Option<usize> {
-        let r = match self {
-            Schema::Any => return Some(usize::MAX),
-            Schema::Never => return None,
-            Schema::Constraints(r) => r,
-        };
-        if r.constant.is_some()
-            || r.choices.is_some()
-            || !r.any_of.is_empty()
-            || !r.one_of.is_empty()
+        match self {
+            Schema::Any => Some(usize::MAX),
+            Schema::Never => None,
+            Schema::Constraints(rules) => Self::string_limit_constraints(rules, state, at),
+        }
+    }
+
+    fn string_limit_constraints(
+        rules: &Constraints,
+        state: &JsonState<'_>,
+        at: usize,
+    ) -> Option<usize> {
+        if rules.constant.is_some()
+            || rules.choices.is_some()
+            || !rules.any_of.is_empty()
+            || !rules.one_of.is_empty()
         {
             return None;
         }
         match state.frames.get(at) {
             Some(Frame::Object {
                 key: Some(name), ..
-            }) => r.property(name).string_limit(state, at + 1),
-            Some(Frame::Array { .. }) => r.items.string_limit(state, at + 1),
+            }) => rules.property(name).string_limit(state, at + 1),
+            Some(Frame::Array { .. }) => rules.items.string_limit(state, at + 1),
             Some(_) => None,
-            None => Some(r.max_length.unwrap_or(usize::MAX)),
+            None => Some(rules.max_length.unwrap_or(usize::MAX)),
         }
     }
 }
@@ -1285,6 +1366,8 @@ pub struct StructuredSampler<'a> {
     boundary: Option<u32>,
     reasoning_controls: &'a [u32],
     stop_ids: &'a [u32],
+    /// Optional `[THINK]` that may open a reasoning span before JSON starts.
+    think_open: Option<u32>,
     pending: Vec<u8>,
     masked: Vec<f32>,
     rng: Rng,
@@ -1329,6 +1412,31 @@ impl<'a> StructuredSampler<'a> {
         ))
     }
 
+    /// NemoChonk: optional `[THINK]`…`[/THINK]` preamble, then JSON until `</s>`.
+    /// `params` supplies the decode seed. Token choice still goes through
+    /// [`SamplingParams::probs`], so `min_p` applies during structured generation.
+    pub fn for_nemochonk(
+        vocab: &'a TokenVocabulary,
+        constraints: &'a Constraints,
+        params: SamplingParams,
+        allow_thinking: bool,
+    ) -> Result<Self, String> {
+        const NEMOCHONK_EOS: [u32; 1] = [2];
+        const NEMOCHONK_THINK_OPEN: u32 = 34;
+        Ok(Self {
+            state: JsonState::from_constraints(constraints),
+            vocabulary: vocab,
+            boundary: None,
+            reasoning_controls: &[],
+            stop_ids: &NEMOCHONK_EOS,
+            think_open: allow_thinking.then_some(NEMOCHONK_THINK_OPEN),
+            pending: Vec::new(),
+            masked: Vec::new(),
+            rng: Rng::from_seed(params.seed),
+            history: TokenHistory::default(),
+        })
+    }
+
     pub fn new(
         schema: &'a Schema,
         vocabulary: &'a TokenVocabulary,
@@ -1343,6 +1451,7 @@ impl<'a> StructuredSampler<'a> {
             boundary,
             reasoning_controls,
             stop_ids,
+            think_open: None,
             pending: Vec::new(),
             masked: Vec::new(),
             rng: Rng::from_seed(seed),
@@ -1363,6 +1472,10 @@ impl<'a> StructuredSampler<'a> {
         self.state.complete()
     }
 
+    fn json_unstarted(&self) -> bool {
+        self.state.frames.is_empty() && self.state.lex.is_idle() && self.state.root.is_none()
+    }
+
     fn accepts(&self, token: u32, can_finish: bool, string_budget: Option<usize>) -> bool {
         if let Some(boundary) = self.boundary {
             token == boundary
@@ -1370,6 +1483,8 @@ impl<'a> StructuredSampler<'a> {
                 || (!self.stop_ids.contains(&token) && self.vocabulary.piece(token).is_some())
         } else if self.stop_ids.contains(&token) {
             can_finish
+        } else if self.think_open == Some(token) && self.json_unstarted() {
+            true
         } else {
             self.vocabulary.piece(token).is_some_and(|bytes| {
                 let chars = self.vocabulary.plain_chars[token as usize];
@@ -1395,6 +1510,7 @@ impl<'a> StructuredSampler<'a> {
             boundary: self.boundary,
             reasoning_controls: self.reasoning_controls,
             stop_ids: self.stop_ids,
+            think_open: self.think_open,
             pending: self.pending.clone(),
             masked: Vec::new(),
             rng: Rng::from_seed(Some(1)),
@@ -1474,6 +1590,13 @@ impl<'a> StructuredSampler<'a> {
             }
         } else {
             self.vocabulary.mask(&self.state, logits, &mut self.masked);
+            if let Some(open) = self.think_open.filter(|_| self.json_unstarted()) {
+                if let (Some(mask), Some(&score)) =
+                    (self.masked.get_mut(open as usize), logits.get(open as usize))
+                {
+                    *mask = score;
+                }
+            }
             for &id in self.stop_ids {
                 if let Some(mask) = self.masked.get_mut(id as usize) {
                     *mask = if can_finish {
@@ -1499,6 +1622,13 @@ impl<'a> StructuredSampler<'a> {
 
     pub fn accept(&mut self, token: u32) -> Result<StructuredEvent, String> {
         self.history.push(token);
+        if self.boundary.is_none() && self.think_open == Some(token) && self.json_unstarted() {
+            const NEMOCHONK_THINK_CLOSE: u32 = 35;
+            self.think_open = None;
+            self.boundary = Some(NEMOCHONK_THINK_CLOSE);
+            self.pending.clear();
+            return Ok(StructuredEvent::Boundary);
+        }
         if let Some(boundary) = self.boundary {
             if token == boundary {
                 self.boundary = None;
@@ -2181,5 +2311,208 @@ mod tests {
         assert!(strings.advance(b"2,").is_none());
         assert!(ints.advance(b"2}}").unwrap().complete());
         assert!(strings.advance(br#""two"}}"#).unwrap().complete());
+    }
+
+    fn synthetic_tekken_json(num_special: usize, vocab_size: usize) -> String {
+        use base64::prelude::{Engine as _, BASE64_STANDARD};
+
+        let inner = vocab_size - num_special;
+        assert!(inner >= 256);
+        let mut vocab = Vec::with_capacity(inner);
+        for i in 0..256 {
+            let b64 = BASE64_STANDARD.encode([i as u8]);
+            vocab.push(format!(
+                r#"{{"rank":{i},"token_bytes":"{b64}","token_str":null}}"#
+            ));
+        }
+        for rank in 256..inner {
+            let extra = rank - 256;
+            let bytes = [0xF0, (extra >> 8) as u8, extra as u8];
+            let b64 = BASE64_STANDARD.encode(bytes);
+            vocab.push(format!(
+                r#"{{"rank":{rank},"token_bytes":"{b64}","token_str":null}}"#
+            ));
+        }
+        let specials = [
+            (0, "<unk>"),
+            (1, "<s>"),
+            (2, "</s>"),
+            (9, "[TOOL_CALLS]"),
+            (32, "[ARGS]"),
+            (34, "[THINK]"),
+            (35, "[/THINK]"),
+        ]
+        .into_iter()
+        .filter(|(rank, _)| *rank < num_special)
+        .map(|(rank, token)| {
+            format!(r#"{{"rank":{rank},"token_str":"{token}","is_control":true}}"#)
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+        format!(
+            r#"{{
+              "config": {{
+                "pattern": {pattern},
+                "num_vocab_tokens": {vocab_size},
+                "default_num_special_tokens": {num_special},
+                "version": "v15"
+              }},
+              "special_tokens": [{specials}],
+              "vocab": [{vocab}]
+            }}"#,
+            pattern = serde_json::to_string(crate::tekken::TEKKEN_V15_PATTERN).unwrap(),
+            vocab = vocab.join(","),
+        )
+    }
+
+    fn tekken_dir(tag: &str, json: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bare-tekken-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tekken.json"), json).unwrap();
+        dir
+    }
+
+    fn constraints_of(schema: &Schema) -> &Constraints {
+        match schema {
+            Schema::Constraints(rules) => rules,
+            _ => panic!("expected compiled constraints"),
+        }
+    }
+
+    fn feed_text(
+        sampler: &mut StructuredSampler<'_>,
+        tok: &crate::tekken::TekkenTokenizer,
+        text: &str,
+    ) -> String {
+        let mut out = String::new();
+        for id in tok.encode(text, false).unwrap() {
+            match sampler.accept(id).unwrap() {
+                StructuredEvent::Content(piece) | StructuredEvent::Reasoning(piece) => {
+                    out.push_str(&piece)
+                }
+                StructuredEvent::Boundary | StructuredEvent::End => {
+                    panic!("expected text event for {text:?}")
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn tekken_vocabulary_from_tekken_and_from_dir_keeps_raw_bytes() {
+        let json = synthetic_tekken_json(36, 320);
+        let tok = crate::tekken::TekkenTokenizer::from_json(&json).unwrap();
+        let vocab = TokenVocabulary::from_tekken(&tok).unwrap();
+        assert_eq!(vocab.pieces.len(), tok.vocab_size());
+        for id in 0..tok.num_special_tokens() {
+            assert_eq!(vocab.piece(id), None, "special {id}");
+        }
+        for byte in 0..=255u8 {
+            let id = tok.num_special_tokens() + u32::from(byte);
+            assert_eq!(vocab.piece(id), Some([byte].as_slice()), "byte {byte}");
+        }
+        let brace = tok.encode("{", false).unwrap();
+        assert_eq!(brace.len(), 1);
+        assert_eq!(vocab.piece(brace[0]), Some(b"{".as_slice()));
+
+        let dir = tekken_dir("vocab", &json);
+        let from_dir = TokenVocabulary::from_dir(&dir).unwrap();
+        assert_eq!(from_dir.pieces, vocab.pieces);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn nemochonk_structured_enforces_json_object_schema_and_eos() {
+        let json = synthetic_tekken_json(36, 320);
+        let tok = crate::tekken::TekkenTokenizer::from_json(&json).unwrap();
+        let vocab = TokenVocabulary::from_tekken(&tok).unwrap();
+        let schema = Schema::compile(&json!({
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"],
+            "additionalProperties": false
+        }))
+        .unwrap();
+        let params = SamplingParams {
+            temperature: 1.0,
+            min_p: 0.005,
+            seed: Some(7),
+            ..SamplingParams::default()
+        };
+        let eos = tok.encode_special("</s>").unwrap();
+        let think = tok.encode_special("[THINK]").unwrap();
+        let mut sampler =
+            StructuredSampler::for_nemochonk(&vocab, constraints_of(&schema), params.clone(), false)
+                .unwrap();
+        assert!(!sampler.allows(eos));
+        assert!(!sampler.allows(think));
+        assert!(sampler.accept(eos).is_err());
+        let invalid = tok.encode("no", false).unwrap();
+        assert!(invalid.iter().any(|&id| !sampler.allows(id)));
+        assert_eq!(feed_text(&mut sampler, &tok, r#"{"ok":true}"#), r#"{"ok":true}"#);
+        assert!(sampler.complete());
+        assert!(sampler.allows(eos));
+        assert!(matches!(sampler.accept(eos).unwrap(), StructuredEvent::End));
+
+        let mut thinking = StructuredSampler::for_nemochonk(
+            &vocab,
+            constraints_of(&schema),
+            params.clone(),
+            true,
+        )
+        .unwrap();
+        assert!(thinking.allows(think));
+        assert!(!thinking.allows(eos));
+        assert!(matches!(
+            thinking.accept(think).unwrap(),
+            StructuredEvent::Boundary
+        ));
+        assert_eq!(feed_text(&mut thinking, &tok, "plan"), "plan");
+        let close = tok.encode_special("[/THINK]").unwrap();
+        assert!(matches!(
+            thinking.accept(close).unwrap(),
+            StructuredEvent::Boundary
+        ));
+        assert!(!thinking.allows(eos));
+        assert_eq!(
+            feed_text(&mut thinking, &tok, r#"{"ok":false}"#),
+            r#"{"ok":false}"#
+        );
+        assert!(thinking.complete());
+        assert!(matches!(thinking.accept(eos).unwrap(), StructuredEvent::End));
+
+        let mut logits = vec![f32::NEG_INFINITY; vocab.pieces.len()];
+        let open = tok.encode("{", false).unwrap()[0] as usize;
+        let bracket = tok.encode("[", false).unwrap()[0] as usize;
+        logits[open] = 4.0;
+        logits[bracket] = 3.0;
+        let any = Schema::Constraints(Box::default());
+        let mut masked = StructuredSampler::for_nemochonk(
+            &vocab,
+            constraints_of(&any),
+            params.clone(),
+            false,
+        )
+        .unwrap();
+        let probs = masked
+            .probabilities(&logits, logits.len(), &params)
+            .unwrap();
+        assert!(probs[open] > 0.0);
+        let strict = SamplingParams {
+            min_p: 0.9,
+            ..params
+        };
+        let filtered = masked
+            .probabilities(&logits, logits.len(), &strict)
+            .unwrap();
+        assert_eq!(filtered[open], 1.0);
+        assert_eq!(filtered[bracket], 0.0);
     }
 }
