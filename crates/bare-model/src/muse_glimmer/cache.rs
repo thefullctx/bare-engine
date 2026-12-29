@@ -310,6 +310,7 @@ impl SsdStateSource for MuseSsdSource<'_> {
             return Err(format!("muse ssd_scatter: {} tokens for pos {pos}", tokens.len()));
         }
         self.engine.ctx().set_current().map_err(text)?;
+        self.engine.ensure_global_kv_committed(pos)?;
         let mut at = 0u64;
         for (dst, n) in regions(self.engine, None, pos) {
             bare_cuda::copy_device_async(dst, src + at, n, self.engine.stream()).map_err(text)?;
@@ -367,6 +368,8 @@ pub fn swap_state(
         return Err("Muse snapshot layer count mismatch".into());
     }
     let (pos, tmp) = (engine.pos().max(snap.pos()), staging.as_device_ptr());
+    // A reset may have released the rows that the stored conversation needs.
+    engine.ensure_global_kv_committed(pos)?;
     for (plane, &stored) in live.iter().zip(&snap.copies) {
         for (offset, n) in plane.live(pos) {
             if n > staging.len_bytes() {

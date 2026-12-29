@@ -28,7 +28,10 @@ use bare_cuda::qwen4_kernels::{
     DN_QK_HEADS, DN_V_HEADS, HC, HC_LOWRANK, HIDDEN, IDX_HEADS, IDX_HEAD_DIM, IDX_RATIO,
     PLE_CONV_STATE, QSA_ATTN_SUBROWS, QSA_HEADS, QSA_HEAD_DIM, QSA_KV_HEADS, QSA_ROT_DIM, RESID,
 };
-use bare_cuda::vmm::{current_device_ordinal, vmm_disabled_by_env, VmmBackingMode, VmmSlabStats};
+use bare_cuda::vmm::{
+    current_device_ordinal, vmm_disabled_by_env, vmm_shrink_enabled_by_env, VmmBackingMode,
+    VmmSlabStats,
+};
 use bare_cuda::{
     CudaContext, CudaDevice, CudaError, CudaEvent, CudaGraphExec, CudaStream, DeviceBuffer,
 };
@@ -450,6 +453,19 @@ fn block_key_clears(layout: &KvSlabLayout, committed: impl Fn(usize) -> usize) -
         .collect()
 }
 
+/// Releases every token-addressed plane. A failed shrink may already have unmapped some
+/// slabs, so the watermark then claims nothing and the next commit backs them again.
+fn release_all_tokens(
+    watermark: &mut KvCommitWatermark,
+    sink: &mut dyn SlabCommitSink,
+) -> Result<usize, String> {
+    let result = watermark.shrink_tokens(0, sink);
+    if result.is_err() {
+        *watermark = KvCommitWatermark::new(watermark.layout().clone());
+    }
+    result
+}
+
 /// The QSA K, V and block-key arrays of a backend that owns its sequence state.
 struct SingleLaneKv {
     slabs: BudgetedKvSlabs,
@@ -499,6 +515,13 @@ impl SingleLaneKv {
     fn ensure_tokens(&mut self, tokens: usize, stream: &CudaStream) -> Result<usize, String> {
         let mut sink = SlabSink { slabs: &mut self.slabs, stream };
         self.watermark.ensure_tokens(tokens, &mut sink)
+    }
+
+    /// Returns all backing memory to the budget after `stream` has finished; the addresses
+    /// stay reserved. Eager slabs keep theirs. Returns the bytes released.
+    fn shrink_on_reset(&mut self, stream: &CudaStream) -> Result<usize, String> {
+        let mut sink = SlabSink { slabs: &mut self.slabs, stream };
+        release_all_tokens(&mut self.watermark, &mut sink)
     }
 
     fn clear_block_keys(&self, stream: &CudaStream) -> Result<(), String> {
@@ -3176,6 +3199,10 @@ impl Qwen4Backend for CudaQwen4Backend {
             }
         }
         if let Some(kv) = &self.kv {
+            if vmm_shrink_enabled_by_env() {
+                kv.borrow_mut().shrink_on_reset(stream)?;
+            }
+            // Skips released slabs, which have no memory to clear.
             kv.borrow().clear_block_keys(stream)?;
         }
         self.net.io.committed.memset_zero(stream).map_err(e)?;
@@ -3670,8 +3697,17 @@ mod prefill_budget_tests {
             }
             Ok(self.committed.iter().sum::<usize>() - before)
         }
-        fn shrink_planes(&mut self, _: &[usize]) -> Result<usize, String> {
-            unreachable!()
+        /// `deny` fails after releasing the first slab, as a driver error can.
+        fn shrink_planes(&mut self, keep: &[usize]) -> Result<usize, String> {
+            assert_eq!(keep.len(), self.committed.len());
+            let before: usize = self.committed.iter().sum();
+            for (have, keep) in self.committed.iter_mut().zip(keep) {
+                *have = (*have).min(keep.next_multiple_of(GRANULE));
+                if self.deny {
+                    return Err("denied".into());
+                }
+            }
+            Ok(before - self.committed.iter().sum::<usize>())
         }
     }
 
@@ -3721,6 +3757,38 @@ mod prefill_budget_tests {
         // 32,768 tokens fill one granule of 256-byte block keys exactly.
         mark.ensure_tokens(32_769, &mut slabs).unwrap();
         assert_eq!(clears(&slabs), [(2, 2 * GRANULE), (5, 2 * GRANULE)]);
+    }
+
+    #[test]
+    fn qwen4_single_lane_shrink_releases_and_recommits() {
+        let max_seq_len = 262_144;
+        let layout = slab_layout(2, max_seq_len);
+        let mut slabs = fake_slabs(2, max_seq_len);
+        let mut mark = KvCommitWatermark::new(layout.clone());
+        // Nothing to release before the first token.
+        assert_eq!(release_all_tokens(&mut mark, &mut slabs).unwrap(), 0);
+
+        let grown = mark.ensure_tokens(32_769, &mut slabs).unwrap();
+        let committed = slabs.committed.clone();
+        assert_eq!(grown, committed.iter().sum::<usize>());
+        assert_eq!(release_all_tokens(&mut mark, &mut slabs).unwrap(), grown);
+        assert_eq!(mark.committed_tokens(), 0);
+        assert!(slabs.committed.iter().all(|&bytes| bytes == 0));
+        // Released block keys have no memory behind them and must not be cleared.
+        assert!(block_key_clears(&layout, |i| slabs.committed[i]).is_empty());
+
+        assert_eq!(mark.ensure_tokens(5, &mut slabs).unwrap(), 6 * GRANULE);
+        assert_eq!(mark.committed_tokens(), 5);
+        mark.ensure_tokens(32_769, &mut slabs).unwrap();
+        assert_eq!(slabs.committed, committed);
+
+        // After a partial failure every slab must be ensured again.
+        slabs.deny = true;
+        assert!(release_all_tokens(&mut mark, &mut slabs).is_err());
+        assert_eq!((slabs.committed[0], mark.committed_tokens()), (0, 0));
+        slabs.deny = false;
+        assert_eq!(mark.ensure_tokens(32_769, &mut slabs).unwrap(), committed[0]);
+        assert_eq!(slabs.committed, committed);
     }
 
     #[test]
@@ -3831,6 +3899,97 @@ mod prefill_budget_tests {
         ] {
             assert_eq!(prefill_pass_rows(remaining, capacity), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod vmm_shrink_tests {
+    use super::*;
+    use bare_cuda::vmm::BARE_VMM_SHRINK_ENV;
+    use crate::model_engine::BareModelEngine;
+    use crate::qwen4_engine::{ExpertMode, Qwen4Engine, Qwen4TapMode};
+
+    /// Sets `BARE_VMM_SHRINK` and restores the old value on drop.
+    struct ShrinkEnv(Option<std::ffi::OsString>);
+
+    impl ShrinkEnv {
+        fn set(value: &str) -> Self {
+            let old = std::env::var_os(BARE_VMM_SHRINK_ENV);
+            std::env::set_var(BARE_VMM_SHRINK_ENV, value);
+            Self(old)
+        }
+    }
+
+    impl Drop for ShrinkEnv {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(old) => std::env::set_var(BARE_VMM_SHRINK_ENV, old),
+                None => std::env::remove_var(BARE_VMM_SHRINK_ENV),
+            }
+        }
+    }
+
+    /// Prefill and four greedy decode steps: the tokens, and the bits of every step's logits.
+    fn generate(e: &mut Qwen4Engine) -> (Vec<u32>, Vec<u32>) {
+        let prompt: Vec<u32> = (0..77u32).map(|i| (i * 977 + 31) % 8000).collect();
+        let mut tokens = vec![e.prefill(&prompt).unwrap()];
+        let mut logits: Vec<u32> = e.logits().iter().map(|x| x.to_bits()).collect();
+        for _ in 0..4 {
+            tokens.push(e.decode_step(tokens[tokens.len() - 1]).unwrap());
+            logits.extend(e.logits().iter().map(|x| x.to_bits()));
+        }
+        (tokens, logits)
+    }
+
+    /// Changes `BARE_VMM_SHRINK`, so run it alone:
+    /// `cargo test --release -p bare-model --lib qwen4_vmm_shrink_releases_and_regrows -- --ignored`
+    #[test]
+    #[ignore = "requires GB10 GPU and QWEN4_SYNTH_DIR"]
+    fn qwen4_vmm_shrink_releases_and_regrows() {
+        let dir = std::env::var_os("QWEN4_SYNTH_DIR").unwrap_or_else(|| "/tmp/qwen4-synth".into());
+        let mut e = Qwen4Engine::load_cuda_on_device(
+            Path::new(&dir),
+            0,
+            512,
+            false,
+            ExpertMode::W4A16,
+            Vec::new(),
+            Qwen4TapMode::AttnHcMixInput,
+            &MemoryGuard::new(Default::default()),
+        )
+        .unwrap();
+        let demand_paged = vmm_active().unwrap();
+        let first = generate(&mut e);
+        let captures = e.cuda_graph_captures();
+        assert!(captures > 0, "the test needs CUDA graphs");
+        let used = e.vmm_stats().unwrap();
+        assert!(used.committed_bytes > 0);
+
+        {
+            let _env = ShrinkEnv::set("0");
+            e.reset_caches().unwrap();
+            let kept = e.vmm_stats().unwrap();
+            assert_eq!(kept.committed_bytes, used.committed_bytes);
+            assert_eq!(kept.shrink_calls, used.shrink_calls);
+        }
+        assert_eq!(generate(&mut e), first);
+
+        let _env = ShrinkEnv::set("1");
+        e.reset_caches().unwrap();
+        let shrunk = e.vmm_stats().unwrap();
+        assert!(shrunk.peak_committed_bytes > 0);
+        if demand_paged {
+            assert_eq!(shrunk.committed_bytes, 0);
+            assert!(shrunk.shrink_calls > 0);
+        } else {
+            assert_eq!(shrunk.committed_bytes, used.committed_bytes);
+            assert_eq!(shrunk.shrink_calls, 0);
+        }
+
+        assert_eq!(generate(&mut e), first);
+        assert_eq!(e.vmm_stats().unwrap().committed_bytes, used.committed_bytes);
+        // The captured decode graph still addresses the regrown slabs.
+        assert_eq!(e.cuda_graph_captures(), captures);
     }
 }
 

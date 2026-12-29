@@ -31,6 +31,20 @@ pub fn vmm_disabled_by_env() -> bool {
     parse_vmm_disabled_env(std::env::var(BARE_DISABLE_VMM_ENV).ok().as_deref())
 }
 
+/// Opts in to releasing KV granules whenever an engine resets its caches.
+pub const BARE_VMM_SHRINK_ENV: &str = "BARE_VMM_SHRINK";
+
+pub fn parse_vmm_shrink_env(val: Option<&str>) -> bool {
+    matches!(
+        val.unwrap_or_default().trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+pub fn vmm_shrink_enabled_by_env() -> bool {
+    parse_vmm_shrink_env(std::env::var(BARE_VMM_SHRINK_ENV).ok().as_deref())
+}
+
 extern "C" {
     fn cuCtxGetDevice(device: *mut CUdevice) -> CUresult;
 }
@@ -889,6 +903,24 @@ mod tests {
             Some("2"),
         ] {
             assert!(!parse_vmm_disabled_env(s))
+        }
+    }
+    #[test]
+    fn shrink_env_parsing() {
+        assert_eq!(BARE_VMM_SHRINK_ENV, "BARE_VMM_SHRINK");
+        for s in ["1", "true", " YES ", "On", " TrUe\n"] {
+            assert!(parse_vmm_shrink_env(Some(s)))
+        }
+        for s in [
+            None,
+            Some("0"),
+            Some("false"),
+            Some(""),
+            Some("off"),
+            Some("no"),
+            Some("2"),
+        ] {
+            assert!(!parse_vmm_shrink_env(s))
         }
     }
     #[test]

@@ -16,6 +16,7 @@ use std::sync::Arc;
 use bare_cuda::fp8_kernels::Fp8DenseKernels;
 use bare_cuda::kernels::InklingKernels;
 use bare_cuda::qwen_kernels::QwenKernels;
+use bare_cuda::vmm::{vmm_shrink_enabled_by_env, VmmBackingMode};
 use bare_cuda::{CudaContext, CudaGraphExec, CudaStream, DeviceBuffer};
 use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
 use bare_runtime::mem_guard::MemoryGuard;
@@ -1187,11 +1188,15 @@ impl Qwen3MoeEngine {
 
     pub fn reset_caches(&mut self) -> Result<(), String> {
         self.ctx.set_current().map_err(|e| e.to_string())?;
-        self.kv.clear(&self.stream)?;
-        self.stream.synchronize().map_err(|e| e.to_string())?;
+        // Forget the prefix first: a failed shrink may already have released part of it.
         self.pos = 0;
         self.resident_tokens.clear();
-        Ok(())
+        if vmm_shrink_enabled_by_env() && self.kv.mode() == VmmBackingMode::Vmm {
+            self.kv.shrink_all(&self.stream)?;
+        } else {
+            self.kv.clear(&self.stream)?;
+        }
+        self.stream.synchronize().map_err(|e| e.to_string())
     }
 
     /// Device bytes each stored conversation requires at the live context capacity.
@@ -1439,6 +1444,23 @@ mod tests {
         assert_eq!(reset_bytes(0, max), 0);
         assert_eq!(reset_bytes(g, max), g);
         assert_eq!(reset_bytes(2 * g, max), max);
+    }
+
+    #[test]
+    fn kv_watermark_resets_after_shrink_and_recommits() {
+        use crate::engine::{backed_rows, kv_targets};
+        let g = 2 * 1024 * 1024;
+        let (row, capacity) = (1024, 4096);
+        let maxima = [row * capacity; 4];
+        let rows = |committed: &[usize]| backed_rows(&maxima, row, capacity, |i| committed[i]);
+        let grown = kv_targets(&maxima, row, 2049, g).unwrap();
+        assert_eq!(rows(&grown), capacity);
+        assert_eq!(rows(&[0; 4]), 0);
+        // One token after the shrink needs its granule back.
+        let regrown = kv_targets(&maxima, row, 1, g).unwrap();
+        assert_eq!(regrown, [g; 4]);
+        assert_eq!(rows(&regrown), 2048);
+        assert_eq!(kv_targets(&maxima, row, 2049, g).unwrap(), grown);
     }
 
     #[test]

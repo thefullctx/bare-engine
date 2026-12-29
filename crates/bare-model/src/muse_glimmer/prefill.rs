@@ -72,6 +72,12 @@ pub(super) fn global_kv_initial_bytes(format: KvFormat, plane_bytes: usize) -> u
     }
 }
 
+/// Whether a reset may release the planes. NVFP4 keeps its scales at
+/// `[capacity * 128 ..]` and never commits again, so its planes stay fully mapped.
+fn global_kv_shrinks_on_reset(mode: VmmBackingMode, format: KvFormat) -> bool {
+    mode == VmmBackingMode::Vmm && format == KvFormat::Bf16
+}
+
 /// Tokens a `.bssd` v2 restore writes: every full page plus the tail.
 #[cfg(test)]
 pub(super) fn restore_commit_tokens(
@@ -221,6 +227,24 @@ impl GlobalKvStorage {
         self.charged_bytes += delta as u64;
         self.committed_tokens = needed_tokens;
         Ok(delta)
+    }
+
+    /// Release every BF16 granule after `stream`, which runs all work on these planes, has
+    /// finished. The addresses stay reserved. Returns the bytes released.
+    pub(super) fn shrink_on_reset(&mut self, stream: &CudaStream) -> Result<usize, String> {
+        if !global_kv_shrinks_on_reset(self.mode, self.format) {
+            return Ok(0);
+        }
+        stream.synchronize().map_err(|e| e.to_string())?;
+        let before = self.slabs.stats().committed_bytes;
+        let result = self.slabs.shrink_all_to(0);
+        // A failed shrink can still have released some planes. Return those to the budget and
+        // claim no rows, so that the next commit backs whatever is missing.
+        let released = before.saturating_sub(self.slabs.stats().committed_bytes) as u64;
+        self.charged_bytes = self.charged_bytes.saturating_sub(released);
+        self.budget.record_decommit(released);
+        self.committed_tokens = 0;
+        result.map_err(|e| e.to_string())
     }
 
     pub(super) fn reserved_bytes(&self) -> usize {
@@ -1717,6 +1741,24 @@ mod tests {
             empty.mode(),
             empty.budget(),
         );
+    }
+
+    #[test]
+    fn muse_global_kv_shrinks_only_demand_paged_bf16() {
+        use VmmBackingMode::{EagerFallbackDisabled, EagerFallbackUnsupported, Vmm};
+        assert!(global_kv_shrinks_on_reset(Vmm, KvFormat::Bf16));
+        // The scales of token 0 are near the end of the plane.
+        assert!(!global_kv_shrinks_on_reset(Vmm, KvFormat::Nvfp4));
+        for mode in [EagerFallbackDisabled, EagerFallbackUnsupported] {
+            for format in [KvFormat::Bf16, KvFormat::Nvfp4] {
+                assert!(!global_kv_shrinks_on_reset(mode, format));
+            }
+        }
+        // Only a format that starts empty can be committed again on demand.
+        for format in [KvFormat::Bf16, KvFormat::Nvfp4] {
+            let starts_empty = global_kv_initial_bytes(format, format.plane_bytes(4096)) == 0;
+            assert_eq!(global_kv_shrinks_on_reset(Vmm, format), starts_empty);
+        }
     }
 
     #[test]

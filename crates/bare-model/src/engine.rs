@@ -22,7 +22,10 @@ use bare_runtime::mem_guard::{MemoryGuard, MemoryProfile, GIB};
 
 use crate::kv_slab::align_up_granule;
 use crate::qwen4_batch::BudgetedKvSlabs;
-use bare_cuda::vmm::{current_device_ordinal, vmm_disabled_by_env, VmmBackingMode, VmmSlabStats};
+use bare_cuda::vmm::{
+    current_device_ordinal, vmm_disabled_by_env, vmm_shrink_enabled_by_env, VmmBackingMode,
+    VmmSlabStats,
+};
 use bare_runtime::mem_guard::HostMemInfo;
 use bare_runtime::vmm_budget::{plan_vmm_startup, VmmBudgetPolicy, VmmBudgetTracker};
 
@@ -387,6 +390,26 @@ fn qwen3_moe_and_inkling2_v2_startup_limits() {
     assert!(startup.validate(&guard, 512, 513).is_err());
 }
 
+#[cfg(test)]
+#[test]
+fn inkling2_v2_kv_watermark_resets_after_shrink_and_recommits() {
+    // A global layer, and a ring that is fully backed before it.
+    let (row, capacity, granule) = (8, 48, 64);
+    let maxima = [384, 384, 128, 128];
+    let rows = |committed: &[usize]| backed_rows(&maxima, row, capacity, |i| committed[i]);
+    let grown = kv_targets(&maxima, row, 17, granule).unwrap();
+    assert_eq!(grown, [192, 192, 128, 128]);
+    assert_eq!(rows(&grown), 24);
+    assert_eq!(rows(&maxima), capacity);
+
+    // Released planes back no rows, not even full rings, so the next token commits again.
+    assert_eq!(rows(&[0; 4]), 0);
+    assert_eq!(kv_targets(&maxima, row, 1, granule).unwrap(), [64; 4]);
+    assert_eq!(rows(&[64; 4]), 8);
+    // A shrink that failed after the first plane leaves nothing usable either.
+    assert_eq!(rows(&[0, 192, 128, 128]), 0);
+}
+
 /// K and V are adjacent entries for each effective layer. The pool and live
 /// prefix share one physical ceiling, even when both hold a copy of the prompt.
 pub(crate) struct ContiguousKv {
@@ -406,6 +429,25 @@ pub(crate) fn kv_targets(
     let bytes = tokens.checked_mul(row).ok_or("KV prefix overflow")?;
     let rounded = align_up_granule(bytes, granule)?;
     Ok(maxima.iter().map(|&max| rounded.min(max)).collect())
+}
+
+/// Rows that every plane can hold in its `committed(plane)` bytes. Fully backed rings
+/// impose no further constraint.
+pub(crate) fn backed_rows(
+    maxima: &[usize],
+    row: usize,
+    capacity: usize,
+    committed: impl Fn(usize) -> usize,
+) -> usize {
+    maxima
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &max)| {
+            let bytes = committed(i);
+            (bytes < max).then_some(bytes / row)
+        })
+        .min()
+        .unwrap_or(capacity)
 }
 
 pub(crate) fn reset_bytes(committed: usize, max: usize) -> usize {
@@ -476,19 +518,31 @@ impl ContiguousKv {
             self.slabs.granularity().unwrap(),
         )?;
         self.slabs.ensure_each(&targets, stream)?;
-        // Fully backed rings impose no further constraint on the watermark.
-        self.backed_rows = self
-            .slabs
-            .max_bytes()
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &max)| {
-                let bytes = self.slabs.committed(i);
-                (bytes < max).then_some(bytes / self.row)
-            })
-            .min()
-            .unwrap_or(self.capacity);
+        self.update_backed_rows();
         Ok(())
+    }
+
+    fn update_backed_rows(&mut self) {
+        self.backed_rows = backed_rows(self.slabs.max_bytes(), self.row, self.capacity, |i| {
+            self.slabs.committed(i)
+        });
+    }
+
+    pub(crate) fn mode(&self) -> VmmBackingMode {
+        self.slabs.mode()
+    }
+
+    /// Releases all backing memory once `stream`, the only one with work on the planes, has
+    /// finished. The addresses stay reserved, and eager planes keep their memory. Returns the
+    /// bytes released.
+    pub(crate) fn shrink_all(&mut self, stream: &CudaStream) -> Result<usize, String> {
+        if self.mode() != VmmBackingMode::Vmm {
+            return Ok(0);
+        }
+        let result = self.slabs.shrink_each(&vec![0; self.slabs.len()], stream);
+        // Also after an error, which can leave some planes without memory.
+        self.update_backed_rows();
+        result
     }
 
     pub(crate) fn clear(&self, stream: &CudaStream) -> Result<(), String> {
@@ -1360,10 +1414,15 @@ impl InklingEngine {
     }
 
     pub fn reset_caches(&mut self) -> Result<(), String> {
-        self.kv.clear(&self.stream)?;
+        // Forget the prefix first: a failed shrink may already have released part of it.
         self.pos = 0;
         self.resident_tokens.clear();
         self.resident_multimodal = false;
+        if vmm_shrink_enabled_by_env() && self.kv.mode() == VmmBackingMode::Vmm {
+            self.kv.shrink_all(&self.stream)?;
+        } else {
+            self.kv.clear(&self.stream)?;
+        }
         self.resident_lora_fp = self.active_lora_fingerprint();
         let tc = &self.cfg.text_config;
         let kv_bytes = tc.num_key_value_heads * tc.head_dim * 2;
