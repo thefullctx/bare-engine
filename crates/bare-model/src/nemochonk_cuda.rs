@@ -2,8 +2,9 @@
 //!
 //! The forward pass runs entirely on the GPU. The host uploads token ids and a position and
 //! reads back one `{ argmax, max }` pair per call; the full logits row is copied only when
-//! [`NemoChonkCudaEngine::logits`] asks for it. Trunk weights stay BF16 and experts MXFP4, as
-//! stored, so nothing is requantized.
+//! [`NemoChonkCudaEngine::logits`] asks for it. By default trunk weights stay BF16 and experts
+//! MXFP4, as stored, so nothing is requantized. [`NemoChonkCudaOptions::fp8_trunk`] and
+//! [`NemoChonkCudaOptions::fp8_gdp`] trade that for MXFP8 trunk matrices, quantized at load.
 //!
 //! - **Decode** replays a captured CUDA graph. The position is a device scalar, so there is one
 //!   graph per attention regime, not per position: while a layer still attends every key
@@ -15,10 +16,10 @@
 //! - **Memory**: loading needs one small staging buffer per thread next to the weights. The
 //!   attention caches commit physical memory as the sequence grows.
 //! - **Verify** ([`NemoChonkCudaEngine::forward_verify_batch`]) scores up to
-//!   [`MAX_VERIFY_ROWS`] drafted tokens in one pass on the decode kernels, whose rows do not
-//!   depend on how many share a launch, so every row equals a decode step bit for bit. Tokens
-//!   that pick the same expert share its read. The
-//!   recurrent state from before each row is kept, so
+//!   [`MAX_VERIFY_ROWS`] drafted tokens in one pass. Up to [`EXACT_VERIFY_ROWS`] run on the
+//!   decode kernels, whose rows do not depend on how many share a launch, so every row equals a
+//!   decode step bit for bit. More run on the tensor cores of the prefill and round like it.
+//!   Tokens that pick the same expert share its read. The recurrent state from before each row is kept, so
 //!   [`NemoChonkCudaEngine::commit_verified`] can stop after any of them. Rejected cache rows
 //!   lie past the position and are overwritten later.
 //!
@@ -33,6 +34,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use bare_cuda::ffi::memory::RegisteredStagingBuffer;
+use bare_cuda::kernels::InklingKernels;
 use bare_cuda::nemochonk_kernels::{
     fp8_kv_row_bytes, indexer_row_bytes, max_moe_jobs, DenseOut, GdpIn, GdpShape, IndexerQuery,
     MoeJobs, MoeShape, MqaIn, MxExperts, NemoChonkKernels, WideRead, WideWrite,
@@ -51,6 +53,7 @@ use serde_json::Value;
 
 use crate::nemochonk_cache::checkpoint_fingerprint;
 use crate::nemochonk_config::NemoChonkConfig;
+use crate::nemochonk_mxfp8::mxfp8_scale_exponents;
 use crate::nemochonk_kv::{NemoChonkGdpSnapshot, NemoChonkKvLayout};
 use crate::nemochonk_v2::NemoChonkStateDevice;
 use crate::qwen4_batch::BudgetedKvSlabs;
@@ -62,13 +65,19 @@ use crate::safetensors::{DType, SafetensorsArchive, TensorView};
 pub const PREFILL_ROWS: usize = 2048;
 /// Rows per indexer launch, which bounds the `[rows, max_seq_len]` score scratch.
 const INDEX_ROWS: usize = 32;
-/// Most tokens per verify pass. More rows would leave the decode kernels.
-pub const MAX_VERIFY_ROWS: usize = GEMV_ROWS;
+/// Most tokens per verify pass.
+pub const MAX_VERIFY_ROWS: usize = 16;
+/// Verify passes of up to this many tokens equal decoding bit for bit. Longer ones leave the
+/// decode kernels.
+pub const EXACT_VERIFY_ROWS: usize = GEMV_ROWS;
 const UPLOAD_THREADS: usize = 8;
 /// Bytes a loader thread reads at once, which is also its pinned staging memory.
 const UPLOAD_WINDOW_BYTES: usize = 16 << 20;
 /// Unneeded bytes between two tensors that are read along rather than skipped.
 const UPLOAD_GAP_BYTES: usize = 256 << 10;
+/// Device memory for BF16 matrices that wait for their quantization at load, unless a single
+/// one needs more.
+const QUANTIZE_STAGING_BYTES: usize = 256 << 20;
 const KV_GROUP: usize = 128;
 const MX_BLOCK: usize = 32;
 
@@ -92,6 +101,18 @@ pub struct NemoChonkCudaOptions {
     /// Memory the caller will allocate next to this engine, such as a drafter's weights.
     /// Counted against the ceiling.
     pub extra_resident_bytes: u64,
+    /// Keep every trunk matrix that ships a `qscale_weight` in MXFP8 with those scales: the
+    /// attention projections and indexer queries of the DSA layers, the dense FFNs, and the
+    /// shared experts. Changes the output slightly.
+    pub fp8_trunk: bool,
+    /// Experimental: keep the projections of the Gated DeltaProduct layers in MXFP8 too. The
+    /// checkpoint has no scales for them, so they are computed at load.
+    pub fp8_gdp: bool,
+    /// Sublayers whose features every pass keeps for a drafter
+    /// ([`NemoChonkCudaEngine::taps_device_ptr`]), ascending. A mixer's index taps its
+    /// normalized input; the number of sublayers taps the final hidden state. Empty costs
+    /// nothing.
+    pub tap_layers: Vec<usize>,
 }
 
 impl Default for NemoChonkCudaOptions {
@@ -104,6 +125,9 @@ impl Default for NemoChonkCudaOptions {
             max_mem_gb: None,
             verify_rows: 4,
             extra_resident_bytes: 0,
+            fp8_trunk: false,
+            fp8_gdp: false,
+            tap_layers: Vec::new(),
         }
     }
 }
@@ -382,7 +406,7 @@ impl Config {
 
     /// Row width of a DSA layer's joint projection `[q | k | v | index key | index weights]`.
     fn dsa_proj(&self) -> usize {
-        (self.heads + 2) * self.head_dim + self.index_dim + self.index_heads
+        self.dsa_qkv() + self.index_dim + self.index_heads
     }
 
     /// Bytes per token of a DSA layer's KV and indexer caches.
@@ -393,6 +417,31 @@ impl Config {
             4 * self.head_dim
         };
         [kv, indexer_row_bytes(self.index_dim)]
+    }
+
+    /// Width of the attention's part `[q | k | v]` of a DSA layer's joint projection.
+    fn dsa_qkv(&self) -> usize {
+        (self.heads + 2) * self.head_dim
+    }
+
+    fn sublayers(&self) -> usize {
+        let ffn = |b: &BlockSpec| usize::from(b.ffn != FfnKind::None);
+        self.blocks.last().map_or(0, |b| b.mixer + 1 + ffn(b))
+    }
+
+    /// Checks that passes can tap `layers` ([`NemoChonkCudaOptions::tap_layers`]).
+    fn check_taps(&self, layers: &[usize]) -> Result<(), String> {
+        let sublayers = self.sublayers();
+        let known = |&l: &usize| l == sublayers || self.blocks.iter().any(|b| b.mixer == l);
+        if !layers.is_sorted_by(|a, b| a < b) {
+            return Err(format!("NemoChonk tap layers {layers:?} must ascend"));
+        }
+        match layers.iter().find(|l| !known(l)) {
+            Some(l) => Err(format!(
+                "NemoChonk tap layer {l} is neither a mixer nor the readout ({sublayers})"
+            )),
+            None => Ok(()),
+        }
     }
 
     /// Width of a DSA layer's query projection, which starts its joint projection.
@@ -490,6 +539,150 @@ pub(crate) struct CopyJob {
     /// Base pointer of the owning `cuMemAlloc_v2` allocation; copies must not coalesce across
     /// distinct allocations even when CUDA places them back-to-back in virtual address space.
     dst_base: u64,
+}
+
+/// A linear's weight on the device, `[n, k]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinearWeight {
+    Bf16(u64),
+    /// E4M3FN values, and a UE8M0 exponent per 32 columns.
+    MxFp8 { data: u64, scales: u64 },
+}
+
+impl From<u64> for LinearWeight {
+    fn from(ptr: u64) -> Self {
+        Self::Bf16(ptr)
+    }
+}
+
+impl LinearWeight {
+    /// The matrix from row `row` on, of `k` columns.
+    fn at_row(self, row: usize, k: usize) -> Self {
+        match self {
+            Self::Bf16(ptr) => Self::Bf16(bf16_at(ptr, row * k)),
+            Self::MxFp8 { data, scales } => Self::MxFp8 {
+                data: data + (row * k) as u64,
+                scales: scales + (row * (k / MX_BLOCK)) as u64,
+            },
+        }
+    }
+}
+
+/// Where the scales of an MXFP8 matrix come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fp8Scales {
+    /// The checkpoint's `qscale_weight`.
+    Shipped,
+    /// The largest value of each 32 columns.
+    Dynamic,
+}
+
+/// A BF16 matrix of the checkpoint to quantize on the device.
+pub(crate) struct QuantizeJob {
+    /// Archive, offset and length of the matrices that are stacked by rows.
+    parts: Vec<(usize, usize, usize)>,
+    /// Their `qscale_weight` tensors, or none for dynamic scales.
+    scales: Vec<String>,
+    rows: usize,
+    cols: usize,
+    data: u64,
+    exponents: u64,
+}
+
+impl QuantizeJob {
+    fn weight_bytes(&self) -> usize {
+        self.rows * self.cols * 2
+    }
+
+    /// The BF16 matrix and, behind it, its FP32 scales.
+    fn staging_bytes(&self) -> usize {
+        let scales = if self.scales.is_empty() {
+            0
+        } else {
+            self.rows * (self.cols / MX_BLOCK) * 4
+        };
+        self.weight_bytes() + scales
+    }
+}
+
+/// Splits items of these sizes, in order, into runs that fit `capacity`, or that are one item.
+fn staging_batches(sizes: &[usize], capacity: usize) -> Vec<std::ops::Range<usize>> {
+    let mut batches = Vec::new();
+    let (mut start, mut used) = (0, 0);
+    for (i, &size) in sizes.iter().enumerate() {
+        if i > start && used + size > capacity {
+            batches.push(start..i);
+            (start, used) = (i, 0);
+        }
+        used += size;
+    }
+    if start < sizes.len() {
+        batches.push(start..sizes.len());
+    }
+    batches
+}
+
+/// Quantizes every job's matrix on the device. The BF16 originals pass through one staging
+/// buffer in batches, so loading needs hardly more memory than the MXFP8 weights.
+pub(crate) fn quantize(
+    store: &Store,
+    jobs: &[QuantizeJob],
+    kernels: &NemoChonkKernels,
+    stream: &CudaStream,
+    ctx: &CudaContext,
+) -> Result<(), String> {
+    let sizes: Vec<usize> = jobs.iter().map(QuantizeJob::staging_bytes).collect();
+    let Some(&largest) = sizes.iter().max() else {
+        return Ok(());
+    };
+    let total = sizes.iter().sum::<usize>();
+    let capacity = QUANTIZE_STAGING_BYTES.min(total).max(largest);
+    let staging = DeviceBuffer::alloc(capacity).map_err(cuda)?;
+    let base = staging.as_device_ptr();
+    for batch in staging_batches(&sizes, capacity) {
+        let (mut copies, mut placed) = (Vec::new(), Vec::new());
+        let mut at = base;
+        for job in &jobs[batch] {
+            let mut dst = at;
+            for &(archive, start, len) in &job.parts {
+                copies.push(CopyJob {
+                    archive,
+                    start,
+                    len,
+                    dst,
+                    dst_base: base,
+                });
+                dst += len as u64;
+            }
+            placed.push((job, at));
+            at += job.staging_bytes() as u64;
+        }
+        upload(store, copies, ctx)?;
+        for (job, src) in placed {
+            let (rows, cols) = (job.rows, job.cols);
+            let (data, exponents) = (job.data, job.exponents);
+            if job.scales.is_empty() {
+                kernels.quantize_mxfp8_dynamic(stream, src, data, exponents, rows, cols)
+            } else {
+                let scales = src + job.weight_bytes() as u64;
+                let mut dst = scales;
+                for name in &job.scales {
+                    let (_, view) = store.get(name)?;
+                    let values = view.data.as_chunks().0.iter();
+                    let values: Vec<f32> = values.map(|&b| f32::from_le_bytes(b)).collect();
+                    // The kernel would turn a block with an illegal scale into zeros.
+                    mxfp8_scale_exponents(&values).map_err(|e| format!("tensor '{name}': {e}"))?;
+                    copy_to_device_sync(dst, view.data).map_err(cuda)?;
+                    dst += view.byte_len() as u64;
+                }
+                kernels.quantize_mxfp8_scaled(stream, src, scales, data, exponents, rows, cols)
+            }
+            .map_err(cuda)?;
+        }
+        // The next batch overwrites the staging buffer.
+        stream.synchronize().map_err(cuda)?;
+    }
+    Ok(())
 }
 
 /// Part of an [`UploadWindow`] that is contiguous on the device too.
@@ -676,9 +869,96 @@ pub(crate) struct Loader<'a> {
     pub(crate) store: &'a Store,
     pub(crate) arena: Arena,
     pub(crate) copies: Vec<CopyJob>,
+    pub(crate) quantize: Vec<QuantizeJob>,
+    fp8_trunk: bool,
+    fp8_gdp: bool,
 }
 
-impl Loader<'_> {
+impl<'a> Loader<'a> {
+    /// With `dry`, only checks tensors and measures memory.
+    pub(crate) fn new(store: &'a Store, (fp8_trunk, fp8_gdp): (bool, bool), dry: bool) -> Self {
+        Self {
+            store,
+            arena: Arena::new(dry),
+            copies: Vec::new(),
+            quantize: Vec::new(),
+            fp8_trunk,
+            fp8_gdp,
+        }
+    }
+
+    /// [`Self::matrix`], in MXFP8 if the trunk is. Then every part needs its `qscale_weight`.
+    pub(crate) fn trunk_matrix(
+        &mut self,
+        at: &[String],
+        cols: usize,
+        parts: &[(&str, usize)],
+    ) -> Result<LinearWeight, String> {
+        if self.fp8_trunk {
+            self.mxfp8(at, cols, parts, Fp8Scales::Shipped)
+        } else {
+            self.matrix(at, cols, parts).map(LinearWeight::Bf16)
+        }
+    }
+
+    /// [`Self::matrix`], in MXFP8 if the Gated DeltaProduct layers are.
+    fn gdp_matrix(
+        &mut self,
+        at: &[String],
+        cols: usize,
+        parts: &[(&str, usize)],
+    ) -> Result<LinearWeight, String> {
+        if self.fp8_gdp {
+            self.mxfp8(at, cols, parts, Fp8Scales::Dynamic)
+        } else {
+            self.matrix(at, cols, parts).map(LinearWeight::Bf16)
+        }
+    }
+
+    /// BF16 matrices stacked by rows, for [`quantize`] to turn into MXFP8.
+    fn mxfp8(
+        &mut self,
+        at: &[String],
+        cols: usize,
+        parts: &[(&str, usize)],
+        from: Fp8Scales,
+    ) -> Result<LinearWeight, String> {
+        let rows: usize = parts.iter().map(|(_, rows)| rows).sum();
+        let data = self.arena.alloc(rows * cols)?;
+        let exponents = self.arena.alloc(rows * (cols / MX_BLOCK))?;
+        let mut job = QuantizeJob {
+            parts: Vec::new(),
+            scales: Vec::new(),
+            rows,
+            cols,
+            data,
+            exponents,
+        };
+        for &(module, rows) in parts {
+            let name = self.name(at, &format!("{module}.weight"));
+            let (archive, view) = self.store.get(&name)?;
+            view.expect_dtype(DType::BF16)?;
+            view.expect_shape(&[rows, cols])?;
+            let start = self.store.archives[archive].tensor_file_offset(&view) as usize;
+            job.parts.push((archive, start, view.byte_len()));
+            if from == Fp8Scales::Shipped {
+                let name = self.name(at, &format!("{module}.qscale_weight"));
+                let (_, view) = self
+                    .store
+                    .get(&name)
+                    .map_err(|e| format!("{e}: an FP8 trunk needs the checkpoint's scales"))?;
+                view.expect_dtype(DType::F32)?;
+                view.expect_shape(&[rows, cols / MX_BLOCK])?;
+                job.scales.push(name);
+            }
+        }
+        if !self.arena.dry {
+            self.quantize.push(job);
+        }
+        let scales = exponents;
+        Ok(LinearWeight::MxFp8 { data, scales })
+    }
+
     fn name(&self, at: &[String], suffix: &str) -> String {
         let candidates = || at.iter().map(|prefix| format!("{prefix}{suffix}"));
         candidates()
@@ -825,12 +1105,12 @@ impl Connection {
 
 struct Gdp {
     /// `[wq | wk | wv | wo_gate | w_decay | w_beta]`.
-    proj: u64,
+    proj: LinearWeight,
     conv: u64,
     a_log: u64,
     dt_bias: u64,
     o_norm: u64,
-    wo: u64,
+    wo: LinearWeight,
     /// `[conv_dim, 3]` BF16 raw inputs, oldest first.
     conv_state: u64,
     /// `[heads, v_dim, k_dim]` FP32.
@@ -852,7 +1132,7 @@ impl Gdp {
         let q = g.heads * g.k_dim;
         let (k, v) = (q * g.householder, g.out_dim() * g.householder);
         Ok(Self {
-            proj: l.matrix(
+            proj: l.gdp_matrix(
                 at,
                 c.dim,
                 &[
@@ -875,7 +1155,7 @@ impl Gdp {
             a_log: l.floats(at, &[("attention.decay.A_log", &[g.heads])])?,
             dt_bias: l.floats(at, &[("attention.decay.dt_bias", &[g.heads])])?,
             o_norm: l.floats(at, &[("attention.o_norm.weight", &[g.out_dim()])])?,
-            wo: l.matrix(at, g.out_dim(), &[("attention.wo", c.dim)])?,
+            wo: l.gdp_matrix(at, g.out_dim(), &[("attention.wo", c.dim)])?,
             conv_state: state.alloc(conv_state_bytes(g))?,
             state: state.alloc(recurrent_state_bytes(g))?,
             conv_snap: scratch.alloc(verify_rows * conv_state_bytes(g))?,
@@ -893,13 +1173,17 @@ fn recurrent_state_bytes(g: GdpShape) -> usize {
 }
 
 pub(crate) struct Dsa {
-    /// `[wq | wk | wv | indexer.wk | indexer.weights_proj]`.
-    pub(crate) proj: u64,
-    wo: u64,
+    /// `[wq | wk | wv | indexer.wk | indexer.weights_proj]`, the last two only without
+    /// `index_proj`.
+    proj: LinearWeight,
+    /// `[indexer.wk | indexer.weights_proj]` in BF16 next to an MXFP8 `proj`: the checkpoint has
+    /// no scales for them.
+    index_proj: Option<u64>,
+    wo: LinearWeight,
     /// `(weight, bias)`.
     q_norm: (u64, u64),
     pub(crate) k_norm: (u64, u64),
-    index_wq: u64,
+    index_wq: LinearWeight,
     /// Which of the engine's cache pairs is this layer's.
     pub(crate) cache: usize,
 }
@@ -919,22 +1203,29 @@ impl Dsa {
                 l.floats(at, &[(&name("bias"), &[n])])?,
             ))
         };
+        let q_norm = norm("q_input_norm", c.dim)?;
+        let k_norm = norm("k_norm", c.index_dim)?;
+        let parts = [
+            ("attention.wq", width),
+            ("attention.wk", c.head_dim),
+            ("attention.wv", c.head_dim),
+            ("attention.indexer.wk", c.index_dim),
+            ("attention.indexer.weights_proj", c.index_heads),
+        ];
+        let (proj, index_proj) = if l.fp8_trunk {
+            let (qkv, index) = parts.split_at(3);
+            let proj = l.trunk_matrix(at, c.dim, qkv)?;
+            (proj, Some(l.matrix(at, c.dim, index)?))
+        } else {
+            (l.matrix(at, c.dim, &parts)?.into(), None)
+        };
         Ok(Self {
-            q_norm: norm("q_input_norm", c.dim)?,
-            k_norm: norm("k_norm", c.index_dim)?,
-            proj: l.matrix(
-                at,
-                c.dim,
-                &[
-                    ("attention.wq", width),
-                    ("attention.wk", c.head_dim),
-                    ("attention.wv", c.head_dim),
-                    ("attention.indexer.wk", c.index_dim),
-                    ("attention.indexer.weights_proj", c.index_heads),
-                ],
-            )?,
-            wo: l.matrix(at, width, &[("attention.wo", c.dim)])?,
-            index_wq: l.matrix(
+            q_norm,
+            k_norm,
+            proj,
+            index_proj,
+            wo: l.trunk_matrix(at, width, &[("attention.wo", c.dim)])?,
+            index_wq: l.trunk_matrix(
                 at,
                 c.dim,
                 &[("attention.indexer.wq_b", c.index_heads * c.index_dim)],
@@ -945,8 +1236,8 @@ impl Dsa {
 }
 
 pub(crate) struct Mlp {
-    w1: u64,
-    w2: u64,
+    w1: LinearWeight,
+    w2: LinearWeight,
     hidden: usize,
 }
 
@@ -959,8 +1250,8 @@ impl Mlp {
         c: &Config,
     ) -> Result<Self, String> {
         Ok(Self {
-            w1: l.matrix(at, c.dim, &[(&format!("{module}.w1"), hidden)])?,
-            w2: l.matrix(at, hidden, &[(&format!("{module}.w2"), c.dim)])?,
+            w1: l.trunk_matrix(at, c.dim, &[(&format!("{module}.w1"), hidden)])?,
+            w2: l.trunk_matrix(at, hidden, &[(&format!("{module}.w2"), c.dim)])?,
             hidden,
         })
     }
@@ -1011,6 +1302,8 @@ enum Ffn {
 }
 
 struct Block {
+    /// Sublayer index of the mixer.
+    sublayer: usize,
     connection: Connection,
     mixer: Mixer,
     ffn: Ffn,
@@ -1173,6 +1466,12 @@ struct Net {
     d_tokens: DeviceBuffer,
     d_pos: DeviceBuffer,
     argmax_scratch: u64,
+    /// [`NemoChonkCudaOptions::tap_layers`], and what they gave:
+    /// `[PREFILL_ROWS, taps, dim]` BF16.
+    tap_layers: Vec<usize>,
+    taps: u64,
+    /// Loaded with the taps, which use its strided copy, or once someone asks.
+    common: OnceLock<InklingKernels>,
 }
 
 /// Address of BF16 element `n`.
@@ -1183,6 +1482,24 @@ pub(crate) fn bf16_at(ptr: u64, n: usize) -> u64 {
 pub(crate) type Launch = Result<(), CudaError>;
 
 impl Net {
+    /// Keeps `features [rows, dim]` of `sublayer` if it is tapped.
+    fn tap(&self, sublayer: usize, features: u64, rows: usize) -> Launch {
+        let Some(slot) = self.tap_layers.iter().position(|&l| l == sublayer) else {
+            return Ok(());
+        };
+        let (l, dim) = (&self.layers, self.layers.cfg.dim);
+        let kernels = self.common.get().expect("loaded with the taps");
+        let (to, stride) = (bf16_at(self.taps, slot * dim), self.tap_layers.len() * dim);
+        kernels.copy_rows_strided_bf16(
+            &l.stream,
+            features,
+            to,
+            rows as i32,
+            dim as i32,
+            stride as i32,
+        )
+    }
+
     /// Enqueues one pass. Every launch depends only on `pass`, so it can be captured.
     fn forward(&self, pass: Pass) -> Launch {
         let l = &self.layers;
@@ -1221,6 +1538,7 @@ impl Net {
                 _ => None,
             };
             wide(pending, block.connection.read.to(s.mixer_in), shortcut)?;
+            self.tap(block.sublayer, s.mixer_in, rows)?;
             match &block.mixer {
                 Mixer::Gdp(gdp) => l.gdp(gdp, rows, pass.readout == Readout::Verify)?,
                 Mixer::Dsa(dsa) => l.dsa(dsa, pass)?,
@@ -1265,6 +1583,7 @@ impl Net {
             self.readout.to(hidden),
             None,
         )?;
+        self.tap(c.sublayers(), hidden, count)?;
         let head = |hidden, logits, rows| {
             let weight = (c.vocab, c.dim);
             l.dense(rows, hidden, self.output, weight, logits, DenseOut::F32)
@@ -1297,13 +1616,58 @@ impl Layers {
         &self,
         rows: usize,
         x: u64,
-        w: u64,
+        w: impl Into<LinearWeight>,
         (n, k): (usize, usize),
         y: u64,
         out: DenseOut,
     ) -> Launch {
-        self.kernels
-            .dense(&self.stream, (x, k), w, (y, n), rows, n, k, out)
+        self.linear(rows, (x, k), w.into(), (y, n), (n, k), out)
+    }
+
+    /// [`Self::dense`] with strides.
+    fn linear(
+        &self,
+        rows: usize,
+        x: (u64, usize),
+        w: LinearWeight,
+        y: (u64, usize),
+        (n, k): (usize, usize),
+        out: DenseOut,
+    ) -> Launch {
+        let st = &self.stream;
+        match w {
+            LinearWeight::Bf16(w) => self.kernels.dense(st, x, w, y, rows, n, k, out),
+            LinearWeight::MxFp8 { data, scales } => {
+                let w = (data, scales);
+                self.kernels.dense_mxfp8(st, x, w, y, rows, n, k, out)
+            }
+        }
+    }
+
+    /// The outputs `part` of a DSA layer's joint projection of `x [rows, dim]`, into
+    /// `y [rows, ld]`.
+    pub(crate) fn project_dsa(
+        &self,
+        w: &Dsa,
+        part: std::ops::Range<usize>,
+        x: u64,
+        (y, ld): (u64, usize),
+        rows: usize,
+    ) -> Launch {
+        let dim = self.cfg.dim;
+        let run = |w, n: std::ops::Range<usize>| {
+            let to = (bf16_at(y, n.start - part.start), ld);
+            self.linear(rows, (x, dim), w, to, (n.len(), dim), DenseOut::Bf16)
+        };
+        let proj = w.proj.at_row(part.start, dim);
+        match w.index_proj {
+            None => run(proj, part.clone()),
+            Some(index) => {
+                let split = self.cfg.dsa_qkv();
+                run(proj, part.start..split)?;
+                run(index.into(), split..part.end)
+            }
+        }
     }
 
     pub(crate) fn mlp(&self, mlp: &Mlp, rows: usize) -> Launch {
@@ -1338,14 +1702,12 @@ impl Layers {
         );
         let channels = g.conv_dim();
         let kept = |at: u64| if snap { at } else { 0 };
-        k.dense(
-            st,
+        self.linear(
+            rows,
             (s.mixer_in, c.dim),
             w.proj,
             (s.proj, s.ld_proj),
-            rows,
-            c.gdp_proj(),
-            c.dim,
+            (c.gdp_proj(), c.dim),
             DenseOut::Bf16,
         )?;
         k.gdp_conv(
@@ -1410,16 +1772,7 @@ impl Layers {
         let [kv, index] = self.caches[w.cache];
         let width = c.heads * c.head_dim;
         let ld = s.ld_proj;
-        k.dense(
-            st,
-            (s.mixer_in, c.dim),
-            w.proj,
-            (s.proj, ld),
-            rows,
-            c.dsa_proj(),
-            c.dim,
-            DenseOut::Bf16,
-        )?;
+        self.project_dsa(w, 0..c.dsa_proj(), s.mixer_in, (s.proj, ld), rows)?;
         let keys = bf16_at(s.proj, width);
         let values = bf16_at(keys, c.head_dim);
         let index_keys = bf16_at(values, c.head_dim);
@@ -1578,6 +1931,7 @@ impl Layers {
 struct Parts {
     weights: Arena,
     copies: Vec<CopyJob>,
+    quantize: Vec<QuantizeJob>,
     state: Arena,
     scratch: Arena,
     embeddings: u64,
@@ -1586,6 +1940,7 @@ struct Parts {
     blocks: Vec<Block>,
     s: Scratch,
     verify: VerifyOut,
+    taps: u64,
     argmax_scratch: u64,
 }
 
@@ -1594,15 +1949,11 @@ impl Parts {
     fn build(
         store: &Store,
         c: &Config,
-        max_seq_len: usize,
-        verify_rows: usize,
+        opts: &NemoChonkCudaOptions,
         dry: bool,
     ) -> Result<Self, String> {
-        let mut l = Loader {
-            store,
-            arena: Arena::new(dry),
-            copies: Vec::new(),
-        };
+        let (max_seq_len, verify_rows) = (opts.max_seq_len, opts.verify_rows);
+        let mut l = Loader::new(store, (opts.fp8_trunk, opts.fp8_gdp), dry);
         let (mut state, mut scratch) = (Arena::new(dry), Arena::new(dry));
         let mut caches = 0;
         let mut blocks = Vec::with_capacity(c.blocks.len());
@@ -1616,6 +1967,7 @@ impl Parts {
                 ffn_at.reverse();
             }
             blocks.push(Block {
+                sublayer: spec.mixer,
                 connection: Connection::load(&mut l, &mixer_at, "attention", c)?,
                 mixer: if spec.gdp {
                     let arenas = (&mut state, &mut scratch);
@@ -1645,6 +1997,7 @@ impl Parts {
             });
         }
         let top = [String::new()];
+        let rows = PREFILL_ROWS.min(max_seq_len);
         Ok(Self {
             embeddings: l.matrix(&top, c.dim, &[("tok_embeddings", c.vocab)])?,
             output: l.matrix(&top, c.dim, &[("output", c.vocab)])?,
@@ -1655,14 +2008,19 @@ impl Parts {
                 "norm.weight",
                 c,
             )?,
-            s: Scratch::new(&mut scratch, c, PREFILL_ROWS.min(max_seq_len), max_seq_len)?,
+            s: Scratch::new(&mut scratch, c, rows, max_seq_len)?,
             verify: VerifyOut {
                 logits: scratch.alloc(verify_rows * c.vocab * 4)?,
                 argmax: scratch.alloc(verify_rows * 8)?,
             },
+            taps: match opts.tap_layers.len() {
+                0 => 0,
+                taps => scratch.alloc(rows * taps * c.dim * 2)?,
+            },
             argmax_scratch: state.alloc(ARGMAX_SCRATCH_BYTES)?,
             weights: l.arena,
             copies: l.copies,
+            quantize: l.quantize,
             state,
             scratch,
             blocks,
@@ -1818,6 +2176,7 @@ pub(crate) struct TargetShare {
     pub(crate) max_seq_len: usize,
     pub(crate) shrink: bool,
     pub(crate) use_graph: bool,
+    pub(crate) fp8_trunk: bool,
 }
 
 /// Single-sequence NemoChonk engine on one GB10.
@@ -1840,6 +2199,8 @@ pub struct NemoChonkCudaEngine {
     model: NemoChonkConfig,
     layout: NemoChonkKvLayout,
     fingerprint: [u8; 32],
+    fp8_trunk: bool,
+    fp8_gdp: bool,
     pos: usize,
     /// A pass failed after it may have advanced the recurrent state.
     broken: bool,
@@ -1875,14 +2236,14 @@ impl NemoChonkCudaEngine {
                 "NemoChonk verify_rows {verify_rows} exceeds {MAX_VERIFY_ROWS}"
             ));
         }
+        cfg.check_taps(&opts.tap_layers)?;
         let model = NemoChonkConfig::from_dir(model_dir)?;
         let layout = NemoChonkKvLayout::from_config(&model, max_seq_len, false)?;
         if [layout.kv_row_bytes, layout.idx_row_bytes] != cfg.cache_row_bytes() {
             return Err("NemoChonk checkpoint layout and kernel cache rows differ".into());
         }
         let store = Store::open(model_dir)?;
-        let planned = Parts::build(&store, &cfg, max_seq_len, verify_rows, true)?.bytes()
-            + opts.extra_resident_bytes;
+        let planned = Parts::build(&store, &cfg, &opts, true)?.bytes() + opts.extra_resident_bytes;
 
         let device = CudaDevice::get(0).map_err(cuda)?;
         let ctx = CudaContext::primary(&device).map_err(cuda)?;
@@ -1913,9 +2274,14 @@ impl NemoChonkCudaEngine {
 
         let kernels = Arc::new(NemoChonkKernels::load().map_err(cuda)?);
         let stream = CudaStream::new().map_err(cuda)?;
-        let mut parts = Parts::build(&store, &cfg, max_seq_len, verify_rows, false)?;
+        let mut parts = Parts::build(&store, &cfg, &opts, false)?;
         upload(&store, std::mem::take(&mut parts.copies), &ctx)?;
+        quantize(&store, &parts.quantize, &kernels, &stream, &ctx)?;
         drop(store);
+        let common = OnceLock::new();
+        if !opts.tap_layers.is_empty() {
+            let _ = common.set(InklingKernels::load().map_err(cuda)?);
+        }
         parts.state.zero(&stream)?;
 
         let tracker = paged
@@ -1948,6 +2314,9 @@ impl NemoChonkCudaEngine {
                 d_tokens: DeviceBuffer::alloc(PREFILL_ROWS * 4).map_err(cuda)?,
                 d_pos: DeviceBuffer::alloc(4).map_err(cuda)?,
                 argmax_scratch: parts.argmax_scratch,
+                tap_layers: opts.tap_layers,
+                taps: parts.taps,
+                common,
             },
             planes,
             state: parts.state,
@@ -1958,7 +2327,9 @@ impl NemoChonkCudaEngine {
             shrink: opts.vmm_shrink || vmm_shrink_enabled_by_env(),
             use_graph: opts.use_cuda_graph,
             tracker,
-            fingerprint: checkpoint_fingerprint(&model, false, false),
+            fingerprint: checkpoint_fingerprint(&model, opts.fp8_trunk, opts.fp8_gdp, false),
+            fp8_trunk: opts.fp8_trunk,
+            fp8_gdp: opts.fp8_gdp,
             model,
             layout,
             pos: 0,
@@ -1980,7 +2351,60 @@ impl NemoChonkCudaEngine {
             max_seq_len: self.max_seq_len,
             shrink: self.shrink,
             use_graph: self.use_graph,
+            fp8_trunk: self.fp8_trunk,
         }
+    }
+
+    /// Whether the trunk matrices with shipped scales are MXFP8.
+    pub fn fp8_trunk(&self) -> bool {
+        self.fp8_trunk
+    }
+
+    /// Whether the Gated DeltaProduct projections are MXFP8.
+    pub fn fp8_gdp(&self) -> bool {
+        self.fp8_gdp
+    }
+
+    /// Features of the last pass for a drafter, `[tokens, taps, dim]` BF16, in the order of
+    /// [`NemoChonkCudaOptions::tap_layers`]; 0 without taps. [`Self::prefill`] leaves those of
+    /// its last chunk of [`PREFILL_ROWS`] tokens.
+    pub fn taps_device_ptr(&self) -> u64 {
+        self.net.taps
+    }
+
+    pub fn num_taps(&self) -> usize {
+        self.net.tap_layers.len()
+    }
+
+    pub fn ctx(&self) -> &CudaContext {
+        &self.ctx
+    }
+
+    pub fn stream(&self) -> &CudaStream {
+        &self.net.layers.stream
+    }
+
+    /// The token embeddings, `[vocab, dim]` BF16.
+    pub fn embed_ptr(&self) -> u64 {
+        self.net.embeddings
+    }
+
+    /// The LM head, `[vocab, dim]` BF16.
+    pub fn unembed_ptr(&self) -> u64 {
+        self.net.output
+    }
+
+    /// The kernels that every architecture's drafter uses. An engine with taps has them loaded.
+    ///
+    /// # Panics
+    /// If they are not loaded yet and that fails.
+    pub fn common_kernels(&self) -> &InklingKernels {
+        self.net.common.get_or_init(|| {
+            self.ctx
+                .set_current()
+                .and_then(|()| InklingKernels::load())
+                .expect("the common kernels failed to load")
+        })
     }
 
     /// The parsed `params.json`.
@@ -2030,13 +2454,15 @@ impl NemoChonkCudaEngine {
             return Err("prefill needs at least one token".into());
         }
         self.begin(tokens)?;
+        // Only those passes compute the final hidden state of every token.
+        let tapped = self.num_taps() > 0;
         let mut left = tokens.len();
         for chunk in tokens.chunks(PREFILL_ROWS) {
             left -= chunk.len();
-            let readout = if left == 0 {
-                Readout::Last
-            } else {
-                Readout::Nothing
+            let readout = match (tapped, left == 0) {
+                (true, predict) => Readout::Hiddens { predict },
+                (false, true) => Readout::Last,
+                (false, false) => Readout::Nothing,
             };
             self.run(chunk, readout)?;
         }
@@ -2066,7 +2492,8 @@ impl NemoChonkCudaEngine {
     }
 
     /// Runs `tokens` after the sequence without appending them and returns the FP32 logits
-    /// after each, which equal those of decoding them one by one bit for bit. Follow with
+    /// after each. For up to [`EXACT_VERIFY_ROWS`] tokens they equal those of decoding them one
+    /// by one bit for bit; more round like a prefill. Follow with
     /// [`Self::commit_verified`]; until then only that, a reset, and reads are possible.
     ///
     /// Takes up to [`NemoChonkCudaOptions::verify_rows`] tokens.
@@ -2686,6 +3113,116 @@ pub(crate) mod tests {
         assert!(plane_rows_at(1000, 132, (3, 2), 263, 5).is_err());
     }
 
+    #[test]
+    fn nemochonk_taps_are_mixers_or_the_readout() {
+        let c = Config::parse(&full_params()).unwrap();
+        assert_eq!(c.sublayers(), 72);
+        assert!(c.check_taps(&[]).is_ok());
+        // What the published DFlash-2 drafter reads: every other DSA mixer and the readout.
+        let layers = [5, 21, 39, 57, 72];
+        assert!(c.check_taps(&layers).is_ok());
+        let dsa: Vec<usize> = c.blocks.iter().filter(|b| !b.gdp).map(|b| b.mixer).collect();
+        assert_eq!([dsa[0], dsa[2], dsa[4], dsa[6]], layers[..4]);
+        // An FFN, past the end, out of order, twice.
+        for bad in [&[1][..], &[73], &[21, 5], &[5, 5]] {
+            assert!(c.check_taps(bad).is_err(), "{bad:?}");
+        }
+        assert!(NemoChonkCudaOptions::default().tap_layers.is_empty());
+    }
+
+    #[test]
+    fn nemochonk_staging_batches_keep_order_and_capacity() {
+        assert_eq!(staging_batches(&[4, 4, 4, 9, 1], 8), [0..2, 2..3, 3..4, 4..5]);
+        assert!(staging_batches(&[4, 4], 8).into_iter().eq(std::iter::once(0..2)));
+        assert!(staging_batches(&[], 8).is_empty());
+    }
+
+    #[test]
+    fn nemochonk_weight_rows_are_addressed_in_both_formats() {
+        assert_eq!(LinearWeight::Bf16(1000).at_row(3, 64), LinearWeight::Bf16(1384));
+        let fp8 = LinearWeight::MxFp8 { data: 1000, scales: 50 };
+        let want = LinearWeight::MxFp8 { data: 1192, scales: 56 };
+        assert_eq!(fp8.at_row(3, 64), want);
+    }
+
+    /// FP8 is off by default, takes a byte per weight and one per 32 when on, and needs the
+    /// checkpoint's scales in the trunk only.
+    #[test]
+    fn nemochonk_fp8_matrices_are_measured_and_need_their_scales() {
+        let opts = NemoChonkCudaOptions::default();
+        assert!(!opts.fp8_trunk && !opts.fp8_gdp);
+        let dir = std::env::temp_dir().join(format!("nemochonk-fp8-load-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let header = json!({
+            "a.weight": {"dtype": "BF16", "shape": [4, 64], "data_offsets": [0, 512]},
+            "a.qscale_weight": {"dtype": "F32", "shape": [4, 2], "data_offsets": [512, 544]},
+            "b.weight": {"dtype": "BF16", "shape": [4, 64], "data_offsets": [544, 1056]},
+        })
+        .to_string();
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend(header.as_bytes());
+        file.extend([0; 1056]);
+        std::fs::write(dir.join("consolidated.safetensors"), file).unwrap();
+        let store = Store::open(&dir).unwrap();
+        let top = [String::new()];
+        let measure = |fp8, module: &str, gdp: bool| {
+            let mut l = Loader::new(&store, fp8, true);
+            let parts = [(module, 4)];
+            let weight = if gdp {
+                l.gdp_matrix(&top, 64, &parts)?
+            } else {
+                l.trunk_matrix(&top, 64, &parts)?
+            };
+            Ok::<_, String>((matches!(weight, LinearWeight::MxFp8 { .. }), l.arena.bytes))
+        };
+        let (bf16, fp8) = ((false, 512), (true, 256 + 8));
+        assert_eq!(measure((false, false), "a", false), Ok(bf16));
+        assert_eq!(measure((false, true), "a", false), Ok(bf16));
+        assert_eq!(measure((true, false), "a", false), Ok(fp8));
+        assert_eq!(measure((true, false), "a", true), Ok(bf16));
+        // Dynamic scales come from the weights.
+        assert_eq!(measure((false, true), "b", true), Ok(fp8));
+        assert_eq!(measure((false, false), "b", false), Ok(bf16));
+        let error = measure((true, false), "b", false).unwrap_err();
+        assert!(error.contains("b.qscale_weight"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The budget of the FP8 modes shrinks by what the estimators say, and taps add their
+    /// buffer. Touches no device.
+    #[test]
+    #[ignore = "requires the synthetic checkpoint"]
+    fn nemochonk_fp8_and_taps_change_the_budget_exactly_realdims() {
+        use crate::nemochonk_mxfp8::{estimate_mxfp8_gdp_savings, estimate_mxfp8_trunk_savings};
+        let dir = realdims_dir();
+        let cfg = Config::parse(&read_json(&dir.join("params.json")).unwrap()).unwrap();
+        let mut model = NemoChonkConfig::from_dir(&dir).unwrap();
+        // The drafter budgets for itself.
+        model.mtp = None;
+        let store = Store::open(&dir).unwrap();
+        let bytes = |fp8_trunk, fp8_gdp, tap_layers| {
+            let opts = NemoChonkCudaOptions {
+                max_seq_len: 4096,
+                fp8_trunk,
+                fp8_gdp,
+                tap_layers,
+                ..Default::default()
+            };
+            Parts::build(&store, &cfg, &opts, true).unwrap().bytes()
+        };
+        let base = bytes(false, false, Vec::new());
+        let (bf16, fp8) = estimate_mxfp8_trunk_savings(&model);
+        let trunk = bf16 - fp8;
+        let (bf16, fp8) = estimate_mxfp8_gdp_savings(&model);
+        let gdp = bf16 - fp8;
+        assert!(trunk > 0 && gdp > 0);
+        assert_eq!(base - bytes(true, false, Vec::new()), trunk);
+        assert_eq!(base - bytes(false, true, Vec::new()), gdp);
+        assert_eq!(base - bytes(true, true, Vec::new()), trunk + gdp);
+        let taps = bytes(false, false, vec![0, cfg.sublayers()]) - base;
+        assert_eq!(taps, (PREFILL_ROWS * 2 * cfg.dim * 2) as u64);
+    }
+
     // --- GPU ---
 
     pub(crate) fn realdims_dir() -> PathBuf {
@@ -2953,7 +3490,7 @@ pub(crate) mod tests {
             let (mut plain, mut spec) = (load(), load());
             let vocab = plain.vocab_size() as u32;
             for n in [2u32, 6, 30] {
-                for rows in 1..=MAX_VERIFY_ROWS {
+                for rows in 1..=EXACT_VERIFY_ROWS {
                     for kept in 0..=rows {
                         let label = format!("graph={use_cuda_graph} n={n} rows={rows} kept={kept}");
                         let prompt: Vec<u32> = (0..n).map(|i| (i * 29 + 3) % vocab).collect();
@@ -2981,6 +3518,156 @@ pub(crate) mod tests {
                     }
                 }
             }
+        }
+    }
+
+    fn device_bf16(ptr: u64, n: usize) -> Vec<f32> {
+        let mut bytes = vec![0u8; n * 2];
+        bare_cuda::copy_from_device_sync(&mut bytes, ptr).unwrap();
+        let values = bytes.as_chunks().0.iter();
+        values
+            .map(|&b| f32::from_bits((u16::from_le_bytes(b) as u32) << 16))
+            .collect()
+    }
+
+    /// Verify passes past the decode kernels stay close to decoding, and any part of one can be
+    /// kept.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_cuda_long_verify_follows_decoding() {
+        for fp8 in [false, true] {
+            let load = || {
+                let opts = NemoChonkCudaOptions {
+                    max_seq_len: 1024,
+                    verify_rows: MAX_VERIFY_ROWS,
+                    fp8_trunk: fp8,
+                    fp8_gdp: fp8,
+                    ..Default::default()
+                };
+                NemoChonkCudaEngine::load(&realdims_dir(), opts).unwrap()
+            };
+            let (mut plain, mut spec) = (load(), load());
+            let vocab = plain.vocab_size() as u32;
+            let prompt: Vec<u32> = (0..30).map(|i| (i * 29 + 3) % vocab).collect();
+            for rows in EXACT_VERIFY_ROWS + 1..=MAX_VERIFY_ROWS {
+                let tokens: Vec<u32> = (0..rows as u32).map(|i| (i * 71 + 5) % vocab).collect();
+                for kept in [0, 1, EXACT_VERIFY_ROWS, rows - 1, rows] {
+                    let label = format!("fp8={fp8} rows={rows} kept={kept}");
+                    for engine in [&mut plain, &mut spec] {
+                        engine.reset_caches().unwrap();
+                        engine.prefill(&prompt).unwrap();
+                    }
+                    let got = spec.forward_verify_batch(&tokens).unwrap();
+                    for (token, got) in tokens[..kept].iter().zip(&got) {
+                        plain.decode_step(*token).unwrap();
+                        let worst = compare(&label, got, plain.logits());
+                        assert!(worst < 0.05, "{label}: max |diff| {worst}");
+                    }
+                    spec.commit_verified(kept).unwrap();
+                    assert_eq!(spec.pos(), plain.pos(), "{label}");
+                    for token in [9, 2, 77] {
+                        plain.decode_step(token).unwrap();
+                        spec.decode_step(token).unwrap();
+                        let worst = compare(&label, spec.logits(), plain.logits());
+                        assert!(worst < 0.05, "{label}: continuation {worst}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The FP8 trunk matches the reference's, and the FP8 recurrent layers stay near BF16. Short
+    /// verify passes equal decoding bit for bit in both.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_cuda_fp8_modes_match_cpu_ref_realdims() {
+        let dir = realdims_dir();
+        for (fp8_trunk, fp8_gdp) in [(true, false), (false, true), (true, true)] {
+            let ref_opts = RefOptions {
+                fp8_trunk,
+                ..Default::default()
+            };
+            let mut reference = NemoChonkRefEngine::load(&dir, ref_opts).unwrap();
+            let opts = NemoChonkCudaOptions {
+                max_seq_len: 1024,
+                verify_rows: EXACT_VERIFY_ROWS,
+                fp8_trunk,
+                fp8_gdp,
+                ..Default::default()
+            };
+            let mut engine = NemoChonkCudaEngine::load(&dir, opts).unwrap();
+            assert_eq!((engine.fp8_trunk(), engine.fp8_gdp()), (fp8_trunk, fp8_gdp));
+            let vocab = engine.vocab_size() as u32;
+            let prompt: Vec<u32> = (0..40).map(|i| (i * 37 + 11) % vocab).collect();
+            let mut batches = vec![prompt.clone()];
+            batches.extend((0..4).map(|i| vec![i * 13 + 1]));
+            for tokens in &batches {
+                let label = format!("trunk={fp8_trunk} gdp={fp8_gdp}, {} tokens", tokens.len());
+                let want = reference.prefill(tokens).unwrap();
+                engine.prefill(tokens).unwrap();
+                let worst = compare(&label, engine.logits(), &want);
+                // The reference has no FP8 recurrent layers, only the cosine applies to them.
+                assert!(fp8_gdp || worst < 0.05, "{label}: max |diff| {worst}");
+            }
+            let tokens = [3, 1, 4, 1, 5, 9, 2, 6];
+            let mut runs = [false, true].map(|verify| {
+                engine.reset_caches().unwrap();
+                engine.prefill(&prompt).unwrap();
+                if verify {
+                    return engine.forward_verify_batch(&tokens).unwrap();
+                }
+                let step = |&t: &u32| {
+                    engine.decode_step(t).unwrap();
+                    engine.logits().to_vec()
+                };
+                tokens.iter().map(step).collect()
+            });
+            let verified = runs[1].split_off(0);
+            assert!(runs[0] == verified, "trunk={fp8_trunk} gdp={fp8_gdp}: verify");
+        }
+    }
+
+    /// Taps change no output, are the same from a decode step and a short verify pass, and end
+    /// with the final hidden state.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_cuda_taps_hold_mixer_inputs_and_the_readout() {
+        let dir = realdims_dir();
+        let cfg = Config::parse(&read_json(&dir.join("params.json")).unwrap()).unwrap();
+        let dsa = cfg.blocks.iter().find(|b| !b.gdp).unwrap().mixer;
+        let load = |tap_layers: Vec<usize>| {
+            let opts = NemoChonkCudaOptions {
+                max_seq_len: 1024,
+                verify_rows: EXACT_VERIFY_ROWS,
+                tap_layers,
+                ..Default::default()
+            };
+            NemoChonkCudaEngine::load(&dir, opts).unwrap()
+        };
+        let mut plain = load(Vec::new());
+        assert_eq!((plain.num_taps(), plain.taps_device_ptr()), (0, 0));
+        let mut tapped = load(vec![dsa, cfg.sublayers()]);
+        assert_eq!(tapped.num_taps(), 2);
+        let (dim, vocab) = (tapped.dim(), tapped.vocab_size() as u32);
+        let prompt: Vec<u32> = (0..30).map(|i| (i * 29 + 3) % vocab).collect();
+        assert_eq!(plain.prefill(&prompt), tapped.prefill(&prompt));
+        assert!(plain.logits() == tapped.logits(), "prefill logits");
+        let taps = device_bf16(tapped.taps_device_ptr(), prompt.len() * 2 * dim);
+        let hiddens = device_bf16(tapped.hiddens_device_ptr(), prompt.len() * dim);
+        for (tap, hidden) in taps.chunks(2 * dim).zip(hiddens.chunks(dim)) {
+            assert!(tap[dim..] == *hidden, "readout tap");
+            assert!(tap[..dim].iter().any(|&v| v != 0.0), "mixer tap");
+        }
+        let tokens = [3, 1, 4, 1, 5];
+        let logits = tapped.forward_verify_batch(&tokens).unwrap();
+        let verified = device_bf16(tapped.taps_device_ptr(), tokens.len() * 2 * dim);
+        tapped.commit_verified(0).unwrap();
+        for (i, &token) in tokens.iter().enumerate() {
+            tapped.decode_step(token).unwrap();
+            plain.decode_step(token).unwrap();
+            assert!(plain.logits() == tapped.logits() && plain.logits() == logits[i]);
+            let step = device_bf16(tapped.taps_device_ptr(), 2 * dim);
+            assert!(step == verified[i * 2 * dim..][..2 * dim], "taps of row {i}");
         }
     }
 }

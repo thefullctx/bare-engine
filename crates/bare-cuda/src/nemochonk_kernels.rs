@@ -49,6 +49,8 @@ const GDP_CHUNK_SMEM: usize = 72_448;
 const GDP_BLOCK_V: usize = 32;
 /// Columns that share a scale in the Q4 LM head.
 const Q4_GROUP: usize = 32;
+/// Columns that share a UE8M0 scale in an MXFP8 matrix.
+const MX_BLOCK: usize = 32;
 /// Rows (or pairs per job) that each size of the decode kernels handles.
 const ROW_SIZES: [usize; 3] = [1, 4, 8];
 /// SMs of a GB10.
@@ -85,6 +87,17 @@ pub enum DenseOut {
     F32,
     /// `clamped_relu2` of the BF16 result, with this clamp scale.
     ClampedRelu2(f32),
+}
+
+impl DenseOut {
+    /// The kernels' `mode` and `clamp` parameters.
+    fn args(self) -> (i32, f32) {
+        match self {
+            Self::Bf16 => (0, 0.0),
+            Self::F32 => (1, 0.0),
+            Self::ClampedRelu2(scale) => (2, scale),
+        }
+    }
 }
 
 /// A residual write: `update + extra` (`[rows, dim]`, `extra` may be 0).
@@ -314,6 +327,23 @@ fn gemv_block(n: usize) -> usize {
     [256, 128].into_iter().find(fills).unwrap_or(64)
 }
 
+/// How a linear of `rows` rows runs: the index into [`ROW_SIZES`] of its GEMV, or `None` for the
+/// tensor-core GEMM, then the grid and the threads per block.
+fn dense_launch(rows: usize, n: usize, k: usize) -> (Option<usize>, (u32, u32), usize) {
+    if rows > GEMV_ROWS && k.is_multiple_of(32) {
+        return (None, (blocks(n, 128), blocks(rows, 64)), 256);
+    }
+    let (size, block) = (row_size(rows), gemv_block(n));
+    let grid = (blocks(n, block / 8), blocks(rows, ROW_SIZES[size]));
+    (Some(size), grid, block)
+}
+
+fn check_mxfp8_columns(what: &str, k: usize) -> Result<(), CudaError> {
+    ensure(k.is_multiple_of(MX_BLOCK), || {
+        format!("{what}: {k} columns are not a multiple of {MX_BLOCK}")
+    })
+}
+
 fn check_q4_head(what: &str, vocab: usize, dim: usize) -> Result<(), CudaError> {
     ensure(vocab > 0 && dim > 0 && dim.is_multiple_of(Q4_GROUP), || {
         format!("{what}: needs a vocabulary ({vocab}) and a dim ({dim}) in steps of {Q4_GROUP}")
@@ -340,6 +370,10 @@ pub struct NemoChonkKernels {
     clamped_relu2: *mut c_void,
     gemv: [*mut c_void; 3],
     gemm: *mut c_void,
+    mxfp8_gemv: [*mut c_void; 3],
+    mxfp8_gemm: *mut c_void,
+    quantize_mxfp8_scaled: *mut c_void,
+    quantize_mxfp8_dynamic: *mut c_void,
     argmax: *mut c_void,
     gdp_conv: *mut c_void,
     gdp_conv_snap: *mut c_void,
@@ -402,6 +436,10 @@ impl NemoChonkKernels {
             clamped_relu2: get("clamped_relu2_bf16")?,
             gemv: sizes("dense_gemv")?,
             gemm: get("dense_gemm_mma")?,
+            mxfp8_gemv: sizes("mxfp8_gemv")?,
+            mxfp8_gemm: get("mxfp8_gemm_mma")?,
+            quantize_mxfp8_scaled: get("quantize_bf16_to_mxfp8_scaled")?,
+            quantize_mxfp8_dynamic: get("quantize_bf16_to_mxfp8_dynamic")?,
             argmax: get("argmax_f32")?,
             gdp_conv: get("gdp_conv1d_silu_bf16")?,
             gdp_conv_snap: get("gdp_conv1d_silu_snap_bf16")?,
@@ -663,18 +701,9 @@ impl NemoChonkKernels {
         ensure(k.is_multiple_of(8) && ldx.is_multiple_of(8), || {
             format!("dense: K {k} and stride {ldx} must be multiples of 8")
         })?;
-        let (func, grid, block) = if rows > GEMV_ROWS && k.is_multiple_of(32) {
-            (self.gemm, (blocks(n, 128), blocks(rows, 64)), 256)
-        } else {
-            let (size, block) = (row_size(rows), gemv_block(n));
-            let grid = (blocks(n, block / 8), blocks(rows, ROW_SIZES[size]));
-            (self.gemv[size], grid, block)
-        };
-        let (mode, clamp) = match out {
-            DenseOut::Bf16 => (0, 0.0),
-            DenseOut::F32 => (1, 0.0),
-            DenseOut::ClampedRelu2(scale) => (2, scale),
-        };
+        let (size, grid, block) = dense_launch(rows, n, k);
+        let func = size.map_or(self.gemm, |size| self.gemv[size]);
+        let (mode, clamp) = out.args();
         self.launch(
             stream,
             func,
@@ -692,6 +721,107 @@ impl NemoChonkKernels {
                 int(k),
                 Arg::I(mode),
                 Arg::F(clamp),
+            ],
+        )
+    }
+
+    /// [`Self::dense`] with an MXFP8 weight: `w_e4m3 [n, k]` E4M3FN bytes and
+    /// `s_ue8m0 [n, k / 32]`, the UE8M0 exponent of each 32 columns. Again up to
+    /// [`GEMV_ROWS`] rows give the same bits whatever their number.
+    pub fn dense_mxfp8(
+        &self,
+        stream: &CudaStream,
+        (x, ldx): (u64, usize),
+        (w_e4m3, s_ue8m0): (u64, u64),
+        (y, ldy): (u64, usize),
+        rows: usize,
+        n: usize,
+        k: usize,
+        out: DenseOut,
+    ) -> Result<(), CudaError> {
+        ensure(k.is_multiple_of(MX_BLOCK) && ldx.is_multiple_of(8), || {
+            format!("dense_mxfp8: K {k} % {MX_BLOCK} and stride {ldx} % 8 must be 0")
+        })?;
+        let (size, grid, block) = dense_launch(rows, n, k);
+        let func = size.map_or(self.mxfp8_gemm, |size| self.mxfp8_gemv[size]);
+        let (mode, clamp) = out.args();
+        self.launch(
+            stream,
+            func,
+            grid,
+            block,
+            0,
+            [
+                Arg::P(x),
+                long(ldx),
+                Arg::P(w_e4m3),
+                Arg::P(s_ue8m0),
+                Arg::P(y),
+                long(ldy),
+                int(rows),
+                int(n),
+                int(k),
+                Arg::I(mode),
+                Arg::F(clamp),
+            ],
+        )
+    }
+
+    /// Quantizes `src_bf16 [n, k]` to MXFP8 with the FP32 scales `qscale_f32 [n, k / 32]` of
+    /// the checkpoint. They must be positive powers of two: the kernel writes zeros for any
+    /// other scale, so check them on the host.
+    pub fn quantize_mxfp8_scaled(
+        &self,
+        stream: &CudaStream,
+        src_bf16: u64,
+        qscale_f32: u64,
+        dst_e4m3: u64,
+        dst_ue8m0: u64,
+        n: usize,
+        k: usize,
+    ) -> Result<(), CudaError> {
+        check_mxfp8_columns("quantize_mxfp8_scaled", k)?;
+        self.launch(
+            stream,
+            self.quantize_mxfp8_scaled,
+            (n as u32, 1),
+            256,
+            0,
+            [
+                Arg::P(src_bf16),
+                Arg::P(qscale_f32),
+                Arg::P(dst_e4m3),
+                Arg::P(dst_ue8m0),
+                int(n),
+                int(k),
+            ],
+        )
+    }
+
+    /// Quantizes `src_bf16 [n, k]` to MXFP8, scaling each 32 columns by the smallest power of
+    /// two that fits their maximum.
+    pub fn quantize_mxfp8_dynamic(
+        &self,
+        stream: &CudaStream,
+        src_bf16: u64,
+        dst_e4m3: u64,
+        dst_ue8m0: u64,
+        n: usize,
+        k: usize,
+    ) -> Result<(), CudaError> {
+        check_mxfp8_columns("quantize_mxfp8_dynamic", k)?;
+        self.launch(
+            stream,
+            self.quantize_mxfp8_dynamic,
+            (n as u32, 1),
+            256,
+            0,
+            [
+                Arg::P(src_bf16),
+                Arg::P(dst_e4m3),
+                Arg::P(dst_ue8m0),
+                int(n),
+                int(k),
             ],
         )
     }
@@ -1621,6 +1751,19 @@ mod tests {
     }
 
     #[test]
+    fn linears_leave_the_gemv_past_eight_rows() {
+        assert_eq!(dense_launch(1, 3072, 4096), (Some(0), (96, 1), 256));
+        assert_eq!(dense_launch(4, 768, 3072), (Some(1), (96, 1), 64));
+        assert_eq!(dense_launch(8, 1536, 3072), (Some(2), (96, 1), 128));
+        assert_eq!(dense_launch(9, 3072, 4096), (None, (24, 1), 256));
+        assert_eq!(dense_launch(65, 129, 32), (None, (2, 2), 256));
+        // No tensor cores for this width.
+        assert_eq!(dense_launch(9, 3072, 40), (Some(2), (96, 2), 256));
+        assert!(check_mxfp8_columns("test", 64).is_ok());
+        assert!(check_mxfp8_columns("test", 40).is_err());
+    }
+
+    #[test]
     fn recurrence_chunks_are_for_long_plain_passes() {
         let shape = GdpShape {
             heads: 24,
@@ -2046,6 +2189,140 @@ mod tests {
                 let got = run(0, rows, n);
                 for (r, row) in got.chunks(n).enumerate() {
                     assert!(row == &single[r][..n], "{n} weight rows, row {r} of {rows}");
+                }
+            }
+        }
+    }
+
+    /// E4M3FN with round-to-nearest-even, for |x| <= 448, like `f32_to_e4m3fn` of bare-model.
+    fn e4m3(x: f32) -> u8 {
+        let sign = ((x.to_bits() >> 24) & 0x80) as u8;
+        let magnitude = x.abs();
+        if magnitude < 2f32.powi(-6) {
+            return sign | (magnitude * 512.0).round_ties_even() as u8;
+        }
+        let bits = magnitude.to_bits();
+        let rounded = (bits + 0x7_FFFF + ((bits >> 20) & 1)) >> 20;
+        sign | (rounded - (120 << 3)) as u8
+    }
+
+    /// The CPU rules of bare-model's `nemochonk_mxfp8.rs`: values and UE8M0 exponents of a
+    /// matrix, with the given scales or, without any, dynamic ones.
+    fn mxfp8(weight: &[f32], qscale: Option<&[f32]>) -> (Vec<u8>, Vec<u8>) {
+        let (mut data, mut scales) = (Vec::new(), Vec::new());
+        for (b, block) in weight.chunks(MX_BLOCK).enumerate() {
+            let exponent = match qscale {
+                Some(qscale) => qscale[b].to_bits() >> 23,
+                None => {
+                    let amax = block.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    let bits = (amax / 448.0).to_bits();
+                    let (exp, mant) = ((bits >> 23) & 0xFF, bits & 0x7F_FFFF);
+                    let up = mant != 0 && (exp != 0 || mant > 0x40_0000);
+                    (exp + u32::from(up)).min(254)
+                }
+            };
+            let scale = match exponent {
+                0 => 2f32.powi(-127),
+                e => f32::from_bits(e << 23),
+            };
+            data.extend(block.iter().map(|v| e4m3((v * (1.0 / scale)).clamp(-448.0, 448.0))));
+            scales.push(exponent as u8);
+        }
+        (data, scales)
+    }
+
+    /// Both quantizers give the CPU's bytes, and the MXFP8 linears follow the BF16 ones, at
+    /// every GEMV size and on tensor cores with a partial (16) and a full tile of rows (96).
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_mxfp8_kernels_match_bf16_reference() {
+        let g = Gpu::new();
+        let ptr = DeviceBuffer::as_device_ptr;
+        let bytes = |b: &DeviceBuffer| g.download::<1>(b).concat();
+        let (n, k) = (1536usize, 3072usize);
+        let blocks = k / MX_BLOCK;
+        let mut next = random(8);
+        let mut noise = |n: usize, scale: f32| -> Vec<f32> {
+            let unit = |v: u64| (v % 65536) as f32 / 32768.0 - 1.0;
+            let bits = |v: f32| f32::from_bits((bf16(v) as u32) << 16);
+            (0..n).map(|_| bits(unit(next()) * scale)).collect()
+        };
+
+        // Unit-scale outputs for unit-scale inputs.
+        let mut weight = noise(n * k, 1.0 / (k as f32).sqrt());
+        // Some blocks of zeros, and some of a much larger and smaller range.
+        weight[..MX_BLOCK].fill(0.0);
+        weight[5 * MX_BLOCK] = -0.0;
+        let edge: Vec<f32> = [448.0, -448.0, 1e6, -1e6, 1e-30, 0.0, 449.0, 464.0]
+            .map(|v: f32| f32::from_bits((bf16(v) as u32) << 16))
+            .repeat(MX_BLOCK / 8);
+        let small: Vec<f32> = edge.iter().map(|v| v * 2f32.powi(-20)).collect();
+
+        // The scales a checkpoint ships: the power of two at or above amax / 448.
+        let ceil_pow2 = |v: f32| f32::from_bits((v.to_bits() + 0x7F_FFFF) & 0x7F80_0000);
+        let shipped = |weight: &[f32]| -> Vec<f32> {
+            let amax = |b: &[f32]| b.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let scale = |b| ceil_pow2(amax(b) / 448.0).max(2f32.powi(-20));
+            weight.chunks(MX_BLOCK).map(scale).collect()
+        };
+        let edges = [edge.clone(), small.clone(), edge, small].concat();
+        // Scale 1 saturates the large values.
+        let edge_scales = vec![1.0, 2f32.powi(-20), 2f32.powi(-3), 2.0];
+        let quantized = |weight: &[f32], qscale: &[f32], n: usize, k: usize| {
+            let alloc = |bytes: usize| DeviceBuffer::alloc(bytes).unwrap();
+            let src = g.upload_bf16(weight);
+            let scales = g.upload(qscale.iter().map(|v| v.to_le_bytes()));
+            let out = [alloc(n * k), alloc(qscale.len())];
+            g.k.quantize_mxfp8_scaled(
+                &g.st, ptr(&src), ptr(&scales), ptr(&out[0]), ptr(&out[1]), n, k,
+            )
+            .unwrap();
+            let (data, exponents) = mxfp8(weight, Some(qscale));
+            assert!(bytes(&out[0]) == data, "scaled values [{n}, {k}]");
+            assert!(bytes(&out[1]) == exponents, "scaled exponents [{n}, {k}]");
+            let dynamic = [alloc(n * k), alloc(qscale.len())];
+            g.k.quantize_mxfp8_dynamic(&g.st, ptr(&src), ptr(&dynamic[0]), ptr(&dynamic[1]), n, k)
+                .unwrap();
+            let (data, exponents) = mxfp8(weight, None);
+            assert!(bytes(&dynamic[0]) == data, "dynamic values [{n}, {k}]");
+            assert!(bytes(&dynamic[1]) == exponents, "dynamic exponents [{n}, {k}]");
+            (src, out, dynamic)
+        };
+        quantized(&edges, &edge_scales, 2, 2 * MX_BLOCK);
+        let (d_weight, scaled, dynamic) = quantized(&weight, &shipped(&weight), n, k);
+        assert_eq!(scaled[1].len_bytes(), n * blocks);
+
+        let x = noise(96 * k, 1.0);
+        let d_x = g.upload_bf16(&x);
+        let floats = |y: &DeviceBuffer| -> Vec<f32> {
+            g.download::<4>(y).into_iter().map(f32::from_le_bytes).collect()
+        };
+        for (name, w) in [("scaled", &scaled), ("dynamic", &dynamic)] {
+            let mut first_row = Vec::new();
+            for rows in [1, 4, 8, 16, 96] {
+                let [want, got] = [0, 1].map(|_| DeviceBuffer::alloc(rows * n * 4).unwrap());
+                let (from, out) = ((ptr(&d_x), k), DenseOut::F32);
+                g.k.dense(&g.st, from, ptr(&d_weight), (ptr(&want), n), rows, n, k, out)
+                    .unwrap();
+                let weight = (ptr(&w[0]), ptr(&w[1]));
+                g.k.dense_mxfp8(&g.st, from, weight, (ptr(&got), n), rows, n, k, out)
+                    .unwrap();
+                let (want, got) = (floats(&want), floats(&got));
+                let (mut gw, mut gg, mut ww, mut worst) = (0f64, 0f64, 0f64, 0f32);
+                for (&g, &w) in got.iter().zip(&want) {
+                    gw += g as f64 * w as f64;
+                    gg += g as f64 * g as f64;
+                    ww += w as f64 * w as f64;
+                    worst = worst.max((g - w).abs());
+                }
+                let cosine = gw / (gg * ww).sqrt();
+                eprintln!("{name}, {rows} rows: cosine {cosine:.6}, max |diff| {worst:.5}");
+                assert!(cosine > 0.9995, "{name}, {rows} rows: cosine {cosine}");
+                assert!(worst < 5e-2, "{name}, {rows} rows: max |diff| {worst}");
+                if rows == 1 {
+                    first_row = got;
+                } else if rows <= GEMV_ROWS {
+                    assert!(got[..n] == first_row, "{name}: row 0 of {rows}");
                 }
             }
         }

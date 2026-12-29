@@ -44,14 +44,15 @@ use bare_runtime::mem_guard::{HostMemInfo, MemoryGuard, MemoryGuardConfig};
 use bare_runtime::vmm_budget::plan_vmm_startup;
 
 use crate::nemochonk_cuda::{
-    bf16_at, cuda, download_f32, plane_bytes, plane_rows_at, read_json, upload, Arena, CachePlanes,
-    Config, CopyJob, Dsa, GraphSlot, Launch, Layers, Loader, Moe, NemoChonkCudaEngine, Pass,
-    Readout, Scratch, Store, MAX_VERIFY_ROWS, PREFILL_ROWS,
+    bf16_at, cuda, download_f32, plane_bytes, plane_rows_at, quantize, read_json, upload, Arena,
+    CachePlanes, Config, CopyJob, Dsa, GraphSlot, Launch, Layers, LinearWeight, Loader, Moe,
+    NemoChonkCudaEngine, Pass, QuantizeJob, Readout, Scratch, Store, EXACT_VERIFY_ROWS,
+    PREFILL_ROWS,
 };
 use crate::sampling::{Rng, TargetProbs};
 
-/// Most tokens per draft: a verify pass also holds the anchor.
-pub const MAX_DRAFT_DEPTH: usize = MAX_VERIFY_ROWS - 1;
+/// Most tokens per draft: a verify pass that equals decoding bit for bit also holds the anchor.
+pub const MAX_DRAFT_DEPTH: usize = EXACT_VERIFY_ROWS - 1;
 
 /// How many leading drafts the target agrees with. `greedy[i]` is its choice after the anchor
 /// and `drafts[..i]`, so `greedy[accepted]` is its own next token.
@@ -80,7 +81,7 @@ pub fn verify_row(p: TargetProbs<'_>, draft: Option<u32>, rng: &mut Rng) -> u32 
 struct Weights {
     norm_e: u64,
     norm_h: u64,
-    linear: u64,
+    linear: LinearWeight,
     attention_norm: u64,
     shortcut_norm: u64,
     ffn_norm: u64,
@@ -98,7 +99,7 @@ impl Weights {
         Ok(Self {
             norm_e: norm(l, &top, "mtp_norm_e")?,
             norm_h: norm(l, &top, "mtp_norm_h")?,
-            linear: l.matrix(&top, 2 * c.dim, &[("mtp_linear", c.dim)])?,
+            linear: l.trunk_matrix(&top, 2 * c.dim, &[("mtp_linear", c.dim)])?,
             attention_norm: norm(l, &layer, "attention_norm")?,
             shortcut_norm: norm(l, &layer, "shortcut_moe_pre_norm")?,
             ffn_norm: norm(l, &layer, "ffn_norm")?,
@@ -138,6 +139,7 @@ struct Io {
 struct Parts {
     weights: Arena,
     copies: Vec<CopyJob>,
+    quantize: Vec<QuantizeJob>,
     /// Starts zeroed: the carry and the argmax scratch.
     state: Arena,
     scratch: Arena,
@@ -148,12 +150,14 @@ struct Parts {
 
 impl Parts {
     /// With `dry`, checks every tensor and measures the arenas without touching the device.
-    fn build(store: &Store, c: &Config, max_seq_len: usize, dry: bool) -> Result<Self, String> {
-        let mut l = Loader {
-            store,
-            arena: Arena::new(dry),
-            copies: Vec::new(),
-        };
+    fn build(
+        store: &Store,
+        c: &Config,
+        max_seq_len: usize,
+        fp8_trunk: bool,
+        dry: bool,
+    ) -> Result<Self, String> {
+        let mut l = Loader::new(store, (fp8_trunk, false), dry);
         let w = Weights::load(&mut l, c)?;
         let (mut state, mut a) = (Arena::new(dry), Arena::new(dry));
         let rows = PREFILL_ROWS.min(max_seq_len);
@@ -176,6 +180,7 @@ impl Parts {
             s: Scratch::new(&mut a, c, 1, max_seq_len)?,
             weights: l.arena,
             copies: l.copies,
+            quantize: l.quantize,
             state,
             scratch: a,
             w,
@@ -363,19 +368,10 @@ impl Net {
         let (k, st, c) = (&l.kernels, &l.stream, &l.cfg);
         self.project(rows)?;
         self.norm(rows, w.attention_norm, io.attention_in)?;
-        // The rows of the joint projection between the queries and the indexer weights.
-        let weight = bf16_at(w.dsa.proj, c.query_dim() * c.dim);
-        let ld = io.ld_cached;
-        k.dense(
-            st,
-            (io.attention_in, c.dim),
-            weight,
-            (io.cached, ld),
-            rows,
-            2 * c.head_dim + c.index_dim,
-            c.dim,
-            DenseOut::Bf16,
-        )?;
+        // The outputs of the joint projection between the queries and the indexer weights.
+        let (from, ld) = (c.query_dim(), io.ld_cached);
+        let cached = from..from + 2 * c.head_dim + c.index_dim;
+        l.project_dsa(&w.dsa, cached, io.attention_in, (io.cached, ld), rows)?;
         let values = bf16_at(io.cached, c.head_dim);
         let index_keys = bf16_at(values, c.head_dim);
         l.write_kv((io.cached, values, ld), w.dsa.cache, io.pos, rows)?;
@@ -425,17 +421,23 @@ pub struct NemoChonkMtpDrafter {
 
 impl NemoChonkMtpDrafter {
     /// Device memory that [`Self::load`] will take, without touching the device. `paged` caches
-    /// are not counted: they grow with the sequence.
-    pub fn planned_bytes(model_dir: &Path, max_seq_len: usize, paged: bool) -> Result<u64, String> {
+    /// are not counted: they grow with the sequence. `fp8_trunk` is the target's.
+    pub fn planned_bytes(
+        model_dir: &Path,
+        max_seq_len: usize,
+        paged: bool,
+        fp8_trunk: bool,
+    ) -> Result<u64, String> {
         let (cfg, _) = Config::parse_mtp(&read_json(&model_dir.join("params.json"))?)?;
-        let parts = Parts::build(&Store::open(model_dir)?, &cfg, max_seq_len, true)?;
+        let store = Store::open(model_dir)?;
+        let parts = Parts::build(&store, &cfg, max_seq_len, fp8_trunk, true)?;
         let planes = plane_bytes(cfg.cache_row_bytes(), 1, max_seq_len);
         let eager = if paged { 0 } else { planes.iter().sum() };
         Ok(parts.bytes() + eager as u64)
     }
 
     /// Loads the drafter of the checkpoint `target` came from. It keeps the target's weights
-    /// alive and follows its context length, cache paging, and graph options.
+    /// alive and follows its context length, cache paging, graph, and FP8 trunk options.
     pub fn load(model_dir: &Path, target: &NemoChonkCudaEngine) -> Result<Self, String> {
         let share = target.share();
         let max_seq_len = share.max_seq_len;
@@ -443,7 +445,12 @@ impl NemoChonkMtpDrafter {
         if (cfg.dim, cfg.vocab) != (target.dim(), target.vocab_size()) {
             return Err("the MTP drafter and the target are from different models".into());
         }
-        let planned = Self::planned_bytes(model_dir, max_seq_len, share.tracker.is_some())?;
+        let planned = Self::planned_bytes(
+            model_dir,
+            max_seq_len,
+            share.tracker.is_some(),
+            share.fp8_trunk,
+        )?;
         check_budget(planned, "NemoChonk MTP")?;
 
         let device = CudaDevice::get(0).map_err(cuda)?;
@@ -451,8 +458,9 @@ impl NemoChonkMtpDrafter {
         ctx.set_current().map_err(cuda)?;
         let stream = CudaStream::new().map_err(cuda)?;
         let store = Store::open(model_dir)?;
-        let mut parts = Parts::build(&store, &cfg, max_seq_len, false)?;
+        let mut parts = Parts::build(&store, &cfg, max_seq_len, share.fp8_trunk, false)?;
         upload(&store, std::mem::take(&mut parts.copies), &ctx)?;
+        quantize(&store, &parts.quantize, &share.kernels, &stream, &ctx)?;
         parts.state.zero(&stream)?;
         stream.synchronize().map_err(cuda)?;
         let planes = plane_bytes(cfg.cache_row_bytes(), 1, max_seq_len);
@@ -936,9 +944,10 @@ mod tests {
     #[ignore = "requires the synthetic checkpoint"]
     fn nemochonk_mtp_tensors_match_the_loader_realdims() {
         let dir = realdims_dir();
-        let paged = NemoChonkMtpDrafter::planned_bytes(&dir, 1024, true).unwrap();
-        let eager = NemoChonkMtpDrafter::planned_bytes(&dir, 1024, false).unwrap();
-        assert_eq!(eager - paged, 1024 * (1024 + 132));
+        let planned = |paged, fp8| NemoChonkMtpDrafter::planned_bytes(&dir, 1024, paged, fp8);
+        let paged = planned(true, false).unwrap();
+        assert_eq!(planned(false, false).unwrap() - paged, 1024 * (1024 + 132));
+        assert!(planned(true, true).unwrap() < paged);
     }
 
     // --- GPU ---

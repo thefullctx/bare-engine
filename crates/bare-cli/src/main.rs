@@ -79,7 +79,7 @@ fn top_level_help() -> String {
     format!(
         "bare {VERSION} — Blackwell Accelerated Runtime Engine (GB10)\n\n\
 USAGE:\n    bare <COMMAND> [OPTIONS]\n\n\
-COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Benchmark a running server or use bare bench <model> locally\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    service  Run bare serve in the background: start, stop, restart, status, logs\n    monitor  Watch live throughput, unified memory, and recent requests\n    xray     Watch where each token comes from: target, drafter or lookup\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n    theme    Show or set the terminal theme (dark or light), saved between runs\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|solospec[:dir]|path>   Speculative drafter\n    --mode <exact|fast>               EXACT (default): bit-identical output; FAST: same precision, reordered sums\n    --fp8-dense                       FP8 dense projections / LM head\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default: 65536 Qwen4, 131072 Inkling, full 202048 head Muse Glimmer)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=16>             Concurrent requests (default: 2 Muse Glimmer, 1 others; maximum 16 Qwen4, 8 Inkling and Muse Glimmer)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
+COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Benchmark a running server or use bare bench <model> locally\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    service  Run bare serve in the background: start, stop, restart, status, logs\n    monitor  Watch live throughput, unified memory, and recent requests\n    xray     Watch where each token comes from: target, drafter or lookup\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n    theme    Show or set the terminal theme (dark or light), saved between runs\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|solospec[:dir]|path>   Speculative drafter\n    --mode <exact|fast>               EXACT (default): bit-identical output; FAST: same precision, reordered sums\n    --fp8-dense                       FP8 dense projections / LM head\n    --fp8-trunk / --fp8-gdp           NemoChonk FP8 trunk / GDP projections (--fp8-gdp is experimental)\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default: 65536 Qwen4, 131072 Inkling, full 202048 head Muse Glimmer)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=16>             Concurrent requests (default: 2 Muse Glimmer, 1 others; maximum 16 Qwen4, 8 Inkling and Muse Glimmer)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
 VMM KV OPTIONS (serve, run, bench, chat, diag, inspect):\n{}\n\n\
 DIAG OPTIONS:\n    --max-mem-gb <N>      Simulate or cap total unified memory in GiB (e.g. 64)\n    --os-reserve-gb <N>   Override OS safety buffer in GiB (default: 8 for <=72G, 12 otherwise)\n    -h, --help            Print help\n    -V, --version         Print version\n\n\
 THEME:\n    --theme <dark|light>  Theme for chat, monitor, xray, bench and serve (this run only)\n    BARE_THEME            Same, from the environment\n    bare theme <name>     Save a theme for future runs (default: dark)",
@@ -93,7 +93,7 @@ USAGE
 
 Model and speed
     --spec  --drafter <dflash2|dspark|solospec[:dir]|path>
-    --draft-steps <auto|1..=7> (Muse Glimmer: 1..=15)
+    --draft-steps <auto|1..=7> (Muse Glimmer: 1..=15; NemoChonk: see below)
     Qwen3.8 SoloSpec: use temperature 0 for greedy drafts. Press m to see counts.
     Muse Glimmer: --drafter <assistant_dir> uses DFlash-2 for greedy requests.
     Muse Glimmer: --adapter <local-file> loads one projection edit at startup.
@@ -331,7 +331,7 @@ fn parse_u64_flag(args: &[String], idx: &mut usize, flag: &str) -> Result<u64, S
 }
 
 /// Parses `--draft-steps <auto|1..=15>`; `auto` maps to `DRAFT_STEPS_AUTO`. Only Muse
-/// Glimmer verifies more than seven proposals, see [`check_model_flags`].
+/// Glimmer and NemoChonk verify more than seven proposals, see [`check_model_flags`].
 fn parse_draft_steps_flag(args: &[String], idx: &mut usize) -> Result<usize, String> {
     let next = args
         .get(*idx + 1)
@@ -342,7 +342,7 @@ fn parse_draft_steps_flag(args: &[String], idx: &mut usize) -> Result<usize, Str
     }
     match next.parse::<usize>() {
         Ok(k) if (1..=15).contains(&k) => Ok(k),
-        _ => Err(format!("--draft-steps must be auto or 1..=7 (1..=15 for Muse Glimmer), got {next}")),
+        _ => Err(format!("--draft-steps must be auto or 1..=7 (1..=15 for Muse Glimmer and NemoChonk DFlash-2), got {next}")),
     }
 }
 
@@ -350,7 +350,9 @@ fn check_model_flags(kind: ModelKind, steps: usize, adapter: Option<&Path>) -> R
     if kind != ModelKind::MuseGlimmer && adapter.is_some() {
         return Err("--adapter requires Muse Glimmer".into());
     }
-    if kind != ModelKind::MuseGlimmer && steps != DRAFT_STEPS_AUTO && steps > 7 {
+    // NemoChonk checks the drafter as well, see `NemoChonkModes::resolve`.
+    let wide = matches!(kind, ModelKind::MuseGlimmer | ModelKind::NemoChonk);
+    if !wide && steps != DRAFT_STEPS_AUTO && steps > 7 {
         return Err(format!("--draft-steps must be auto or 1..=7, got {steps}"));
     }
     Ok(())
@@ -599,32 +601,51 @@ fn load_drafter(
     }
 }
 
+/// `--drafter mtp` and `--drafter none` name no directory.
+pub(crate) fn is_builtin_drafter(path: &Path) -> bool {
+    let name = path.to_string_lossy();
+    name.eq_ignore_ascii_case("mtp") || name.eq_ignore_ascii_case("none")
+}
+
+/// Whether to load the built-in MTP drafter. A DFlash-2 drafter replaces it.
 pub(crate) fn nemochonk_mtp(choice: &DrafterChoice, _use_spec: bool) -> Result<bool, String> {
     match choice {
-        DrafterChoice::Dflash2(Some(path)) => {
-            let name = path.to_string_lossy();
-            if name.eq_ignore_ascii_case("mtp") {
-                Ok(true)
-            } else if name.eq_ignore_ascii_case("none") {
-                Ok(false)
-            } else {
-                Err(format!(
-                    "NemoChonk --drafter must be mtp or none, got {name}"
-                ))
-            }
-        }
+        DrafterChoice::Dflash2(path) => Ok(path
+            .as_ref()
+            .is_some_and(|path| path.to_string_lossy().eq_ignore_ascii_case("mtp"))),
         // Load built-in MTP by default; `--drafter none` / `--no-mtp` turn it off.
         DrafterChoice::Auto => Ok(true),
-        _ => Err("NemoChonk --drafter must be mtp or none".into()),
+        _ => Err("NemoChonk --drafter must be none, mtp, dflash2 or a DFlash-2 directory".into()),
     }
+}
+
+fn nemochonk_modes(
+    flags: &nemochonk_cli::NemoChonkFlags,
+    choice: &DrafterChoice,
+    no_mtp: bool,
+    fp8_trunk: bool,
+    codrafter: bool,
+    draft_steps: usize,
+) -> Result<nemochonk_cli::NemoChonkModes, String> {
+    let steps = (draft_steps != DRAFT_STEPS_AUTO).then_some(draft_steps);
+    nemochonk_cli::NemoChonkModes::resolve(
+        flags, choice, no_mtp, fp8_trunk, codrafter, steps, |name| env::var(name).ok(),
+    )
+}
+
+/// Reject `--codrafter` for models without a co-drafter.
+fn check_codrafter(on: bool, kind: ModelKind) -> Result<(), String> {
+    if kind == ModelKind::NemoChonk {
+        return Ok(());
+    }
+    muse_glimmer_cli::check_codrafter(on, kind)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn nemochonk_opts(
     max_seq_len: Option<usize>,
     mem_cfg: &MemoryGuardConfig,
-    fp8_trunk: bool,
-    use_mtp: bool,
+    modes: nemochonk_cli::NemoChonkModes,
     prefix_slots: Option<usize>,
     ssd_cache: Option<SsdCacheConfig>,
     reasoning_effort: bare_model::NemoChonkReasoningEffort,
@@ -640,8 +661,7 @@ fn nemochonk_opts(
     opts.max_mem_gb = mem_cfg
         .max_mem_bytes
         .map(|bytes| bytes as f64 / GIB as f64);
-    opts.fp8_trunk = fp8_trunk;
-    opts.use_mtp = use_mtp;
+    opts.set_modes(modes);
     opts.prefix_slots = prefix_slots;
     opts.ssd_cache = ssd_cache;
     opts.reasoning_effort = reasoning_effort;
@@ -1483,7 +1503,22 @@ fn build_multimodal_prompt(
     Ok((ids, bufs, spans))
 }
 
-const RUN_USAGE: &str = "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--prompt-file <path>] [--image <path_or_url>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7> (Muse Glimmer: 1..=15)] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--top-k <N>] [--presence-penalty <F>] [--repetition-penalty <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--spec | --drafter <dflash2|dspark|solospec[:dir]|path>] [--fp8-dense] [--mode <exact|fast>] [--shortlist-len <N> (default: 65536 Qwen4, 131072 Inkling, full 202048 head Muse Glimmer)] [--no-shortlist] [--prefix-slots <auto|N>] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--save-checkpoint <tag>] [--restore-checkpoint <id:N|tag>] [--nvfp4-kv] [--show-thinking] [--adapter <local-file> (Muse Glimmer projection)] [--workspace-index <path[,path]>] [--codrafter] [--codrafter-calib] [--no-codrafter] [--verify-width <16|32|48|64>] [--dump-dflash-features <dir> [--dump-corpus <jsonl>] [--dump-shard-tokens <N> (default 32768)] [--dump-top-k <K> (default 16; 0 disables logits)]] [--vmm-kv | --no-vmm-kv] [--vmm-shrink]";
+/// Printed by `--help` of `run`, `bench`, `serve` and `chat`.
+const NEMOCHONK_HELP: &str = "\
+NemoChonk
+    --drafter <none|mtp|dflash2|path> (default: mtp). A path is a DFlash-2 directory
+    with config.json and model.safetensors. dflash2 takes it from --drafter-dir <path>
+    or BARE_DFLASH2_DIR. DFlash-2 replaces the MTP drafter. --no-mtp drops MTP.
+    --draft-steps <auto|1..=15>: tokens per DFlash-2 draft (default:
+    BARE_NEMOCHONK_DFLASH_K, else 7).
+    --codrafter drafts repeated text on the CPU, ahead of the other drafter.
+    The target verifies every drafted token.
+    --fp8-trunk  FP8 trunk projections: attention and dense layers (default: BF16).
+    --fp8-gdp    EXPERIMENTAL opt-in: FP8 GDP projections. Combines with --fp8-trunk.
+    Embeddings, LM head, router gates and norms always stay BF16. FP8 changes the
+    target's own output; without these flags the trunk stays BF16.";
+
+const RUN_USAGE: &str = "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--prompt-file <path>] [--image <path_or_url>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7> (Muse Glimmer, NemoChonk DFlash-2: 1..=15)] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--top-k <N>] [--presence-penalty <F>] [--repetition-penalty <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--spec | --drafter <dflash2|dspark|solospec[:dir]|path|mtp|none>] [--drafter-dir <path> (NemoChonk)] [--fp8-dense] [--fp8-trunk] [--fp8-gdp (experimental)] (NemoChonk) [--mode <exact|fast>] [--shortlist-len <N> (default: 65536 Qwen4, 131072 Inkling, full 202048 head Muse Glimmer)] [--no-shortlist] [--prefix-slots <auto|N>] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--save-checkpoint <tag>] [--restore-checkpoint <id:N|tag>] [--nvfp4-kv] [--show-thinking] [--adapter <local-file> (Muse Glimmer projection)] [--workspace-index <path[,path]>] [--codrafter] [--codrafter-calib] [--no-codrafter] [--verify-width <16|32|48|64>] [--dump-dflash-features <dir> [--dump-corpus <jsonl>] [--dump-shard-tokens <N> (default 32768)] [--dump-top-k <K> (default 16; 0 disables logits)]] [--vmm-kv | --no-vmm-kv] [--vmm-shrink]";
 
 fn run_inference(args: &[String]) -> Result<(), String> {
     let mut adapter = None;
@@ -1498,6 +1533,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let mut exact_prefill = false;
     let mut fp8_dense = false;
     let mut fp8_trunk = false;
+    let mut nemochonk_flags = nemochonk_cli::NemoChonkFlags::default();
     let mut exec_mode = ExecMode::default();
     let mut use_spec = false;
     let mut drafter_choice = DrafterChoice::Auto;
@@ -1534,6 +1570,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             || shortlist.parse_flag(args, &mut i)?
             || lora_flags.parse_flag(args, &mut i)?
             || codrafter.parse_flag(args, &mut i)?
+            || nemochonk_flags.parse_flag(args, &mut i)?
             || muse_glimmer_cli::parse_codrafter(&mut use_codrafter, &args[i])
             || muse_glimmer_cli::parse_verify_width(&mut verify_width, args, &mut i)?
             || vmm.parse_flag(&args[i])
@@ -1642,7 +1679,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             "--json-schema" => json_schema = Some(parse_str_flag(args, &mut i, "--json-schema")?),
             "--spec" => use_spec = true,
             "-h" | "--help" => {
-                println!("{RUN_USAGE}");
+                println!("{RUN_USAGE}\n\n{NEMOCHONK_HELP}");
                 println!(
                     "Muse Glimmer feature dump: --dump-dflash-features requires --drafter dflash2 (or an assistant checkpoint path), teacher-forces --prompt, --prompt-file or --dump-corpus JSONL lines ({{\"text\": \"...\"}} or {{\"token_ids\": [...]}}), resets KV per document, and writes atomic BAREDF2 v1 shards + manifest.json with taps [1, 13, 25, 37, 49] and post-softcap FP32 top-k logits."
                 );
@@ -1681,7 +1718,8 @@ fn run_inference(args: &[String]) -> Result<(), String> {
         return Err("--fp8-trunk requires NemoChonk".into());
     }
     codrafter.check_model(kind)?;
-    muse_glimmer_cli::check_codrafter(use_codrafter, kind)?;
+    check_codrafter(use_codrafter, kind)?;
+    nemochonk_flags.check_model(kind == ModelKind::NemoChonk)?;
     muse_glimmer_cli::check_verify_width(verify_width, kind)?;
     if kind == ModelKind::MuseGlimmer {
         muse_glimmer_cli::check_flags(args, use_spec)?;
@@ -1840,7 +1878,9 @@ fn run_inference(args: &[String]) -> Result<(), String> {
         if fp8_dense {
             return Err("--fp8-dense does not apply to NemoChonk; use --fp8-trunk".into());
         }
-        let use_mtp = nemochonk_mtp(&drafter_choice, use_spec)? && !no_mtp;
+        let modes = nemochonk_modes(
+            &nemochonk_flags, &drafter_choice, no_mtp, fp8_trunk, use_codrafter, draft_steps,
+        )?;
         let ssd = if muse_ssd_dir.is_none() && muse_ssd_bytes.is_none() {
             None
         } else {
@@ -1856,8 +1896,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
         let opts = nemochonk_opts(
             max_seq_len,
             &mem_cfg,
-            fp8_trunk,
-            use_mtp,
+            modes,
             muse_prefix_slots,
             ssd,
             nemochonk_cli::parse_reasoning_effort(reasoning_raw.as_deref())?,
@@ -2105,6 +2144,7 @@ USAGE
                [--prefill-chunk <1..=4096>] [--exact-prefill] [--prompt <text>]
                [--chat [--reasoning-effort <level>]] [--mtp <1..=3> (qwen3_5)]
                [--spec | --drafter <dflash2|dspark|solospec[:dir]|path>] [--fp8-dense] [--mode <exact|fast>]
+               [--drafter-dir <path>] [--fp8-trunk] [--fp8-gdp (experimental)] [--codrafter] (NemoChonk)
                [--shortlist-len <N> (default: 65536 Qwen4, 131072 Inkling, full 202048 head Muse Glimmer)]
                [--no-shortlist] [--verify-baseline (Inkling)]
                [--prefix-slots <auto|N>] [--nvfp4-kv] [--show-thinking] (Muse Glimmer)
@@ -2153,6 +2193,8 @@ fn is_local_engine_flag(flag: &str) -> bool {
         flag,
         "--fp8-dense"
             | "--fp8-trunk"
+            | "--fp8-gdp"
+            | "--drafter-dir"
             | "--mode"
             | "--mtp"
             | "-mtp"
@@ -2216,6 +2258,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
     let mut exact_prefill = false;
     let mut fp8_dense = false;
     let mut fp8_trunk = false;
+    let mut nemochonk_flags = nemochonk_cli::NemoChonkFlags::default();
     let mut exec_mode = ExecMode::default();
     let mut use_spec = false;
     let mut drafter_choice = DrafterChoice::Auto;
@@ -2258,6 +2301,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
             || shortlist.parse_flag(args, &mut i)?
             || lora_flags.parse_flag(args, &mut i)?
             || codrafter.parse_flag(args, &mut i)?
+            || nemochonk_flags.parse_flag(args, &mut i)?
             || muse_glimmer_cli::parse_codrafter(&mut use_codrafter, &args[i])
             || muse_glimmer_cli::parse_verify_width(&mut verify_width, args, &mut i)?
             || vmm.parse_flag(&args[i])
@@ -2356,7 +2400,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
                 let gb = parse_u64_flag(args, &mut i, "--os-reserve-gb")?;
                 mem_cfg.os_reserve_bytes = Some(gb.saturating_mul(GIB));
             }
-            "-h" | "--help" => return Ok(BENCH_HELP.to_owned()),
+            "-h" | "--help" => return Ok(format!("{BENCH_HELP}\n{NEMOCHONK_HELP}\n")),
             other if !other.starts_with('-') && model_dir.is_none() => {
                 model_dir = Some(PathBuf::from(other));
             }
@@ -2465,7 +2509,8 @@ fn bench_output(args: &[String]) -> Result<String, String> {
         return Err("--fp8-trunk requires NemoChonk".into());
     }
     codrafter.check_model(kind)?;
-    muse_glimmer_cli::check_codrafter(use_codrafter, kind)?;
+    check_codrafter(use_codrafter, kind)?;
+    nemochonk_flags.check_model(kind == ModelKind::NemoChonk)?;
     muse_glimmer_cli::check_verify_width(verify_width, kind)?;
     if kind == ModelKind::MuseGlimmer {
         muse_glimmer_cli::check_flags(args, use_spec)?;
@@ -2570,7 +2615,9 @@ fn bench_output(args: &[String]) -> Result<String, String> {
         if fp8_dense {
             return Err("--fp8-dense does not apply to NemoChonk; use --fp8-trunk".into());
         }
-        let use_mtp = nemochonk_mtp(&drafter_choice, use_spec)? && !no_mtp;
+        let modes = nemochonk_modes(
+            &nemochonk_flags, &drafter_choice, no_mtp, fp8_trunk, use_codrafter, draft_steps,
+        )?;
         let ssd = ssd_dir.map(|dir| SsdCacheConfig::new(dir, ssd_gb.unwrap_or_else(ssd_budget_from_env)));
         let effort = if chat {
             nemochonk_cli::parse_reasoning_effort(reasoning_raw.as_deref())?
@@ -2580,8 +2627,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
         let opts = nemochonk_opts(
             max_seq_len,
             &mem_cfg,
-            fp8_trunk,
-            use_mtp,
+            modes,
             muse_prefix_slots,
             ssd,
             effort,
@@ -4389,6 +4435,7 @@ struct EngineOptions {
     exact_prefill: bool,
     fp8_dense: bool,
     fp8_trunk: bool,
+    nemochonk: nemochonk_cli::NemoChonkFlags,
     exec_mode: ExecMode,
     draft_steps: usize,
     use_spec: bool,
@@ -4413,6 +4460,7 @@ impl Default for EngineOptions {
             exact_prefill: false,
             fp8_dense: false,
             fp8_trunk: false,
+            nemochonk: nemochonk_cli::NemoChonkFlags::default(),
             exec_mode: ExecMode::Exact,
             draft_steps: DRAFT_STEPS_AUTO,
             use_spec: false,
@@ -4454,7 +4502,7 @@ impl EngineOptions {
         if self.vmm.parse_flag(&args[*i]) {
             return Ok(true);
         }
-        if self.muse.parse_flag(args, i)? {
+        if self.muse.parse_flag(args, i)? || self.nemochonk.parse_flag(args, i)? {
             return Ok(true);
         }
         match args[*i].as_str() {
@@ -4467,13 +4515,19 @@ impl EngineOptions {
             "--fp8-trunk" => self.fp8_trunk = true,
             "--mode" => self.exec_mode = parse_mode_flag(args, i)?,
             "--drafter" => {
+                // `--no-mtp` only stood in for a drafter until one was named.
+                if self.no_mtp && self.drafter_choice == DrafterChoice::Dflash2(Some("none".into())) {
+                    self.drafter_choice = DrafterChoice::Auto;
+                }
                 parse_drafter_flag(args, i, &mut self.drafter_choice)?;
                 self.use_spec = true;
             }
             "--no-mtp" => {
                 self.no_mtp = true;
                 // `bare chat` reads `drafter_choice` through `nemochonk_mtp`.
-                self.drafter_choice = DrafterChoice::Dflash2(Some("none".into()));
+                if self.drafter_choice == DrafterChoice::Auto {
+                    self.drafter_choice = DrafterChoice::Dflash2(Some("none".into()));
+                }
             }
             "--spec" => self.use_spec = true,
             "--ssd-cache-dir" => {
@@ -4493,6 +4547,13 @@ impl EngineOptions {
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    fn nemochonk_modes(&self) -> Result<nemochonk_cli::NemoChonkModes, String> {
+        nemochonk_modes(
+            &self.nemochonk, &self.drafter_choice, self.no_mtp, self.fp8_trunk,
+            self.muse.use_codrafter, self.draft_steps,
+        )
     }
 
     fn ssd_config(&self) -> Result<Option<SsdCacheConfig>, String> {
@@ -4689,7 +4750,70 @@ fn run_chat(args: &[String]) -> Result<(), String> {
         vmm.parse_flag(arg);
     }
     vmm.apply()?;
-    chat_cli::run(args)
+    if args.iter().any(|arg| arg == "-h" || arg == "--help") {
+        chat_cli::run(args)?;
+        println!("\n{NEMOCHONK_HELP}");
+        return Ok(());
+    }
+    match nemochonk_chat(args)? {
+        Some((args, modes)) => {
+            nemochonk_cli::set_chat_modes(modes)?;
+            chat_cli::run(&args)
+        }
+        None => chat_cli::run(args),
+    }
+}
+
+/// `chat_cli` knows no NemoChonk drafter but MTP. For a NemoChonk directory, take the drafter and
+/// precision flags out of `args` and return the modes they select, or `None` for other models.
+fn nemochonk_chat(
+    args: &[String],
+) -> Result<Option<(Vec<String>, nemochonk_cli::NemoChonkModes)>, String> {
+    let mut engine = EngineOptions::default();
+    let mut rest = Vec::new();
+    let mut nemochonk = false;
+    let mut i = 0;
+    while i < args.len() {
+        let start = i;
+        let flag = args[i].as_str();
+        let taken = match flag {
+            // Their values may look like flags or models.
+            "--system" | "--url" | "--api-key" | "--model" | "--theme" | "--reasoning-effort"
+            | "--temperature" | "--top-p" | "--max-tokens" => {
+                i = (i + 1).min(args.len() - 1);
+                false
+            }
+            _ if engine.parse_flag(args, &mut i)? => matches!(
+                flag,
+                "--codrafter" | "--drafter" | "--drafter-dir" | "--draft-steps" | "--no-mtp" | "--fp8-gdp"
+            ),
+            _ => {
+                let dir = Path::new(flag);
+                nemochonk |= dir.is_dir()
+                    && ModelKind::detect(dir).is_ok_and(|kind| kind == ModelKind::NemoChonk);
+                false
+            }
+        };
+        if !taken {
+            rest.extend_from_slice(&args[start..=i]);
+        }
+        i += 1;
+    }
+    // HTTP mode loads no model, and `chat_cli` rejects the flags itself.
+    if args.iter().any(|arg| arg == "--url") {
+        return Ok(None);
+    }
+    if !nemochonk {
+        engine
+            .nemochonk
+            .check_model(false)
+            .map_err(|e| format!("{e}, given as a local directory"))?;
+        return Ok(None);
+    }
+    let modes = engine.nemochonk_modes()?;
+    let drafter = if modes.use_mtp { "mtp" } else { "none" };
+    rest.extend(["--drafter".to_owned(), drafter.to_owned()]);
+    Ok(Some((rest, modes)))
 }
 
 fn run_serve(args: &[String]) -> Result<(), String> {
@@ -4781,7 +4905,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                 requested_lanes = Some(lanes);
             }
             "-h" | "--help" => {
-                println!("{SERVE_HELP}");
+                println!("{SERVE_HELP}\n\n{NEMOCHONK_HELP}");
                 return Ok(());
             }
             other if !other.starts_with('-') && model_dir.is_none() => {
@@ -4829,7 +4953,8 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         engine_options.muse.adapter.as_deref(),
     )?;
     engine_options.muse.codrafter.check_model(kind)?;
-    muse_glimmer_cli::check_codrafter(engine_options.muse.use_codrafter, kind)?;
+    check_codrafter(engine_options.muse.use_codrafter, kind)?;
+    engine_options.nemochonk.check_model(kind == ModelKind::NemoChonk)?;
     muse_glimmer_cli::check_verify_width(engine_options.muse.verify_width, kind)?;
     if engine_options.fp8_trunk && kind != ModelKind::NemoChonk {
         return Err("--fp8-trunk requires NemoChonk".into());
@@ -4972,13 +5097,14 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             return Err("--fp8-dense does not apply to NemoChonk; use --fp8-trunk".into());
         }
         ui.single_lane(false);
-        let use_mtp =
-            nemochonk_mtp(&engine_options.drafter_choice, engine_options.use_spec)? && !engine_options.no_mtp;
+        let modes = engine_options.nemochonk_modes()?;
+        serve_config.execution = Some(format!(
+            "mode={}; dense={}; reordered-ops=none", engine_options.exec_mode, modes.dense_label()
+        ));
         let opts = nemochonk_opts(
             engine_options.max_seq_len,
             &engine_options.mem_cfg,
-            engine_options.fp8_trunk,
-            use_mtp,
+            modes,
             prefix_slots,
             ssd,
             bare_model::NemoChonkReasoningEffort::High,
