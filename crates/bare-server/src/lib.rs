@@ -27,7 +27,7 @@ pub mod xray;
 
 use scheduler::{QueueSlot, RequestQueue, ResponseEvents, ServerChunk};
 
-pub use metrics::{MetricsBackend, RequestTimings, ServerMetrics};
+pub use metrics::{MetricsBackend, RequestTimings, ServerMetrics, VmmMetricsSnapshot};
 pub use scheduler::{BatchInferenceBackend, BatchRequest};
 
 /// Default cap on an HTTP request body: large enough for base64 multimodal requests.
@@ -869,6 +869,11 @@ pub trait InferenceBackend {
 
     /// Run on the scheduler thread before accepting jobs.
     fn worker_start(&mut self) {}
+
+    /// Current CUDA VMM demand-paged KV memory accounting, if the backend uses VMM.
+    fn vmm_stats(&self) -> Option<metrics::VmmMetricsSnapshot> {
+        None
+    }
 
     /// Run on the scheduler thread immediately *after* the finished generation response
     /// (`usage` + `[DONE]`) has been dispatched to the HTTP client, so post-turn L1 / `.bssd`

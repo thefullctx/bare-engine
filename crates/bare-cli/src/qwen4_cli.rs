@@ -482,11 +482,26 @@ pub fn plan_max_seq_len(
         drafter,
         opts.lanes.max(1),
     );
-    check_context(
+    let requested = opts.max_seq_len.unwrap_or(DEFAULT_QWEN4_CONTEXT);
+    if bare_cuda::vmm::vmm_disabled_by_env() {
+        return check_context(plan, requested, cfg.max_position_embeddings);
+    }
+    let fixed_non_kv_bytes = plan
+        .weights_bytes
+        .saturating_add(plan.drafter_bytes)
+        .saturating_add(plan.fixed_state_bytes);
+    let (cap, warning) = check_context_with_vmm(
         plan,
-        opts.max_seq_len.unwrap_or(DEFAULT_QWEN4_CONTEXT),
+        requested,
         cfg.max_position_embeddings,
-    )
+        true,
+        budget.hard_ceiling_bytes,
+        fixed_non_kv_bytes,
+    )?;
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
+    Ok(cap)
 }
 
 fn check_context(
@@ -494,6 +509,20 @@ fn check_context(
     requested: usize,
     architecturally_supported: usize,
 ) -> Result<usize, String> {
+    check_context_with_vmm(budget, requested, architecturally_supported, false, 0, 0).map(|(cap, _)| cap)
+}
+
+/// Startup context admission. Eager (`BARE_DISABLE_VMM=1`) keeps the physical
+/// `max_context_tokens` cap; CUDA VMM admits a larger virtual reservation when
+/// weights, drafter, and fixed non-KV state still fit the hard ceiling.
+fn check_context_with_vmm(
+    budget: bare_runtime::mem_guard::Qwen4MemoryBudget,
+    requested: usize,
+    architecturally_supported: usize,
+    vmm_enabled: bool,
+    hard_ceiling_bytes: u64,
+    fixed_non_kv_bytes: u64,
+) -> Result<(usize, Option<String>), String> {
     if requested == 0 {
         return Err(String::from("--max-seq-len must be > 0"));
     }
@@ -501,15 +530,43 @@ fn check_context(
         return Err(format!("--max-seq-len {requested} exceeds the Qwen4 model context limit"));
     }
     let cap = requested.min(MAX_QWEN4_CONTEXT).min(architecturally_supported.max(1));
-    if cap > budget.max_context_tokens {
+    if !vmm_enabled {
+        if cap > budget.max_context_tokens {
+            return Err(format!(
+                "--max-seq-len {cap} exceeds the Qwen4 memory budget of {} tokens ({} lanes, {:.2} GiB weights); choose a smaller context or --max-mem-gb",
+                budget.max_context_tokens,
+                budget.lanes,
+                budget.weights_bytes as f64 / GIB as f64
+            ));
+        }
+        return Ok((cap, None));
+    }
+    if fixed_non_kv_bytes > hard_ceiling_bytes {
         return Err(format!(
-            "--max-seq-len {cap} exceeds the Qwen4 memory budget of {} tokens ({} lanes, {:.2} GiB weights); choose a smaller context or --max-mem-gb",
-            budget.max_context_tokens,
-            budget.lanes,
-            budget.weights_bytes as f64 / GIB as f64
+            "Qwen4 fixed non-KV state ({:.2} GiB) exceeds the memory ceiling ({:.2} GiB); CUDA VMM cannot admit this reservation",
+            fixed_non_kv_bytes as f64 / GIB as f64,
+            hard_ceiling_bytes as f64 / GIB as f64
         ));
     }
-    Ok(cap)
+    let warning = (cap > budget.max_context_tokens).then(|| {
+        format!(
+            "CUDA VMM demand-paging admits --max-seq-len {cap} as a virtual reservation (eager budget {} tokens); live physical headroom is enforced at runtime via VmmBudgetTracker",
+            budget.max_context_tokens
+        )
+    });
+    Ok((cap, warning))
+}
+
+fn vmm_metrics_snapshot(
+    stats: bare_cuda::vmm::VmmSlabStats,
+    denied_total: u64,
+) -> bare_server::VmmMetricsSnapshot {
+    bare_server::VmmMetricsSnapshot {
+        reserved_virtual_bytes: stats.reserved_bytes as u64,
+        committed_physical_bytes: stats.committed_bytes as u64,
+        peak_committed_bytes: stats.peak_committed_bytes as u64,
+        denied_total,
+    }
 }
 
 /// Accepts both the discrete Qwen4 names and the server's numeric reasoning values.
@@ -2635,6 +2692,11 @@ impl InferenceBackend for Qwen4ServeBackend {
         let _ = bare_runtime::affinity::pin_current_thread_to_p_cores();
     }
 
+    fn vmm_stats(&self) -> Option<bare_server::VmmMetricsSnapshot> {
+        let rt = self.rt.lock().unwrap_or_else(|e| e.into_inner());
+        rt.engine.vmm_stats().map(|stats| vmm_metrics_snapshot(stats, 0))
+    }
+
     fn after_turn(&mut self) -> bool {
         self.checkpoint_committed_state()
     }
@@ -3002,6 +3064,12 @@ impl BatchInferenceBackend for Qwen4MultiLaneServeBackend {
 
     fn worker_start(&mut self) {
         Qwen4ServingBackend::pin_worker_to_performance_cores();
+    }
+
+    fn vmm_stats(&self) -> Option<bare_server::VmmMetricsSnapshot> {
+        // The shared paged pool lives inside `Qwen4ServingBackend`; the budget
+        // tracker is not exposed outside `qwen4_batch` / `qwen4_engine`.
+        None
     }
 
     fn run_batch(&mut self, jobs: Vec<BatchRequest>) {
@@ -3579,6 +3647,45 @@ mod tests {
         );
         assert!(plan_max_seq_len_from_budget(64 * GIB, 8 * GIB, weights, 0, 1, 1_048_576, 1_048_576).is_err());
         assert!(plan_max_seq_len_from_budget(128 * GIB, 12 * GIB, weights, 0, 8, 1_048_576, 1_048_576).is_err());
+    }
+
+    #[test]
+    fn vmm_startup_admission_relaxes_eager_kv_cap_but_keeps_fixed_state_limits() {
+        let weights = MemoryGuard::qwen4_active_text_weights_bytes(false);
+        let budget = MemoryGuard::qwen4_budget(64 * GIB, 8 * GIB, weights, 0, 1);
+        let requested = 1_048_576;
+        assert!(requested > budget.max_context_tokens);
+        let hard_ceiling = 64 * GIB;
+        let fixed = budget
+            .weights_bytes
+            .saturating_add(budget.drafter_bytes)
+            .saturating_add(budget.fixed_state_bytes);
+        assert!(fixed <= hard_ceiling);
+
+        let eager = check_context_with_vmm(budget.clone(), requested, requested, false, hard_ceiling, fixed);
+        assert!(eager.is_err(), "{eager:?}");
+        assert!(eager.unwrap_err().contains("exceeds the Qwen4 memory budget"));
+
+        let (cap, warning) =
+            check_context_with_vmm(budget.clone(), requested, requested, true, hard_ceiling, fixed).unwrap();
+        assert_eq!(cap, requested.min(MAX_QWEN4_CONTEXT));
+        let warning = warning.expect("VMM admission above the eager cap must warn");
+        assert!(warning.contains("CUDA VMM demand-paging"), "{warning}");
+        assert!(warning.contains("VmmBudgetTracker"), "{warning}");
+
+        let overflow = check_context_with_vmm(
+            budget.clone(),
+            requested,
+            requested,
+            true,
+            hard_ceiling,
+            hard_ceiling.saturating_add(1),
+        );
+        assert!(overflow.is_err(), "{overflow:?}");
+
+        assert!(check_context_with_vmm(budget.clone(), 0, requested, true, hard_ceiling, fixed).is_err());
+        assert!(check_context_with_vmm(budget, requested + 1, requested, true, hard_ceiling, fixed).is_err());
+        assert_eq!(check_context(MemoryGuard::qwen4_budget(128 * GIB, 12 * GIB, weights, 0, 1), 262_144, 1_048_576).unwrap(), 262_144);
     }
 
     #[test]

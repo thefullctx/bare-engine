@@ -747,6 +747,10 @@ pub trait BatchInferenceBackend {
     }
     fn max_batch_size(&self) -> usize;
     fn worker_start(&mut self) {}
+    /// Current CUDA VMM demand-paged KV memory accounting, if the backend uses VMM.
+    fn vmm_stats(&self) -> Option<crate::metrics::VmmMetricsSnapshot> {
+        None
+    }
     fn set_prefill_counter(&mut self, _counter: Arc<AtomicU64>) {}
     /// See `InferenceBackend::set_xray_active`.
     fn set_xray_active(&mut self, _active: Arc<AtomicUsize>) {}
@@ -860,6 +864,10 @@ impl<B: InferenceBackend> BatchInferenceBackend for B {
 
     fn worker_start(&mut self) {
         InferenceBackend::worker_start(self);
+    }
+
+    fn vmm_stats(&self) -> Option<crate::metrics::VmmMetricsSnapshot> {
+        InferenceBackend::vmm_stats(self)
     }
 
     fn set_prefill_counter(&mut self, counter: Arc<AtomicU64>) {
@@ -1075,6 +1083,12 @@ fn next_joining<B: BatchInferenceBackend>(
     None
 }
 
+fn publish_vmm_stats(backend: &impl BatchInferenceBackend, metrics: &ServerMetrics) {
+    if let Some(snap) = backend.vmm_stats() {
+        metrics.set_vmm_stats(snap);
+    }
+}
+
 pub(crate) fn run<B: BatchInferenceBackend>(
     mut backend: B,
     rx: mpsc::Receiver<Work>,
@@ -1082,9 +1096,14 @@ pub(crate) fn run<B: BatchInferenceBackend>(
 ) {
     let _ = crate::affinity::pin_current_thread_to_p_cores();
     backend.worker_start();
+    publish_vmm_stats(&backend, metrics);
     let mut pending = Pending::default();
     while let Some(batch) = next_batch(&mut backend, &rx, &mut pending) {
-        let Some((model, jobs)) = batch else { continue };
+        let Some((model, jobs)) = batch else {
+            // Checkpoint ops (save / restore / unpin / verify / list) land here.
+            publish_vmm_stats(&backend, metrics);
+            continue;
+        };
         // The whole batch shares one GPU clock. Solo jobs stay at active == 1.
         let start = |job: &BatchRequest| {
             let guards = (metrics.active(1), metrics.generations.enter_many(1));
@@ -1115,6 +1134,7 @@ pub(crate) fn run<B: BatchInferenceBackend>(
                 .unwrap_or("non-string panic payload");
             eprintln!("bare-server: inference backend panicked ({reason}); failed the in-flight batch and kept the worker running");
         }
+        publish_vmm_stats(&backend, metrics);
     }
 }
 
@@ -1187,6 +1207,71 @@ mod tests {
     use std::time::Instant;
 
     const OPENAI: &str = "/v1/chat/completions";
+
+    #[test]
+    fn scheduler_publishes_vmm_stats_at_worker_start_and_after_batch() {
+        use crate::metrics::VmmMetricsSnapshot;
+
+        struct VmmMock {
+            snap: VmmMetricsSnapshot,
+            after_batch: VmmMetricsSnapshot,
+        }
+        impl BatchInferenceBackend for VmmMock {
+            fn model_id(&self) -> &str {
+                "vmm-mock"
+            }
+            fn max_batch_size(&self) -> usize {
+                1
+            }
+            fn vmm_stats(&self) -> Option<VmmMetricsSnapshot> {
+                Some(self.snap)
+            }
+            fn run_batch(&mut self, jobs: Vec<BatchRequest>) {
+                self.snap = self.after_batch;
+                for job in jobs {
+                    job.finish(0, Ok(GenerateStats::default()));
+                }
+            }
+        }
+
+        let start = VmmMetricsSnapshot {
+            reserved_virtual_bytes: 1_000,
+            committed_physical_bytes: 200,
+            peak_committed_bytes: 200,
+            denied_total: 1,
+        };
+        let after = VmmMetricsSnapshot {
+            reserved_virtual_bytes: 1_000,
+            committed_physical_bytes: 400,
+            peak_committed_bytes: 400,
+            denied_total: 2,
+        };
+
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        let metrics = ServerMetrics::new();
+        run(VmmMock { snap: start, after_batch: start }, rx, &metrics);
+        assert_eq!(metrics.vmm_stats(), start);
+        let rendered = metrics.render();
+        assert!(rendered.contains("bare_vmm_reserved_virtual_bytes 1000\n"), "{rendered}");
+        assert!(rendered.contains("bare_vmm_committed_physical_bytes 200\n"), "{rendered}");
+        assert!(rendered.contains("bare_vmm_peak_committed_bytes 200\n"), "{rendered}");
+        assert!(rendered.contains("bare_vmm_denied_total 1\n"), "{rendered}");
+
+        let (queue, rx) = RequestQueue::new(1);
+        let metrics = Arc::new(ServerMetrics::new());
+        let (job, events) = BatchRequest::channel(GenerateParams::default(), 1, false, metrics.clone());
+        assert!(queue.try_reserve().unwrap().enqueue(job));
+        drop(queue);
+        run(VmmMock { snap: start, after_batch: after }, rx, &metrics);
+        drop(events);
+        assert_eq!(metrics.vmm_stats(), after);
+        let rendered = metrics.render();
+        assert!(rendered.contains("bare_vmm_reserved_virtual_bytes 1000\n"), "{rendered}");
+        assert!(rendered.contains("bare_vmm_committed_physical_bytes 400\n"), "{rendered}");
+        assert!(rendered.contains("bare_vmm_peak_committed_bytes 400\n"), "{rendered}");
+        assert!(rendered.contains("bare_vmm_denied_total 2\n"), "{rendered}");
+    }
 
     #[test]
     fn checkpoint_timeout_and_worker_disconnect_are_busy() {

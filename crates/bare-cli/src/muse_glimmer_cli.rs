@@ -2002,6 +2002,15 @@ impl InferenceBackend for Backend {
     fn model_id(&self) -> &str {
         &self.model_id
     }
+    fn vmm_stats(&self) -> Option<bare_server::VmmMetricsSnapshot> {
+        let stats = self.engine.vmm_stats();
+        Some(bare_server::VmmMetricsSnapshot {
+            reserved_virtual_bytes: stats.reserved_bytes as u64,
+            committed_physical_bytes: stats.committed_bytes as u64,
+            peak_committed_bytes: stats.peak_committed_bytes as u64,
+            denied_total: 0,
+        })
+    }
     fn max_seq_len(&self) -> Option<usize> {
         Some(self.capacity())
     }
