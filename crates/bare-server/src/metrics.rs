@@ -86,6 +86,15 @@ impl GaugeF64 {
     }
 }
 
+/// Snapshot of CUDA VMM demand-paged KV memory accounting for Prometheus exposition.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VmmMetricsSnapshot {
+    pub reserved_virtual_bytes: u64,
+    pub committed_physical_bytes: u64,
+    pub peak_committed_bytes: u64,
+    pub denied_total: u64,
+}
+
 #[derive(Default)]
 pub struct ServerMetrics {
     pub(crate) monitor: Arc<Monitor>,
@@ -122,6 +131,10 @@ pub struct ServerMetrics {
     last_prefill_ms: GaugeF64,
     last_decode_ms: GaugeF64,
     last_total_ms: GaugeF64,
+    vmm_reserved_virtual_bytes: AtomicU64,
+    vmm_committed_physical_bytes: AtomicU64,
+    vmm_peak_committed_bytes: AtomicU64,
+    vmm_denied_total: AtomicU64,
     /// Jobs inside the current `run_batch`. Decode energy is reported only while this stays at 1.
     pub(crate) generations: GenerationGate,
     energy_meter: Mutex<Option<Arc<dyn EnergyMeter>>>,
@@ -226,6 +239,22 @@ impl ServerMetrics {
     /// Records an asynchronous / post-response `.bssd` L2 spill completed after `[DONE]`.
     pub fn record_ssd_spill(&self) {
         self.ssd_spills_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn set_vmm_stats(&self, snap: VmmMetricsSnapshot) {
+        self.vmm_reserved_virtual_bytes.store(snap.reserved_virtual_bytes, Ordering::Relaxed);
+        self.vmm_committed_physical_bytes.store(snap.committed_physical_bytes, Ordering::Relaxed);
+        self.vmm_peak_committed_bytes.store(snap.peak_committed_bytes, Ordering::Relaxed);
+        self.vmm_denied_total.store(snap.denied_total, Ordering::Relaxed);
+    }
+
+    pub fn vmm_stats(&self) -> VmmMetricsSnapshot {
+        VmmMetricsSnapshot {
+            reserved_virtual_bytes: self.vmm_reserved_virtual_bytes.load(Ordering::Relaxed),
+            committed_physical_bytes: self.vmm_committed_physical_bytes.load(Ordering::Relaxed),
+            peak_committed_bytes: self.vmm_peak_committed_bytes.load(Ordering::Relaxed),
+            denied_total: self.vmm_denied_total.load(Ordering::Relaxed),
+        }
     }
 
     /// Records one finished generation request.
@@ -340,6 +369,15 @@ impl ServerMetrics {
         if let Some(m) = mem_available {
             gauge("bare_mem_available_bytes", "Host MemAvailable from /proc/meminfo (bytes).", m as f64);
         }
+        gauge("bare_vmm_reserved_virtual_bytes", "Virtual address space reserved for CUDA VMM KV slabs (bytes).", load(&self.vmm_reserved_virtual_bytes) as f64);
+        gauge("bare_vmm_committed_physical_bytes", "Physical unified memory currently committed to CUDA VMM KV slabs (bytes).", load(&self.vmm_committed_physical_bytes) as f64);
+        gauge("bare_vmm_peak_committed_bytes", "Peak physical unified memory committed to CUDA VMM KV slabs (bytes).", load(&self.vmm_peak_committed_bytes) as f64);
+        // `counter` is redefined here: the first closure's borrow of `out` ends
+        // at its last use above, so this one can capture `out` again.
+        let mut counter = |name: &str, help: &str, v: u64| {
+            let _ = write!(out, "# HELP {name} {help}\n# TYPE {name} counter\n{name} {v}\n");
+        };
+        counter("bare_vmm_denied_total", "CUDA VMM commit requests denied by budget or headroom limits.", load(&self.vmm_denied_total));
         out
     }
 }
@@ -858,5 +896,67 @@ mod tests {
         assert_eq!(server_timing(), "parse;dur=1.00");
         set_server_timing(String::new());
         assert_eq!(server_timing(), "");
+    }
+
+    #[test]
+    fn vmm_metrics_default_to_zero_and_render_valid_prometheus() {
+        let m = ServerMetrics::new();
+        assert_eq!(m.vmm_stats(), VmmMetricsSnapshot::default());
+        let samples = validate_prometheus(&m.render_with_mem(None));
+        let get = |n: &str| samples.iter().find(|(k, _)| k == n).map(|(_, v)| *v).unwrap();
+        assert_eq!(get("bare_vmm_reserved_virtual_bytes"), 0.0);
+        assert_eq!(get("bare_vmm_committed_physical_bytes"), 0.0);
+        assert_eq!(get("bare_vmm_peak_committed_bytes"), 0.0);
+        assert_eq!(get("bare_vmm_denied_total"), 0.0);
+    }
+
+    #[test]
+    fn vmm_metrics_roundtrip_and_render_updated_values() {
+        let m = ServerMetrics::new();
+        let snap = VmmMetricsSnapshot {
+            reserved_virtual_bytes: 1_073_741_824,
+            committed_physical_bytes: 268_435_456,
+            peak_committed_bytes: 536_870_912,
+            denied_total: 3,
+        };
+        m.set_vmm_stats(snap);
+        assert_eq!(m.vmm_stats(), snap);
+        let samples = validate_prometheus(&m.render_with_mem(None));
+        let get = |n: &str| samples.iter().find(|(k, _)| k == n).map(|(_, v)| *v).unwrap();
+        assert_eq!(get("bare_vmm_reserved_virtual_bytes"), 1_073_741_824.0);
+        assert_eq!(get("bare_vmm_committed_physical_bytes"), 268_435_456.0);
+        assert_eq!(get("bare_vmm_peak_committed_bytes"), 536_870_912.0);
+        assert_eq!(get("bare_vmm_denied_total"), 3.0);
+    }
+
+    #[test]
+    fn vmm_metrics_overwrite_tracks_shrink_while_peak_can_stay_high() {
+        let m = ServerMetrics::new();
+        m.set_vmm_stats(VmmMetricsSnapshot {
+            reserved_virtual_bytes: 1_000,
+            committed_physical_bytes: 100,
+            peak_committed_bytes: 100,
+            denied_total: 0,
+        });
+        m.set_vmm_stats(VmmMetricsSnapshot {
+            reserved_virtual_bytes: 1_000,
+            committed_physical_bytes: 40,
+            peak_committed_bytes: 100,
+            denied_total: 1,
+        });
+        assert_eq!(
+            m.vmm_stats(),
+            VmmMetricsSnapshot {
+                reserved_virtual_bytes: 1_000,
+                committed_physical_bytes: 40,
+                peak_committed_bytes: 100,
+                denied_total: 1,
+            }
+        );
+        let samples = validate_prometheus(&m.render_with_mem(None));
+        let get = |n: &str| samples.iter().find(|(k, _)| k == n).map(|(_, v)| *v).unwrap();
+        assert_eq!(get("bare_vmm_committed_physical_bytes"), 40.0);
+        assert_eq!(get("bare_vmm_peak_committed_bytes"), 100.0);
+        assert_eq!(get("bare_vmm_denied_total"), 1.0);
     }
 }
