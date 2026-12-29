@@ -14,6 +14,7 @@ pub mod muse_glimmer;
 pub mod nemochonk_cache;
 pub mod nemochonk_config;
 pub mod nemochonk_kv;
+pub mod nemochonk_mxfp8;
 pub mod nemochonk_protocol;
 pub mod nemochonk_ref;
 pub mod nemochonk_v2;
@@ -87,6 +88,11 @@ pub use nemochonk_protocol::{
 pub use nemochonk_kv::{
     dsa_kv_row_bytes, indexer_k_row_bytes, NemoChonkGdpSnapshot, NemoChonkGdpStates, NemoChonkKvLayout,
     NemoChonkKvSlabs, NEMOCHONK_PAGE_TOKENS,
+};
+pub use nemochonk_mxfp8::{
+    dequantize_mxfp8_to_bf16, estimate_mxfp8_trunk_savings, mxfp8_scale_exponents,
+    pack_scales_for_sm121_mma, quantize_activations_mxfp8_dynamic, quantize_bf16_weight_to_mxfp8,
+    unpack_scales_from_sm121_mma, MxFp8MatrixHost,
 };
 pub use nemochonk_v2::{
     nemochonk_compat_spec, nemochonk_mutable_state_bytes, nemochonk_raw_page_bytes, NemoChonkCompatIdentity,
