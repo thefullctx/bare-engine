@@ -14,6 +14,7 @@
 //! * Decode / verify linears run the row-independent GEMV (BF16 or rowwise FP8), so `M = 1`
 //!   is bit-identical to row 0 of `M = 8`; prefill (M > 8) runs them on tensor cores.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -27,14 +28,20 @@ use bare_cuda::qwen4_kernels::{
     DN_QK_HEADS, DN_V_HEADS, HC, HC_LOWRANK, HIDDEN, IDX_HEADS, IDX_HEAD_DIM, IDX_RATIO,
     PLE_CONV_STATE, QSA_ATTN_SUBROWS, QSA_HEADS, QSA_HEAD_DIM, QSA_KV_HEADS, QSA_ROT_DIM, RESID,
 };
-use bare_cuda::{CudaContext, CudaError, CudaEvent, CudaGraphExec, CudaStream, DeviceBuffer};
+use bare_cuda::vmm::{current_device_ordinal, vmm_disabled_by_env, VmmBackingMode, VmmSlabStats};
+use bare_cuda::{
+    CudaContext, CudaDevice, CudaError, CudaEvent, CudaGraphExec, CudaStream, DeviceBuffer,
+};
 use bare_runtime::mem_guard::MemoryGuard;
+use bare_runtime::vmm_budget::{plan_vmm_startup, VmmBudgetPolicy, VmmBudgetTracker};
 
 use crate::engine::{QWEN4_MAX_PREFILL_B, MAX_VERIFY_B};
 use crate::lora::{
     AdapterFingerprint, LoraAdapterInfo, LoraAdapterSpec, LoraBank, LoraBankBytes, LoraHookDesc, LoraHookRegistry,
     LoraMergeTarget, LoraMoeHookDesc,
 };
+use crate::kv_slab::{KvCommitWatermark, KvPlaneKind, KvSlabLayout, SlabCommitSink};
+use crate::qwen4_batch::BudgetedKvSlabs;
 use crate::qwen4_cache::Qwen4DeviceStateView;
 use crate::qwen4_config::Qwen4Config;
 use crate::qwen4_engine::{
@@ -406,6 +413,103 @@ fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
 }
 
+/// Whether slabs created on the current device are demand paged.
+fn vmm_active() -> Result<bool, String> {
+    if vmm_disabled_by_env() {
+        return Ok(false);
+    }
+    current_device_ordinal()
+        .and_then(CudaDevice::get)
+        .and_then(|device| device.supports_vmm())
+        .map_err(e)
+}
+
+/// Slabs of each QSA layer in a single-lane group: K, V, block keys.
+const SLABS_PER_QSA: usize = 3;
+
+/// Bytes of one QSA layer's slabs. Block keys keep the spare rows of `Dims::max_blocks`,
+/// which no sequence reaches.
+fn qsa_slab_bytes(max_seq_len: usize, max_blocks: usize) -> Result<[usize; SLABS_PER_QSA], String> {
+    let kv = cmul(max_seq_len, KV_W * 2)?;
+    Ok([kv, kv, cmul(max_blocks, IDX_HEAD_DIM * 2)?])
+}
+
+/// The layout rounds up to whole granules, which may pass the exact end of a slab.
+fn clamp_to_slabs(needed: &[usize], max_bytes: &[usize]) -> Vec<usize> {
+    needed.iter().zip(max_bytes).map(|(&n, &max)| n.min(max)).collect()
+}
+
+/// `(slab, bytes)` to clear so that every backed block key is zero. Bytes past the
+/// committed size have no memory behind them, and touching them faults the GPU.
+fn block_key_clears(layout: &KvSlabLayout, committed: impl Fn(usize) -> usize) -> Vec<(usize, usize)> {
+    let planes = layout.planes.iter().enumerate();
+    planes
+        .filter(|(_, plane)| plane.kind == KvPlaneKind::IndexerBlockKeys)
+        .map(|(i, _)| (i, committed(i)))
+        .filter(|&(_, bytes)| bytes > 0)
+        .collect()
+}
+
+/// The QSA K, V and block-key arrays of a backend that owns its sequence state.
+struct SingleLaneKv {
+    slabs: BudgetedKvSlabs,
+    watermark: KvCommitWatermark,
+}
+
+struct SlabSink<'a> {
+    slabs: &'a mut BudgetedKvSlabs,
+    stream: &'a CudaStream,
+}
+
+impl SlabCommitSink for SlabSink<'_> {
+    fn commit_planes(&mut self, needed: &[usize]) -> Result<usize, String> {
+        let needed = clamp_to_slabs(needed, self.slabs.max_bytes());
+        self.slabs.ensure_each(&needed, self.stream)
+    }
+    fn shrink_planes(&mut self, keep: &[usize]) -> Result<usize, String> {
+        self.slabs.shrink_each(keep, self.stream)
+    }
+}
+
+impl SingleLaneKv {
+    fn new(
+        qsa_layers: usize,
+        max_seq_len: usize,
+        max_blocks: usize,
+        budget: VmmBudgetTracker,
+    ) -> Result<Self, String> {
+        let sizes = qsa_slab_bytes(max_seq_len, max_blocks)?.repeat(qsa_layers);
+        let slabs = BudgetedKvSlabs::new(sizes, Arc::new(budget))?;
+        let layout = KvSlabLayout::qwen4_single_lane(
+            qsa_layers,
+            QSA_KV_HEADS,
+            QSA_HEAD_DIM,
+            IDX_HEAD_DIM,
+            IDX_RATIO,
+            max_seq_len,
+            slabs.granularity().ok_or("Qwen4 has no QSA slabs")?,
+        )?;
+        Ok(Self {
+            slabs,
+            watermark: KvCommitWatermark::new(layout),
+        })
+    }
+
+    /// Backs the first `tokens` rows and their block keys; returns the bytes added.
+    fn ensure_tokens(&mut self, tokens: usize, stream: &CudaStream) -> Result<usize, String> {
+        let mut sink = SlabSink { slabs: &mut self.slabs, stream };
+        self.watermark.ensure_tokens(tokens, &mut sink)
+    }
+
+    fn clear_block_keys(&self, stream: &CudaStream) -> Result<(), String> {
+        for (i, bytes) in block_key_clears(self.watermark.layout(), |i| self.slabs.committed(i)) {
+            let ptr = self.slabs.ptr(i).ok_or("missing Qwen4 block-key slab")?;
+            Mem::Ext { ptr, bytes }.memset_zero(stream).map_err(e)?;
+        }
+        Ok(())
+    }
+}
+
 /// Zero-initialised device allocations with running byte accounting.
 struct Alloc<'a> {
     stream: &'a CudaStream,
@@ -554,7 +658,18 @@ pub(crate) struct PrefillPlan {
     external_state: bool,
     requested: usize,
     rows: usize,
+    /// Allocated up front by each backend. Excludes demand-paged QSA state.
     backend_bytes: usize,
+    /// Owned QSA state that is only reserved at startup (0 = allocated eagerly).
+    demand_paged_bytes: usize,
+    /// Everything resident besides KV slabs: weights and all lanes' fixed memory.
+    fixed_resident_bytes: u64,
+}
+
+impl PrefillPlan {
+    pub(crate) fn fixed_resident_bytes(&self) -> u64 {
+        self.fixed_resident_bytes
+    }
 }
 
 #[derive(Default)]
@@ -649,6 +764,9 @@ pub struct CudaQwen4Backend {
     max_seq_len: usize,
     last_verify: usize,
     captures: usize,
+    /// Owned QSA state; `None` once a serving lane's state is bound. The cell lets a
+    /// checkpoint restore, which only borrows the engine, back its rows.
+    kv: Option<RefCell<SingleLaneKv>>,
     ctx: CudaContext,
 }
 
@@ -739,6 +857,7 @@ impl CudaQwen4Backend {
         external_state: bool,
         requested_prefill_rows: usize,
     ) -> Result<Self, String> {
+        ctx.set_current().map_err(e)?;
         let plan = Self::plan_prefill(
             &w, max_seq_len, experts, guard, external_state, requested_prefill_rows,
             1, LaneReservations::default(),
@@ -746,6 +865,7 @@ impl CudaQwen4Backend {
         Self::from_plan(w, ctx, guard, &plan)
     }
 
+    /// Call with the target device's context current.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan_prefill(
         w: &Qwen4Weights,
@@ -793,7 +913,17 @@ impl CudaQwen4Backend {
         let (scratch, state, pool_per_lane) = fixed_state_and_scratch_bytes(
             &d, w.layers.len(), qsa_layers, ple_layer_count, max_seq_len, splits, reserve.page_size,
         )?;
-        let backend_fixed = if external_state { scratch } else { cadd(scratch, state)? };
+        let demand_paged_bytes = if !external_state && qsa_layers > 0 && vmm_active()? {
+            let [k, v, block_keys] = qsa_slab_bytes(max_seq_len, max_blocks)?;
+            cmul(qsa_layers, cadd(cadd(k, v)?, block_keys)?)?
+        } else {
+            0
+        };
+        let backend_fixed = if external_state {
+            scratch
+        } else {
+            cadd(scratch, state - demand_paged_bytes)?
+        };
         let backend_row = prefill_row_scratch_bytes(&d, c.ple_embed_dim)?;
         let lora = w.lora_bytes(reserve.lora, reserve.merge, experts)?;
         let mut fixed_per_lane = backend_fixed;
@@ -837,9 +967,17 @@ impl CudaQwen4Backend {
             merge_peak,
         };
         let rows = budget.select(requested_prefill_rows, max_seq_len)?;
+        // The paged pool is charged as it commits, so it is not fixed.
+        let lane_bytes = budget.resident_per_lane.bytes(rows)?;
+        let fixed_lanes = cmul(lanes, lane_bytes.saturating_sub(pool_per_lane))?;
+        let fixed_resident_bytes = w
+            .total_gpu_bytes()
+            .checked_add(cadd(fixed_lanes, reserve.shared_draft_bytes)? as u64)
+            .ok_or("Qwen4 resident byte count overflow")?;
         Ok(PrefillPlan {
             d, max_seq_len, external_state, requested: requested_prefill_rows, rows,
             backend_bytes: cadd(backend_fixed, cmul(rows, backend_row)?)?,
+            demand_paged_bytes, fixed_resident_bytes,
         })
     }
 
@@ -851,7 +989,7 @@ impl CudaQwen4Backend {
     ) -> Result<Self, String> {
         let PrefillPlan {
             d, max_seq_len, external_state, requested: requested_prefill_rows,
-            rows: r, backend_bytes: budgeted_bytes,
+            rows: r, backend_bytes: budgeted_bytes, demand_paged_bytes, fixed_resident_bytes,
         } = *plan;
         ctx.set_current().map_err(e)?;
         let c = w.config.clone();
@@ -878,8 +1016,20 @@ impl CudaQwen4Backend {
         let splits = Qwen4Kernels::qsa_splits(max_sel);
         // If another process consumed memory since planning, fail rather than
         // silently assigning a narrower width to a later lane.
-        guard.check_headroom(budgeted_bytes as u64)
+        let host = guard.check_headroom(budgeted_bytes as u64)
             .map_err(|err| format!("Qwen4 CUDA state budget: {err}"))?;
+        if demand_paged_bytes > 0 {
+            // `host` already reflects the resident weights, so only new bytes are fixed here.
+            let startup = plan_vmm_startup(
+                guard, &host, budgeted_bytes as u64, 0, demand_paged_bytes as u64,
+            )
+            .map_err(|err| format!("Qwen4 CUDA state budget: {err}"))?;
+            if startup.oversubscribed_virtual {
+                if let Some(warning) = startup.warnings.last() {
+                    eprintln!("Qwen4: {warning}");
+                }
+            }
+        }
         let fallback_to_512 = r == MIN_PREFILL_ROWS && requested_prefill_rows > r;
         let mut keep = Vec::new();
         let mut a = Alloc {
@@ -961,6 +1111,31 @@ impl CudaQwen4Backend {
                 a.buf(bytes).map(Mem::Own)
             }
         };
+        let qsa_layers = w
+            .layers
+            .iter()
+            .filter(|lw| matches!(lw.stage, Qwen4StageWeights::FullQsa { .. }))
+            .count();
+        let kv = if external_state || qsa_layers == 0 {
+            None
+        } else {
+            let policy = VmmBudgetPolicy::from_guard_config(guard.config(), fixed_resident_bytes);
+            let budget = VmmBudgetTracker::new(policy).map_err(|err| err.to_string())?;
+            let kv = SingleLaneKv::new(qsa_layers, max_seq_len, max_blocks, budget)?;
+            if (kv.slabs.mode() == VmmBackingMode::Vmm) != (demand_paged_bytes > 0) {
+                return Err("Qwen4 VMM availability changed since planning".into());
+            }
+            if demand_paged_bytes == 0 {
+                a.bytes += kv.slabs.stats().reserved_bytes;
+            }
+            Some(kv)
+        };
+        // `bytes: 0`: these are cleared through `SingleLaneKv`, which knows what is backed.
+        let slab_mem = |slab: usize| match &kv {
+            Some(kv) => kv.slabs.ptr(slab).map_or_else(Mem::unbound, |ptr| Mem::Ext { ptr, bytes: 0 }),
+            None => Mem::unbound(),
+        };
+        let mut next_slab = 0;
         let ple_layers = c.ple_layers_zero_based();
         let mut layers = Vec::with_capacity(w.layers.len());
         for (i, lw) in w.layers.iter().enumerate() {
@@ -978,13 +1153,14 @@ impl CudaQwen4Backend {
                 }
                 Qwen4StageWeights::FullQsa { .. } => {
                     rt.qsa = Some(QsaRt {
-                        k: own(&mut a, max_seq_len * KV_W * 2)?,
-                        v: own(&mut a, max_seq_len * KV_W * 2)?,
-                        block_keys: own(&mut a, max_blocks * IDX_HEAD_DIM * 2)?,
+                        k: slab_mem(next_slab),
+                        v: slab_mem(next_slab + 1),
+                        block_keys: slab_mem(next_slab + 2),
                         tail: own(&mut a, 16 * IDX_HEAD_DIM * 2)?,
                         block_table: 0,
                         page_size: 0,
-                    })
+                    });
+                    next_slab += SLABS_PER_QSA;
                 }
             }
             if lw.ple.is_some() != ple_layers.contains(&i) {
@@ -1072,6 +1248,7 @@ impl CudaQwen4Backend {
             host_taps: None,
             out_raw: vec![0; output_download_bytes(MAX_VERIFY_B + 1)?],
             out_words: Vec::with_capacity(MAX_VERIFY_B + 1),
+            kv: kv.map(RefCell::new),
             ctx,
         };
         backend.reset()?;
@@ -1080,6 +1257,15 @@ impl CudaQwen4Backend {
 
     pub fn weights(&self) -> &Qwen4Weights {
         &self.net.w
+    }
+
+    /// Backs owned QSA state for a sequence of `tokens` tokens, before anything writes it.
+    /// Returns the bytes added. New memory is zeroed in order on the backend's stream.
+    fn ensure_kv_committed(&self, tokens: usize) -> Result<usize, String> {
+        match &self.kv {
+            Some(kv) => kv.borrow_mut().ensure_tokens(tokens, &self.net.stream),
+            None => Ok(0),
+        }
     }
 
     /// Registers `specs[0]` as statically merged into the shared weights by another backend
@@ -1176,6 +1362,7 @@ impl CudaQwen4Backend {
         self.net.io.committed = ext(v.logits_ptr, self.net.d.vocab * 4);
         // captured graphs hold the previous state addresses
         self.graphs.clear();
+        self.kv = None;
         self.pos = v.pos;
         self.last_verify = 0;
         self.upload_i32(|io| &mut io.pos, v.pos as i32)?;
@@ -2979,7 +3166,7 @@ impl Qwen4Backend for CudaQwen4Backend {
             }
             if let Some(q) = &mut rt.qsa {
                 q.tail.memset_zero(stream).map_err(e)?;
-                q.block_keys.memset_zero(stream).map_err(e)?;
+                q.block_keys.memset_zero(stream).map_err(e)?; // no-op for owned slabs
             }
             if let Some(pr) = &mut rt.ple {
                 pr.hist
@@ -2987,6 +3174,9 @@ impl Qwen4Backend for CudaQwen4Backend {
                     .map_err(e)?;
                 pr.conv.memset_zero(stream).map_err(e)?;
             }
+        }
+        if let Some(kv) = &self.kv {
+            kv.borrow().clear_block_keys(stream)?;
         }
         self.net.io.committed.memset_zero(stream).map_err(e)?;
         self.pos = 0;
@@ -3114,6 +3304,8 @@ impl Qwen4Backend for CudaQwen4Backend {
             return Err("empty or over-capacity Qwen4 CUDA forward".into());
         }
         self.ctx.set_current().map_err(e)?;
+        // Every step kind writes all `m` rows, tentative or not, straight into the KV.
+        self.ensure_kv_committed(self.pos + m)?;
         self.set_taps(taps, tap_layers, tap_mode);
         self.last_verify = 0;
         let committed = p(&self.net.io.committed);
@@ -3300,9 +3492,27 @@ impl Qwen4Backend for CudaQwen4Backend {
         Some(v)
     }
 
+    fn prepare_restore(&self, tokens: usize) -> Result<(), String> {
+        self.ctx.set_current().map_err(e)?;
+        if self.ensure_kv_committed(tokens)? > 0 {
+            // Restores may write from another stream; finish the zeroing first.
+            self.net.stream.synchronize().map_err(e)?;
+        }
+        Ok(())
+    }
+
+    fn vmm_stats(&self) -> Option<VmmSlabStats> {
+        self.kv.as_ref().map(|kv| kv.borrow().slabs.stats())
+    }
+
     fn restored(&mut self, pos: usize) -> Result<(), String> {
         if pos > self.max_seq_len {
             return Err("restored Qwen4 position exceeds max_seq_len".into());
+        }
+        self.ctx.set_current().map_err(e)?;
+        if self.ensure_kv_committed(pos)? > 0 {
+            // Rows that had no memory until now cannot hold the restored state.
+            return Err("Qwen4 state was restored without prepare_restore".into());
         }
         self.pos = pos;
         self.last_verify = 0;
@@ -3428,6 +3638,106 @@ mod prefill_budget_tests {
         assert!(checked_token(-1, 100).is_err());
         assert!(checked_token(100, 100).is_err());
         assert_eq!(checked_token(7, 100).unwrap(), 7);
+    }
+
+    const GRANULE: usize = 2 << 20;
+
+    fn slab_layout(qsa_layers: usize, max_seq_len: usize) -> KvSlabLayout {
+        KvSlabLayout::qwen4_single_lane(
+            qsa_layers, QSA_KV_HEADS, QSA_HEAD_DIM, IDX_HEAD_DIM, IDX_RATIO, max_seq_len, GRANULE,
+        )
+        .unwrap()
+    }
+
+    /// Accepts what `VmmSlabGroup` would and tracks committed bytes per slab.
+    struct FakeSlabs {
+        max_bytes: Vec<usize>,
+        committed: Vec<usize>,
+        deny: bool,
+    }
+
+    impl SlabCommitSink for FakeSlabs {
+        fn commit_planes(&mut self, needed: &[usize]) -> Result<usize, String> {
+            let needed = clamp_to_slabs(needed, &self.max_bytes);
+            assert_eq!(needed.len(), self.committed.len());
+            assert!(needed.iter().zip(&self.max_bytes).all(|(n, max)| n <= max));
+            if self.deny {
+                return Err("denied".into());
+            }
+            let before: usize = self.committed.iter().sum();
+            for (have, n) in self.committed.iter_mut().zip(needed) {
+                *have = (*have).max(n.next_multiple_of(GRANULE));
+            }
+            Ok(self.committed.iter().sum::<usize>() - before)
+        }
+        fn shrink_planes(&mut self, _: &[usize]) -> Result<usize, String> {
+            unreachable!()
+        }
+    }
+
+    fn fake_slabs(qsa_layers: usize, max_seq_len: usize) -> FakeSlabs {
+        let max_blocks = max_seq_len.div_ceil(IDX_RATIO) + EXTRA_BLOCKS;
+        let max_bytes = qsa_slab_bytes(max_seq_len, max_blocks).unwrap().repeat(qsa_layers);
+        FakeSlabs { committed: vec![0; max_bytes.len()], max_bytes, deny: false }
+    }
+
+    #[test]
+    fn qwen4_single_lane_commits_cover_every_written_row() {
+        // 4097 rows end just past a granule, so the rounded need exceeds the slab.
+        let max_seq_len = 4097;
+        let mut slabs = fake_slabs(2, max_seq_len);
+        let mut mark = KvCommitWatermark::new(slab_layout(2, max_seq_len));
+        for tokens in [1, 8, 2047, 2048, 2049, 4096, max_seq_len] {
+            mark.ensure_tokens(tokens, &mut slabs).unwrap();
+            for layer in slabs.committed.as_chunks::<SLABS_PER_QSA>().0 {
+                assert!(layer[0] >= tokens * KV_W * 2 && layer[1] >= tokens * KV_W * 2);
+                assert!(layer[2] >= tokens.div_ceil(IDX_RATIO) * IDX_HEAD_DIM * 2);
+            }
+        }
+        assert_eq!(mark.ensure_tokens(100, &mut slabs).unwrap(), 0);
+        assert!(mark.ensure_tokens(max_seq_len + 1, &mut slabs).is_err());
+
+        let mut slabs = fake_slabs(2, max_seq_len);
+        let mut mark = KvCommitWatermark::new(slab_layout(2, max_seq_len));
+        slabs.deny = true;
+        assert!(mark.ensure_tokens(8, &mut slabs).is_err());
+        assert_eq!(mark.committed_tokens(), 0);
+        slabs.deny = false;
+        assert_eq!(mark.ensure_tokens(8, &mut slabs).unwrap(), 6 * GRANULE);
+    }
+
+    #[test]
+    fn qwen4_single_lane_reset_clears_only_committed_block_keys() {
+        let max_seq_len = 262_144;
+        let layout = slab_layout(2, max_seq_len);
+        let mut slabs = fake_slabs(2, max_seq_len);
+        assert!(slabs.max_bytes[2] > 8 * GRANULE);
+        let clears = |s: &FakeSlabs| block_key_clears(&layout, |i| s.committed[i]);
+        // Nothing is backed before the first token.
+        assert!(clears(&slabs).is_empty());
+        let mut mark = KvCommitWatermark::new(layout.clone());
+        mark.ensure_tokens(5, &mut slabs).unwrap();
+        assert_eq!(clears(&slabs), [(2, GRANULE), (5, GRANULE)]);
+        // 32,768 tokens fill one granule of 256-byte block keys exactly.
+        mark.ensure_tokens(32_769, &mut slabs).unwrap();
+        assert_eq!(clears(&slabs), [(2, 2 * GRANULE), (5, 2 * GRANULE)]);
+    }
+
+    #[test]
+    fn qwen4_demand_paged_bytes_are_part_of_the_eager_state() {
+        let n = 4097usize;
+        let d = Dims {
+            vocab: 8192, topk: 8, experts: 16, inter: 512, sh_inter: 512,
+            eps: 1e-6, theta: 1e7, budget_blocks: 512, max_blocks: n.div_ceil(IDX_RATIO) + EXTRA_BLOCKS,
+            max_sel: 2051, ple_eos: 0, n_eos: 2, mode: MoeMode::W4A4,
+        };
+        let (_, state, _) = fixed_state_and_scratch_bytes(
+            &d, 6, 2, 1, n, Qwen4Kernels::qsa_splits(d.max_sel), None,
+        ).unwrap();
+        let paged = 2 * qsa_slab_bytes(n, d.max_blocks).unwrap().iter().sum::<usize>();
+        // What stays: index tails, four DeltaNet layers, one PLE layer, committed logits.
+        let fixed = 2 * 16 * IDX_HEAD_DIM * 2 + 4 * DN_STATE_BYTES + 16 + PLE_HISTORY_BYTES + d.vocab * 4;
+        assert_eq!(state - paged, fixed);
     }
 
     #[test]

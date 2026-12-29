@@ -9,6 +9,7 @@ use bare_cuda::kernels::InklingKernels;
 use bare_cuda::{CudaContext, CudaDevice, CudaStream, DeviceBuffer};
 
 use bare_runtime::mem_guard::MemoryGuard;
+use bare_runtime::vmm_budget::{VmmBudgetPolicy, VmmBudgetTracker};
 
 use crate::dflash2::DFlash2Engine;
 use crate::engine::{argmax_f32, AcceptOutcome, QWEN4_MAX_PREFILL_B, MAX_VERIFY_B};
@@ -187,6 +188,16 @@ pub trait Qwen4Backend: Send {
     }
     /// Raw device addresses of the committed sequence state (snapshot / `.bssd` hook).
     fn state_view(&self) -> Option<Qwen4DeviceStateView> {
+        None
+    }
+    /// Backs the state behind [`Self::state_view`] for a sequence of `tokens` tokens. Call
+    /// before writing such a sequence there: its KV may only have memory for the longest
+    /// sequence so far.
+    fn prepare_restore(&self, _tokens: usize) -> Result<(), String> {
+        Ok(())
+    }
+    /// Reserved and committed bytes of backend-owned KV slabs, if any.
+    fn vmm_stats(&self) -> Option<bare_cuda::vmm::VmmSlabStats> {
         None
     }
     /// The state behind [`Self::state_view`] was overwritten with a sequence of `pos` tokens.
@@ -715,12 +726,24 @@ impl Qwen4Engine {
         drafter: Option<&mut DFlash2Engine>,
     ) -> Result<(), String> {
         self.pending.clear();
+        self.prepare_restore(snap.pos)?;
         let mut view = self.state_view(drafter.as_deref())?;
         snap.restore_to_device(&mut view)?;
         self.adopt_restored(snap.tokens.clone())
     }
 
-    /// Adopts a state written through [`Self::state_view`] (L1 snapshot or `.bssd` L2).
+    /// See [`Qwen4Backend::prepare_restore`].
+    pub fn prepare_restore(&self, tokens: usize) -> Result<(), String> {
+        self.backend.prepare_restore(tokens)
+    }
+
+    /// See [`Qwen4Backend::vmm_stats`].
+    pub fn vmm_stats(&self) -> Option<bare_cuda::vmm::VmmSlabStats> {
+        self.backend.vmm_stats()
+    }
+
+    /// Adopts a state written through [`Self::state_view`] (L1 snapshot or `.bssd` L2)
+    /// after [`Self::prepare_restore`].
     pub fn adopt_restored(&mut self, tokens: Vec<u32>) -> Result<(), String> {
         if tokens.len() > self.max_seq_len {
             return Err("restored Qwen4 prefix exceeds max_seq_len".into());
@@ -927,12 +950,15 @@ impl Qwen4Engine {
         let qsa_layers = cfg.full_attention_layers().len();
         let pages = lanes * max_seq_len.div_ceil(page_size);
         ctx.set_current().map_err(cuda_err)?;
-        let pool = Arc::new(Mutex::new(Qwen4PagedKvPool::new(
+        let policy = VmmBudgetPolicy::from_guard_config(guard.config(), plan.fixed_resident_bytes());
+        let budget = VmmBudgetTracker::new(policy).map_err(|e| e.to_string())?;
+        let pool = Arc::new(Mutex::new(Qwen4PagedKvPool::new_with_budget(
             qsa_layers,
             pages,
             page_size,
             lanes,
             max_seq_len,
+            Arc::new(budget),
         )?));
         let mut out: Vec<Box<dyn crate::qwen4_batch::Qwen4ServingLane>> = Vec::with_capacity(lanes);
         let mut shared_draft = None;

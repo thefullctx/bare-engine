@@ -530,7 +530,7 @@ pub const QWEN4_V2_PAGE_TOKENS: usize = 64;
 /// Only the addressing and allocation policy differ. The wire layout, staging
 /// copies, mutable regions and restore state machine are shared.
 pub type Qwen4HybridAdapter<'a> = Qwen4Adapter<'a, PagedStorage<'a>>;
-pub type Qwen4ContiguousAdapter<'a> = Qwen4Adapter<'a, ContiguousStorage>;
+pub type Qwen4ContiguousAdapter<'a> = Qwen4Adapter<'a, ContiguousStorage<'a>>;
 
 pub struct PagedStorage<'a> {
     pool: &'a mut Qwen4PagedKvPool,
@@ -538,7 +538,8 @@ pub struct PagedStorage<'a> {
     lane: usize,
 }
 
-pub struct ContiguousStorage {
+pub struct ContiguousStorage<'a> {
+    engine: &'a crate::qwen4_engine::Qwen4Engine,
     view: Qwen4DeviceStateView,
     capacity: usize,
     meta: PageMetaTable,
@@ -589,7 +590,7 @@ impl Storage for PagedStorage<'_> {
     }
 }
 
-impl Storage for ContiguousStorage {
+impl Storage for ContiguousStorage<'_> {
     fn capacity(&self) -> usize {
         self.capacity
     }
@@ -608,10 +609,11 @@ impl Storage for ContiguousStorage {
             *self.view.qsa_v_bf16.get(layer)?,
         ))
     }
-    fn prepare(&mut self, _: usize, stream: &CudaStream) -> Result<(), String> {
+    fn prepare(&mut self, rows: usize, stream: &CudaStream) -> Result<(), String> {
         stream.synchronize().map_err(cuda_error)?;
         self.meta.reset_all();
-        Ok(())
+        // The scatters write K, V and block keys directly, so back all `rows` now.
+        self.engine.prepare_restore(rows)
     }
     fn upload(&self, copy: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
         let result = copy();
@@ -709,6 +711,8 @@ impl<'a> Qwen4ContiguousAdapter<'a> {
         meta: PageMetaTable,
     ) -> Result<Self, String> {
         use crate::BareModelEngine;
+        // Held exclusively for `'a`, but the adapter itself only needs to share it.
+        let engine: &'a crate::qwen4_engine::Qwen4Engine = engine;
         engine.ctx().set_current().map_err(cuda_error)?;
         let view = engine.state_view(drafter.as_deref())?;
         let capacity = engine.max_seq_len();
@@ -722,6 +726,7 @@ impl<'a> Qwen4ContiguousAdapter<'a> {
         let staging = RegisteredStagingBuffer::new(compat.stored_page_bytes as usize).map_err(cuda_error)?;
         Ok(Self {
             storage: ContiguousStorage {
+                engine,
                 view: view.clone(),
                 capacity,
                 meta,
@@ -1412,6 +1417,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn restore_commit_covers_every_scattered_byte() {
+        use crate::kv_slab::{KvCommitWatermark, KvSlabLayout, SlabCommitSink};
+        const GRANULE: usize = 2 << 20;
+        #[derive(Default)]
+        struct Sink(Vec<usize>);
+        impl SlabCommitSink for Sink {
+            fn commit_planes(&mut self, needed: &[usize]) -> Result<usize, String> {
+                self.0 = needed.to_vec();
+                Ok(needed.iter().sum())
+            }
+            fn shrink_planes(&mut self, _: &[usize]) -> Result<usize, String> {
+                unreachable!()
+            }
+        }
+        let layout = qwen4_like(QWEN4_V2_PAGE_TOKENS);
+        let slabs = || {
+            let slabs = KvSlabLayout::qwen4_single_lane(10, 2, 256, 128, 4, 262_144, GRANULE);
+            KvCommitWatermark::new(slabs.unwrap())
+        };
+        let row = layout.kv_row_bytes().unwrap();
+        for pos in [1, 63, 64, 65, 2047, 2048, 2049, 32_768, 32_769, 262_143, 262_144] {
+            let (pages, tail) = (pos / QWEN4_V2_PAGE_TOKENS, pos % QWEN4_V2_PAGE_TOKENS);
+            check_restore_shape(pos, pages, tail as u16, QWEN4_V2_PAGE_TOKENS, 262_144).unwrap();
+            // Committing by row count equals committing by page geometry.
+            let (mut by_rows, mut by_pages) = (Sink::default(), Sink::default());
+            slabs().ensure_tokens(pos, &mut by_rows).unwrap();
+            slabs().ensure_bssd_restore(pages, tail, &mut by_pages).unwrap();
+            assert_eq!(by_rows.0, by_pages.0);
+
+            let sizes = RegionSizes::new(&layout, pos).unwrap();
+            let kv_end = pages * QWEN4_V2_PAGE_TOKENS * row + sizes.tail_kv;
+            for plane in by_rows.0.as_chunks::<3>().0 {
+                assert!(plane[0] >= kv_end && plane[1] >= kv_end && plane[2] >= sizes.block_keys);
+                assert!(plane.iter().all(|bytes| bytes.is_multiple_of(GRANULE)));
+            }
+        }
+    }
+
+    #[test]
     fn restore_shape_is_validated() {
         let check = |tokens, pages, tail| check_restore_shape(tokens, pages, tail, 64, 1000);
         assert!(check(128, 2, 0).is_ok());
@@ -1766,6 +1810,13 @@ pub(crate) mod tests {
         let config = Qwen4Config::from_dir("/tmp/qwen4-synth").unwrap();
         let layers = config.full_attention_layers().len();
         let mut pool = Qwen4PagedKvPool::new(layers, 6, 64, 2, LANE_ROWS).unwrap();
+        // Back all six pages: the pattern below writes them before any lane owns one.
+        for lane in 0..2 {
+            pool.reserve(lane, LANE_ROWS, &stream).unwrap();
+        }
+        for lane in [1, 0] {
+            pool.truncate(lane, 0, &stream).unwrap();
+        }
         for layer in 0..layers {
             let (k, v) = pool.layer_kv_ptrs(layer).unwrap();
             for (salt, ptr) in [(1, k), (2, v)] {
