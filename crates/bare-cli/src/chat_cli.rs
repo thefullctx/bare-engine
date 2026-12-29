@@ -62,6 +62,7 @@ Standalone engine options
     Muse Glimmer: --drafter dflash2 auto-discovers the sibling assistant;
     --draft-steps <auto|1..=15>  --prefix-slots <auto|N>  --nvfp4-kv
     --adapter <local-file> loads one Muse Glimmer projection edit at startup.
+    --vmm-kv  --no-vmm-kv  --vmm-shrink
 
 HTTP mode defaults to BARE_CHAT_URL or http://127.0.0.1:8080, and uses BARE_API_KEY.
 Enter /help in chat for interactive commands. End a line with \\ to continue it.";
@@ -3648,6 +3649,13 @@ mod tests {
 
     fn screen(rows: &[Row]) -> String {
         rows.iter().map(Row::plain).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn help_lists_vmm_engine_flags() {
+        for flag in ["--vmm-kv", "--no-vmm-kv", "--vmm-shrink"] {
+            assert!(HELP.contains(flag), "chat HELP missing {flag}");
+        }
     }
 
     #[test]

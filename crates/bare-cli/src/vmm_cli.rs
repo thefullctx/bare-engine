@@ -9,6 +9,10 @@
 /// value (see [`resolve_vmm_mode`]).
 pub const BARE_DISABLE_VMM_ENV: &str = "BARE_DISABLE_VMM";
 
+/// Environment variable that asks engines to release unused VMM KV granules
+/// on reset when set to a truthy value.
+pub const BARE_VMM_SHRINK_ENV: &str = "BARE_VMM_SHRINK";
+
 /// Preference expressed by the CLI flags alone, before the environment
 /// is consulted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -26,8 +30,7 @@ pub enum VmmCliPreference {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct VmmCliConfig {
     pub preference: VmmCliPreference,
-    /// `--vmm-shrink`. Accepted for forward compatibility: engines currently
-    /// grow KV slabs lazily and do not shrink them on reset.
+    /// `--vmm-shrink`. Release unused 2 MiB VMM KV granules back to OS on reset.
     pub shrink_on_reset: bool,
 }
 
@@ -139,6 +142,13 @@ fn vmm_env_override(cfg: &VmmCliConfig) -> Option<&'static str> {
     }
 }
 
+/// Value `BARE_VMM_SHRINK` must take for engines to honour `cfg`, or `None`
+/// to leave the environment untouched so a pre-set `BARE_VMM_SHRINK=1` still
+/// applies on its own.
+fn vmm_shrink_env_override(cfg: &VmmCliConfig) -> Option<&'static str> {
+    cfg.shrink_on_reset.then_some("1")
+}
+
 /// Make `cfg` effective for every engine in this process and return the
 /// resulting mode.
 ///
@@ -149,6 +159,9 @@ pub fn apply_vmm_cli_config(cfg: &VmmCliConfig) -> VmmEffectiveMode {
     let mode = resolve_vmm_mode(cfg, env_value.as_deref());
     if let Some(value) = vmm_env_override(cfg) {
         std::env::set_var(BARE_DISABLE_VMM_ENV, value);
+    }
+    if let Some(value) = vmm_shrink_env_override(cfg) {
+        std::env::set_var(BARE_VMM_SHRINK_ENV, value);
     }
     mode
 }
@@ -200,7 +213,7 @@ pub fn format_bytes_human(bytes: u64) -> String {
 
 /// Render a single compact `bare diag` line for `view` (no newlines,
 /// at most 100 characters).
-#[allow(dead_code)] // Wave 3: live slab statistics.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn format_vmm_diag_line(view: &VmmStatusView) -> String {
     match view.mode {
         VmmEffectiveMode::DisabledByFlag => "vmm-kv: disabled (--no-vmm-kv)".to_string(),
@@ -233,7 +246,6 @@ pub fn format_vmm_diag_line(view: &VmmStatusView) -> String {
 
 /// Render a multi-line `bare inspect` summary for `view`. Each returned
 /// line is plain text with no trailing newline.
-#[allow(dead_code)] // Wave 3: live slab statistics.
 pub fn format_vmm_inspect_section(view: &VmmStatusView) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     lines.push("VMM KV".to_string());
@@ -283,7 +295,7 @@ pub fn vmm_help_lines() -> &'static [&'static str] {
     &[
         "    --vmm-kv            Use demand-paged VMM KV, overriding BARE_DISABLE_VMM",
         "    --no-vmm-kv         Allocate KV eagerly with cuMemAlloc instead",
-        "    --vmm-shrink        Request shrink on reset (accepted; KV only grows for now)",
+        "    --vmm-shrink        Release unused 2 MiB VMM KV granules back to OS on reset",
         "    BARE_DISABLE_VMM=1  Same as --no-vmm-kv, unless --vmm-kv is given",
     ]
 }
@@ -446,6 +458,18 @@ mod tests {
             err.contains("--vmm-kv and --no-vmm-kv"),
             "unexpected: {err}"
         );
+    }
+
+    #[test]
+    fn shrink_env_override_is_set_only_when_requested() {
+        let idle = VmmCliConfig::default();
+        assert_eq!(vmm_shrink_env_override(&idle), None);
+        let shrink = VmmCliConfig {
+            shrink_on_reset: true,
+            ..VmmCliConfig::default()
+        };
+        assert_eq!(vmm_shrink_env_override(&shrink), Some("1"));
+        assert_eq!(BARE_VMM_SHRINK_ENV, "BARE_VMM_SHRINK");
     }
 
     #[test]
