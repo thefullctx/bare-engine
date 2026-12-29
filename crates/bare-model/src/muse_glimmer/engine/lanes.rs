@@ -529,6 +529,38 @@ impl MuseLanes {
         &self.engine.ctx
     }
 
+    /// Reserved and committed global-KV bytes across the engine and every lane.
+    ///
+    /// `exchange()` moves a lane's slabs onto the engine and leaves the empty
+    /// placeholder on the other side, so summing both sides never double-counts.
+    pub fn vmm_stats(&self) -> bare_cuda::vmm::VmmSlabStats {
+        let mut total = self.engine.vmm_stats();
+        for lane in &self.lanes {
+            let stats = lane.global_kv.stats();
+            total.reserved_bytes = total.reserved_bytes.saturating_add(stats.reserved_bytes);
+            total.committed_bytes = total.committed_bytes.saturating_add(stats.committed_bytes);
+            total.peak_committed_bytes =
+                total.peak_committed_bytes.saturating_add(stats.peak_committed_bytes);
+            total.commit_calls = total.commit_calls.saturating_add(stats.commit_calls);
+            total.shrink_calls = total.shrink_calls.saturating_add(stats.shrink_calls);
+            total.granules_committed =
+                total.granules_committed.saturating_add(stats.granules_committed);
+            total.granules_released =
+                total.granules_released.saturating_add(stats.granules_released);
+        }
+        total
+    }
+
+    /// Denied VMM commits. Every lane shares one `Arc<VmmBudgetTracker>`, so `max`
+    /// reports the shared counter without multiplying it by the lane count.
+    pub fn vmm_denied_total(&self) -> u64 {
+        self.lanes
+            .iter()
+            .map(|lane| lane.global_kv.budget().snapshot().denied_count)
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn adapter_id(&self) -> Option<[u8; 32]> {
         self.engine.adapter_id()
     }
