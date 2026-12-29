@@ -11,7 +11,9 @@ use bare_cuda::vmm::{vmm_disabled_by_env, VmmBackingMode, VmmSlabStats};
 use bare_cuda::{copy_from_device_sync, copy_to_device_sync, CudaContext, CudaStream, DeviceBuffer};
 use bare_runtime::vmm_budget::VmmBudgetTracker;
 
-use crate::kv_slab::{align_up_granule, DEFAULT_VMM_GRANULE_BYTES};
+use crate::kv_slab::align_up_granule;
+#[cfg(test)]
+use crate::kv_slab::DEFAULT_VMM_GRANULE_BYTES;
 use crate::nemochonk_config::{NemoChonkConfig, NemoChonkDsaConfig, NemoChonkMixerKind};
 use crate::qwen4_batch::BudgetedKvSlabs;
 
@@ -389,12 +391,16 @@ impl NemoChonkKvSlabs {
                 Ok(())
             }
             SlabBacking::Vmm(slabs) => {
-                let granule = slabs
-                    .granularity()
-                    .unwrap_or(DEFAULT_VMM_GRANULE_BYTES);
-                let needed = self
+                // Pass exact logical bytes per plane: BudgetedKvSlabs::ensure_each
+                // rounds each plane up to the VMM granule while clamping cleanly
+                // against the slab's logical reservation (important for small
+                // max_seq_len planes smaller than one 2 MiB VMM granule).
+                let needed: Vec<usize> = self
                     .layout
-                    .needed_bytes_per_plane_for_tokens(token_count, granule)?;
+                    .plane_row_bytes()
+                    .into_iter()
+                    .map(|row| checked_mul(token_count, row, "needed plane bytes"))
+                    .collect::<Result<_, _>>()?;
                 slabs.ensure_each(&needed, &self.stream)?;
                 self.stream.synchronize().map_err(|e| e.to_string())?;
                 self.committed_tokens = token_count;
