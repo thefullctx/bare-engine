@@ -6667,6 +6667,7 @@ mod sampling_default_cli_tests {
                 temperature: Some(0.2),
                 top_p: Some(0.8),
                 top_k: Some(8),
+                min_p: None,
                 presence_penalty: Some(0.0),
                 repetition_penalty: Some(1.0),
             }
