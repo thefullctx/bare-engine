@@ -18,7 +18,7 @@ usage() {
   cat <<'EOF'
 USAGE
   scripts/verify_nemochonk_gpu.sh [--dry-run] [--allow-live-serve]
-                                  [--only synth|real|mtp|vmm|checkpoints|serve]
+                                  [--only synth|real|mtp|vmm|checkpoints|serve|all]
                                   [--model-dir <path>] [--lock-file <path>]
 
 FLAGS
@@ -129,52 +129,56 @@ want() {
   [[ "$ONLY" == "all" || "$ONLY" == "$1" ]]
 }
 
-# synth: CPU-only config/KV layout tests on synthetic params.json fixtures.
+# synth: GB10 GPU kernel / CUDA layout tests (#[ignore]d, run serially).
 if want synth; then
-  run_cmd "synth: nemochonk config + KV layout (synthetic)" \
-    cargo test -p bare-model --lib nemochonk_config::tests nemochonk_kv::tests --locked
+  run_cmd "synth: bare-cuda nemochonk GPU tests" \
+    cargo test -p bare-cuda --lib --locked nemochonk -- --ignored --test-threads=1
+  run_cmd "synth: bare-model nemochonk_cuda GPU tests" \
+    cargo test -p bare-model --lib --locked nemochonk_cuda -- --ignored --test-threads=1
 fi
 
 # real: inspect the real model dir and parse its params.json.
 if want real; then
   if [[ "$DRY_RUN" == "1" ]]; then
-    run_cmd "real: bare inspect $MODEL_DIR" cargo run -p bare-cli --locked -- inspect --model "$MODEL_DIR"
+    run_cmd "real: bare inspect $MODEL_DIR" cargo run -p bare-cli --locked -- inspect "$MODEL_DIR"
     echo "  [dry-run] note: parses_real_params_json_when_present reads /tmp/nemochonk-meta/params.json when present"
   elif [[ -d "$MODEL_DIR" ]]; then
-    run_cmd "real: bare inspect $MODEL_DIR" cargo run -p bare-cli --locked -- inspect --model "$MODEL_DIR"
+    run_cmd "real: bare inspect $MODEL_DIR" cargo run -p bare-cli --locked -- inspect "$MODEL_DIR"
     echo "  note: parses_real_params_json_when_present reads /tmp/nemochonk-meta/params.json when present"
   else
     echo "== real: skipped (model dir not found: $MODEL_DIR) =="
   fi
 fi
 
-# mtp: MTP weight/KV accounting (CPU tests; GPU draft path is exercised by serve).
+# mtp: MTP / speculation GPU tests (#[ignore]d, run serially).
 if want mtp; then
-  run_cmd "mtp: nemochonk weights + KV MTP tests" \
-    cargo test -p bare-model --lib nemochonk_weights::tests nemochonk_kv::tests --locked
+  run_cmd "mtp: nemochonk_mtp GPU tests" \
+    cargo test -p bare-model --lib --locked nemochonk_mtp -- --ignored --test-threads=1
+  run_cmd "mtp: nemochonk_engine_speculation GPU tests" \
+    cargo test -p bare-model --lib --locked nemochonk_engine_speculation -- --ignored --test-threads=1
 fi
 
-# vmm: VMM KV slab / budget tests for the NemoChonk layout.
+# vmm: VMM KV GPU tests (#[ignore]d, run serially).
 if want vmm; then
-  run_cmd "vmm: nemochonk KV + VMM budget tests" \
-    cargo test -p bare-model --lib nemochonk_kv::tests nemochonk_v2::tests --locked
+  run_cmd "vmm: nemochonk_kv GPU tests" \
+    cargo test -p bare-model --lib --locked nemochonk_kv::tests::gpu_ -- --ignored --test-threads=1
 fi
 
-# checkpoints: .bssd v2 store round-trip for NemoChonk prefix slots.
+# checkpoints: NemoChonk engine checkpoint GPU tests (#[ignore]d, run serially).
 if want checkpoints; then
-  run_cmd "checkpoints: nemochonk .bssd v2 tests" \
-    cargo test -p bare-model --lib nemochonk_cache::tests nemochonk_v2::tests --locked
+  run_cmd "checkpoints: nemochonk_engine_checkpoints GPU tests" \
+    cargo test -p bare-model --lib --locked nemochonk_engine_checkpoints -- --ignored --test-threads=1
 fi
 
 # serve: smoke-serve the real model with the recommended sampling defaults.
 if want serve; then
   if [[ "$DRY_RUN" == "1" ]]; then
     run_cmd "serve: bare serve $MODEL_DIR (recommended defaults)" \
-      cargo run -p bare-cli --locked -- serve --model "$MODEL_DIR" \
+      cargo run -p bare-cli --locked -- serve "$MODEL_DIR" \
         --default-temperature 1.0 --default-top-p 1.0 --default-min-p 0.005
   elif [[ -d "$MODEL_DIR" ]]; then
     run_cmd "serve: bare serve $MODEL_DIR (recommended defaults)" \
-      cargo run -p bare-cli --locked -- serve --model "$MODEL_DIR" \
+      cargo run -p bare-cli --locked -- serve "$MODEL_DIR" \
         --default-temperature 1.0 --default-top-p 1.0 --default-min-p 0.005
   else
     echo "== serve: skipped (model dir not found: $MODEL_DIR) =="
