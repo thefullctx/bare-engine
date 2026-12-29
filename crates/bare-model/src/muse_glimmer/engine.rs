@@ -9,7 +9,7 @@ use bare_cuda::muse_glimmer_kernels::{
     Begin, GateUp, KvFormat, MlpLayout, MuseGlimmerKernels, NormOut, Projection, Ring, Segments,
     Step, STEP_ROWS,
 };
-use bare_cuda::vmm::{vmm_disabled_by_env, VmmSlabStats};
+use bare_cuda::vmm::{vmm_disabled_by_env, vmm_shrink_enabled_by_env, VmmSlabStats};
 use bare_cuda::{CudaContext, CudaDevice, CudaError, CudaGraphExec, CudaStream, DeviceBuffer};
 use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
 use bare_runtime::mem_guard::{HostMemInfo, MemoryGuard};
@@ -1329,6 +1329,10 @@ impl BareModelEngine for MuseGlimmerEngine {
         self.proposed = 0;
         self.accepted = 0;
         self.draft_rounds = 0;
+        if vmm_shrink_enabled_by_env() {
+            self.ctx.set_current().map_err(|e| e.to_string())?;
+            self.prefill.global_kv.shrink_on_reset(&self.stream)?;
+        }
         Ok(())
     }
     fn prefix_reuse_len(&self, prompt: &[u32]) -> usize {
