@@ -39,7 +39,7 @@ use serde_json::Value;
 const DEFAULT_MAX_SEQ_LEN: usize = 32_768;
 const DEFAULT_L1_BYTES: usize = 512 * 1024 * 1024;
 /// Tekken draft shortlist for the published 95B vocabulary.
-pub const DEFAULT_NEMOCHONK_SHORTLIST: usize = 16_384;
+pub const DEFAULT_NEMOCHONK_SHORTLIST: usize = 65_536;
 /// Vocabularies at or below this size draft from the full LM head.
 pub const NEMOCHONK_SHORTLIST_VOCAB_GATE: usize = 32_768;
 /// Built-in MTP depth on NemoChonk-Nano-95B-A7B.
@@ -583,6 +583,43 @@ pub fn map_stream_event(event: NemoChonkStreamEvent, tool_index: &mut usize) -> 
     }
 }
 
+/// Parse comma-separated `u32` token IDs from `BARE_NEMOCHONK_PROMPT_IDS`.
+///
+/// Whitespace around entries is trimmed. Empty input, empty entries,
+/// non-numeric or out-of-range entries, and zero IDs are rejected.
+pub fn parse_prompt_ids(raw: &str) -> Result<Vec<u32>, String> {
+    if raw.trim().is_empty() {
+        return Err("BARE_NEMOCHONK_PROMPT_IDS must not be empty".into());
+    }
+    let mut ids = Vec::new();
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return Err(format!(
+                "BARE_NEMOCHONK_PROMPT_IDS contains an empty entry: {raw:?}"
+            ));
+        }
+        let id: u32 = entry.parse().map_err(|_| {
+            format!("BARE_NEMOCHONK_PROMPT_IDS contains an invalid token id: {entry:?}")
+        })?;
+        if id == 0 {
+            return Err("BARE_NEMOCHONK_PROMPT_IDS must not contain zero token ids".into());
+        }
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+fn prompt_ids_from_env() -> Result<Option<Vec<u32>>, String> {
+    match std::env::var("BARE_NEMOCHONK_PROMPT_IDS") {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(value)) => Err(format!(
+            "BARE_NEMOCHONK_PROMPT_IDS is not valid Unicode: {value:?}"
+        )),
+        Ok(raw) => parse_prompt_ids(&raw).map(Some),
+    }
+}
+
 fn render_run_prompt(
     tok: &TekkenTokenizer,
     prompt: &str,
@@ -864,7 +901,10 @@ fn print_vmm(stats: VmmSlabStats) {
 pub fn run_nemochonk(dir: &Path, opts: &NemoChonkCliOptions, req: &RunRequest<'_>) -> Result<(), String> {
     reject_multimodal_inputs(0, 0)?;
     let mut loaded = Loaded::load(dir, opts)?;
-    let prompt = render_run_prompt(&loaded.tokenizer, req.prompt, req.raw, opts)?;
+    let prompt = match prompt_ids_from_env()? {
+        Some(ids) => ids,
+        None => render_run_prompt(&loaded.tokenizer, req.prompt, req.raw, opts)?,
+    };
     let schema_owned = match &opts.json_schema {
         Some(spec) => Some(constraints_for(&ResponseFormat::JsonSchema(load_schema_value(spec)?))?),
         None => None,
@@ -1011,13 +1051,20 @@ pub fn bench_nemochonk(
         crate::vmm_cli::format_bytes_human(stats.committed_bytes as u64),
         crate::vmm_cli::format_bytes_human(stats.peak_committed_bytes as u64),
     ));
+    let mut provenance = crate::bench_cli::Provenance::new(
+        crate::bench_cli::path_label(dir),
+        if opts.fp8_trunk { "MXFP4+FP8" } else { "MXFP4+BF16" }.to_owned(),
+        loaded.engine.has_mtp(),
+        Some(loaded.engine.max_seq_len()),
+    );
+    provenance.linear_drafter = loaded.engine.has_mtp().then_some("MTP-3");
     let report = crate::bench_cli::LocalReport {
         model_id: crate::bench_cli::path_label(dir),
         mode_summary: crate::bench_cli::join_mode("local", &[], opts.warmup, iters),
         iterations: samples,
         cold_load_ms: loaded.load_ms,
         output_hash: Some(hash),
-        provenance: crate::bench_cli::local_provenance(dir, opts.use_mtp),
+        provenance,
         json,
         presentation,
     };
@@ -1810,7 +1857,31 @@ mod tests {
     }
 
     #[test]
+    fn parse_prompt_ids_accepts_valid_and_whitespace() {
+        assert_eq!(
+            parse_prompt_ids("1,3,19227,4").unwrap(),
+            vec![1, 3, 19227, 4]
+        );
+        assert_eq!(
+            parse_prompt_ids(" 1, 3 , 19227, 4 ").unwrap(),
+            vec![1, 3, 19227, 4]
+        );
+    }
+
+    #[test]
+    fn parse_prompt_ids_rejects_empty_and_malformed() {
+        assert!(parse_prompt_ids("").is_err());
+        assert!(parse_prompt_ids("   ").is_err());
+        assert!(parse_prompt_ids("1,,2").is_err());
+        assert!(parse_prompt_ids("1,abc,3").is_err());
+        assert!(parse_prompt_ids("1,99999999999999999").is_err());
+        assert!(parse_prompt_ids("0").is_err());
+        assert!(parse_prompt_ids("1,0,3").is_err());
+    }
+
+    #[test]
     fn shortlist_sizing_caps_real_vocab_and_skips_tiny() {
+        assert_eq!(DEFAULT_NEMOCHONK_SHORTLIST, 65_536);
         assert_eq!(
             nemochonk_shortlist_cap(131_072, None, false, false),
             Some(DEFAULT_NEMOCHONK_SHORTLIST)
@@ -1828,6 +1899,10 @@ mod tests {
         );
         assert_eq!(
             nemochonk_shortlist_cap(NEMOCHONK_SHORTLIST_VOCAB_GATE + 1, None, false, false),
+            None
+        );
+        assert_eq!(
+            nemochonk_shortlist_cap(DEFAULT_NEMOCHONK_SHORTLIST + 1, None, false, false),
             Some(DEFAULT_NEMOCHONK_SHORTLIST)
         );
         assert_eq!(nemochonk_shortlist_cap(131_072, Some(131_072), false, false), None);
