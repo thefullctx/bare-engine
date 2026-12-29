@@ -7,14 +7,11 @@ every change, read [CONTRIBUTING.md](../../CONTRIBUTING.md) first.
 ## Crate DAG
 
 ```text
-crates/bare-cuda     (no workspace dependencies)
-        ^
-crates/bare-runtime  (bare-cuda)
-        ^
-crates/bare-model    (bare-runtime, bare-cuda)
-        ^                    ^
-crates/bare-cli      (bare-cuda, bare-runtime, bare-model, bare-server)
-crates/bare-server   (no workspace dependencies)
+bare-cli     -> bare-model, bare-server, bare-runtime, bare-cuda
+bare-model   -> bare-runtime, bare-cuda
+bare-runtime -> bare-cuda
+bare-cuda    -> (no workspace dependencies)
+bare-server  -> (no workspace dependencies; no CUDA, no bare-model)
 ```
 
 - `crates/bare-cuda`: `.cu` kernels under `kernels/` and typed launch wrappers

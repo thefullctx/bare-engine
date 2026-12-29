@@ -39,8 +39,8 @@ loads but drifts from the reference is not done.
   (`crates/bare-model/src/safetensors.rs`).
 - Implement `BareModelEngine` (`crates/bare-model/src/model_engine.rs`):
   prefill, decode step, logits, and prefix reuse.
-- Register the `model_type` string in `ModelKind::detect_json`
-  (`crates/bare-model/src/model_engine.rs`).
+- Register the `model_type` string in `ModelKind::from_model_type` (called by
+  `ModelKind::detect_json` in `crates/bare-model/src/model_engine.rs`).
 - Implement `HybridPageSource` (`crates/bare-model/src/ssd_cache/v2_store.rs`)
   so the engine can serve `.bssd` v2 checkpoints. See
   [docs/CHECKPOINTS.md](../../docs/CHECKPOINTS.md) for the store contract.
@@ -57,8 +57,9 @@ and `bare inspect` must report the budget.
 - Implement the five `InferenceBackend` checkpoint methods in
   `crates/bare-cli/src/main.rs`: `save_checkpoint`, `restore_checkpoint`,
   `list_checkpoints`, `verify_checkpoint`, and `unpin_checkpoint`.
-- Implement the `after_turn` LRU spill hook so prompt-boundary state reaches
-  the `.bssd` v2 store after each turn.
+- Implement the `after_turn` post-turn LRU spill hook so completed turns reach
+  the `.bssd` v2 store asynchronously (reasoning models may also spill a
+  prompt-boundary snapshot, as Muse Glimmer does).
 
 ### 5. Parity and recipe
 

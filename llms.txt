@@ -31,7 +31,7 @@ output by default and lossless speculative decoding.
 - `crates/bare-model/src/ssd_cache/v2_store.rs`: `.bssd` v2 store and `HybridPageSource`.
 - `crates/bare-server/src/lib.rs`: server entry point and `InferenceBackend`.
 - `crates/bare-server/src/scheduler.rs`: request scheduling.
-- `crates/bare-server/src/checkpoints.rs`: checkpoint DTOs and HTTP handlers.
+- `crates/bare-server/src/checkpoints.rs`: checkpoint DTOs, tag validation, and error types (HTTP handlers live in `crates/bare-server/src/lib.rs`).
 - `crates/bare-server/src/anthropic.rs`: Anthropic `/v1/messages` API.
 - `crates/bare-server/src/responses.rs`: OpenAI `/v1/responses` API.
 - `crates/bare-cli/src/main.rs`: CLI dispatch and `InferenceBackend` implementations.

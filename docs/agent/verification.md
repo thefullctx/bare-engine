@@ -43,9 +43,11 @@ serialized by a single `state.lock` per directory.
 flock -x /tmp/bare-gpu.lock cargo test --workspace --locked
 scripts/verify_bssd_v2_gpu.sh --dry-run
 scripts/verify_bssd_v2_gpu.sh --only <target>
-python3 scripts/bare_reference.py check
-python3 scripts/bare_reference.py ab
+python3 scripts/bare_reference.py check --bare target/release/bare
+python3 scripts/bare_reference.py ab --baseline <old-bare> --candidate target/release/bare --case <name>
 ```
+
+`bare_reference.py` runs its GPU subprocesses under `flock /tmp/bare-gpu.lock` automatically.
 
 `scripts/verify_bssd_v2_gpu.sh` runs the ignored `.bssd` v2 GPU tests for all
 five model families. `--dry-run` prints the planned commands without taking
@@ -68,8 +70,9 @@ identical output required. EXACT pins change only with
   instances at the same `--ssd-cache-dir` (see `state.lock` above).
 - Narrow non-TTY terminals (fewer than 88 columns) can cause
   `bench_http_tests::ctx_sweep_is_exact_cold_median_and_exports_valid_json`
-  to omit the `GPU tok/J` column. Widen the terminal or run the test with a
-  wide enough `COLUMNS` before treating a missing column as a regression.
+  to omit the `GPU tok/J` column. Run inside a PTY at least 88 columns wide
+  (setting `COLUMNS` alone does not change the check) before treating a missing
+  column as a regression.
 - Never commit secrets, `dist/`, `target/`, or local checkout notes. Keep
   secrets out of commits (`.env`, keys, model tokens); `dist/` and `target/`
   are build outputs and stay untracked.
