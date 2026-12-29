@@ -81,7 +81,7 @@ extern "C" __global__ void nemochonk_mtp_single_add_rmsnorm_bf16(bf16* __restric
 }
 
 // y[i] = W[ids[i]] . h in FP32 for one hidden state h [K]. Lanes sum in the order of
-// nemochonk_dense_gemv, so a logit equals the full head's bit for bit.
+// the nemochonk_dense_gemv kernels, so a logit equals the full head's bit for bit.
 // grid ceil(S / 32), block 256.
 extern "C" __global__ void __launch_bounds__(256)
     nemochonk_lm_head_shortlist_f32(const bf16* __restrict__ h, const bf16* __restrict__ W,

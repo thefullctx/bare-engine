@@ -23,6 +23,8 @@ template <int R>
 __device__ __forceinline__ void gemv_rows4(const bf16* __restrict__ x, long long ldx, const bf16* __restrict__ W,
                                            void* y, long long ldy, int r0, int nr, int n0, int N, int K, int mode,
                                            float clamp) {
+    // Known at compile time, a single row needs no branch around its loads.
+    if (R == 1) nr = 1;
     float acc[4][R] = {};
     for (int k = (threadIdx.x & 31) * 8; k < K; k += 256) {
         uint4 w[4];
@@ -54,21 +56,29 @@ __device__ __forceinline__ void gemv_rows4(const bf16* __restrict__ x, long long
         }
 }
 
-// Decode linear. K and ldx are multiples of 8. grid (ceil(N / 32), ceil(B / 8)), block 256.
-extern "C" __global__ void __launch_bounds__(256)
-    nemochonk_dense_gemv(const bf16* __restrict__ x, long long ldx, const bf16* __restrict__ W, void* y, long long ldy,
-                         int B, int N, int K, int mode, float clamp) {
-    const int n0 = blockIdx.x * 32 + (threadIdx.x >> 5) * 4;
-    const int r0 = blockIdx.y * 8;
+template <int R>
+__device__ __forceinline__ void gemv(const bf16* __restrict__ x, long long ldx, const bf16* __restrict__ W, void* y,
+                                     long long ldy, int B, int N, int K, int mode, float clamp) {
+    const int n0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * 4;
+    const int r0 = blockIdx.y * R;
     if (n0 >= N || r0 >= B) return;
-    const int nr = min(8, B - r0);
-    if (nr == 1)
-        gemv_rows4<1>(x, ldx, W, y, ldy, r0, nr, n0, N, K, mode, clamp);
-    else if (nr <= 4)
-        gemv_rows4<4>(x, ldx, W, y, ldy, r0, nr, n0, N, K, mode, clamp);
-    else
-        gemv_rows4<8>(x, ldx, W, y, ldy, r0, nr, n0, N, K, mode, clamp);
+    gemv_rows4<R>(x, ldx, W, y, ldy, r0, min(R, B - r0), n0, N, K, mode, clamp);
 }
+
+// Decode linears for up to 1, 4 and 8 rows per block, with the same result for a row. They are
+// separate kernels because a kernel reserves the registers of its widest path: one that also
+// handles 8 rows fits half as many blocks on an SM. K and ldx are multiples of 8.
+// grid (ceil(N / (block / 8)), ceil(B / R)), block 64, 128 or 256.
+#define NC_GEMV(R, SM_BLOCKS)                                                                                       \
+    extern "C" __global__ void __launch_bounds__(256, SM_BLOCKS) nemochonk_dense_gemv_r##R(                         \
+        const bf16* __restrict__ x, long long ldx, const bf16* __restrict__ W, void* y, long long ldy, int B, int N, \
+        int K, int mode, float clamp) {                                                                             \
+        gemv<R>(x, ldx, W, y, ldy, B, N, K, mode, clamp);                                                           \
+    }
+NC_GEMV(1, 4)
+NC_GEMV(4, 3)
+NC_GEMV(8, 2)
+#undef NC_GEMV
 
 // D (16 x 8 fp32) += A (16 x 16 bf16) * B (16 x 8 bf16).
 __device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
