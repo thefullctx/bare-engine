@@ -1,0 +1,1464 @@
+//! NemoChonk-Nano kernels (`kernels/nemochonk.cu`): wide residual, BF16 linears, the Gated
+//! DeltaProduct and sparse multi-query attention mixers, and the MXFP4 MoE.
+//!
+//! Buffers are raw device addresses (`u64`); `0` stands for an omitted optional buffer. Strides
+//! (`ld*`) count elements. `rows` is the number of tokens in a launch. Position-dependent
+//! kernels read the position of their first token from the device (`pos`, `*const i32`), so one
+//! captured CUDA graph works at every position.
+//!
+//! `[..]` shapes are BF16 unless they say otherwise. Norm weights, convolution taps, gate
+//! logits and router biases are FP32.
+
+use std::ffi::c_void;
+
+use crate::{CudaError, CudaModule, CudaStream};
+
+pub const NEMOCHONK_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nemochonk.cubin"));
+
+/// Most residual streams [`NemoChonkKernels::wide_write_read`] handles.
+pub const MAX_STREAMS: usize = 4;
+/// Most experts the router and the pair sort handle.
+pub const MAX_EXPERTS: usize = 1024;
+/// Most indexer heads, and the widest indexer head.
+pub const MAX_INDEX_HEADS: usize = 4;
+pub const MAX_INDEX_DIM: usize = 128;
+/// Widest attention head.
+pub const MAX_HEAD_DIM: usize = 256;
+/// Largest `[value, key]` recurrent state of one Gated DeltaProduct head.
+pub const MAX_GDP_V_DIM: usize = 64;
+pub const MAX_GDP_K_DIM: usize = 128;
+/// Causal convolution width.
+pub const GDP_CONV: usize = 4;
+/// Row counts up to this one run on the GEMV, larger ones on tensor cores.
+pub const GEMV_ROWS: usize = 8;
+/// Bytes of [`NemoChonkKernels::argmax`]'s scratch, which must start zeroed.
+pub const ARGMAX_SCRATCH_BYTES: usize = 16;
+/// Bytes of [`MoeJobs::jobs`] per job.
+pub const MOE_JOB_BYTES: usize = 16;
+
+const MOE_JOB_PAIRS: usize = 8;
+const INDEX_BLOCK_KEYS: usize = 512;
+const FP8_GROUP: usize = 128;
+
+/// Bytes of one FP8 KV row: `[K e4m3 | V e4m3 | K scales f32 | V scales f32]`, with one scale
+/// per 128 channels.
+pub const fn fp8_kv_row_bytes(head_dim: usize) -> usize {
+    2 * head_dim + 8 * head_dim.div_ceil(FP8_GROUP)
+}
+
+/// Bytes of one FP8 indexer row: `[K e4m3 | scale f32]`.
+pub const fn indexer_row_bytes(index_dim: usize) -> usize {
+    index_dim + 4
+}
+
+/// Most jobs [`NemoChonkKernels::moe_align`] can produce.
+pub fn max_moe_jobs(pairs: usize, experts: usize) -> usize {
+    pairs.min(experts + pairs / MOE_JOB_PAIRS)
+}
+
+/// What a linear stores.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DenseOut {
+    Bf16,
+    /// Unrounded FP32.
+    F32,
+    /// `clamped_relu2` of the BF16 result, with this clamp scale.
+    ClampedRelu2(f32),
+}
+
+/// A residual write: `update + extra` (`[rows, dim]`, `extra` may be 0).
+#[derive(Clone, Copy, Debug)]
+pub struct WideWrite {
+    pub update: u64,
+    pub extra: u64,
+    /// `[streams]` FP32.
+    pub write_logit: u64,
+    pub retention_logit: u64,
+    pub max_forget: f32,
+}
+
+/// An RMS-normalized residual read into `out` (`[rows, dim]`).
+#[derive(Clone, Copy, Debug)]
+pub struct WideRead {
+    /// `[streams]` FP32.
+    pub read_logit: u64,
+    /// `[dim]` FP32.
+    pub norm: u64,
+    pub out: u64,
+}
+
+/// Gated DeltaProduct head layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GdpShape {
+    pub heads: usize,
+    pub k_dim: usize,
+    pub v_dim: usize,
+    pub householder: usize,
+}
+
+impl GdpShape {
+    /// Convolved channels: `q [heads, k_dim] | k [heads, H, k_dim] | v [heads, H, v_dim]`.
+    pub fn conv_dim(&self) -> usize {
+        self.heads * (self.k_dim + self.householder * (self.k_dim + self.v_dim))
+    }
+
+    pub fn out_dim(&self) -> usize {
+        self.heads * self.v_dim
+    }
+}
+
+/// Inputs of [`NemoChonkKernels::gdp_recurrence`].
+#[derive(Clone, Copy, Debug)]
+pub struct GdpIn {
+    /// Convolution output, `[rows, ld_qkv]`.
+    pub qkv: u64,
+    pub ld_qkv: usize,
+    /// Projected `decay [heads]` and `beta [heads, H]` of row 0; rows are `ld_gates` apart.
+    pub decay: u64,
+    pub beta: u64,
+    pub ld_gates: usize,
+    /// `[heads]` FP32.
+    pub a_log: u64,
+    pub dt_bias: u64,
+}
+
+/// Indexer inputs of [`NemoChonkKernels::indexer_score_topk`].
+#[derive(Clone, Copy, Debug)]
+pub struct IndexerQuery {
+    /// `[rows, ld_q]`, the first `heads * dim` of each row.
+    pub q: u64,
+    pub ld_q: usize,
+    /// `[rows, ld_w]`, the first `heads` of each row.
+    pub weights: u64,
+    pub ld_w: usize,
+    /// FP8 indexer cache.
+    pub keys: u64,
+    pub heads: usize,
+    pub dim: usize,
+    /// First of these rows within the chunk that starts at `pos`.
+    pub row0: usize,
+}
+
+/// Inputs of the attention kernels.
+#[derive(Clone, Copy, Debug)]
+pub struct MqaIn {
+    /// `[rows, ld_q]`, the first `heads * head_dim` of each row.
+    pub q: u64,
+    pub ld_q: usize,
+    /// KV cache in the kernel's format.
+    pub cache: u64,
+    /// `[rows, topk]` i32. Read only by rows with more than `topk` visible positions.
+    pub selected: u64,
+    pub topk: usize,
+    pub heads: usize,
+    pub head_dim: usize,
+}
+
+/// One MXFP4 matrix of every expert, contiguous.
+#[derive(Clone, Copy, Debug)]
+pub struct MxExperts {
+    /// `[experts, rows, cols / 2]` E2M1 nibbles.
+    pub packed: u64,
+    /// `[experts, rows, cols / 32]` UE8M0.
+    pub scales: u64,
+}
+
+/// Routed pairs sorted by expert, written by [`NemoChonkKernels::moe_align`].
+#[derive(Clone, Copy, Debug)]
+pub struct MoeJobs {
+    /// `[pairs]` i32.
+    pub order: u64,
+    /// `[max_moe_jobs]` records of [`MOE_JOB_BYTES`].
+    pub jobs: u64,
+    /// One i32.
+    pub n_jobs: u64,
+}
+
+/// Routed expert dimensions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MoeShape {
+    pub experts: usize,
+    pub topk: usize,
+    pub latent: usize,
+    pub hidden: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Arg {
+    P(u64),
+    I(i32),
+    L(i64),
+    F(f32),
+}
+
+impl Arg {
+    fn ptr(&mut self) -> *mut c_void {
+        match self {
+            Arg::P(v) => v as *mut u64 as *mut c_void,
+            Arg::I(v) => v as *mut i32 as *mut c_void,
+            Arg::L(v) => v as *mut i64 as *mut c_void,
+            Arg::F(v) => v as *mut f32 as *mut c_void,
+        }
+    }
+}
+
+fn int(v: usize) -> Arg {
+    Arg::I(v as i32)
+}
+
+fn long(v: usize) -> Arg {
+    Arg::L(v as i64)
+}
+
+fn blocks(n: usize, per_block: usize) -> u32 {
+    n.div_ceil(per_block) as u32
+}
+
+fn ensure(ok: bool, what: impl FnOnce() -> String) -> Result<(), CudaError> {
+    if ok {
+        return Ok(());
+    }
+    Err(CudaError {
+        code: -1,
+        name: String::from("InvalidArgument"),
+        message: what(),
+        op: "nemochonk_kernels",
+    })
+}
+
+pub struct NemoChonkKernels {
+    wide_init: *mut c_void,
+    wide_write_read: *mut c_void,
+    rmsnorm: *mut c_void,
+    layernorm: *mut c_void,
+    clamped_relu2: *mut c_void,
+    gemv: *mut c_void,
+    gemm: *mut c_void,
+    argmax: *mut c_void,
+    gdp_conv: *mut c_void,
+    gdp_recurrence: *mut c_void,
+    gdp_gated_norm: *mut c_void,
+    kv_write_fp8: *mut c_void,
+    kv_write_bf16: *mut c_void,
+    indexer_k_write: *mut c_void,
+    indexer_score: *mut c_void,
+    indexer_topk: *mut c_void,
+    attn_fp8: *mut c_void,
+    attn_bf16: *mut c_void,
+    router: *mut c_void,
+    moe_align: *mut c_void,
+    moe_w1: *mut c_void,
+    moe_w2: *mut c_void,
+    moe_reduce: *mut c_void,
+    moe_w2_reduce: *mut c_void,
+    _module: CudaModule,
+}
+
+// SAFETY: the function handles come from the owned module (`Send + Sync`), are never changed
+// after `load`, and stay valid until the module unloads on drop. The driver allows launching a
+// function from several threads.
+unsafe impl Send for NemoChonkKernels {}
+unsafe impl Sync for NemoChonkKernels {}
+
+impl NemoChonkKernels {
+    /// Loads the cubin into the current context.
+    pub fn load() -> Result<Self, CudaError> {
+        let module = CudaModule::from_cubin(NEMOCHONK_CUBIN)?;
+        let get = |name: &str| {
+            module
+                .function(&format!("nemochonk_{name}"))
+                .map(|f| f.raw())
+        };
+        Ok(Self {
+            wide_init: get("wide_init_bf16")?,
+            wide_write_read: get("wide_write_read_rmsnorm_bf16")?,
+            rmsnorm: get("rmsnorm_bf16")?,
+            layernorm: get("layernorm_bf16")?,
+            clamped_relu2: get("clamped_relu2_bf16")?,
+            gemv: get("dense_gemv")?,
+            gemm: get("dense_gemm_mma")?,
+            argmax: get("argmax_f32")?,
+            gdp_conv: get("gdp_conv1d_silu_bf16")?,
+            gdp_recurrence: get("gdp_recurrence_f32")?,
+            gdp_gated_norm: get("gdp_gated_rmsnorm_bf16")?,
+            kv_write_fp8: get("dsa_kv_write_fp8")?,
+            kv_write_bf16: get("dsa_kv_write_bf16")?,
+            indexer_k_write: get("indexer_k_write_fp8")?,
+            indexer_score: get("indexer_score")?,
+            indexer_topk: get("indexer_topk")?,
+            attn_fp8: get("dsa_mqa_attn_fp8")?,
+            attn_bf16: get("dsa_mqa_attn_bf16")?,
+            router: get("router_topk_sigmoid_bias")?,
+            moe_align: get("moe_align")?,
+            moe_w1: get("mxfp4_moe_w1_act")?,
+            moe_w2: get("mxfp4_moe_w2")?,
+            moe_reduce: get("moe_reduce_bf16")?,
+            moe_w2_reduce: get("mxfp4_moe_w2_reduce")?,
+            _module: module,
+        })
+    }
+
+    fn launch<const N: usize>(
+        &self,
+        stream: &CudaStream,
+        func: *mut c_void,
+        grid: (u32, u32),
+        block: usize,
+        shared_bytes: usize,
+        mut args: [Arg; N],
+    ) -> Result<(), CudaError> {
+        if grid.0 == 0 || grid.1 == 0 {
+            return Ok(());
+        }
+        let mut params = args.each_mut().map(Arg::ptr);
+        // SAFETY: `func` is a live handle of the owned module. `params` points at `args`, which
+        // outlive the call and match the kernel's parameters (each wrapper mirrors its kernel).
+        let code = unsafe {
+            crate::ffi::cuLaunchKernel(
+                func,
+                grid.0,
+                grid.1,
+                1,
+                block as u32,
+                1,
+                1,
+                shared_bytes as u32,
+                stream.raw(),
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        crate::check(code, "cuLaunchKernel(nemochonk)")
+    }
+
+    // ------------------------------------------------------------------ residual and norms
+
+    /// `streams [rows, n_streams, dim]`: every stream becomes `embeddings[tokens[row]]`.
+    pub fn wide_init(
+        &self,
+        stream: &CudaStream,
+        tokens: u64,
+        embeddings: u64,
+        streams: u64,
+        rows: usize,
+        n_streams: usize,
+        dim: usize,
+    ) -> Result<(), CudaError> {
+        ensure(dim.is_multiple_of(8), || {
+            format!("wide_init: dim {dim} % 8")
+        })?;
+        self.launch(
+            stream,
+            self.wide_init,
+            (rows as u32, 1),
+            256,
+            0,
+            [
+                Arg::P(tokens),
+                Arg::P(embeddings),
+                Arg::P(streams),
+                int(rows),
+                int(n_streams),
+                int(dim),
+            ],
+        )
+    }
+
+    /// Applies `write`, if any, to `streams [rows, n_streams, dim]`, then does one or two reads
+    /// of the result, all in one pass.
+    pub fn wide_write_read(
+        &self,
+        stream: &CudaStream,
+        streams: u64,
+        rows: usize,
+        n_streams: usize,
+        dim: usize,
+        eps: f32,
+        write: Option<WideWrite>,
+        read: WideRead,
+        second_read: Option<WideRead>,
+    ) -> Result<(), CudaError> {
+        ensure(dim.is_multiple_of(8) && n_streams <= MAX_STREAMS, || {
+            format!("wide_write_read: dim {dim}, {n_streams} streams")
+        })?;
+        let write = write.unwrap_or(WideWrite {
+            update: 0,
+            extra: 0,
+            write_logit: 0,
+            retention_logit: 0,
+            max_forget: 0.0,
+        });
+        let reads = 1 + usize::from(second_read.is_some());
+        let second = second_read.unwrap_or(WideRead {
+            read_logit: 0,
+            norm: 0,
+            out: 0,
+        });
+        self.launch(
+            stream,
+            self.wide_write_read,
+            (rows as u32, 1),
+            256,
+            reads * dim * 2,
+            [
+                Arg::P(streams),
+                int(rows),
+                int(n_streams),
+                int(dim),
+                Arg::F(eps),
+                Arg::P(write.update),
+                Arg::P(write.extra),
+                Arg::P(write.write_logit),
+                Arg::P(write.retention_logit),
+                Arg::F(write.max_forget),
+                Arg::P(read.read_logit),
+                Arg::P(read.norm),
+                Arg::P(read.out),
+                Arg::P(second.read_logit),
+                Arg::P(second.norm),
+                Arg::P(second.out),
+            ],
+        )
+    }
+
+    /// `y = x * rsqrt(mean(x^2) + eps) * weight` over `dim` channels per row.
+    pub fn rmsnorm(
+        &self,
+        stream: &CudaStream,
+        (x, ldx): (u64, usize),
+        weight: u64,
+        (y, ldy): (u64, usize),
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) -> Result<(), CudaError> {
+        ensure([dim, ldx, ldy].iter().all(|n| n.is_multiple_of(8)), || {
+            format!("rmsnorm: dim {dim}, strides {ldx} and {ldy} must be multiples of 8")
+        })?;
+        self.launch(
+            stream,
+            self.rmsnorm,
+            (rows as u32, 1),
+            256,
+            0,
+            [
+                Arg::P(x),
+                long(ldx),
+                Arg::P(weight),
+                Arg::P(y),
+                long(ldy),
+                int(rows),
+                int(dim),
+                Arg::F(eps),
+            ],
+        )
+    }
+
+    /// `y = (x - mean) * rsqrt(variance + eps) * weight + bias` over `dim` channels per row.
+    pub fn layernorm(
+        &self,
+        stream: &CudaStream,
+        (x, ldx): (u64, usize),
+        weight: u64,
+        bias: u64,
+        (y, ldy): (u64, usize),
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) -> Result<(), CudaError> {
+        ensure([dim, ldx, ldy].iter().all(|n| n.is_multiple_of(8)), || {
+            format!("layernorm: dim {dim}, strides {ldx} and {ldy} must be multiples of 8")
+        })?;
+        self.launch(
+            stream,
+            self.layernorm,
+            (rows as u32, 1),
+            256,
+            0,
+            [
+                Arg::P(x),
+                long(ldx),
+                Arg::P(weight),
+                Arg::P(bias),
+                Arg::P(y),
+                long(ldy),
+                int(rows),
+                int(dim),
+                Arg::F(eps),
+            ],
+        )
+    }
+
+    /// `y = max(0, bf16(scale * tanh(x / scale)))^2` for `n` contiguous values.
+    pub fn clamped_relu2(
+        &self,
+        stream: &CudaStream,
+        x: u64,
+        y: u64,
+        n: usize,
+        scale: f32,
+    ) -> Result<(), CudaError> {
+        self.launch(
+            stream,
+            self.clamped_relu2,
+            (blocks(n, 256), 1),
+            256,
+            0,
+            [Arg::P(x), Arg::P(y), long(n), Arg::F(scale)],
+        )
+    }
+
+    // -------------------------------------------------------------------------- linears
+
+    /// `y [rows, n] = x [rows, k] W [n, k]^T`. Up to [`GEMV_ROWS`] rows use the GEMV, whose
+    /// results do not depend on `rows`; more use tensor cores.
+    pub fn dense(
+        &self,
+        stream: &CudaStream,
+        (x, ldx): (u64, usize),
+        weight: u64,
+        (y, ldy): (u64, usize),
+        rows: usize,
+        n: usize,
+        k: usize,
+        out: DenseOut,
+    ) -> Result<(), CudaError> {
+        ensure(k.is_multiple_of(8) && ldx.is_multiple_of(8), || {
+            format!("dense: K {k} and stride {ldx} must be multiples of 8")
+        })?;
+        let (func, grid) = if rows > GEMV_ROWS && k.is_multiple_of(32) {
+            (self.gemm, (blocks(n, 128), blocks(rows, 64)))
+        } else {
+            (self.gemv, (blocks(n, 32), blocks(rows, 8)))
+        };
+        let (mode, clamp) = match out {
+            DenseOut::Bf16 => (0, 0.0),
+            DenseOut::F32 => (1, 0.0),
+            DenseOut::ClampedRelu2(scale) => (2, scale),
+        };
+        self.launch(
+            stream,
+            func,
+            grid,
+            256,
+            0,
+            [
+                Arg::P(x),
+                long(ldx),
+                Arg::P(weight),
+                Arg::P(y),
+                long(ldy),
+                int(rows),
+                int(n),
+                int(k),
+                Arg::I(mode),
+                Arg::F(clamp),
+            ],
+        )
+    }
+
+    /// Writes `{ i32 id, f32 max }` of `logits [vocab]` FP32 to `out`; the lowest id wins ties.
+    pub fn argmax(
+        &self,
+        stream: &CudaStream,
+        logits: u64,
+        vocab: usize,
+        scratch: u64,
+        out: u64,
+    ) -> Result<(), CudaError> {
+        self.launch(
+            stream,
+            self.argmax,
+            (blocks(vocab, 4096), 1),
+            256,
+            0,
+            [Arg::P(logits), int(vocab), Arg::P(scratch), Arg::P(out)],
+        )
+    }
+
+    // --------------------------------------------------------------- Gated DeltaProduct
+
+    /// Causal depthwise convolution with SiLU. `weight [channels, 4]` FP32, oldest input first.
+    /// Advances `state [channels, 3]` by `rows` tokens.
+    pub fn gdp_conv(
+        &self,
+        stream: &CudaStream,
+        (x, ldx): (u64, usize),
+        weight: u64,
+        state: u64,
+        (y, ldy): (u64, usize),
+        rows: usize,
+        channels: usize,
+    ) -> Result<(), CudaError> {
+        ensure(
+            [channels, ldx, ldy].iter().all(|n| n.is_multiple_of(8)),
+            || {
+                format!(
+                    "gdp_conv: {channels} channels, strides {ldx} and {ldy} must be multiples of 8"
+                )
+            },
+        )?;
+        self.launch(
+            stream,
+            self.gdp_conv,
+            (blocks(channels, 2048), 1),
+            256,
+            0,
+            [
+                Arg::P(x),
+                long(ldx),
+                Arg::P(weight),
+                Arg::P(state),
+                Arg::P(y),
+                long(ldy),
+                int(rows),
+                int(channels),
+            ],
+        )
+    }
+
+    /// Advances `state [heads, v_dim, k_dim]` FP32 by `rows` tokens and writes the reads to
+    /// `out [rows, heads, v_dim]`.
+    pub fn gdp_recurrence(
+        &self,
+        stream: &CudaStream,
+        input: GdpIn,
+        state: u64,
+        out: u64,
+        rows: usize,
+        shape: GdpShape,
+    ) -> Result<(), CudaError> {
+        let GdpShape {
+            heads,
+            k_dim,
+            v_dim,
+            householder,
+        } = shape;
+        ensure(
+            k_dim <= MAX_GDP_K_DIM
+                && v_dim <= MAX_GDP_V_DIM
+                && [k_dim, v_dim, input.ld_qkv]
+                    .iter()
+                    .all(|n| n.is_multiple_of(8)),
+            || format!("gdp_recurrence: {shape:?}, stride {}", input.ld_qkv),
+        )?;
+        self.launch(
+            stream,
+            self.gdp_recurrence,
+            (heads as u32, 1),
+            256,
+            0,
+            [
+                Arg::P(input.qkv),
+                long(input.ld_qkv),
+                Arg::P(input.decay),
+                Arg::P(input.beta),
+                long(input.ld_gates),
+                Arg::P(input.a_log),
+                Arg::P(input.dt_bias),
+                Arg::P(state),
+                Arg::P(out),
+                int(rows),
+                int(heads),
+                int(householder),
+                int(k_dim),
+                int(v_dim),
+            ],
+        )
+    }
+
+    /// `y = rmsnorm(o * silu(gate)) * weight` per head. `o`, `y [rows, heads, v_dim]`.
+    pub fn gdp_gated_norm(
+        &self,
+        stream: &CudaStream,
+        o: u64,
+        (gate, ld_gate): (u64, usize),
+        weight: u64,
+        y: u64,
+        rows: usize,
+        shape: GdpShape,
+        eps: f32,
+    ) -> Result<(), CudaError> {
+        self.launch(
+            stream,
+            self.gdp_gated_norm,
+            (blocks(shape.heads, 8), rows as u32),
+            256,
+            0,
+            [
+                Arg::P(o),
+                Arg::P(gate),
+                long(ld_gate),
+                Arg::P(weight),
+                Arg::P(y),
+                int(rows),
+                int(shape.heads),
+                int(shape.v_dim),
+                Arg::F(eps),
+            ],
+        )
+    }
+
+    // ---------------------------------------------------------------- sparse attention
+
+    /// Quantizes `k`, `v [rows, ld]` into FP8 cache rows `*pos ..` ([`fp8_kv_row_bytes`]).
+    pub fn kv_write_fp8(
+        &self,
+        stream: &CudaStream,
+        k: u64,
+        v: u64,
+        ld: usize,
+        cache: u64,
+        pos: u64,
+        rows: usize,
+        head_dim: usize,
+    ) -> Result<(), CudaError> {
+        ensure(
+            head_dim <= MAX_HEAD_DIM
+                && head_dim.is_multiple_of(8)
+                && (head_dim < FP8_GROUP || head_dim.is_multiple_of(FP8_GROUP))
+                && ld.is_multiple_of(4),
+            || format!("kv_write_fp8: head_dim {head_dim}, stride {ld}"),
+        )?;
+        self.launch(
+            stream,
+            self.kv_write_fp8,
+            (rows as u32, 1),
+            64 * head_dim.div_ceil(FP8_GROUP),
+            0,
+            [
+                Arg::P(k),
+                Arg::P(v),
+                long(ld),
+                Arg::P(cache),
+                Arg::P(pos),
+                int(rows),
+                int(head_dim),
+            ],
+        )
+    }
+
+    /// Copies `k`, `v [rows, ld]` into BF16 cache rows `*pos ..` (`4 * head_dim` bytes each).
+    pub fn kv_write_bf16(
+        &self,
+        stream: &CudaStream,
+        k: u64,
+        v: u64,
+        ld: usize,
+        cache: u64,
+        pos: u64,
+        rows: usize,
+        head_dim: usize,
+    ) -> Result<(), CudaError> {
+        ensure(head_dim.is_multiple_of(8) && ld.is_multiple_of(8), || {
+            format!("kv_write_bf16: head_dim {head_dim}, stride {ld}")
+        })?;
+        self.launch(
+            stream,
+            self.kv_write_bf16,
+            (rows as u32, 1),
+            128,
+            0,
+            [
+                Arg::P(k),
+                Arg::P(v),
+                long(ld),
+                Arg::P(cache),
+                Arg::P(pos),
+                int(rows),
+                int(head_dim),
+            ],
+        )
+    }
+
+    /// Quantizes layer-normed keys `[rows, ld]` into indexer rows `*pos ..`
+    /// ([`indexer_row_bytes`]).
+    pub fn indexer_k_write(
+        &self,
+        stream: &CudaStream,
+        (k, ld): (u64, usize),
+        cache: u64,
+        pos: u64,
+        rows: usize,
+        dim: usize,
+    ) -> Result<(), CudaError> {
+        ensure(
+            dim <= MAX_INDEX_DIM && dim.is_multiple_of(4) && ld.is_multiple_of(4),
+            || format!("indexer_k_write: dim {dim}, stride {ld}"),
+        )?;
+        self.launch(
+            stream,
+            self.indexer_k_write,
+            (rows as u32, 1),
+            32,
+            0,
+            [
+                Arg::P(k),
+                long(ld),
+                Arg::P(cache),
+                Arg::P(pos),
+                int(rows),
+                int(dim),
+            ],
+        )
+    }
+
+    /// Picks the `topk` best-scored visible positions of each row into `selected [rows, topk]`
+    /// i32, ascending; the lowest position wins ties. A row that sees at most `topk` positions
+    /// gets all of them. `scores [rows, ld_scores]` FP32 is scratch and covers `max_keys`
+    /// positions, which bounds the grid but not the work.
+    pub fn indexer_score_topk(
+        &self,
+        stream: &CudaStream,
+        query: IndexerQuery,
+        pos: u64,
+        topk: usize,
+        (scores, ld_scores): (u64, usize),
+        max_keys: usize,
+        selected: u64,
+        rows: usize,
+    ) -> Result<(), CudaError> {
+        let IndexerQuery { heads, dim, .. } = query;
+        ensure(
+            heads <= MAX_INDEX_HEADS
+                && dim <= MAX_INDEX_DIM
+                && [dim, query.ld_q, ld_scores]
+                    .iter()
+                    .all(|n| n.is_multiple_of(4))
+                && max_keys <= ld_scores,
+            || format!("indexer_score_topk: {query:?}, {max_keys} keys, stride {ld_scores}"),
+        )?;
+        let gain = ((dim as f64).powf(-0.5) * (heads as f64).powf(-0.5)) as f32;
+        self.launch(
+            stream,
+            self.indexer_score,
+            (blocks(max_keys, INDEX_BLOCK_KEYS), rows as u32),
+            256,
+            0,
+            [
+                Arg::P(query.q),
+                long(query.ld_q),
+                Arg::P(query.weights),
+                long(query.ld_w),
+                Arg::P(query.keys),
+                Arg::P(pos),
+                int(query.row0),
+                int(topk),
+                int(heads),
+                int(dim),
+                Arg::F(gain),
+                Arg::P(scores),
+                long(ld_scores),
+            ],
+        )?;
+        self.launch(
+            stream,
+            self.indexer_topk,
+            (rows as u32, 1),
+            1024,
+            0,
+            [
+                Arg::P(scores),
+                long(ld_scores),
+                Arg::P(pos),
+                int(query.row0),
+                int(topk),
+                Arg::P(selected),
+            ],
+        )
+    }
+
+    /// Multi-query attention over an FP8 cache, `y [rows, heads, head_dim]`.
+    pub fn attn_fp8(
+        &self,
+        stream: &CudaStream,
+        input: MqaIn,
+        pos: u64,
+        y: u64,
+        rows: usize,
+    ) -> Result<(), CudaError> {
+        self.attn(stream, self.attn_fp8, input, pos, y, rows)
+    }
+
+    /// Multi-query attention over a BF16 cache, `y [rows, heads, head_dim]`.
+    pub fn attn_bf16(
+        &self,
+        stream: &CudaStream,
+        input: MqaIn,
+        pos: u64,
+        y: u64,
+        rows: usize,
+    ) -> Result<(), CudaError> {
+        self.attn(stream, self.attn_bf16, input, pos, y, rows)
+    }
+
+    fn attn(
+        &self,
+        stream: &CudaStream,
+        func: *mut c_void,
+        input: MqaIn,
+        pos: u64,
+        y: u64,
+        rows: usize,
+    ) -> Result<(), CudaError> {
+        let MqaIn {
+            heads, head_dim, ..
+        } = input;
+        ensure(
+            head_dim <= MAX_HEAD_DIM && head_dim.is_multiple_of(8) && input.ld_q.is_multiple_of(8),
+            || format!("attn: {input:?}"),
+        )?;
+        self.launch(
+            stream,
+            func,
+            (heads as u32, rows as u32),
+            256,
+            0,
+            [
+                Arg::P(input.q),
+                long(input.ld_q),
+                Arg::P(input.cache),
+                Arg::P(input.selected),
+                int(input.topk),
+                Arg::P(pos),
+                Arg::P(y),
+                int(rows),
+                int(heads),
+                int(head_dim),
+                Arg::F((head_dim as f64).powf(-0.5) as f32),
+            ],
+        )
+    }
+
+    // ------------------------------------------------------------------------------ MoE
+
+    /// Selects experts by `sigmoid(logits) + biases` and weighs them by `sigmoid(logits)`,
+    /// scaled to sum to `routed_scale`. `logits [rows, experts]`, `biases [experts]` and
+    /// `weights [rows, topk]` are FP32, `ids [rows, topk]` i32, best expert first.
+    pub fn router(
+        &self,
+        stream: &CudaStream,
+        logits: u64,
+        biases: u64,
+        ids: u64,
+        weights: u64,
+        rows: usize,
+        shape: MoeShape,
+        routed_scale: f32,
+    ) -> Result<(), CudaError> {
+        ensure(
+            shape.experts <= MAX_EXPERTS && shape.topk <= shape.experts,
+            || format!("router: {shape:?}"),
+        )?;
+        self.launch(
+            stream,
+            self.router,
+            (rows as u32, 1),
+            256,
+            0,
+            [
+                Arg::P(logits),
+                Arg::P(biases),
+                Arg::P(ids),
+                Arg::P(weights),
+                int(rows),
+                int(shape.experts),
+                int(shape.topk),
+                Arg::F(routed_scale),
+            ],
+        )
+    }
+
+    /// Sorts the `rows * topk` routed pairs by expert for the grouped expert kernels.
+    pub fn moe_align(
+        &self,
+        stream: &CudaStream,
+        ids: u64,
+        out: MoeJobs,
+        rows: usize,
+        shape: MoeShape,
+    ) -> Result<(), CudaError> {
+        ensure(shape.experts <= MAX_EXPERTS, || {
+            format!("moe_align: {shape:?}")
+        })?;
+        self.launch(
+            stream,
+            self.moe_align,
+            (1, 1),
+            1024,
+            0,
+            [
+                Arg::P(ids),
+                int(rows * shape.topk),
+                int(shape.experts),
+                Arg::P(out.order),
+                Arg::P(out.jobs),
+                Arg::P(out.n_jobs),
+            ],
+        )
+    }
+
+    /// First expert matrix with its activation: `h [rows * topk, hidden]` from
+    /// `x [rows, latent]`. Without `jobs` every pair reads its expert separately.
+    pub fn moe_w1(
+        &self,
+        stream: &CudaStream,
+        x: u64,
+        ids: u64,
+        jobs: Option<MoeJobs>,
+        w1: MxExperts,
+        h: u64,
+        rows: usize,
+        shape: MoeShape,
+        clamp: f32,
+    ) -> Result<(), CudaError> {
+        ensure(shape.latent.is_multiple_of(32) && clamp > 0.0, || {
+            format!("moe_w1: {shape:?}, clamp {clamp}")
+        })?;
+        let pairs = rows * shape.topk;
+        let grid_jobs = jobs.map_or(pairs, |_| max_moe_jobs(pairs, shape.experts));
+        let jobs = jobs.unwrap_or(MoeJobs {
+            order: 0,
+            jobs: 0,
+            n_jobs: 0,
+        });
+        self.launch(
+            stream,
+            self.moe_w1,
+            (blocks(shape.hidden, 32), grid_jobs as u32),
+            256,
+            0,
+            [
+                Arg::P(x),
+                Arg::P(ids),
+                Arg::P(jobs.jobs),
+                Arg::P(jobs.n_jobs),
+                Arg::P(jobs.order),
+                Arg::P(w1.packed),
+                Arg::P(w1.scales),
+                Arg::P(h),
+                int(shape.topk),
+                int(shape.hidden),
+                int(shape.latent),
+                Arg::F(clamp),
+            ],
+        )
+    }
+
+    /// Second expert matrix, pair by pair: `y [rows * topk, latent]` from `h`.
+    pub fn moe_w2(
+        &self,
+        stream: &CudaStream,
+        h: u64,
+        jobs: MoeJobs,
+        w2: MxExperts,
+        y: u64,
+        rows: usize,
+        shape: MoeShape,
+    ) -> Result<(), CudaError> {
+        ensure(shape.hidden.is_multiple_of(32), || {
+            format!("moe_w2: {shape:?}")
+        })?;
+        let grid_jobs = max_moe_jobs(rows * shape.topk, shape.experts);
+        self.launch(
+            stream,
+            self.moe_w2,
+            (blocks(shape.latent, 32), grid_jobs as u32),
+            256,
+            0,
+            [
+                Arg::P(h),
+                Arg::P(jobs.jobs),
+                Arg::P(jobs.n_jobs),
+                Arg::P(jobs.order),
+                Arg::P(w2.packed),
+                Arg::P(w2.scales),
+                Arg::P(y),
+                int(shape.latent),
+                int(shape.hidden),
+            ],
+        )
+    }
+
+    /// `out [rows, latent] = sum_i weights[i] * y[i]` over each token's pairs.
+    pub fn moe_reduce(
+        &self,
+        stream: &CudaStream,
+        y: u64,
+        weights: u64,
+        out: u64,
+        rows: usize,
+        shape: MoeShape,
+    ) -> Result<(), CudaError> {
+        ensure(shape.latent.is_multiple_of(8), || {
+            format!("moe_reduce: {shape:?}")
+        })?;
+        self.launch(
+            stream,
+            self.moe_reduce,
+            (rows as u32, 1),
+            256,
+            0,
+            [
+                Arg::P(y),
+                Arg::P(weights),
+                Arg::P(out),
+                int(rows),
+                int(shape.topk),
+                int(shape.latent),
+            ],
+        )
+    }
+
+    /// [`Self::moe_w2`] and [`Self::moe_reduce`] in one launch, without sorted pairs. For
+    /// decode; the result is bit-identical.
+    pub fn moe_w2_reduce(
+        &self,
+        stream: &CudaStream,
+        h: u64,
+        ids: u64,
+        weights: u64,
+        w2: MxExperts,
+        out: u64,
+        rows: usize,
+        shape: MoeShape,
+    ) -> Result<(), CudaError> {
+        ensure(shape.hidden.is_multiple_of(32), || {
+            format!("moe_w2_reduce: {shape:?}")
+        })?;
+        self.launch(
+            stream,
+            self.moe_w2_reduce,
+            (blocks(shape.latent, 32), rows as u32),
+            256,
+            0,
+            [
+                Arg::P(h),
+                Arg::P(ids),
+                Arg::P(weights),
+                Arg::P(w2.packed),
+                Arg::P(w2.scales),
+                Arg::P(out),
+                int(rows),
+                int(shape.topk),
+                int(shape.latent),
+                int(shape.hidden),
+            ],
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DeviceBuffer;
+
+    #[test]
+    fn cache_row_sizes() {
+        assert_eq!(fp8_kv_row_bytes(256), 528);
+        assert_eq!(fp8_kv_row_bytes(64), 136);
+        assert_eq!(indexer_row_bytes(128), 132);
+    }
+
+    #[test]
+    fn job_bound_covers_every_split() {
+        // All pairs on one expert, one pair per expert, and a mix.
+        for counts in [vec![5120], vec![1; 512], vec![9, 8, 1, 0, 17]] {
+            let pairs: usize = counts.iter().sum();
+            let jobs: usize = counts
+                .iter()
+                .map(|c: &usize| c.div_ceil(MOE_JOB_PAIRS))
+                .sum();
+            assert!(jobs <= max_moe_jobs(pairs, counts.len()), "{counts:?}");
+        }
+    }
+
+    // --- GPU ---
+
+    struct Gpu {
+        k: NemoChonkKernels,
+        st: CudaStream,
+        _ctx: crate::CudaContext,
+    }
+
+    impl Gpu {
+        fn new() -> Self {
+            let device = crate::CudaDevice::get(0).expect("CUDA device 0");
+            let ctx = crate::CudaContext::primary(&device).expect("primary context");
+            Self {
+                k: NemoChonkKernels::load().expect("nemochonk cubin"),
+                st: CudaStream::new().expect("stream"),
+                _ctx: ctx,
+            }
+        }
+
+        fn upload<const N: usize>(&self, values: impl Iterator<Item = [u8; N]>) -> DeviceBuffer {
+            let bytes: Vec<u8> = values.flatten().collect();
+            let buffer = DeviceBuffer::alloc(bytes.len()).unwrap();
+            crate::copy_to_device_sync(buffer.as_device_ptr(), &bytes).unwrap();
+            buffer
+        }
+
+        fn upload_bf16(&self, values: &[f32]) -> DeviceBuffer {
+            self.upload(values.iter().map(|&v| bf16(v).to_le_bytes()))
+        }
+
+        fn download<const N: usize>(&self, buffer: &DeviceBuffer) -> Vec<[u8; N]> {
+            let mut bytes = vec![0u8; buffer.len_bytes()];
+            crate::copy_from_device_on_stream(&mut bytes, buffer.as_device_ptr(), &self.st)
+                .unwrap();
+            bytes.as_chunks().0.to_vec()
+        }
+
+        fn download_bf16(&self, buffer: &DeviceBuffer) -> Vec<f32> {
+            let bits = self.download(buffer).into_iter().map(u16::from_le_bytes);
+            bits.map(|b| f32::from_bits((b as u32) << 16)).collect()
+        }
+    }
+
+    /// Nearest BF16 bits, ties to even.
+    fn bf16(x: f32) -> u16 {
+        let bits = x.to_bits();
+        ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16) as u16
+    }
+
+    /// A small deterministic generator (splitmix64).
+    fn random(seed: u64) -> impl FnMut() -> u64 {
+        let mut state = seed;
+        move || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let z = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+    }
+
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_argmax_prefers_the_lowest_index_across_blocks() {
+        let g = Gpu::new();
+        let vocab = 262_144;
+        let scratch = g.upload([[0u8; ARGMAX_SCRATCH_BYTES]].into_iter());
+        let out = DeviceBuffer::alloc(8).unwrap();
+        let mut next = random(1);
+        // The scratch is reused, so each case also checks that the last one cleaned up.
+        for peaks in [
+            vec![200_001, 77_777, 77_778],
+            vec![262_143],
+            vec![0, 4096],
+            vec![],
+        ] {
+            let mut logits: Vec<f32> = (0..vocab)
+                .map(|_| -((next() % 1000) as f32) - 1.0)
+                .collect();
+            logits[5] = f32::NAN;
+            peaks.iter().for_each(|&i| logits[i] = -0.5);
+            let device = g.upload(logits.iter().map(|v| v.to_le_bytes()));
+            let (x, s, o) = (&device, &scratch, &out);
+            let [x, s, o] = [x, s, o].map(DeviceBuffer::as_device_ptr);
+            g.k.argmax(&g.st, x, vocab, s, o).unwrap();
+            let got = g.download::<4>(&out);
+            let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let want = logits.iter().position(|&v| v == max).unwrap();
+            assert_eq!(u32::from_le_bytes(got[0]) as usize, want);
+            assert_eq!(f32::from_le_bytes(got[1]), max);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_clamped_relu2_matches_the_formula() {
+        let g = Gpu::new();
+        let x: Vec<f32> = (0..1000).map(|i| (i as f32 - 300.0) * 0.125).collect();
+        let (input, out) = (g.upload_bf16(&x), DeviceBuffer::alloc(2000).unwrap());
+        let (from, to) = (input.as_device_ptr(), out.as_device_ptr());
+        g.k.clamped_relu2(&g.st, from, to, x.len(), 16.0).unwrap();
+        for (x, y) in x.iter().zip(g.download_bf16(&out)) {
+            let c = (16.0 * (x / 16.0).tanh()).max(0.0);
+            assert!((y - c * c).abs() <= 0.02 * c * c, "{x}: {y} vs {}", c * c);
+        }
+    }
+
+    /// Selection and ties at the published size: 4 heads of 128, top 2048.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_indexer_selects_like_a_stable_sort() {
+        let g = Gpu::new();
+        let (heads, dim, topk, rows) = (4, 128, 2048, 3);
+        let mut next = random(2);
+        // Values that FP8 stores exactly; repeated keys give exact ties.
+        let mut small =
+            |n: usize| -> Vec<f32> { (0..n).map(|_| (next() % 5) as f32 - 2.0).collect() };
+        for (prefix, distinct) in [
+            (9000usize, 40usize),
+            (2046, 9000),
+            (5000, 1),
+            (20_000, 20_000),
+        ] {
+            let total = prefix + rows;
+            let patterns = small(distinct * dim);
+            let keys: Vec<f32> = (0..total)
+                .flat_map(|j| &patterns[(j * 7919 % distinct) * dim..][..dim])
+                .copied()
+                .collect();
+            let q = small(rows * heads * dim);
+            let weights = [1.0, 0.5, -0.25, 2.0].repeat(rows);
+            let cache = DeviceBuffer::alloc(total * indexer_row_bytes(dim)).unwrap();
+            let (zero, pos) = (0i32, prefix as i32);
+            let zero = g.upload([zero.to_le_bytes()].into_iter());
+            let pos = g.upload([pos.to_le_bytes()].into_iter());
+            let d_keys = g.upload_bf16(&keys);
+            let from = (d_keys.as_device_ptr(), dim);
+            let cache_ptr = cache.as_device_ptr();
+            g.k.indexer_k_write(&g.st, from, cache_ptr, zero.as_device_ptr(), total, dim)
+                .unwrap();
+            let (d_q, d_w) = (g.upload_bf16(&q), g.upload_bf16(&weights));
+            let ld = total.next_multiple_of(4);
+            let scores = DeviceBuffer::alloc(rows * ld * 4).unwrap();
+            let selected = DeviceBuffer::alloc(rows * topk * 4).unwrap();
+            let query = IndexerQuery {
+                q: d_q.as_device_ptr(),
+                ld_q: heads * dim,
+                weights: d_w.as_device_ptr(),
+                ld_w: heads,
+                keys: cache_ptr,
+                heads,
+                dim,
+                row0: 0,
+            };
+            g.k.indexer_score_topk(
+                &g.st,
+                query,
+                pos.as_device_ptr(),
+                topk,
+                (scores.as_device_ptr(), ld),
+                total,
+                selected.as_device_ptr(),
+                rows,
+            )
+            .unwrap();
+            let computed = g.download(&scores).into_iter().map(f32::from_le_bytes);
+            let computed: Vec<f32> = computed.collect();
+            let got: Vec<i32> = g
+                .download(&selected)
+                .into_iter()
+                .map(i32::from_le_bytes)
+                .collect();
+            for r in 0..rows {
+                let visible = prefix + r + 1;
+                let score = |j: usize| -> f64 {
+                    (0..heads)
+                        .map(|h| {
+                            let q = &q[(r * heads + h) * dim..][..dim];
+                            let k = &keys[j * dim..][..dim];
+                            let dot: f32 = q.iter().zip(k).map(|(a, b)| a * b).sum();
+                            (weights[h] * dot.max(0.0)) as f64
+                        })
+                        .sum()
+                };
+                let mut want: Vec<usize> = (0..visible).collect();
+                if visible > topk {
+                    // Rounding may separate distinct keys whose ideal scores tie, so the
+                    // selection is judged by the scores it was given.
+                    let scored = &computed[r * ld..][..visible];
+                    for (j, &got) in scored.iter().enumerate() {
+                        let ideal = score(j) / ((heads * dim) as f64).sqrt();
+                        assert!(
+                            (got as f64 - ideal).abs() < 1e-4,
+                            "key {j}: {got} vs {ideal}"
+                        );
+                    }
+                    want.sort_by(|&a, &b| scored[b].total_cmp(&scored[a]));
+                }
+                want.truncate(topk);
+                want.sort_unstable();
+                let got: Vec<usize> = got[r * topk..][..want.len()]
+                    .iter()
+                    .map(|&i| i as usize)
+                    .collect();
+                assert!(got == want, "{prefix} keys, {distinct} distinct, row {r}");
+            }
+        }
+    }
+
+    /// The BF16 cache of the MTP layer, over all keys and over a selection.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_bf16_attention_matches_a_direct_softmax() {
+        let g = Gpu::new();
+        let (heads, hd, topk, prefix, rows) = (3, 256, 40, 37, 6);
+        let mut next = random(3);
+        let mut noise = |n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|_| f32::from_bits((bf16((next() % 4096) as f32 / 2048.0 - 1.0) as u32) << 16))
+                .collect()
+        };
+        let total = prefix + rows;
+        let (k, v, q) = (
+            noise(total * hd),
+            noise(total * hd),
+            noise(rows * heads * hd),
+        );
+        let [d_k, d_v, d_q] = [&k, &v, &q].map(|x| g.upload_bf16(x));
+        let cache = DeviceBuffer::alloc(total * 4 * hd).unwrap();
+        // Written in two launches, the second one at a nonzero position.
+        for (start, n) in [(0, prefix), (prefix, rows)] {
+            let pos = g.upload([(start as i32).to_le_bytes()].into_iter());
+            let at = |b: &DeviceBuffer| b.as_device_ptr() + (start * hd * 2) as u64;
+            let (cache, pos) = (cache.as_device_ptr(), pos.as_device_ptr());
+            g.k.kv_write_bf16(&g.st, at(&d_k), at(&d_v), hd, cache, pos, n, hd)
+                .unwrap();
+            g.st.synchronize().unwrap();
+        }
+        let pick = |r: usize, i: usize| (i * 3 + r) % (prefix + r + 1);
+        let selected = (0..rows).flat_map(|r| (0..topk).map(move |i| pick(r, i) as i32));
+        let selected = g.upload(selected.map(i32::to_le_bytes));
+        let pos = g.upload([(prefix as i32).to_le_bytes()].into_iter());
+        let out = DeviceBuffer::alloc(rows * heads * hd * 2).unwrap();
+        let input = MqaIn {
+            q: d_q.as_device_ptr(),
+            ld_q: heads * hd,
+            cache: cache.as_device_ptr(),
+            selected: selected.as_device_ptr(),
+            topk,
+            heads,
+            head_dim: hd,
+        };
+        g.k.attn_bf16(&g.st, input, pos.as_device_ptr(), out.as_device_ptr(), rows)
+            .unwrap();
+        let got = g.download_bf16(&out);
+        for r in 0..rows {
+            let visible = prefix + r + 1;
+            let keys: Vec<usize> = if visible > topk {
+                (0..topk).map(|i| pick(r, i)).collect()
+            } else {
+                (0..visible).collect()
+            };
+            for h in 0..heads {
+                let q = &q[(r * heads + h) * hd..][..hd];
+                let weight = |&j: &usize| {
+                    let dot = q
+                        .iter()
+                        .zip(&k[j * hd..])
+                        .map(|(a, b)| (a * b) as f64)
+                        .sum::<f64>();
+                    (dot / (hd as f64).sqrt()).exp()
+                };
+                let weights: Vec<f64> = keys.iter().map(weight).collect();
+                let total: f64 = weights.iter().sum();
+                for c in 0..hd {
+                    let sum: f64 = keys
+                        .iter()
+                        .zip(&weights)
+                        .map(|(j, w)| w * v[j * hd + c] as f64)
+                        .sum();
+                    let (want, got) = (sum / total, got[(r * heads + h) * hd + c] as f64);
+                    assert!(
+                        (got - want).abs() < 4e-3,
+                        "row {r} head {h} channel {c}: {got} vs {want}"
+                    );
+                }
+            }
+        }
+    }
+}

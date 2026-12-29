@@ -11,6 +11,7 @@ pub mod lookup;
 pub mod lora;
 pub mod model_engine;
 pub mod muse_glimmer;
+pub mod nemochonk_cuda;
 pub mod nemochonk_ref;
 pub mod prefix_cache;
 pub mod qwen3_moe;
