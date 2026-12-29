@@ -486,6 +486,9 @@ pub(crate) struct CopyJob {
     start: usize,
     len: usize,
     dst: u64,
+    /// Base pointer of the owning `cuMemAlloc_v2` allocation; copies must not coalesce across
+    /// distinct allocations even when CUDA places them back-to-back in virtual address space.
+    dst_base: u64,
 }
 
 /// Part of an [`UploadWindow`] that is contiguous on the device too.
@@ -495,6 +498,7 @@ struct UploadPiece {
     offset: usize,
     len: usize,
     dst: u64,
+    dst_base: u64,
 }
 
 /// A byte range of a shard that is read at once, and where its parts go.
@@ -533,10 +537,19 @@ fn plan_upload(mut jobs: Vec<CopyJob>, window_bytes: usize, gap_bytes: usize) ->
             let len = (job.len - done).min(window_bytes - offset);
             let dst = job.dst + done as u64;
             match window.pieces.last_mut() {
-                Some(p) if p.offset + p.len == offset && p.dst + p.len as u64 == dst => {
+                Some(p)
+                    if p.dst_base == job.dst_base
+                        && p.offset + p.len == offset
+                        && p.dst + p.len as u64 == dst =>
+                {
                     p.len += len;
                 }
-                _ => window.pieces.push(UploadPiece { offset, len, dst }),
+                _ => window.pieces.push(UploadPiece {
+                    offset,
+                    len,
+                    dst,
+                    dst_base: job.dst_base,
+                }),
             }
             window.len = window.len.max(offset + len);
             done += len;
@@ -578,7 +591,7 @@ pub(crate) fn upload(store: &Store, jobs: Vec<CopyJob>, ctx: &CudaContext) -> Re
     let worker = || -> Result<(), String> {
         // SAFETY: `ctx` retains this context for longer than the scoped threads run.
         unsafe { set_current_context_raw(raw_ctx as bare_cuda::ffi::CUcontext) }.map_err(cuda)?;
-        let stream = CudaStream::new().map_err(cuda)?;
+        let stream = CudaStream::new_non_blocking().map_err(cuda)?;
         let mut staging = RegisteredStagingBuffer::new(UPLOAD_WINDOW_BYTES).map_err(cuda)?;
         while let Some(window) = windows.get(next.fetch_add(1, Ordering::Relaxed)) {
             let file = &files[window.archive];
@@ -679,6 +692,7 @@ impl Loader<'_> {
         dtype: DType,
         shape: &[usize],
         dst: u64,
+        dst_base: u64,
     ) -> Result<usize, String> {
         let (archive, view) = self.store.get(name)?;
         view.expect_dtype(dtype)?;
@@ -689,6 +703,7 @@ impl Loader<'_> {
                 start: self.store.archives[archive].tensor_file_offset(&view) as usize,
                 len: view.byte_len(),
                 dst,
+                dst_base,
             });
         }
         Ok(view.byte_len())
@@ -724,7 +739,7 @@ impl Loader<'_> {
         let mut dst = ptr;
         for &(module, rows) in parts {
             let name = self.name(at, &format!("{module}.weight"));
-            dst += self.copy(&name, DType::BF16, &[rows, cols], dst)? as u64;
+            dst += self.copy(&name, DType::BF16, &[rows, cols], dst, ptr)? as u64;
         }
         Ok(ptr)
     }
@@ -743,9 +758,10 @@ impl Loader<'_> {
         let (mut to_packed, mut to_scales) = (packed, scales);
         for e in 0..experts {
             let name = self.name(at, &format!("experts.{e}.{w}.weight"));
-            to_packed += self.copy(&name, DType::U8, &[rows, cols / 2], to_packed)? as u64;
+            to_packed += self.copy(&name, DType::U8, &[rows, cols / 2], to_packed, packed)? as u64;
             let name = format!("{name}_scale");
-            to_scales += self.copy(&name, DType::U8, &[rows, cols / MX_BLOCK], to_scales)? as u64;
+            to_scales +=
+                self.copy(&name, DType::U8, &[rows, cols / MX_BLOCK], to_scales, scales)? as u64;
         }
         Ok(MxExperts { packed, scales })
     }
@@ -2579,6 +2595,7 @@ pub(crate) mod tests {
                 start,
                 len,
                 dst,
+                dst_base: 1000,
             });
             dst += len as u64;
         }
@@ -2612,12 +2629,14 @@ pub(crate) mod tests {
                     start: 8,
                     len: 8,
                     dst: 108,
+                    dst_base: 100,
                 },
                 CopyJob {
                     archive: 0,
                     start: 0,
                     len: 8,
                     dst: 100,
+                    dst_base: 100,
                 },
             ],
             32,
@@ -2625,6 +2644,30 @@ pub(crate) mod tests {
         );
         assert_eq!(joined.len(), 1);
         assert_eq!(joined[0].pieces.len(), 1);
+
+        // Adjacent jobs belonging to distinct allocations must never coalesce.
+        let separate = plan_upload(
+            vec![
+                CopyJob {
+                    archive: 0,
+                    start: 0,
+                    len: 8,
+                    dst: 100,
+                    dst_base: 100,
+                },
+                CopyJob {
+                    archive: 0,
+                    start: 8,
+                    len: 8,
+                    dst: 108,
+                    dst_base: 108,
+                },
+            ],
+            32,
+            0,
+        );
+        assert_eq!(separate.len(), 1);
+        assert_eq!(separate[0].pieces.len(), 2);
         assert!(plan_upload(Vec::new(), 32, 4).is_empty());
     }
 
