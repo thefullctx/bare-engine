@@ -6,7 +6,7 @@ BARE's GB10 release statically links Rust library dependencies, including
 `serde`, `serde_json`, `libc`, Hugging Face `tokenizers`, `minijinja`,
 `image`, `base64`, and `libloading`. Rust build dependencies and procedural
 macros run at build time. The following inventory records the versions and
-license expressions from the v0.12.0 lockfile and crate metadata. A check
+license expressions from the v0.13.0 lockfile and crate metadata. A check
 indicates a crate in the Linux ARM64 release's normal or build dependency
 graph. Other locked crates can belong to tests, optional features, or other
 targets.

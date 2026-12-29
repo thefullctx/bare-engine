@@ -3,7 +3,7 @@ set -euo pipefail
 
 export PATH="$HOME/.cargo/bin:/usr/local/cuda/bin:$PATH"
 
-VERSION="${BARE_VERSION:-v0.12.0}"
+VERSION="${BARE_VERSION:-v0.13.0}"
 PKG_NAME="bare-${VERSION}-linux-aarch64-gb10"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="${ROOT_DIR}/dist"
