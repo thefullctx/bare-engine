@@ -56,11 +56,12 @@ use crate::nemochonk_v2::NemoChonkStateDevice;
 use crate::qwen4_batch::BudgetedKvSlabs;
 use crate::safetensors::{DType, SafetensorsArchive, TensorView};
 
-/// Most tokens per prefill pass. Larger passes share each expert among more tokens; at 512
-/// nearly every expert of a layer is used, so the gain flattens out.
-pub const PREFILL_ROWS: usize = 512;
+/// Most tokens per prefill pass, and the size of the activation scratch unless `max_seq_len` is
+/// smaller. At 512 tokens a pass already uses nearly every expert of a layer, so one of 2048
+/// reads hardly more expert weights and spreads them over 4 times the tokens.
+pub const PREFILL_ROWS: usize = 2048;
 /// Rows per indexer launch, which bounds the `[rows, max_seq_len]` score scratch.
-const INDEX_ROWS: usize = 16;
+const INDEX_ROWS: usize = 32;
 /// Most tokens per verify pass. More rows would leave the decode kernels.
 pub const MAX_VERIFY_ROWS: usize = GEMV_ROWS;
 const UPLOAD_THREADS: usize = 8;
@@ -2841,13 +2842,15 @@ pub(crate) mod tests {
         }
     }
 
-    /// No row's result depends on the other rows of its pass, so where a prompt is cut does
-    /// not matter as long as every pass runs on the tensor cores.
+    /// The recurrence advances in chunks of 16 tokens and passes only its FP32 state on, and
+    /// elsewhere no row depends on the other rows of its pass. So a prompt cut at multiples of
+    /// 16 tokens gives the same bits, as long as every pass has at least 16. Other cuts, and
+    /// shorter passes, round differently.
     #[test]
     #[ignore = "requires GB10 GPU"]
     fn nemochonk_cuda_prefill_split_is_bit_exact() {
         let opts = NemoChonkCudaOptions {
-            max_seq_len: 1024,
+            max_seq_len: (PREFILL_ROWS + 64).max(1024),
             ..Default::default()
         };
         let mut engine = NemoChonkCudaEngine::load(&realdims_dir(), opts).unwrap();
@@ -2866,8 +2869,14 @@ pub(crate) mod tests {
             (next, engine.logits().to_vec())
         };
         let whole = run(&[]);
-        assert!(run(&[300]) == whole);
-        assert!(run(&[9, 26, 90, 219]) == whole);
+        for cuts in [&[304][..], &[16, 48, 96, 224]] {
+            assert!(run(cuts) == whole, "cut at {cuts:?}");
+        }
+        let cuts = [9, 26, 90, 219];
+        let (next, logits) = run(&cuts);
+        let worst = compare(&format!("cut at {cuts:?}"), &logits, &whole.1);
+        assert!(worst < 5e-3, "cut at {cuts:?}: max |diff| {worst}");
+        assert_eq!(next, whole.0, "cut at {cuts:?}: argmax");
     }
 
     #[test]

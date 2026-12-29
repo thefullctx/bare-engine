@@ -5,14 +5,17 @@
 // with UE8M0 scales [E, rows, K / 32]: 16 bytes of nibbles share one scale byte.
 //
 // A single token runs each pair on its own. Several tokens first sort their pairs by expert into
-// jobs of up to 8, so that an expert row is read once for all of its tokens. Both give the same
-// bits.
+// jobs, so that an expert row is read once for all of its tokens. Decode and verify passes use
+// jobs of up to 8 pairs, which give the same bits as single pairs. Prefill passes use jobs of up
+// to 64 on tensor cores, which sum in another order.
 #pragma once
 
 #include "nemochonk_common.cuh"
+#include "nemochonk_dense.cuh"
 
 #define NC_MAX_EXPERTS 1024
 #define NC_JOB_PAIRS 8
+#define NC_PREFILL_JOB_PAIRS 64
 #define NC_SMALL_ALIGN 128
 
 // scores = sigmoid(logits); picks the topk largest scores + biases, best first, the lowest
@@ -54,7 +57,7 @@ struct NcJob {
 // walking all experts.
 __device__ __forceinline__ void align_small(const int* __restrict__ ids, int P, int* __restrict__ order,
                                             NcJob* __restrict__ jobs, int* __restrict__ n_jobs, int* expert,
-                                            int* opens) {
+                                            int* opens, int job_pairs) {
     const int p = threadIdx.x;
     if (p < P) expert[p] = ids[p];
     __syncthreads();
@@ -68,7 +71,7 @@ __device__ __forceinline__ void align_small(const int* __restrict__ ids, int P, 
             same += other == e;
         }
         order[at] = p;
-        opens[at] = rank % NC_JOB_PAIRS == 0;
+        opens[at] = rank % job_pairs == 0;
     }
     __syncthreads();
     if (p >= P) return;
@@ -77,18 +80,17 @@ __device__ __forceinline__ void align_small(const int* __restrict__ ids, int P, 
         job += q < at ? opens[q] : 0;
         total += opens[q];
     }
-    if (rank % NC_JOB_PAIRS == 0) jobs[job] = {expert[p], at, min(NC_JOB_PAIRS, same - rank), 0};
+    if (rank % job_pairs == 0) jobs[job] = {expert[p], at, min(job_pairs, same - rank), 0};
     if (p == 0) *n_jobs = total;
 }
 
-// Sorts P pairs by expert and cuts each expert's pairs into jobs. Writes at most
-// min(P, E + P / 8) jobs. grid 1, block 1024.
-extern "C" __global__ void __launch_bounds__(1024)
-    nemochonk_moe_align(const int* __restrict__ ids, int P, int E, int* __restrict__ order, NcJob* __restrict__ jobs,
-                        int* __restrict__ n_jobs) {
+// Sorts P pairs by expert and cuts each expert's pairs into jobs of up to `job_pairs`. Writes at
+// most min(P, E + P / job_pairs) jobs.
+__device__ __forceinline__ void align_pairs(const int* __restrict__ ids, int P, int E, int* __restrict__ order,
+                                            NcJob* __restrict__ jobs, int* __restrict__ n_jobs, int job_pairs) {
     __shared__ int count[NC_MAX_EXPERTS], cursor[NC_MAX_EXPERTS];
     if (P <= NC_SMALL_ALIGN) {
-        align_small(ids, P, order, jobs, n_jobs, count, cursor);
+        align_small(ids, P, order, jobs, n_jobs, count, cursor, job_pairs);
         return;
     }
     count[threadIdx.x] = 0;
@@ -100,7 +102,7 @@ extern "C" __global__ void __launch_bounds__(1024)
         for (int e = 0; e < E; ++e) {
             const int c = count[e];
             cursor[e] = start;
-            for (int i = 0; i < c; i += NC_JOB_PAIRS) jobs[n++] = {e, start + i, min(NC_JOB_PAIRS, c - i), 0};
+            for (int i = 0; i < c; i += job_pairs) jobs[n++] = {e, start + i, min(job_pairs, c - i), 0};
             start += c;
         }
         *n_jobs = n;
@@ -108,6 +110,21 @@ extern "C" __global__ void __launch_bounds__(1024)
     __syncthreads();
     // The order within an expert varies between runs. It does not affect any result.
     for (int p = threadIdx.x; p < P; p += blockDim.x) order[atomicAdd(&cursor[ids[p]], 1)] = p;
+}
+
+// Jobs for the scalar expert kernels. grid 1, block 1024.
+extern "C" __global__ void __launch_bounds__(1024)
+    nemochonk_moe_align(const int* __restrict__ ids, int P, int E, int* __restrict__ order, NcJob* __restrict__ jobs,
+                        int* __restrict__ n_jobs) {
+    align_pairs(ids, P, E, order, jobs, n_jobs, NC_JOB_PAIRS);
+}
+
+// Jobs of up to `job_pairs` pairs: NC_PREFILL_JOB_PAIRS for the tensor-core expert kernels.
+// grid 1, block 1024.
+extern "C" __global__ void __launch_bounds__(1024)
+    nemochonk_moe_align_n(const int* __restrict__ ids, int P, int E, int* __restrict__ order,
+                          NcJob* __restrict__ jobs, int* __restrict__ n_jobs, int job_pairs) {
+    align_pairs(ids, P, E, order, jobs, n_jobs, job_pairs);
 }
 
 // 8 E2M1 nibbles times a power-of-two scale. The magnitude bits, read as the top bits of an
@@ -236,6 +253,110 @@ NC_MXFP4_MOE(1, 3)
 NC_MXFP4_MOE(4, 2)
 NC_MXFP4_MOE(8, 2)
 #undef NC_MXFP4_MOE
+
+// Prefill experts on tensor cores: a block multiplies a job of up to 64 pairs by 64 expert rows,
+// over K in steps of 32, which is one scale block. A warp owns 32 pairs x 16 rows. An MXFP4
+// value has 2 significant bits and the exponent range of BF16, so the weights widen to BF16
+// exactly; the activations are BF16 already and the sums are FP32.
+#define NC_TR 64
+#define NC_TK 32
+#define NC_TS 40 // row stride of the shared tiles, free of bank conflicts as in the dense GEMM
+
+// Same contract as mxfp4_jobs. K is a multiple of 32 and `rows` is even. Tiles of 16 pairs that
+// a job does not fill are skipped. Every job takes this path, however small, so a pair's bits do
+// not depend on the pairs that share its job.
+__device__ __forceinline__ void mxfp4_job_tc(const bf16* x, int x_div, const NcJob* jobs, const int* n_jobs,
+                                             const int* order, const uint8_t* packed, const uint8_t* scales, bf16* y,
+                                             int rows, int K, float clamp) {
+    __shared__ __align__(16) bf16 As[2][NC_PREFILL_JOB_PAIRS * NC_TS];
+    __shared__ __align__(16) bf16 Ws[2][NC_TR * NC_TS];
+    const int j = blockIdx.y, n0 = blockIdx.x * NC_TR;
+    if (n0 >= rows || j >= *n_jobs) return;
+    const NcJob job = jobs[j];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = (warp >> 2) * 32, wn = (warp & 3) * 16;
+    // A thread stages 8 columns of one activation row and of one weight row.
+    const int tr = tid >> 2, tc = tid & 3;
+    const bool has_x = tr < job.count, has_w = n0 + tr < rows;
+    const bf16* xr = has_x ? x + (long long)(order[job.start + tr] / x_div) * K + tc * 8 : nullptr;
+    const long long wrow = (long long)job.expert * rows + n0 + tr;
+    const uint32_t* wr = reinterpret_cast<const uint32_t*>(packed + wrow * (K / 2)) + tc;
+    const uint8_t* sr = scales + wrow * (K / 32);
+
+    uint4 a;
+    uint32_t w;
+    float scale;
+    auto fetch = [&](int s) {
+        a = has_x ? *reinterpret_cast<const uint4*>(xr + s * NC_TK) : make_uint4(0, 0, 0, 0);
+        w = has_w ? __ldg(wr + s * 4) : 0u;
+        scale = has_w ? ue8m0_to_f32(__ldg(sr + s)) : 0.0f;
+    };
+    auto stage = [&](int buf) {
+        *reinterpret_cast<uint4*>(&As[buf][tr * NC_TS + tc * 8]) = a;
+        float f[8];
+        e2m1x8_to_f32(w, scale, f);
+        // The low halves of the FP32 values are zero: their high halves are the BF16 values.
+        auto pair = [&](int i) { return __byte_perm(__float_as_uint(f[i]), __float_as_uint(f[i + 1]), 0x7632); };
+        *reinterpret_cast<uint4*>(&Ws[buf][tr * NC_TS + tc * 8]) = make_uint4(pair(0), pair(2), pair(4), pair(6));
+    };
+
+    float acc[2][2][4] = {};
+    fetch(0);
+    stage(0);
+    __syncthreads();
+    const int steps = K / NC_TK;
+    for (int s = 0; s < steps; ++s) {
+        const int buf = s & 1;
+        if (s + 1 < steps) fetch(s + 1);
+        if (wm < job.count) {
+#pragma unroll
+            for (int k = 0; k < NC_TK; k += 16) {
+                uint32_t wf[4];
+                ldmatrix_x4(wf, &Ws[buf][(wn + (lane & 7) + (lane >> 4) * 8) * NC_TS + k + ((lane >> 3) & 1) * 8]);
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    if (wm + i * 16 >= job.count) continue;
+                    uint32_t af[4];
+                    ldmatrix_x4(af, &As[buf][(wm + i * 16 + (lane & 15)) * NC_TS + k + (lane >> 4) * 8]);
+#pragma unroll
+                    for (int c = 0; c < 2; ++c) mma_bf16(acc[i][c], af, wf[c * 2], wf[c * 2 + 1]);
+                }
+            }
+        }
+        if (s + 1 < steps) stage(buf ^ 1);
+        __syncthreads();
+    }
+    auto round = [&](float v) -> uint32_t { return clamp > 0.0f ? clamped_relu2(rbf(v), clamp) : f2bf(v); };
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int r = wm + i * 16 + half * 8 + (lane >> 2);
+            if (r >= job.count) continue;
+            bf16* yr = y + (long long)order[job.start + r] * rows;
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const int n = n0 + wn + c * 8 + (lane & 3) * 2;
+                if (n < rows)
+                    *reinterpret_cast<uint32_t*>(yr + n) =
+                        round(acc[i][c][half * 2]) | (round(acc[i][c][half * 2 + 1]) << 16);
+            }
+        }
+}
+
+// Arguments as in the _r4 and _r8 kernels, with jobs from nemochonk_moe_align_n.
+// grid (ceil(rows / 64), jobs), block 256.
+extern "C" __global__ void __launch_bounds__(256) nemochonk_mxfp4_moe_w1_act_tc(
+    const bf16* x, const int* ids, const NcJob* jobs, const int* n_jobs, const int* order, const uint8_t* packed,
+    const uint8_t* scales, bf16* h, int topk, int H, int D, float clamp) {
+    mxfp4_job_tc(x, topk, jobs, n_jobs, order, packed, scales, h, H, D, clamp);
+}
+
+extern "C" __global__ void __launch_bounds__(256) nemochonk_mxfp4_moe_w2_tc(
+    const bf16* h, const int* ids, const NcJob* jobs, const int* n_jobs, const int* order, const uint8_t* packed,
+    const uint8_t* scales, bf16* y, int D, int H) {
+    mxfp4_job_tc(h, 1, jobs, n_jobs, order, packed, scales, y, D, H, 0.0f);
+}
 
 // out[t] = bf16(sum_i weight_i * y[t, i]), [B, D]. grid B, block 256.
 extern "C" __global__ void nemochonk_moe_reduce_bf16(const bf16* __restrict__ y, const float* __restrict__ weights,

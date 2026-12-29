@@ -30,14 +30,23 @@ pub const MAX_GDP_V_DIM: usize = 64;
 pub const MAX_GDP_K_DIM: usize = 128;
 /// Causal convolution width.
 pub const GDP_CONV: usize = 4;
-/// Row counts up to this one run on the GEMV, larger ones on tensor cores.
+/// Row counts up to this one run on the scalar kernels, whose results do not depend on the row
+/// count. Larger ones run on tensor cores.
 pub const GEMV_ROWS: usize = 8;
 /// Bytes of [`NemoChonkKernels::argmax`]'s scratch, which must start zeroed.
 pub const ARGMAX_SCRATCH_BYTES: usize = 16;
 /// Bytes of [`MoeJobs::jobs`] per job.
 pub const MOE_JOB_BYTES: usize = 16;
 
+/// Most pairs per job of the scalar expert kernels, and of the tensor-core ones.
 const MOE_JOB_PAIRS: usize = 8;
+const MOE_PREFILL_JOB_PAIRS: usize = 64;
+/// Tokens per chunk of the tensor-core recurrence, and its dynamic shared memory
+/// (`NC_GDP_CHUNK_SMEM` in `nemochonk_gdp.cuh`), which is past the 48 KiB default limit.
+const GDP_CHUNK_ROWS: usize = 16;
+const GDP_CHUNK_SMEM: usize = 72_448;
+/// State rows of one recurrence block.
+const GDP_BLOCK_V: usize = 32;
 /// Columns that share a scale in the Q4 LM head.
 const Q4_GROUP: usize = 32;
 /// Rows (or pairs per job) that each size of the decode kernels handles.
@@ -63,7 +72,7 @@ pub const fn q4_head_bytes(vocab: usize, dim: usize) -> (usize, usize) {
     (vocab * (dim / 2), vocab * (dim / Q4_GROUP) * 2)
 }
 
-/// Most jobs [`NemoChonkKernels::moe_align`] can produce.
+/// Most jobs [`NemoChonkKernels::moe_align`] can produce, whatever the job size.
 pub fn max_moe_jobs(pairs: usize, experts: usize) -> usize {
     pairs.min(experts + pairs / MOE_JOB_PAIRS)
 }
@@ -195,25 +204,70 @@ pub struct MoeShape {
     pub hidden: usize,
 }
 
-/// Kernel size, grid rows and job buffers that run every pair of `rows` tokens. A token never
-/// picks an expert twice, so a job has at most `rows` pairs.
-fn moe_launch(jobs: Option<MoeJobs>, rows: usize, shape: MoeShape) -> (usize, u32, MoeJobs) {
-    let pairs = rows * shape.topk;
-    match jobs {
-        Some(jobs) => {
-            // The one-pair kernel does not read jobs.
-            let size = row_size(rows.max(2));
-            (size, max_moe_jobs(pairs, shape.experts) as u32, jobs)
-        }
-        None => {
-            let none = MoeJobs {
-                order: 0,
-                jobs: 0,
-                n_jobs: 0,
-            };
-            (0, pairs as u32, none)
+/// Whether passes of `rows` tokens run their experts on tensor cores. The pair sort and both
+/// expert matrices must agree on it, because it sets the job size.
+fn moe_on_tensor_cores(rows: usize, shape: MoeShape) -> bool {
+    rows > GEMV_ROWS && shape.latent.is_multiple_of(32) && shape.hidden.is_multiple_of(32)
+}
+
+/// How an expert matrix runs every pair of a pass.
+struct MoeLaunch {
+    /// Index into [`ROW_SIZES`], or `None` for the tensor-core kernel.
+    size: Option<usize>,
+    grid_jobs: u32,
+    jobs: MoeJobs,
+}
+
+impl MoeLaunch {
+    /// A token never picks an expert twice, so a job has at most `rows` pairs. `tensor_cores`
+    /// tells how `jobs` were sorted.
+    fn new(jobs: Option<MoeJobs>, rows: usize, shape: MoeShape, tensor_cores: bool) -> Self {
+        let pairs = rows * shape.topk;
+        match jobs {
+            Some(jobs) if tensor_cores => Self {
+                size: None,
+                grid_jobs: pairs.min(shape.experts + pairs / MOE_PREFILL_JOB_PAIRS) as u32,
+                jobs,
+            },
+            Some(jobs) => Self {
+                // The one-pair kernel does not read jobs.
+                size: Some(row_size(rows.max(2))),
+                grid_jobs: max_moe_jobs(pairs, shape.experts) as u32,
+                jobs,
+            },
+            None => Self {
+                size: Some(0),
+                grid_jobs: pairs as u32,
+                jobs: MoeJobs {
+                    order: 0,
+                    jobs: 0,
+                    n_jobs: 0,
+                },
+            },
         }
     }
+
+    /// The kernel and its grid for a matrix of `n` rows.
+    fn kernel(
+        &self,
+        scalar: &[*mut c_void; 3],
+        tensor_cores: *mut c_void,
+        n: usize,
+    ) -> (*mut c_void, (u32, u32)) {
+        match self.size {
+            Some(size) => (scalar[size], (blocks(n, 32), self.grid_jobs)),
+            None => (tensor_cores, (blocks(n, 64), self.grid_jobs)),
+        }
+    }
+}
+
+/// Whether the chunkwise recurrence can run `rows` tokens.
+fn gdp_in_chunks(rows: usize, snap: u64, shape: GdpShape) -> bool {
+    snap == 0
+        && rows >= GDP_CHUNK_ROWS
+        && shape.k_dim == 128
+        && shape.v_dim.is_multiple_of(GDP_BLOCK_V)
+        && (1..=4).contains(&shape.householder)
 }
 
 #[derive(Clone, Copy)]
@@ -291,6 +345,7 @@ pub struct NemoChonkKernels {
     gdp_conv_snap: *mut c_void,
     gdp_recurrence: *mut c_void,
     gdp_recurrence_snap: *mut c_void,
+    gdp_recurrence_chunk: *mut c_void,
     gdp_gated_norm: *mut c_void,
     kv_write_fp8: *mut c_void,
     kv_write_bf16: *mut c_void,
@@ -301,8 +356,11 @@ pub struct NemoChonkKernels {
     attn_bf16: *mut c_void,
     router: *mut c_void,
     moe_align: *mut c_void,
+    moe_align_n: *mut c_void,
     moe_w1: [*mut c_void; 3],
+    moe_w1_tc: *mut c_void,
     moe_w2: [*mut c_void; 3],
+    moe_w2_tc: *mut c_void,
     moe_reduce: *mut c_void,
     mtp_concat_norm: *mut c_void,
     mtp_single_add: *mut c_void,
@@ -331,6 +389,9 @@ impl NemoChonkKernels {
             let [a, b, c] = ROW_SIZES.map(|rows| get(&format!("{name}_r{rows}")));
             Ok([a?, b?, c?])
         };
+        let gdp_recurrence_chunk = get("gdp_recurrence_chunk_f32")?;
+        let op = "cuFuncSetAttribute(nemochonk_gdp_recurrence_chunk_f32)";
+        crate::kernels::set_max_dyn_smem(gdp_recurrence_chunk, GDP_CHUNK_SMEM, op)?;
         Ok(Self {
             wide_init: get("wide_init_bf16")?,
             wide_write_read: get("wide_write_read_rmsnorm_bf16")?,
@@ -344,6 +405,7 @@ impl NemoChonkKernels {
             gdp_conv_snap: get("gdp_conv1d_silu_snap_bf16")?,
             gdp_recurrence: get("gdp_recurrence_f32")?,
             gdp_recurrence_snap: get("gdp_recurrence_snap_f32")?,
+            gdp_recurrence_chunk,
             gdp_gated_norm: get("gdp_gated_rmsnorm_bf16")?,
             kv_write_fp8: get("dsa_kv_write_fp8")?,
             kv_write_bf16: get("dsa_kv_write_bf16")?,
@@ -354,8 +416,11 @@ impl NemoChonkKernels {
             attn_bf16: get("dsa_mqa_attn_bf16")?,
             router: get("router_topk_sigmoid_bias")?,
             moe_align: get("moe_align")?,
+            moe_align_n: get("moe_align_n")?,
             moe_w1: sizes("mxfp4_moe_w1_act")?,
+            moe_w1_tc: get("mxfp4_moe_w1_act_tc")?,
             moe_w2: sizes("mxfp4_moe_w2")?,
+            moe_w2_tc: get("mxfp4_moe_w2_tc")?,
             moe_reduce: get("moe_reduce_bf16")?,
             mtp_concat_norm: get("mtp_concat_norm_bf16")?,
             mtp_single_add: get("mtp_single_add_rmsnorm_bf16")?,
@@ -705,8 +770,27 @@ impl NemoChonkKernels {
     /// Advances `state [heads, v_dim, k_dim]` FP32 by `rows` tokens and writes the reads to
     /// `out [rows, heads, v_dim]`. Unless `snap` is 0, it receives the state from before each
     /// token, `[rows, heads, v_dim, k_dim]`.
+    ///
+    /// Passes of 16 or more tokens without `snap` run in chunks of 16 on tensor cores, if the
+    /// shape allows. They agree with the token-by-token kernel up to rounding. Cutting a sequence
+    /// at multiples of 16 tokens keeps its bits, if every pass still has at least 16.
     pub fn gdp_recurrence(
         &self,
+        stream: &CudaStream,
+        input: GdpIn,
+        state: u64,
+        snap: u64,
+        out: u64,
+        rows: usize,
+        shape: GdpShape,
+    ) -> Result<(), CudaError> {
+        let chunks = gdp_in_chunks(rows, snap, shape);
+        self.gdp_recurrence_on(chunks, stream, input, state, snap, out, rows, shape)
+    }
+
+    fn gdp_recurrence_on(
+        &self,
+        chunks: bool,
         stream: &CudaStream,
         input: GdpIn,
         state: u64,
@@ -729,7 +813,7 @@ impl NemoChonkKernels {
                     .all(|n| n.is_multiple_of(8)),
             || format!("gdp_recurrence: {shape:?}, stride {}", input.ld_qkv),
         )?;
-        let grid = (heads as u32, 1);
+        let grid = (heads as u32, blocks(v_dim, GDP_BLOCK_V));
         let [qkv, decay, beta, a_log, dt_bias] = [
             input.qkv,
             input.decay,
@@ -759,7 +843,12 @@ impl NemoChonkKernels {
                 k_dim,
                 v_dim,
             ];
-            return self.launch(stream, self.gdp_recurrence, grid, 256, 0, args);
+            let (func, shared) = if chunks {
+                (self.gdp_recurrence_chunk, GDP_CHUNK_SMEM)
+            } else {
+                (self.gdp_recurrence, 0)
+            };
+            return self.launch(stream, func, grid, 256, shared, args);
         }
         let snap = Arg::P(snap);
         let args = [
@@ -1084,9 +1173,24 @@ impl NemoChonkKernels {
         )
     }
 
-    /// Sorts the `rows * topk` routed pairs by expert for the grouped expert kernels.
+    /// Sorts the `rows * topk` routed pairs by expert for the grouped expert kernels:
+    /// into jobs of up to 8 for at most [`GEMV_ROWS`] rows, and of up to 64 for more. The expert
+    /// launches that read the jobs must have the same `rows` and `shape`.
     pub fn moe_align(
         &self,
+        stream: &CudaStream,
+        ids: u64,
+        out: MoeJobs,
+        rows: usize,
+        shape: MoeShape,
+    ) -> Result<(), CudaError> {
+        let tensor_cores = moe_on_tensor_cores(rows, shape);
+        self.moe_align_on(tensor_cores, stream, ids, out, rows, shape)
+    }
+
+    fn moe_align_on(
+        &self,
+        tensor_cores: bool,
         stream: &CudaStream,
         ids: u64,
         out: MoeJobs,
@@ -1096,27 +1200,51 @@ impl NemoChonkKernels {
         ensure(shape.experts <= MAX_EXPERTS, || {
             format!("moe_align: {shape:?}")
         })?;
-        self.launch(
-            stream,
-            self.moe_align,
-            (1, 1),
-            1024,
-            0,
-            [
-                Arg::P(ids),
-                int(rows * shape.topk),
-                int(shape.experts),
-                Arg::P(out.order),
-                Arg::P(out.jobs),
-                Arg::P(out.n_jobs),
-            ],
-        )
+        let (ids, pairs, experts) = (Arg::P(ids), int(rows * shape.topk), int(shape.experts));
+        let [order, jobs, n_jobs] = [out.order, out.jobs, out.n_jobs].map(Arg::P);
+        if tensor_cores {
+            let job_pairs = int(MOE_PREFILL_JOB_PAIRS);
+            let args = [ids, pairs, experts, order, jobs, n_jobs, job_pairs];
+            return self.launch(stream, self.moe_align_n, (1, 1), 1024, 0, args);
+        }
+        let args = [ids, pairs, experts, order, jobs, n_jobs];
+        self.launch(stream, self.moe_align, (1, 1), 1024, 0, args)
     }
 
     /// First expert matrix with its activation: `h [rows * topk, hidden]` from
-    /// `x [rows, latent]`. Without `jobs` every pair reads its expert separately.
+    /// `x [rows, latent]`. Without `jobs` every pair reads its expert separately. More than
+    /// [`GEMV_ROWS`] rows with `jobs` run on tensor cores, which widen the experts to BF16
+    /// without loss; fewer give each token the bits it gets alone.
     pub fn moe_w1(
         &self,
+        stream: &CudaStream,
+        x: u64,
+        ids: u64,
+        jobs: Option<MoeJobs>,
+        w1: MxExperts,
+        h: u64,
+        rows: usize,
+        shape: MoeShape,
+        clamp: f32,
+    ) -> Result<(), CudaError> {
+        let tensor_cores = moe_on_tensor_cores(rows, shape);
+        self.moe_w1_on(
+            tensor_cores,
+            stream,
+            x,
+            ids,
+            jobs,
+            w1,
+            h,
+            rows,
+            shape,
+            clamp,
+        )
+    }
+
+    fn moe_w1_on(
+        &self,
+        tensor_cores: bool,
         stream: &CudaStream,
         x: u64,
         ids: u64,
@@ -1130,11 +1258,13 @@ impl NemoChonkKernels {
         ensure(shape.latent.is_multiple_of(32) && clamp > 0.0, || {
             format!("moe_w1: {shape:?}, clamp {clamp}")
         })?;
-        let (size, grid_jobs, jobs) = moe_launch(jobs, rows, shape);
+        let launch = MoeLaunch::new(jobs, rows, shape, tensor_cores);
+        let jobs = launch.jobs;
+        let (func, grid) = launch.kernel(&self.moe_w1, self.moe_w1_tc, shape.hidden);
         self.launch(
             stream,
-            self.moe_w1[size],
-            (blocks(shape.hidden, 32), grid_jobs),
+            func,
+            grid,
             256,
             0,
             [
@@ -1166,14 +1296,32 @@ impl NemoChonkKernels {
         rows: usize,
         shape: MoeShape,
     ) -> Result<(), CudaError> {
+        let tensor_cores = moe_on_tensor_cores(rows, shape);
+        self.moe_w2_on(tensor_cores, stream, h, ids, jobs, w2, y, rows, shape)
+    }
+
+    fn moe_w2_on(
+        &self,
+        tensor_cores: bool,
+        stream: &CudaStream,
+        h: u64,
+        ids: u64,
+        jobs: Option<MoeJobs>,
+        w2: MxExperts,
+        y: u64,
+        rows: usize,
+        shape: MoeShape,
+    ) -> Result<(), CudaError> {
         ensure(shape.hidden.is_multiple_of(32), || {
             format!("moe_w2: {shape:?}")
         })?;
-        let (size, grid_jobs, jobs) = moe_launch(jobs, rows, shape);
+        let launch = MoeLaunch::new(jobs, rows, shape, tensor_cores);
+        let jobs = launch.jobs;
+        let (func, grid) = launch.kernel(&self.moe_w2, self.moe_w2_tc, shape.latent);
         self.launch(
             stream,
-            self.moe_w2[size],
-            (blocks(shape.latent, 32), grid_jobs),
+            func,
+            grid,
             256,
             0,
             [
@@ -1385,16 +1533,31 @@ mod tests {
         }
     }
 
+    const JOBS: MoeJobs = MoeJobs {
+        order: 1,
+        jobs: 2,
+        n_jobs: 3,
+    };
+
     #[test]
     fn job_bound_covers_every_split() {
         // All pairs on one expert, one pair per expert, and a mix.
         for counts in [vec![5120], vec![1; 512], vec![9, 8, 1, 0, 17]] {
             let pairs: usize = counts.iter().sum();
-            let jobs: usize = counts
-                .iter()
-                .map(|c: &usize| c.div_ceil(MOE_JOB_PAIRS))
-                .sum();
-            assert!(jobs <= max_moe_jobs(pairs, counts.len()), "{counts:?}");
+            let jobs = |size| -> usize { counts.iter().map(|c: &usize| c.div_ceil(size)).sum() };
+            let (small, large) = (jobs(MOE_JOB_PAIRS), jobs(MOE_PREFILL_JOB_PAIRS));
+            let experts = counts.len();
+            assert!(small <= max_moe_jobs(pairs, experts), "{counts:?}");
+            // The grid of the tensor-core kernels covers their jobs, and the buffers cover it.
+            let shape = MoeShape {
+                experts,
+                topk: 1,
+                latent: 32,
+                hidden: 32,
+            };
+            let grid = MoeLaunch::new(Some(JOBS), pairs, shape, true).grid_jobs as usize;
+            assert!(large <= grid, "{counts:?}");
+            assert!(grid <= max_moe_jobs(pairs, experts), "{counts:?}");
         }
     }
 
@@ -1412,20 +1575,52 @@ mod tests {
             latent: 768,
             hidden: 4096,
         };
-        let jobs = MoeJobs {
-            order: 1,
-            jobs: 2,
-            n_jobs: 3,
+        // Pairs per job, rows of the first matrix per block, and grid rows.
+        let launch = |jobs, rows, shape: MoeShape| {
+            let launch = MoeLaunch::new(jobs, rows, shape, moe_on_tensor_cores(rows, shape));
+            let pairs = launch
+                .size
+                .map_or(MOE_PREFILL_JOB_PAIRS, |size| ROW_SIZES[size]);
+            let scalar = [1, 4, 8].map(|n| n as *mut c_void);
+            let (func, grid) = launch.kernel(&scalar, 64 as *mut c_void, shape.hidden);
+            assert_eq!(func as usize, pairs);
+            (pairs, grid)
         };
-        let launch = |jobs, rows| {
-            let (size, grid, _) = moe_launch(jobs, rows, shape);
-            (ROW_SIZES[size], grid)
+        assert_eq!(launch(None, 1, shape), (1, (128, 10)));
+        assert_eq!(launch(None, 512, shape), (1, (128, 5120)));
+        assert_eq!(launch(Some(JOBS), 1, shape), (4, (128, 10)));
+        assert_eq!(launch(Some(JOBS), 4, shape), (4, (128, 40)));
+        assert_eq!(launch(Some(JOBS), 8, shape), (8, (128, 80)));
+        assert_eq!(launch(Some(JOBS), 9, shape), (64, (64, 90)));
+        assert_eq!(launch(Some(JOBS), 512, shape), (64, (64, 592)));
+        assert_eq!(launch(Some(JOBS), 2048, shape), (64, (64, 832)));
+        let odd = MoeShape {
+            latent: 760,
+            ..shape
         };
-        assert_eq!(launch(None, 1), (1, 10));
-        assert_eq!(launch(Some(jobs), 1), (4, 10));
-        assert_eq!(launch(Some(jobs), 4), (4, 40));
-        assert_eq!(launch(Some(jobs), 8), (8, 80));
-        assert_eq!(launch(Some(jobs), 512), (8, 1152));
+        assert_eq!(launch(Some(JOBS), 512, odd), (8, (128, 1152)));
+    }
+
+    #[test]
+    fn recurrence_chunks_are_for_long_plain_passes() {
+        let shape = GdpShape {
+            heads: 24,
+            k_dim: 128,
+            v_dim: 64,
+            householder: 3,
+        };
+        assert!(gdp_in_chunks(16, 0, shape) && gdp_in_chunks(2048, 0, shape));
+        assert!(!gdp_in_chunks(15, 0, shape));
+        assert!(!gdp_in_chunks(16, 1, shape));
+        for (k_dim, v_dim, householder) in [(64, 64, 3), (128, 40, 3), (128, 64, 0), (128, 64, 5)] {
+            let shape = GdpShape {
+                k_dim,
+                v_dim,
+                householder,
+                ..shape
+            };
+            assert!(!gdp_in_chunks(512, 0, shape), "{shape:?}");
+        }
     }
 
     // --- GPU ---
@@ -1837,7 +2032,8 @@ mod tests {
         }
     }
 
-    /// Tokens that share experts get the bits they get alone, whatever the job size.
+    /// Tokens that share experts get the bits they get alone, whatever the job size of the scalar
+    /// kernels. The tensor cores come close to them.
     #[test]
     #[ignore = "requires GB10 GPU"]
     fn nemochonk_grouped_experts_equal_single_tokens_bitwise() {
@@ -1907,14 +2103,183 @@ mod tests {
         };
         let single: Vec<_> = (0..most).map(|r| run(r, 1, false)).collect();
         assert!(single.iter().flatten().any(|v| *v != [0, 0]));
-        for rows in [1, 2, 3, 4, 5, 8, 12, 13, most] {
+        for rows in [1, 2, 3, 4, 5, GEMV_ROWS] {
             let got = run(0, rows, true);
             assert!(got == single[..rows].concat(), "{rows} tokens, grouped");
+        }
+        let floats = |v: &[[u8; 2]]| -> Vec<f32> {
+            let bits = v.iter().map(|&b| u16::from_le_bytes(b) as u32);
+            bits.map(|b| f32::from_bits(b << 16)).collect()
+        };
+        let mut longest: Vec<[u8; 2]> = Vec::new();
+        for rows in [most, 13, 12, 9] {
+            let got = run(0, rows, true);
+            let (_, cosine) = difference(&floats(&got), &floats(&single[..rows].concat()));
+            assert!(cosine > 0.99999, "{rows} tokens, grouped: cosine {cosine}");
+            // A token's bits do not depend on the others, as on the scalar kernels.
+            if longest.is_empty() {
+                longest = got;
+            } else {
+                assert!(got == longest[..got.len()], "{rows} tokens, tensor cores");
+            }
         }
         assert!(
             run(0, 4, false) == single[..4].concat(),
             "4 tokens, ungrouped"
         );
+    }
+
+    /// Largest absolute difference, and the cosine.
+    fn difference(got: &[f32], want: &[f32]) -> (f32, f64) {
+        assert_eq!(got.len(), want.len());
+        let (mut worst, mut gw, mut gg, mut ww) = (0f32, 0f64, 0f64, 0f64);
+        for (&g, &w) in got.iter().zip(want) {
+            assert!(g.is_finite() && w.is_finite(), "{g} vs {w}");
+            worst = worst.max((g - w).abs());
+            gw += g as f64 * w as f64;
+            gg += g as f64 * g as f64;
+            ww += w as f64 * w as f64;
+        }
+        (worst, gw / (gg * ww).sqrt())
+    }
+
+    /// Both expert matrices on tensor cores against the 8-pair kernels, with jobs that fill any
+    /// part of a tile.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_mxfp4_moe_tc_matches_scalar_r8() {
+        let g = Gpu::new();
+        let (rows, topk, latent, hidden) = (128, 10, 768, 4096);
+        // Pairs of each expert. Those past 64 also leave a second job of the rest.
+        let counts = [
+            1, 2, 3, 4, 5, 8, 9, 15, 16, 17, 24, 31, 32, 33, 40, 47, 48, 49, 56, 63, 64, 65, 128,
+            128, 100, 97, 80, 72, 20, 10, 7, 6,
+        ];
+        let shape = MoeShape {
+            experts: counts.len(),
+            topk,
+            latent,
+            hidden,
+        };
+        let pairs = rows * topk;
+        assert_eq!((shape.experts, counts.iter().sum::<usize>()), (32, pairs));
+        // Dealing each expert to consecutive tokens gives every token `topk` distinct experts.
+        let mut ids = vec![Vec::new(); rows];
+        let dealt = counts.iter().enumerate();
+        for (at, e) in dealt.flat_map(|(e, &n)| vec![e as i32; n]).enumerate() {
+            ids[at % rows].push(e);
+        }
+        let d_ids = g.upload(ids.concat().into_iter().map(i32::to_le_bytes));
+
+        let mut next = random(9);
+        let ptr = DeviceBuffer::as_device_ptr;
+        let cells = shape.experts * latent * hidden;
+        // Scales that keep the results around 1 at most, where a BF16 step is below 0.01.
+        let matrices = [117u64, 122].map(|scale| {
+            let packed = g.upload((0..cells / 2).map(|_| [next() as u8]));
+            let scales = g.upload((0..cells / 32).map(|_| [(scale + next() % 3) as u8]));
+            (packed, scales)
+        });
+        let [w1, w2] = matrices.each_ref().map(|(packed, scales)| MxExperts {
+            packed: ptr(packed),
+            scales: ptr(scales),
+        });
+        let x: Vec<f32> = (0..rows * latent)
+            .map(|_| (next() % 256) as f32 / 128.0 - 1.0)
+            .collect();
+        let d_x = g.upload_bf16(&x);
+
+        let alloc = |bytes: usize| DeviceBuffer::alloc(bytes).unwrap();
+        // Both read the same input: `h_in`, or what they write to `h` if it is 0.
+        let run = |tensor_cores: bool, h_in: u64| {
+            let (order, n_jobs) = (alloc(pairs * 4), alloc(4));
+            let records = alloc(max_moe_jobs(pairs, shape.experts) * MOE_JOB_BYTES);
+            let (h, y) = (alloc(pairs * hidden * 2), alloc(pairs * latent * 2));
+            let (st, ids, tc) = (&g.st, ptr(&d_ids), tensor_cores);
+            let jobs = MoeJobs {
+                order: ptr(&order),
+                jobs: ptr(&records),
+                n_jobs: ptr(&n_jobs),
+            };
+            g.k.moe_align_on(tc, st, ids, jobs, rows, shape).unwrap();
+            let (x, jobs) = (ptr(&d_x), Some(jobs));
+            g.k.moe_w1_on(tc, st, x, ids, jobs, w1, ptr(&h), rows, shape, 16.0)
+                .unwrap();
+            let from = if h_in == 0 { ptr(&h) } else { h_in };
+            g.k.moe_w2_on(tc, st, from, ids, jobs, w2, ptr(&y), rows, shape)
+                .unwrap();
+            let n = i32::from_le_bytes(g.download::<4>(&n_jobs)[0]) as usize;
+            (h, g.download_bf16(&y), n)
+        };
+        let (h_scalar, y_scalar, scalar_jobs) = run(false, 0);
+        let (h, y, jobs) = run(true, ptr(&h_scalar));
+        let split = |size: usize| counts.iter().map(|n| n.div_ceil(size)).sum::<usize>();
+        assert_eq!((scalar_jobs, jobs), (split(8), split(64)));
+        let (h_scalar, h) = (g.download_bf16(&h_scalar), g.download_bf16(&h));
+        for (label, got, want) in [("w1_act", &h, &h_scalar), ("w2", &y, &y_scalar)] {
+            let (worst, cosine) = difference(got, want);
+            eprintln!("{label}: max |diff| {worst:.6}, cosine {cosine:.8}");
+            assert!(worst <= 1e-2, "{label}: max |diff| {worst}");
+            assert!(cosine > 0.99999, "{label}: cosine {cosine}");
+        }
+    }
+
+    /// The chunkwise recurrence against the token-by-token one, for whole chunks and with a
+    /// partial last one.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_gdp_chunk_matches_serial() {
+        let g = Gpu::new();
+        let shape = GdpShape {
+            heads: 24,
+            k_dim: 128,
+            v_dim: 64,
+            householder: 3,
+        };
+        let (heads, channels, most) = (shape.heads, shape.conv_dim(), 128);
+        let mut next = random(10);
+        let mut noise = |n: usize, low: f32, high: f32| -> Vec<f32> {
+            let unit = (0..n).map(|_| (next() % 65536) as f32 / 65536.0);
+            unit.map(|u| low + (high - low) * u).collect()
+        };
+        let ptr = DeviceBuffer::as_device_ptr;
+        let ld_gates = heads * (1 + shape.householder);
+        let d_qkv = g.upload_bf16(&noise(most * channels, -1.0, 1.0));
+        let d_gates = g.upload_bf16(&noise(most * ld_gates, -2.0, 2.0));
+        let floats = |v: Vec<f32>| g.upload(v.into_iter().map(f32::to_le_bytes));
+        // Heads that forget within a few tokens, and heads that hardly forget.
+        let (a_log, dt_bias) = (
+            floats(noise(heads, -4.0, 1.0)),
+            floats(noise(heads, -3.0, 0.0)),
+        );
+        let start = noise(heads * shape.v_dim * shape.k_dim, -0.5, 0.5);
+        let input = GdpIn {
+            qkv: ptr(&d_qkv),
+            ld_qkv: channels,
+            decay: ptr(&d_gates),
+            beta: ptr(&d_gates) + (heads * 2) as u64,
+            ld_gates,
+            a_log: ptr(&a_log),
+            dt_bias: ptr(&dt_bias),
+        };
+        for rows in [most, 73] {
+            let run = |chunks: bool| {
+                let state = floats(start.clone());
+                let out = DeviceBuffer::alloc(rows * shape.out_dim() * 2).unwrap();
+                let (to, st) = (ptr(&out), &g.st);
+                g.k.gdp_recurrence_on(chunks, st, input, ptr(&state), 0, to, rows, shape)
+                    .unwrap();
+                let state = g.download(&state).into_iter().map(f32::from_le_bytes);
+                (g.download_bf16(&out), state.collect::<Vec<f32>>())
+            };
+            assert!(gdp_in_chunks(rows, 0, shape));
+            let (serial, chunk) = (run(false), run(true));
+            for (label, got, want) in [("o", &chunk.0, &serial.0), ("state", &chunk.1, &serial.1)] {
+                let (worst, cosine) = difference(got, want);
+                eprintln!("{rows} rows, {label}: max |diff| {worst:.6}, cosine {cosine:.8}");
+                assert!(worst < 5e-3, "{rows} rows, {label}: max |diff| {worst}");
+            }
+        }
     }
 
     #[test]
