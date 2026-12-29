@@ -43,6 +43,15 @@ pub enum BatchStep {
     },
 }
 
+/// Output of one single-lane speculative round (tokens predicted after `anchor`, plus counters).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaneSpecStep {
+    pub tokens: Vec<u32>,
+    pub drafted: u64,
+    pub accepted: u64,
+    pub rounds: u64,
+}
+
 /// Fixed NemoChonk per-lane recurrent and KV geometry.
 #[derive(Clone, Copy, Debug)]
 pub struct LaneGeometry {
