@@ -11,9 +11,12 @@ pub mod lookup;
 pub mod lora;
 pub mod model_engine;
 pub mod muse_glimmer;
+pub mod nemochonk_cache;
 pub mod nemochonk_config;
+pub mod nemochonk_kv;
 pub mod nemochonk_protocol;
 pub mod nemochonk_ref;
+pub mod nemochonk_v2;
 pub mod nemochonk_weights;
 pub mod prefix_cache;
 pub mod qwen3_moe;
@@ -68,6 +71,10 @@ pub use muse_glimmer::{
     render_muse_glimmer_chat, MuseGlimmerBinding, MuseGlimmerChatOptions, MuseGlimmerConfig, MuseGlimmerEngine,
     MuseGlimmerLayerNames,
 };
+pub use nemochonk_cache::{
+    checkpoint_fingerprint as nemochonk_checkpoint_fingerprint, NemoChonkCacheStats, NemoChonkPrefixCache,
+    NemoChonkSnapshot,
+};
 pub use nemochonk_config::{
     is_nemochonk_dir, parse_hybrid_layer_pattern, NemoChonkBlockSpec, NemoChonkConfig, NemoChonkDsaConfig,
     NemoChonkFfnKind, NemoChonkGdpConfig, NemoChonkInspect, NemoChonkMixerKind, NemoChonkMoeConfig,
@@ -76,6 +83,14 @@ pub use nemochonk_config::{
 pub use nemochonk_protocol::{
     dumps_python, render_nemochonk_prompt_tokens, sampling_defaults, NemoChonkChatMessage, NemoChonkChatOptions,
     NemoChonkReasoningEffort, NemoChonkStreamEvent, NemoChonkStreamParser, NemoChonkToolCall,
+};
+pub use nemochonk_kv::{
+    dsa_kv_row_bytes, indexer_k_row_bytes, NemoChonkGdpSnapshot, NemoChonkGdpStates, NemoChonkKvLayout,
+    NemoChonkKvSlabs, NEMOCHONK_PAGE_TOKENS,
+};
+pub use nemochonk_v2::{
+    nemochonk_compat_spec, nemochonk_mutable_state_bytes, nemochonk_raw_page_bytes, NemoChonkCompatIdentity,
+    NemoChonkGpuDevice, NemoChonkHybridAdapter, NemoChonkStateDevice,
 };
 pub use nemochonk_weights::{
     FfnViews, MixerViews, NemoChonkDenseFfnViews, NemoChonkDsaViews, NemoChonkExpertViews, NemoChonkGdpViews,
