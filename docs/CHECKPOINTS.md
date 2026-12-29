@@ -62,8 +62,12 @@ requires the exact execution mode (`--mode exact`) and a matching runtime build.
 | Qwen3.5 | single-lane | FP8 E4M3 (calibrated) + GDN/MTP mutable state | `crates/bare-model/src/qwen35/v2_adapter.rs` | live |
 | Qwen3-MoE | single-lane | BF16 | `crates/bare-model/src/qwen3_moe_v2.rs` | live |
 | Inkling-2 Loop | single-lane (`--batch-lanes 1`, target-only and DSpark) | BF16 | `crates/bare-model/src/inkling2_v2.rs` | live |
+| NemoChonk-Nano-95B-A7B | single-lane | 64-token immutable pages over 8 DSA FP8 KV + 8 FP8 indexer planes (`337,920 B/page` raw); mutable 32-layer GDP conv+SSM state (`~27.1 MiB`) + optional MTP state + sampler state | `crates/bare-model/src/nemochonk_v2.rs` | live |
 
-All five model families implement `HybridPageSource` and `V2Store`. Muse Glimmer
+All six model families implement `HybridPageSource` and `V2Store`. NemoChonk
+restore calls `commit_through` before scatter under `--vmm-shrink`
+(`crates/bare-model/src/nemochonk_v2.rs`); the stored page is padded up to a
+4,096-byte multiple. Muse Glimmer
 also spills a prompt-boundary snapshot after reasoning turns, so clients that omit
 reasoning blocks still get an SSD hit across restarts. Inkling-2 multi-lane
 (`--batch-lanes 2..=8`) uses a separate paged KV pool and does not expose
