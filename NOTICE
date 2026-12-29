@@ -2,7 +2,7 @@ BARE — Blackwell Accelerated Runtime Engine
 Copyright 2026 thefullctx and BARE contributors
 https://github.com/thefullctx/bare-engine
 
-BARE v0.13.0 is distributed under the BARE Community License 1.0 (LICENSE).
+BARE v0.14.0 is distributed under the BARE Community License 1.0 (LICENSE).
 It incorporates BARE code previously distributed under the Apache License,
 Version 2.0. See LICENSE-APACHE for those terms. Earlier grants remain in
 effect.
