@@ -247,6 +247,7 @@ impl Loaded {
                 draft_depth: opts.use_mtp.then_some(NEMOCHONK_MTP_DEPTH),
                 prefix_cache_bytes: l1_bytes(opts.prefix_slots),
                 prefix_store: None,
+                codrafter: None,
             },
         )?;
         attach_shortlist(&mut engine, dir, opts)?;

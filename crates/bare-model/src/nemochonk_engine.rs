@@ -5,19 +5,28 @@
 //! verify pass, then answers the following steps from it for as long as they feed back the
 //! predicted tokens. The verify pass is committed only as far as it was consumed, so the engine
 //! can stop or change course after any token. The output is that of plain decoding, bit for bit.
+//!
+//! With the suffix co-drafter on, each round first looks for a draft in the text so far. Only if
+//! there is none does the MTP drafter run. Both kinds of draft are verified the same way.
 
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use bare_cuda::vmm::{vmm_disabled_by_env, VmmSlabStats};
 use bare_cuda::DeviceBuffer;
 
+use crate::codrafter::WorkspaceSuffixIndex;
 use crate::engine::GenOutput;
 use crate::model_engine::{generate_stream_after, BareModelEngine};
 use crate::nemochonk_cache::{checkpoint_fingerprint, NemoChonkPrefixCache, NemoChonkSnapshot};
+use crate::nemochonk_codrafter::{
+    NemoChonkCoDrafter, NemoChonkCoDrafterConfig, NemoChonkCoDrafterStats,
+};
 use crate::nemochonk_config::NemoChonkConfig;
-use crate::nemochonk_cuda::{NemoChonkCudaEngine, NemoChonkCudaOptions, PREFILL_ROWS};
+use crate::nemochonk_cuda::{
+    NemoChonkCudaEngine, NemoChonkCudaOptions, MAX_VERIFY_ROWS, PREFILL_ROWS,
+};
 use crate::nemochonk_kv::{NemoChonkGdpSnapshot, NemoChonkKvLayout, NEMOCHONK_PAGE_TOKENS};
 use crate::nemochonk_mtp::{
     accepted_drafts, verify_row, DraftHeadRef, NemoChonkMtpDrafter, Q4DraftHead, MAX_DRAFT_DEPTH,
@@ -36,9 +45,11 @@ use crate::tekken::TekkenTokenizer;
 const EOS_TOKEN_ID: u32 = 2;
 /// The kernels are built for sm_121a.
 const SM_ARCH_CODE: u32 = 1210;
+/// Context tokens per suffix query, the longest match the indexes know.
+const SUFFIX_CONTEXT: usize = 16;
 
 pub struct NemoChonkEngineOptions {
-    /// `verify_rows` and `extra_resident_bytes` are set for the drafter.
+    /// `verify_rows` and `extra_resident_bytes` are set for the drafters.
     pub cuda: NemoChonkCudaOptions,
     /// Load the MTP drafter if the checkpoint has one.
     pub load_mtp: bool,
@@ -49,6 +60,9 @@ pub struct NemoChonkEngineOptions {
     pub prefix_cache_bytes: usize,
     /// Checkpoint store behind the prefix snapshots.
     pub prefix_store: Option<V2Store>,
+    /// Draft from repeated text before asking the MTP drafter, or without one. Its
+    /// `max_draft_len` raises the rows per verify pass, whose memory is allocated at load.
+    pub codrafter: Option<NemoChonkCoDrafterConfig>,
 }
 
 impl Default for NemoChonkEngineOptions {
@@ -59,11 +73,51 @@ impl Default for NemoChonkEngineOptions {
             draft_depth: None,
             prefix_cache_bytes: 0,
             prefix_store: None,
+            codrafter: None,
         }
     }
 }
 
-/// Drafting totals since the engine was loaded.
+/// Tokens a verify pass must take: the anchor and the longest draft of either drafter, or none
+/// without a drafter. `mtp_depth` is 0 without the MTP drafter.
+fn planned_verify_rows(mtp_depth: usize, codrafter: Option<&NemoChonkCoDrafterConfig>) -> usize {
+    match codrafter.filter(|c| c.enabled) {
+        Some(c) => mtp_depth
+            .max(c.max_draft_len)
+            .saturating_add(1)
+            .min(MAX_VERIFY_ROWS),
+        None if mtp_depth > 0 => mtp_depth + 1,
+        None => 0,
+    }
+}
+
+/// `anchor`, which follows `prefix`, and up to `max_drafts` tokens that may come next. `None` if
+/// the co-drafter knows none. `vocab` guards against an index made with another tokenizer.
+fn suffix_draft(
+    codrafter: &mut NemoChonkCoDrafter,
+    prefix: &[u32],
+    anchor: u32,
+    max_drafts: usize,
+    vocab: usize,
+) -> Option<Vec<u32>> {
+    let mut context = [anchor; SUFFIX_CONTEXT];
+    let tail = &prefix[prefix.len().saturating_sub(SUFFIX_CONTEXT - 1)..];
+    context[..tail.len()].copy_from_slice(tail);
+    let drafts = codrafter.propose(&context[..tail.len() + 1], max_drafts)?;
+    let valid = drafts.iter().take_while(|&&t| (t as usize) < vocab);
+    let tokens: Vec<u32> = std::iter::once(anchor).chain(valid.copied()).collect();
+    (tokens.len() > 1).then_some(tokens)
+}
+
+/// Where the drafts of a round come from.
+enum Draft {
+    /// The anchor and the co-drafter's tokens.
+    Suffix(Vec<u32>),
+    /// This many tokens of the MTP drafter, which has not run yet.
+    Mtp(usize),
+}
+
+/// MTP drafting totals since the engine was loaded.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NemoChonkMtpStats {
     pub drafted_tokens: u64,
@@ -129,6 +183,12 @@ pub struct NemoChonkEngine {
     drafter: Option<NemoChonkMtpDrafter>,
     tokenizer: TekkenTokenizer,
     depth: usize,
+    /// Most tokens per verify pass.
+    verify_rows: usize,
+    /// Only present while enabled. Its session index holds the tokens of `prefix`.
+    codrafter: Option<NemoChonkCoDrafter>,
+    /// Kept here too, so that it outlives changes of the co-drafter.
+    workspace: Option<Arc<WorkspaceSuffixIndex>>,
     /// At most one of `shortlist` and `q4_head` is set.
     shortlist: Option<DeviceBuffer>,
     q4_head: Option<Q4DraftHead>,
@@ -173,10 +233,10 @@ impl NemoChonkEngine {
         let with_mtp = depth > 0;
         let max_seq_len = opts.cuda.max_seq_len;
         let mut cuda = opts.cuda;
-        cuda.verify_rows = 0;
+        let verify_rows = planned_verify_rows(depth, opts.codrafter.as_ref());
+        cuda.verify_rows = verify_rows;
         if with_mtp {
             let paged = cuda.use_vmm_kv && !vmm_disabled_by_env();
-            cuda.verify_rows = 1 + depth;
             cuda.extra_resident_bytes +=
                 NemoChonkMtpDrafter::planned_bytes(model_dir, max_seq_len, paged)?;
         }
@@ -195,6 +255,12 @@ impl NemoChonkEngine {
             drafter,
             tokenizer,
             depth,
+            verify_rows,
+            codrafter: opts
+                .codrafter
+                .filter(|c| c.enabled)
+                .map(NemoChonkCoDrafter::new),
+            workspace: None,
             shortlist: None,
             q4_head: None,
             fingerprint,
@@ -228,6 +294,32 @@ impl NemoChonkEngine {
 
     pub fn mtp_stats(&self) -> NemoChonkMtpStats {
         self.stats
+    }
+
+    /// Turns the suffix co-drafter on, with fresh stats, or off. The output of greedy decoding
+    /// does not depend on it. Drafts are limited to the verify rows allocated at load, so an
+    /// engine loaded without any drafter cannot draft; see [`NemoChonkEngineOptions::codrafter`].
+    pub fn set_codrafter(&mut self, cfg: Option<NemoChonkCoDrafterConfig>) {
+        self.codrafter = cfg.filter(|c| c.enabled).map(|cfg| {
+            let mut codrafter = NemoChonkCoDrafter::new(cfg);
+            codrafter.set_workspace(self.workspace.clone());
+            codrafter.observe_tokens(&self.prefix);
+            codrafter
+        });
+    }
+
+    /// Lets the co-drafter, now or once it is turned on, also draft from workspace files.
+    pub fn set_workspace_suffix_index(&mut self, ws: Option<Arc<WorkspaceSuffixIndex>>) {
+        if let Some(codrafter) = &mut self.codrafter {
+            codrafter.set_workspace(ws.clone());
+        }
+        self.workspace = ws;
+    }
+
+    /// All zero while the co-drafter is off.
+    pub fn codrafter_stats(&self) -> NemoChonkCoDrafterStats {
+        let codrafter = self.codrafter.as_ref();
+        codrafter.map_or_else(Default::default, NemoChonkCoDrafter::stats)
     }
 
     /// Attention cache memory of the target and the drafter.
@@ -319,14 +411,65 @@ impl NemoChonkEngine {
         }
     }
 
-    /// Tokens to draft when at most `outputs` more predictions are useful. The first token of a
-    /// sequence, or after a restore, has no hidden state to draft from.
-    fn draft_len(&self, outputs: usize) -> usize {
-        let room = self.target.max_seq_len() - self.prefix.len();
-        if self.drafter.is_none() || !self.target.has_prediction() {
-            return 0;
+    /// Whether a verify pass can hold a draft of the co-drafter.
+    fn can_codraft(&self) -> bool {
+        self.codrafter.is_some() && self.verify_rows >= 2
+    }
+
+    /// Appends consumed tokens to the sequence.
+    fn extend_prefix(&mut self, tokens: &[u32]) {
+        self.prefix.extend(tokens);
+        if let Some(codrafter) = &mut self.codrafter {
+            codrafter.observe_tokens(tokens);
         }
-        self.depth.min(outputs.min(room).saturating_sub(1))
+    }
+
+    /// Forgets the tokens of the sequence.
+    fn clear_prefix(&mut self) {
+        self.prefix.clear();
+        if let Some(codrafter) = &mut self.codrafter {
+            codrafter.reset_session();
+        }
+    }
+
+    /// How to draft after `anchor` when at most `outputs` more predictions are useful, or `None`
+    /// to decode plainly. Expects a settled state.
+    fn plan_draft(&mut self, anchor: u32, outputs: usize) -> Option<Draft> {
+        // The anchor takes a row of the cache too.
+        let room = self.target.max_seq_len() - self.prefix.len();
+        let most = outputs.min(room).saturating_sub(1);
+        let (rows, vocab) = (self.verify_rows, self.target.vocab_size());
+        if let Some(codrafter) = self.codrafter.as_mut().filter(|_| rows >= 2) {
+            let most = most.min(rows - 1);
+            if let Some(tokens) = suffix_draft(codrafter, &self.prefix, anchor, most, vocab) {
+                return Some(Draft::Suffix(tokens));
+            }
+        }
+        // The first token of a sequence, or after a restore, has no hidden state to draft from.
+        let depth = self.depth.min(most);
+        let ready = self.drafter.is_some() && self.target.has_prediction();
+        (ready && depth > 0).then_some(Draft::Mtp(depth))
+    }
+
+    /// The anchor and the drafts to verify after it, and whether they are the co-drafter's.
+    fn draft_tokens(&mut self, anchor: u32, draft: Draft) -> Result<(Vec<u32>, bool), String> {
+        match draft {
+            Draft::Suffix(tokens) => Ok((tokens, true)),
+            Draft::Mtp(depth) => {
+                let mut tokens = vec![anchor];
+                tokens.extend(self.draft(anchor, depth)?);
+                Ok((tokens, false))
+            }
+        }
+    }
+
+    /// Counts a round for the drafter it came from.
+    fn record_round(&mut self, codrafted: bool, drafted: usize, accepted: usize) {
+        match &mut self.codrafter {
+            // It counted its drafted tokens itself.
+            Some(codrafter) if codrafted => codrafter.record_accepted(accepted),
+            _ => self.stats.record(drafted, accepted),
+        }
     }
 
     fn draft(&mut self, anchor: u32, depth: usize) -> Result<Vec<u32>, String> {
@@ -348,7 +491,7 @@ impl NemoChonkEngine {
             if let Some(drafter) = &mut e.drafter {
                 drafter.prefill_sync(&[token], e.target.last_hidden_device_ptr())?;
             }
-            e.prefix.push(token);
+            e.extend_prefix(&[token]);
             Ok(next)
         })
     }
@@ -371,11 +514,11 @@ impl NemoChonkEngine {
     }
 
     /// Generates up to `max_new_tokens` after `prompt`, reusing what [`Self::prepare_prompt`]
-    /// finds, and speculating if the drafter is loaded. `on_tokens` may return `false` to stop.
+    /// finds, and speculating if there is a drafter. `on_tokens` may return `false` to stop.
     ///
     /// Greedy output equals plain decoding token for token. Sampled tokens follow the target's
     /// distribution exactly, penalties and truncations included, but a seed draws other tokens
-    /// than it would without the drafter.
+    /// than it would without the drafters.
     pub fn generate_speculative(
         &mut self,
         prompt: &[u32],
@@ -388,7 +531,7 @@ impl NemoChonkEngine {
         }
         let started = Instant::now();
         let (resident, rest) = prompt.split_at(self.prepare_prompt(prompt)?);
-        if sampling.is_greedy() || self.drafter.is_none() {
+        if sampling.is_greedy() || !(self.drafter.is_some() || self.can_codraft()) {
             return generate_stream_after(
                 self,
                 resident,
@@ -431,8 +574,7 @@ impl NemoChonkEngine {
             open = on_tokens(&[next]) && next != EOS_TOKEN_ID && limit > 1;
         }
         while open && self.prefix.len() < self.target.max_seq_len() {
-            let depth = self.draft_len(limit - generated.len());
-            if depth == 0 {
+            let Some(draft) = self.plan_draft(next, limit - generated.len()) else {
                 self.plain_step(next)?;
                 let logits = self.target.logits();
                 let probs = scratch.target_probs(sampling, logits, vocab, &history, &[]);
@@ -441,12 +583,11 @@ impl NemoChonkEngine {
                 generated.push(next);
                 open = on_tokens(&[next]) && next != EOS_TOKEN_ID && generated.len() < limit;
                 continue;
-            }
-            let (tokens, rows) = self.guarded(|e| {
-                let mut tokens = vec![next];
-                tokens.extend(e.draft(next, depth)?);
+            };
+            let (tokens, codrafted, rows) = self.guarded(|e| {
+                let (tokens, codrafted) = e.draft_tokens(next, draft)?;
                 let rows = e.target.forward_verify_batch(&tokens)?;
-                Ok((tokens, rows))
+                Ok((tokens, codrafted, rows))
             })?;
             let (mut used, mut accepted) = (0, 0);
             for logits in &rows {
@@ -463,8 +604,8 @@ impl NemoChonkEngine {
                 }
             }
             self.guarded(|e| e.commit(&tokens[..used]))?;
-            self.prefix.extend(&tokens[..used]);
-            self.stats.record(depth, accepted);
+            self.extend_prefix(&tokens[..used]);
+            self.record_round(codrafted, tokens.len() - 1, accepted);
         }
         let decode_ms = decode.elapsed().as_secs_f64() * 1000.0;
         let decode_tok_s = if generated.len() > 1 && decode_ms > 0.0 {
@@ -626,7 +767,7 @@ impl NemoChonkEngine {
     fn begin_restore(&mut self) {
         self.round = None;
         self.round_logits.take();
-        self.prefix.clear();
+        self.clear_prefix();
         self.pages.reset_all();
         self.broken = true;
     }
@@ -644,7 +785,8 @@ impl NemoChonkEngine {
         });
         match adopted {
             Ok(tokens) => {
-                self.prefix = tokens;
+                self.clear_prefix();
+                self.extend_prefix(&tokens);
                 self.broken = false;
                 Ok(())
             }
@@ -697,7 +839,7 @@ impl BareModelEngine for NemoChonkEngine {
         self.broken = true;
         self.round = None;
         self.round_logits.take();
-        self.prefix.clear();
+        self.clear_prefix();
         self.pages.reset_all();
         self.target.reset_caches()?;
         if let Some(drafter) = &mut self.drafter {
@@ -730,7 +872,7 @@ impl BareModelEngine for NemoChonkEngine {
                 if let Some(drafter) = &mut e.drafter {
                     drafter.prefill_sync(chunk, e.target.hiddens_device_ptr())?;
                 }
-                e.prefix.extend(chunk);
+                e.extend_prefix(chunk);
             }
             next.ok_or_else(|| "prefill made no prediction".into())
         })
@@ -744,24 +886,22 @@ impl BareModelEngine for NemoChonkEngine {
     fn greedy_step(&mut self, token: u32, remaining: usize) -> Result<u32, String> {
         if let Some(next) = self.round.as_mut().and_then(|round| round.advance(token)) {
             self.round_logits.take();
-            self.prefix.push(token);
+            self.extend_prefix(&[token]);
             return Ok(next);
         }
         self.settle()?;
-        let depth = self.draft_len(remaining);
-        if depth == 0 {
-            return self.plain_step(token);
-        }
         self.target.check(&[token])?;
+        let Some(draft) = self.plan_draft(token, remaining) else {
+            return self.plain_step(token);
+        };
         self.guarded(|e| {
-            let drafts = e.draft(token, depth)?;
-            let tokens: Vec<u32> = std::iter::once(token).chain(drafts).collect();
+            let (tokens, codrafted) = e.draft_tokens(token, draft)?;
             let greedy = e.target.forward_verify_greedy(&tokens)?;
             let round = Round::new(token, &tokens[1..], greedy);
-            e.stats.record(depth, round.tokens.len() - 1);
+            e.record_round(codrafted, tokens.len() - 1, round.tokens.len() - 1);
             let next = round.next[0];
             e.round = Some(round);
-            e.prefix.push(token);
+            e.extend_prefix(&[token]);
             Ok(next)
         })
     }
@@ -934,6 +1074,167 @@ pub(crate) mod tests {
         assert_eq!(stats.mean_accepted_per_round(), 1.5);
     }
 
+    fn suffix_config(max_draft_len: usize) -> NemoChonkCoDrafterConfig {
+        NemoChonkCoDrafterConfig {
+            enabled: true,
+            max_draft_len,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn nemochonk_verify_rows_fit_the_longest_draft() {
+        let off = NemoChonkCoDrafterConfig::default();
+        assert!(NemoChonkEngineOptions::default().codrafter.is_none());
+        assert_eq!(planned_verify_rows(0, None), 0);
+        assert_eq!(planned_verify_rows(0, Some(&off)), 0);
+        for depth in 1..=MAX_DRAFT_DEPTH {
+            assert_eq!(planned_verify_rows(depth, None), depth + 1);
+            assert_eq!(planned_verify_rows(depth, Some(&off)), depth + 1);
+        }
+        assert_eq!(planned_verify_rows(0, Some(&suffix_config(2))), 3);
+        assert_eq!(planned_verify_rows(3, Some(&suffix_config(2))), 4);
+        assert_eq!(planned_verify_rows(3, Some(&suffix_config(5))), 6);
+        for long in [MAX_DRAFT_DEPTH, MAX_VERIFY_ROWS, usize::MAX] {
+            let rows = planned_verify_rows(3, Some(&suffix_config(long)));
+            assert_eq!(rows, MAX_VERIFY_ROWS);
+        }
+    }
+
+    #[test]
+    fn nemochonk_suffix_drafts_start_with_the_anchor_once() {
+        let prefix: Vec<u32> = (0..30).chain(0..5).collect();
+        let mut codrafter = NemoChonkCoDrafter::new(suffix_config(7));
+        codrafter.observe_tokens(&prefix);
+        let mut draft = |prefix: &[u32], anchor, most, vocab| {
+            suffix_draft(&mut codrafter, prefix, anchor, most, vocab)
+        };
+        assert_eq!(draft(&prefix, 5, 3, 512), Some(vec![5, 6, 7, 8]));
+        assert_eq!(draft(&prefix, 5, 0, 512), None);
+        // The anchor counts for the match: 4 was never followed by 9.
+        assert_eq!(draft(&prefix, 9, 3, 512), None);
+        // Tokens the target does not know end the draft.
+        assert_eq!(draft(&prefix, 5, 3, 8), Some(vec![5, 6, 7]));
+        assert_eq!(draft(&prefix, 5, 3, 6), None);
+        // Contexts shorter than the query window, and none at all.
+        assert_eq!(draft(&[0, 1], 2, 2, 512), Some(vec![2, 3, 4]));
+        assert_eq!(draft(&[], 2, 2, 512), None);
+    }
+
+    /// A stand-in for the target: mostly periodic, so that drafts hit, but broken up by a
+    /// dependence on the position, so that they also miss.
+    fn toy_logits(history: &[u32]) -> Vec<f32> {
+        let (n, last) = (history.len(), history[history.len() - 1]);
+        let mut logits = vec![0.0; 8];
+        logits[((last + 1) % 6) as usize] = 2.0;
+        if n % 11 == 0 {
+            logits[7] = 3.0;
+        }
+        logits
+    }
+
+    /// The co-drafted round loop of the engine on [`toy_logits`]. `verify` consumes the rows
+    /// after the anchor and the drafts, given the tokens before, and returns what follows them.
+    fn codrafted(
+        prompt: &[u32],
+        outputs: usize,
+        mut verify: impl FnMut(&[u32], &[u32], Vec<Vec<f32>>) -> Vec<u32>,
+    ) -> (Vec<u32>, NemoChonkCoDrafterStats) {
+        let mut codrafter = NemoChonkCoDrafter::new(suffix_config(7));
+        let (&anchor, prefix) = prompt.split_last().unwrap();
+        let (mut anchor, mut prefix) = (anchor, prefix.to_vec());
+        codrafter.observe_tokens(&prefix);
+        let end = prompt.len() + outputs;
+        while prefix.len() + 1 < end {
+            let most = (end - prefix.len() - 2).min(MAX_VERIFY_ROWS - 1);
+            let tokens = suffix_draft(&mut codrafter, &prefix, anchor, most, 8);
+            let tokens = tokens.unwrap_or_else(|| vec![anchor]);
+            let rows = (1..=tokens.len())
+                .map(|n| toy_logits(&[&prefix, &tokens[..n]].concat()))
+                .collect();
+            let next = verify(&prefix, &tokens, rows);
+            assert_eq!(next[..next.len() - 1], tokens[1..next.len()]);
+            codrafter.record_accepted(next.len() - 1);
+            prefix.extend(&tokens[..next.len()]);
+            codrafter.observe_tokens(&tokens[..next.len()]);
+            anchor = next[next.len() - 1];
+        }
+        prefix.push(anchor);
+        (prefix, codrafter.stats())
+    }
+
+    fn argmax(logits: &[f32]) -> u32 {
+        let best = (0..logits.len()).max_by(|&a, &b| logits[a].total_cmp(&logits[b]));
+        best.unwrap() as u32
+    }
+
+    #[test]
+    fn nemochonk_codrafted_greedy_rounds_equal_plain_decoding() {
+        let mut want = vec![0, 1, 2];
+        while want.len() < 203 {
+            want.push(argmax(&toy_logits(&want)));
+        }
+        let (got, stats) = codrafted(&want[..3], 200, |_, tokens, rows| {
+            let greedy = rows.iter().map(|row| argmax(row)).collect();
+            Round::new(tokens[0], &tokens[1..], greedy).next
+        });
+        assert_eq!(got, want);
+        assert!(stats.accepted_tokens > 0, "{stats:?}");
+        assert!(stats.accepted_tokens < stats.drafted_tokens, "{stats:?}");
+    }
+
+    /// Two sampled tokens, the first of which the co-drafter drafts, have the target's joint
+    /// distribution.
+    #[test]
+    fn nemochonk_codrafted_samples_follow_the_target() {
+        const RUNS: usize = 100_000;
+        let sampling = SamplingParams {
+            temperature: 1.0,
+            ..Default::default()
+        };
+        let prompt = [0, 1, 2, 3, 4, 5, 0, 1, 2];
+        let mut scratch = SamplingScratch::default();
+        let mut rng = Rng::from_seed(Some(11));
+        let mut counts = [[0usize; 8]; 8];
+        let mut accepted = 0;
+        for _ in 0..RUNS {
+            let (got, stats) = codrafted(&prompt, 2, |prefix, tokens, rows| {
+                let history = sampling.history(prefix);
+                let mut next = Vec::new();
+                for (i, row) in rows.iter().enumerate() {
+                    let draft = tokens.get(i + 1).copied();
+                    let probs = scratch.target_probs(&sampling, row, 8, &history, &[]);
+                    next.push(verify_row(probs, draft, &mut rng));
+                    if draft != Some(next[i]) {
+                        break;
+                    }
+                }
+                next
+            });
+            counts[got[9] as usize][got[10] as usize] += 1;
+            accepted += stats.accepted_tokens;
+        }
+        assert!(accepted > 0);
+        let softmax = |history: &[u32]| {
+            let exp: Vec<f64> = toy_logits(history)
+                .iter()
+                .map(|&l| f64::from(l).exp())
+                .collect();
+            let sum: f64 = exp.iter().sum();
+            exp.iter().map(|e| e / sum).collect::<Vec<_>>()
+        };
+        let first = softmax(&prompt);
+        for (a, row) in counts.iter().enumerate() {
+            let second = softmax(&[&prompt[..], &[a as u32]].concat());
+            for (b, &count) in row.iter().enumerate() {
+                let p = first[a] * second[b];
+                let sigma = (p * (1.0 - p) / RUNS as f64).sqrt();
+                let got = count as f64 / RUNS as f64;
+                assert!((got - p).abs() < 5.0 * sigma, "{a} {b}: {got} for {p}");
+            }
+        }
+    }
+
     /// Everything `load` reads on the host, and the checkpoint layout against the caches'.
     #[test]
     #[ignore = "requires the synthetic checkpoint"]
@@ -1036,6 +1337,52 @@ pub(crate) mod tests {
             stats.mean_accepted_per_round()
         );
         assert!(stats.accepted_tokens > 0, "no draft was ever accepted");
+    }
+
+    /// The co-drafter changes no token, alone or before the MTP drafter, which stays in step.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_engine_codrafter_is_lossless_realdims() {
+        let mut plain = load(false, 0);
+        let greedy = SamplingParams::default();
+        let top1 = SamplingParams {
+            temperature: 1.0,
+            top_k: 1,
+            seed: Some(3),
+            ..Default::default()
+        };
+        for load_mtp in [false, true] {
+            let opts = NemoChonkEngineOptions {
+                cuda: NemoChonkCudaOptions {
+                    max_seq_len: 1024,
+                    ..Default::default()
+                },
+                load_mtp,
+                codrafter: Some(suffix_config(7)),
+                ..Default::default()
+            };
+            let dir = realdims_dir();
+            let tokenizer = synth_tokenizer(&dir);
+            let mut engine = NemoChonkEngine::load_with_tokenizer(&dir, tokenizer, opts).unwrap();
+            assert_eq!(engine.has_mtp(), load_mtp);
+            for n in [1, 7, 60, 530, 1000] {
+                let prompt = prompt(n);
+                engine.set_workspace_suffix_index(None);
+                let want = generate(&mut plain, &prompt, &greedy);
+                assert_eq!(generate(&mut engine, &prompt, &greedy), want, "{n}");
+                // An index of the answer itself, which makes drafts that are accepted.
+                let text = [&prompt[..], &want].concat();
+                let index = Arc::new(WorkspaceSuffixIndex::build(&[text]));
+                engine.set_workspace_suffix_index(Some(index));
+                for sampling in [&greedy, &top1] {
+                    assert_eq!(generate(&mut engine, &prompt, sampling), want, "{n}");
+                }
+            }
+            let stats = engine.codrafter_stats();
+            eprintln!("mtp={load_mtp}: {stats:?}, {:?}", engine.mtp_stats());
+            assert!(stats.accepted_tokens > 0, "no draft was ever accepted");
+            assert!(load_mtp || engine.mtp_stats().rounds == 0);
+        }
     }
 
     /// Drafting with the Q4 head changes no token, with and without captured graphs, and also
