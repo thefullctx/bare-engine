@@ -3,7 +3,7 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 
-use bare_cuda::dflash2_kernels::{Dflash2Kernels, SampledSelectParams, SAMPLED_IO_FLAGS, SAMPLED_IO_Q, SAMPLED_IO_WORDS};
+use bare_cuda::dflash2_kernels::{Dflash2Kernels, SampledSelectParams, SAMPLED_IO_FLAGS, SAMPLED_IO_Q, SAMPLED_IO_WORDS, SAMPLED_IO_K32_WORDS, SAMPLED_IO_K32_FLAGS, SAMPLED_IO_K32_Q};
 use bare_cuda::dspark_kernels::DsparkKernels;
 use bare_cuda::{CudaError, CudaGraphExec, DeviceBuffer};
 use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
@@ -19,6 +19,7 @@ use crate::sampling::{Rng, SamplingParams, SparseProposal, TokenHistory};
 
 const CTX_PREFILL_BATCH: usize = 1024;
 const TOPK_CHUNKS: usize = 64;
+#[cfg(test)]
 const TOP_K: usize = 16;
 /// Largest vocabulary the two-stage top-16 covers (64 chunks x 256 threads x 16 slots).
 const MAX_TOPK_VOCAB: usize = TOPK_CHUNKS * 256 * 16;
@@ -27,11 +28,13 @@ pub(crate) const DFLASH_UPLOAD_SLAB_BYTES: usize = 4 << 20;
 #[derive(Debug, Clone, Deserialize)]
 struct RawRopeParams {
     rope_type: Option<String>,
-    rope_theta: f32,
+    rope_theta: Option<f32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct RawDflashSubConfig {
+    tap_mode: Option<String>,
+    arch: Option<String>,
     block_size: usize,
     conv_group_size: usize,
     conv_kernel_size: usize,
@@ -58,7 +61,13 @@ struct RawDflash2Config {
     num_key_value_heads: usize,
     head_dim: usize,
     rms_norm_eps: f32,
-    rope_parameters: RawRopeParams,
+    rope_parameters: Option<RawRopeParams>,
+    rope_theta: Option<f32>,
+    architectures: Option<Vec<String>>,
+    model_type: Option<String>,
+    max_window_layers: Option<usize>,
+    use_sliding_window: Option<bool>,
+    no_rope_layers: Option<Vec<usize>>,
     sliding_window: usize,
     vocab_size: usize,
     dflash_config: RawDflashSubConfig,
@@ -66,8 +75,11 @@ struct RawDflash2Config {
 
 #[derive(Debug, Clone)]
 pub struct DFlash2Config {
+    pub is_causal: bool,
+    pub tap_mode: Option<String>,
+    nemo_attention_supported: bool,
     qwen_attention_supported: bool,
-    qwen_bias_free_swiglu: bool,
+    bias_free_swiglu: bool,
     pub hidden_size: usize,
     pub intermediate_size: usize,
     pub num_hidden_layers: usize,
@@ -127,7 +139,12 @@ fn qwen_dflash_config_accepts_five_taps_without_softcap() {
 fn qwen_dflash_rejects_unsupported_attention_semantics() {
     let source = std::path::PathBuf::from(std::env::var_os("BARE_QWEN35_DFLASH2").unwrap());
     let archive = SafetensorsArchive::open(source.join("model.safetensors")).unwrap();
-    let temp = std::env::temp_dir().join(format!("qwen-dflash-config-{}", std::process::id()));
+    check_qwen_negative_cases(&archive);
+}
+
+#[cfg(test)]
+fn check_qwen_negative_cases(archive: &SafetensorsArchive) {
+    let temp = std::env::temp_dir().join(format!("qwen-dflash-config-{}-{:?}", std::process::id(), std::thread::current().id()));
     std::fs::create_dir(&temp).unwrap();
     for (field, invalid) in [
         ("/hidden_act", serde_json::json!("gelu")),
@@ -141,7 +158,7 @@ fn qwen_dflash_rejects_unsupported_attention_semantics() {
         *cfg.pointer_mut(field).unwrap() = invalid;
         std::fs::write(temp.join("config.json"), cfg.to_string()).unwrap();
         let config = DFlash2Config::from_dir(&temp).unwrap();
-        assert!(config.validate_qwen(&archive).is_err(), "accepted {field}");
+        assert!(config.validate_qwen(archive).is_err(), "accepted {field}");
     }
     std::fs::remove_file(temp.join("config.json")).unwrap();
     std::fs::remove_dir(temp).unwrap();
@@ -149,7 +166,7 @@ fn qwen_dflash_rejects_unsupported_attention_semantics() {
 
 impl DFlash2Config {
     pub(crate) fn validate_qwen(&self, archive: &SafetensorsArchive) -> Result<(), String> {
-        if !self.qwen_bias_free_swiglu {
+        if !self.bias_free_swiglu {
             return Err("Qwen DFlash2 requires hidden_act=silu and attention_bias=false".into());
         }
         let h = self.hidden_size;
@@ -175,6 +192,35 @@ impl DFlash2Config {
         {
             return Err("unsupported Qwen3.8-27B DFlash2 configuration".into());
         }
+        self.validate_tensors(archive)
+    }
+
+    pub(crate) fn validate_nemochonk(&self, archive: &SafetensorsArchive) -> Result<(), String> {
+        if !self.bias_free_swiglu || !self.is_causal || !self.nemo_attention_supported
+            || self.tap_mode.as_deref() != Some("readout")
+            || self.target_layer_ids != [5, 21, 39, 57, 72]
+            || (self.hidden_size, self.intermediate_size, self.vocab_size, self.num_hidden_layers)
+                != (3072, 6144, 262144, 5)
+            || (self.num_attention_heads, self.num_key_value_heads, self.head_dim) != (16, 2, 128)
+            || (self.block_size, self.mask_token_id, self.sliding_window) != (16, 999, 2048)
+            || (self.conv_group_size, self.conv_kernel_size, self.selector_rank, self.selector_top_k)
+                != (16, 2, 256, 32)
+            || self.rope_theta != 10000.0 || self.rms_norm_eps != 1e-6
+            || self.final_logit_softcapping.unwrap_or_default() != 0.
+        {
+            return Err("unsupported NemoChonk DFlash2 configuration".into());
+        }
+        if archive.len() != 81 {
+            return Err(format!("expected 81 NemoChonk tensors, found {}", archive.len()));
+        }
+        self.validate_tensors(archive)
+    }
+
+    fn validate_tensors(&self, archive: &SafetensorsArchive) -> Result<(), String> {
+        let (h, inter) = (self.hidden_size, self.intermediate_size);
+        let q = self.num_attention_heads * self.head_dim;
+        let kv = self.num_key_value_heads * self.head_dim;
+        let conv = 4 * (h / self.conv_group_size);
         let check = |name: &str, shape: &[usize]| {
             let view = archive.get(name)?;
             view.expect_dtype(crate::DType::BF16)?;
@@ -194,22 +240,38 @@ impl DFlash2Config {
                 ("post_attention_layernorm.weight", &[h]),
                 ("self_attn.q_norm.weight", &[128]),
                 ("self_attn.k_norm.weight", &[128]),
-                ("self_attn.q_proj.weight", &[4096, h]),
-                ("self_attn.k_proj.weight", &[1024, h]),
-                ("self_attn.v_proj.weight", &[1024, h]),
-                ("self_attn.o_proj.weight", &[h, 4096]),
+                ("self_attn.q_proj.weight", &[q, h]),
+                ("self_attn.k_proj.weight", &[kv, h]),
+                ("self_attn.v_proj.weight", &[kv, h]),
+                ("self_attn.o_proj.weight", &[h, q]),
                 ("mlp.gate_proj.weight", &[inter, h]),
                 ("mlp.up_proj.weight", &[inter, h]),
                 ("mlp.down_proj.weight", &[h, inter]),
                 ("attention_conv.base_kernel", &[2, 2, h]),
                 ("mlp_conv.base_kernel", &[2, 2, h]),
-                ("attention_conv.kernel_projection.weight", &[1280, h]),
-                ("mlp_conv.kernel_projection.weight", &[1280, h]),
+                ("attention_conv.kernel_projection.weight", &[conv, h]),
+                ("mlp_conv.kernel_projection.weight", &[conv, h]),
             ] {
                 check(&format!("layers.{i}.{name}"), shape)?;
             }
         }
         Ok(())
+    }
+
+    fn check_active_block_size(&self, size: usize) -> Result<(), String> {
+        if !(2..=self.block_size).contains(&size) || (!self.is_causal && size != self.block_size) {
+            return Err("DFlash2 block must fit the checkpoint and truncation requires causal attention".into());
+        }
+        Ok(())
+    }
+
+    // (penalty flags, probabilities, total words). Preserve the legacy 264-word ABI.
+    fn sampled_layout(&self) -> (usize, usize, usize) {
+        match (self.selector_top_k, self.block_size) {
+            (32, _) => (SAMPLED_IO_K32_FLAGS, SAMPLED_IO_K32_Q, SAMPLED_IO_K32_WORDS),
+            (16, 10..) => (16, 16 + 16 * 16, 16 + 32 * 16),
+            _ => (SAMPLED_IO_FLAGS, SAMPLED_IO_Q, SAMPLED_IO_WORDS),
+        }
     }
 
     /// Arena sizes shared by startup planning and allocation. Quantization adds
@@ -284,7 +346,7 @@ impl DFlash2Config {
             .and_then(|n| n.checked_add(base))
             .and_then(|n| n.checked_add(if fp8 { extra } else { 0 }))
             // pos, tree selector output, draft tokens and sampled selector I/O.
-            .and_then(|n| n.checked_add((1 + 24 + self.block_size + SAMPLED_IO_WORDS) * 4))
+            .and_then(|n| n.checked_add((1 + 24 + self.block_size + self.sampled_layout().2) * 4))
             .ok_or_else(|| "DFlash2 device size overflow".into())
     }
 
@@ -311,13 +373,29 @@ impl DFlash2Config {
             .map_err(|e| format!("failed to read {}: {e}", cfg_path.display()))?;
         let raw: RawDflash2Config = serde_json::from_str(&text)
             .map_err(|e| format!("failed to parse {}: {e}", cfg_path.display()))?;
+        Self::from_raw(raw)
+    }
+
+    fn from_raw(raw: RawDflash2Config) -> Result<Self, String> {
+        let rope = raw.rope_parameters.as_ref();
+        let rope_theta = rope.and_then(|r| r.rope_theta).or(raw.rope_theta)
+            .ok_or("missing DFlash2 rope_theta")?;
+        let sliding = raw.layer_types.len() == raw.num_hidden_layers
+            && raw.layer_types.iter().all(|kind| kind == "sliding_attention")
+            && rope.and_then(|r| r.rope_type.as_deref()).unwrap_or("default") == "default";
         Ok(Self {
-            qwen_bias_free_swiglu: raw.hidden_act.as_deref() == Some("silu")
-                && raw.attention_bias == Some(false),
-            qwen_attention_supported: raw.is_causal == Some(false)
-                && raw.layer_types.len() == raw.num_hidden_layers
-                && raw.layer_types.iter().all(|kind| kind == "sliding_attention")
-                && raw.rope_parameters.rope_type.as_deref() == Some("default"),
+            is_causal: raw.is_causal.unwrap_or(false),
+            tap_mode: raw.dflash_config.tap_mode,
+            bias_free_swiglu: raw.hidden_act.as_deref().unwrap_or("silu") == "silu"
+                && !raw.attention_bias.unwrap_or(false),
+            qwen_attention_supported: raw.is_causal == Some(false) && sliding,
+            nemo_attention_supported: sliding
+                && raw.architectures.as_ref().is_some_and(|a| a == &["DFlash2DraftModel"])
+                && raw.model_type.as_deref() == Some("qwen3")
+                && raw.use_sliding_window == Some(true)
+                && raw.max_window_layers == Some(5)
+                && raw.no_rope_layers.is_none_or(|v| v.is_empty())
+                && raw.dflash_config.arch.as_deref() == Some("A"),
             conv_kernel_size: raw.dflash_config.conv_kernel_size,
             hidden_size: raw.hidden_size,
             intermediate_size: raw.intermediate_size,
@@ -326,7 +404,7 @@ impl DFlash2Config {
             num_key_value_heads: raw.num_key_value_heads,
             head_dim: raw.head_dim,
             rms_norm_eps: raw.rms_norm_eps,
-            rope_theta: raw.rope_parameters.rope_theta,
+            rope_theta,
             sliding_window: raw.sliding_window,
             vocab_size: raw.vocab_size,
             block_size: raw.dflash_config.block_size,
@@ -466,10 +544,11 @@ pub struct DFlash2Engine {
     /// Where the decode loops leave each verified proposal for `bare xray`.
     pub tap: crate::xray::Tap,
     // Destroy executable graphs before releasing their modules and buffers.
-    draft_graphs: [Option<CudaGraphExec>; 9],
+    draft_graphs: [Option<CudaGraphExec>; 17],
     /// Draft graphs ending in the tree selector (`draft_tree`), by block size.
     tree_draft_graphs: [Option<CudaGraphExec>; 9],
     pub cfg: DFlash2Config,
+    active_block_size: usize,
     d2k: Dflash2Kernels,
     dk: DsparkKernels,
     _arena: UnifiedArena,
@@ -644,6 +723,18 @@ impl DFlash2Engine {
         Self::load_for_lane(dir, engine, guard, max_seq_len, &mut None)
     }
 
+    /// Limit subsequent draft calls without resizing buffers or changing checkpoint geometry.
+    /// The anchor counts as one row. Graphs are cached separately by actual block size.
+    pub fn set_active_block_size(&mut self, size: usize) -> Result<(), String> {
+        self.cfg.check_active_block_size(size)?;
+        self.active_block_size = size;
+        Ok(())
+    }
+
+    pub fn draft_len(&self) -> usize {
+        self.active_block_size - 1
+    }
+
     pub(crate) fn load_for_lane(
         dir: &Path,
         engine: &dyn SpecTargetEngine,
@@ -678,12 +769,12 @@ impl DFlash2Engine {
             ));
         }
         let cfg = DFlash2Config::from_dir(dir)?;
-        if !(2..=8).contains(&cfg.block_size) {
-            return Err(format!("DFlash2 block_size must be in 2..=8, got {}", cfg.block_size));
+        if !(2..=16).contains(&cfg.block_size) {
+            return Err(format!("DFlash2 block_size must be in 2..=16, got {}", cfg.block_size));
         }
-        if cfg.selector_rank != 256 || cfg.selector_top_k != TOP_K {
+        if cfg.selector_rank != 256 || !matches!(cfg.selector_top_k, 16 | 32) {
             return Err(format!(
-                "DFlash2 expects selector_rank=256 and selector_top_k=16, got {} and {}",
+                "DFlash2 expects selector_rank=256 and selector_top_k in [16,32], got {} and {}",
                 cfg.selector_rank, cfg.selector_top_k
             ));
         }
@@ -699,7 +790,15 @@ impl DFlash2Engine {
         let inter = cfg.intermediate_size;
         let blk = cfg.block_size;
         let valid_vocab_size = match engine {
-            DraftTarget::Spec(e) => e.vocab_size(),
+            DraftTarget::Spec(e) => {
+                if e.model_type() == "mistral_large5" || cfg.is_causal || cfg.tap_mode.as_deref() == Some("readout") {
+                    cfg.validate_nemochonk(&archive)?;
+                    if e.vocab_size() != cfg.vocab_size {
+                        return Err("NemoChonk target vocabulary mismatch".into());
+                    }
+                }
+                e.vocab_size()
+            }
             DraftTarget::Qwen(e, _) => {
                 cfg.validate_qwen(&archive)?;
                 crate::BareModelEngine::vocab_size(e)
@@ -707,7 +806,7 @@ impl DFlash2Engine {
         };
         if valid_vocab_size > MAX_TOPK_VOCAB {
             return Err(format!(
-                "DFlash2 top-16 covers at most {MAX_TOPK_VOCAB} vocabulary entries, target has {valid_vocab_size}"
+                "DFlash2 selector covers at most {MAX_TOPK_VOCAB} vocabulary entries, target has {valid_vocab_size}"
             ));
         }
         if cfg.vocab_size < valid_vocab_size || cfg.vocab_size > i32::MAX as usize {
@@ -913,7 +1012,7 @@ impl DFlash2Engine {
         let mask_embed = alloc(h * 2)?;
         let pos_buf = DeviceBuffer::alloc_managed(4).map_err(|e| e.to_string())?;
         let tree_out_buf = DeviceBuffer::alloc_managed(24 * 4).map_err(|e| e.to_string())?;
-        let sampled_io = DeviceBuffer::alloc_managed(SAMPLED_IO_WORDS * 4).map_err(|e| e.to_string())?;
+        let sampled_io = DeviceBuffer::alloc_managed(cfg.sampled_layout().2 * 4).map_err(|e| e.to_string())?;
         let mut draft_toks_buf = DeviceBuffer::alloc_managed(blk * 4).map_err(|e| e.to_string())?;
         unsafe {
             draft_toks_buf.as_host_slice_mut::<i32>()[0] = cfg.mask_token_id as i32;
@@ -980,14 +1079,15 @@ impl DFlash2Engine {
         let m_draft = blk - 1;
         let logits_f32 = alloc(m_draft * valid_vocab_size * 4)?;
         let h_proj_bf16 = alloc(m_draft * cfg.selector_rank * 2)?;
-        let topk_s1_vals = alloc(m_draft * TOPK_CHUNKS * TOP_K * 4)?;
-        let topk_s1_ids = alloc(m_draft * TOPK_CHUNKS * TOP_K * 4)?;
-        let topk_vals = alloc(m_draft * TOP_K * 4)?;
-        let topk_ids = alloc(m_draft * TOP_K * 4)?;
-        let sel_scores_f32 = alloc(m_draft * TOP_K * 4)?;
+        let topk_s1_vals = alloc(m_draft * TOPK_CHUNKS * cfg.selector_top_k * 4)?;
+        let topk_s1_ids = alloc(m_draft * TOPK_CHUNKS * cfg.selector_top_k * 4)?;
+        let topk_vals = alloc(m_draft * cfg.selector_top_k * 4)?;
+        let topk_ids = alloc(m_draft * cfg.selector_top_k * 4)?;
+        let sel_scores_f32 = alloc(m_draft * cfg.selector_top_k * 4)?;
 
         Ok(Self {
             tap: Default::default(),
+            active_block_size: blk,
             draft_graphs: std::array::from_fn(|_| None),
             tree_draft_graphs: std::array::from_fn(|_| None),
             tree_out_buf,
@@ -1055,14 +1155,14 @@ impl DFlash2Engine {
         {
             return Err("shortlist target geometry differs from the drafter".into());
         }
-        if token_ids.len() < TOP_K
+        if token_ids.len() < self.cfg.selector_top_k
             || token_ids.windows(2).any(|pair| pair[0] >= pair[1])
             || token_ids
                 .last()
                 .is_none_or(|&id| id as usize >= self.valid_vocab_size)
         {
             return Err(
-                "shortlist requires at least 16 strictly ascending in-vocabulary IDs".into(),
+                "shortlist requires at least selector_top_k strictly ascending in-vocabulary IDs".into(),
             );
         }
         let len = token_ids.len();
@@ -1160,7 +1260,7 @@ impl DFlash2Engine {
         if repeats == 0 {
             return Err("draft benchmark requires at least one replay".into());
         }
-        let block = steps.clamp(1, self.cfg.block_size - 1) + 1;
+        let block = steps.clamp(1, self.draft_len()) + 1;
         self.launch_draft_graph(DraftTarget::Spec(target), anchor, pos, block)?;
         let graph = self.draft_graphs[block].as_ref().ok_or("draft graph is unavailable")?;
         let stream = target.stream();
@@ -1267,7 +1367,7 @@ impl DFlash2Engine {
         }
         engine.ctx().set_current().map_err(|e| e.to_string())?;
         for k in steps {
-            let blk = k.clamp(1, self.cfg.block_size - 1) + 1;
+            let blk = k.clamp(1, self.draft_len()) + 1;
             self.ensure_draft_graph(DraftTarget::Spec(engine), blk)?;
         }
         Ok(())
@@ -1542,7 +1642,7 @@ impl DFlash2Engine {
 
             const NUM_SPLITS: i32 = 8;
             self.d2k
-                .attn_flash_splitk_window(
+                .attn_flash_splitk_window_with_options(
                     stream,
                     self.blk_q,
                     self.k_ctx_caches[i],
@@ -1561,6 +1661,7 @@ impl DFlash2Engine {
                     self.blk_attn_part_l,
                     self.ctx_ring_len as i32,
                     matches!(engine, DraftTarget::Qwen(..)),
+                    self.cfg.is_causal,
                 )
                 .map_err(|e| e.to_string())?;
             self.dk
@@ -1769,22 +1870,27 @@ impl DFlash2Engine {
         )
         .map_err(|e| e.to_string())?;
 
-        self.d2k
-            .topk16(
-                stream,
-                self.topk_vals,
-                self.topk_ids,
-                self.topk_s1_vals,
-                self.topk_s1_ids,
-                self.logits_f32,
-                m_draft,
-                vocab,
-                TOPK_CHUNKS as i32,
-            )
-            .map_err(|e| e.to_string())?;
+        let topk = if self.cfg.selector_top_k == 32 {
+            Dflash2Kernels::topk32
+        } else {
+            Dflash2Kernels::topk16
+        };
+        topk(
+            &self.d2k,
+            stream,
+            self.topk_vals,
+            self.topk_ids,
+            self.topk_s1_vals,
+            self.topk_s1_ids,
+            self.logits_f32,
+            m_draft,
+            vocab,
+            TOPK_CHUNKS as i32,
+        )
+        .map_err(|e| e.to_string())?;
         if let Some(head) = &self.shortlist {
             self.d2k.remap_shortlist_topk(
-                stream, self.topk_ids, head.ids.as_device_ptr(), vocab, m_draft * TOP_K as i32,
+                stream, self.topk_ids, head.ids.as_device_ptr(), vocab, m_draft * self.cfg.selector_top_k as i32,
             ).map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -1827,7 +1933,7 @@ impl DFlash2Engine {
                     op: "run_draft_block_backbone",
                 });
             }
-            self.d2k.select_step(
+            self.d2k.select_step_with_options(
                 stream,
                 self.draft_toks_buf.as_device_ptr(),
                 self.sel_scores_f32,
@@ -1839,6 +1945,7 @@ impl DFlash2Engine {
                 self.cfg.final_logit_softcapping.unwrap_or(0.0),
                 (blk - 1) as i32,
                 self.valid_vocab_size as i32,
+                self.cfg.selector_top_k,
             )
         }).map_err(|e| launch_error.unwrap_or_else(|| e.to_string()))?;
         self.draft_graphs[blk] = Some(graph);
@@ -1888,7 +1995,7 @@ impl DFlash2Engine {
         start_pos: usize,
         draft_steps: usize,
     ) -> Result<Vec<u32>, String> {
-        let k_steps = draft_steps.clamp(1, self.cfg.block_size - 1);
+        let k_steps = draft_steps.clamp(1, self.draft_len());
         let blk = k_steps + 1;
         self.launch_draft_graph(engine, anchor_tok, start_pos, blk)?;
 
@@ -1908,7 +2015,7 @@ impl DFlash2Engine {
 
     #[cfg(test)]
     pub(crate) fn test_candidates(&self) -> Vec<i32> {
-        let mut bytes = vec![0; 7 * TOP_K * 4];
+        let mut bytes = vec![0; self.draft_len() * self.cfg.selector_top_k * 4];
         bare_cuda::copy_from_device_sync(&mut bytes, self.topk_ids).unwrap();
         bytes
             .as_chunks::<4>()
@@ -1920,6 +2027,9 @@ impl DFlash2Engine {
 
     fn ensure_tree_draft_graph(&mut self, engine: &dyn SpecTargetEngine, blk: usize) -> Result<(), String> {
         self.check_shortlist_source(engine)?;
+        if blk > 8 || self.cfg.selector_top_k != 16 {
+            return Err("tree drafting requires block <= 8 and selector_top_k=16".into());
+        }
         if self.tree_draft_graphs[blk].is_some() {
             return Ok(());
         }
@@ -1962,7 +2072,7 @@ impl DFlash2Engine {
         steps: impl IntoIterator<Item = usize>,
     ) -> Result<(), String> {
         for k in steps {
-            let blk = k.clamp(1, self.cfg.block_size - 1) + 1;
+            let blk = k.clamp(1, self.draft_len()) + 1;
             self.ensure_tree_draft_graph(engine, blk)?;
         }
         Ok(())
@@ -1978,7 +2088,7 @@ impl DFlash2Engine {
         start_pos: usize,
         draft_steps: usize,
     ) -> Result<DraftTree, String> {
-        let k_steps = draft_steps.clamp(1, self.cfg.block_size - 1);
+        let k_steps = draft_steps.clamp(1, self.draft_len());
         let blk = k_steps + 1;
         self.ensure_tree_draft_graph(engine, blk)?;
         unsafe {
@@ -2015,7 +2125,7 @@ impl DFlash2Engine {
         sampling: &SamplingParams,
         rng: &mut Rng,
     ) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
-        let (tokens, q) = self.draft_block_sampled_sparse(
+        let (tokens, q) = self.draft_block_sampled_candidates(
             engine,
             anchor_tok,
             start_pos,
@@ -2025,13 +2135,19 @@ impl DFlash2Engine {
             rng,
         )?;
         let n = self.valid_vocab_size;
-        Ok((tokens, q.iter().map(|q| q.to_dense(n)).collect()))
+        Ok((tokens, q.iter().map(|pairs| {
+            let mut row = vec![0.0; n];
+            for &(id, p) in pairs {
+                row[id as usize] += p;
+            }
+            row
+        }).collect()))
     }
 
-    /// Sampled draft block with sparse proposals. Step `s` scores its 16 selector
+    /// Sampled draft block with sparse proposals. Step `s` scores its selector
     /// candidates conditioned on the token sampled at step `s - 1` (the anchor at `s = 0`)
     /// and folds the target's penalties (`history` plus the block's own earlier samples),
-    /// `top_k < 16`, temperature and `top_p` into its proposal `q`, so `q` tracks the
+    /// `top_k`, temperature and `top_p` into its proposal `q`, so `q` tracks the
     /// target `p` closely. Any normalized `q` keeps speculative rejection sampling exact.
     /// Returns the block (anchor first) and one proposal per draft token.
     #[allow(clippy::too_many_arguments)]
@@ -2045,9 +2161,44 @@ impl DFlash2Engine {
         history: &TokenHistory,
         rng: &mut Rng,
     ) -> Result<(Vec<u32>, Vec<SparseProposal>), String> {
-        let k_steps = draft_steps.clamp(1, self.cfg.block_size - 1).min(8);
+        self.sample_rows(engine, anchor_tok, start_pos, draft_steps, sampling, history, rng, sparse_row)
+    }
+
+    /// Compact full-width proposal rows for selectors wider than SparseProposal's capacity.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn draft_block_sampled_candidates(
+        &mut self,
+        engine: &dyn SpecTargetEngine,
+        anchor_tok: u32,
+        start_pos: usize,
+        draft_steps: usize,
+        sampling: &SamplingParams,
+        history: &TokenHistory,
+        rng: &mut Rng,
+    ) -> Result<(Vec<u32>, Vec<Vec<(u32, f32)>>), String> {
+        self.sample_rows(engine, anchor_tok, start_pos, draft_steps, sampling, history, rng,
+            |ids, q, vocab| Ok(ids.iter().zip(q)
+                .filter(|&(&id, &p)| (id as usize) < vocab && p > 0.0)
+                .map(|(&id, &p)| (id as u32, p)).collect()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sample_rows<T>(
+        &mut self,
+        engine: &dyn SpecTargetEngine,
+        anchor_tok: u32,
+        start_pos: usize,
+        draft_steps: usize,
+        sampling: &SamplingParams,
+        history: &TokenHistory,
+        rng: &mut Rng,
+        row: impl Fn(&[i32], &[f32], usize) -> Result<T, String>,
+    ) -> Result<(Vec<u32>, Vec<T>), String> {
+        let k_steps = draft_steps.clamp(1, self.draft_len());
+        let width = self.cfg.selector_top_k;
+        let (flags_offset, q_offset, _) = self.cfg.sampled_layout();
         let blk = k_steps + 1;
-        // The greedy draft graph computes the backbone, the 16 candidates per step and a
+        // The greedy draft graph computes the backbone, the candidates per step and a
         // greedy chain; the sampled selector below replaces that chain.
         self.ensure_draft_graph(DraftTarget::Spec(engine), blk)?;
         // The previous draft was synchronized before its outputs were read.
@@ -2058,12 +2209,12 @@ impl DFlash2Engine {
             for u in &mut io[..k_steps] {
                 *u = rng.next_f32();
             }
-            io[SAMPLED_IO_FLAGS..SAMPLED_IO_FLAGS + k_steps * TOP_K].fill(0.0);
+            io[flags_offset..flags_offset + k_steps * width].fill(0.0);
         }
         let stream = engine.stream();
         self.draft_graphs[blk].as_ref().unwrap().launch(stream).map_err(|e| e.to_string())?;
-        let mut ids = [0i32; 8 * TOP_K];
-        let ids = &mut ids[..k_steps * TOP_K];
+        let mut ids = [0i32; 15 * 32];
+        let ids = &mut ids[..k_steps * width];
         let read_ids = |ids: &mut [i32]| {
             stream.synchronize().map_err(|e| e.to_string())?;
             // SAFETY: i32 is plain data and the synchronized draft initialized these slots.
@@ -2074,7 +2225,7 @@ impl DFlash2Engine {
         if penalties {
             read_ids(ids)?;
             unsafe {
-                let flags = &mut self.sampled_io.as_host_slice_mut::<f32>()[SAMPLED_IO_FLAGS..];
+                let flags = &mut self.sampled_io.as_host_slice_mut::<f32>()[flags_offset..];
                 for (slot, &id) in flags.iter_mut().zip(ids.iter()) {
                     *slot = f32::from_bits(u32::from(history.state(id as u32)));
                 }
@@ -2083,14 +2234,14 @@ impl DFlash2Engine {
         let params = SampledSelectParams {
             temperature: sampling.temperature,
             top_p: sampling.top_p,
-            top_k: sampling.top_k.min(TOP_K) as i32,
+            top_k: sampling.top_k.min(width) as i32,
             presence: sampling.presence_penalty,
             repetition: sampling.repetition_penalty,
             vocab: self.valid_vocab_size as i32,
             codebook_rows: self.cfg.vocab_size as i32,
         };
         self.d2k
-            .select_step_sampled(
+            .select_step_sampled_with_options(
                 stream,
                 self.draft_toks_buf.as_device_ptr(),
                 self.sampled_io.as_device_ptr(),
@@ -2102,6 +2253,8 @@ impl DFlash2Engine {
                 self.cfg.final_logit_softcapping.unwrap_or(0.0),
                 k_steps as i32,
                 params,
+                width,
+                flags_offset == 16,
             )
             .map_err(|e| e.to_string())?;
         if penalties {
@@ -2114,33 +2267,24 @@ impl DFlash2Engine {
             if toks[..blk].iter().any(|&t| t as usize >= self.valid_vocab_size) {
                 return Err("invalid DFlash2 sampled selector result".into());
             }
-            let q = &self.sampled_io.as_host_slice::<f32>()[SAMPLED_IO_Q..];
-            sparse_proposals(&toks[..blk], ids, q, self.valid_vocab_size)
+            let q = &self.sampled_io.as_host_slice::<f32>()[q_offset..];
+            let rows = ids.chunks_exact(width).zip(q.chunks_exact(width))
+                .map(|(ids, probs)| row(ids, probs, self.valid_vocab_size))
+                .collect::<Result<Vec<_>, _>>()?;
+            (toks[..blk].iter().map(|&id| id as u32).collect(), rows)
         };
         Ok((tokens, proposals))
     }
 }
 
-/// Splits the sampled selector's outputs into the draft block and one
-/// [`SparseProposal`] per step; padding ids and dropped candidates carry no mass.
-fn sparse_proposals(toks: &[i32], ids: &[i32], q: &[f32], vocab: usize) -> (Vec<u32>, Vec<SparseProposal>) {
-    let tokens = toks.iter().map(|&t| t as u32).collect();
-    let proposals = ids
-        .as_chunks::<TOP_K>()
-        .0
-        .iter()
-        .zip(q.as_chunks::<TOP_K>().0)
-        .map(|(ids, q)| {
-            let mut proposal = SparseProposal::default();
-            for (&id, &prob) in ids.iter().zip(q) {
-                if id >= 0 && (id as usize) < vocab {
-                    proposal.push(id as u32, prob);
-                }
-            }
-            proposal
-        })
-        .collect();
-    (tokens, proposals)
+fn sparse_row(ids: &[i32], q: &[f32], vocab: usize) -> Result<SparseProposal, String> {
+    let mut proposal = SparseProposal::default();
+    for (&id, &prob) in ids.iter().zip(q) {
+        if (id as usize) < vocab && !proposal.push(id as u32, prob) {
+            return Err("proposal exceeds SparseProposal capacity, use draft_block_sampled_candidates".into());
+        }
+    }
+    Ok(proposal)
 }
 
 #[test]
@@ -2157,7 +2301,9 @@ fn sampled_selector_outputs_become_exact_sparse_proposals() {
         q[TOP_K + j] = if j % 2 == 0 { 1.0 / 8.0 } else { 0.0 };
     }
     q[TOP_K + 14] = 0.125; // padding id 54 carries mass that must be dropped
-    let (tokens, proposals) = sparse_proposals(&toks, &ids, &q, vocab);
+    let tokens: Vec<_> = toks.iter().map(|&t| t as u32).collect();
+    let proposals: Vec<_> = ids.as_chunks::<TOP_K>().0.iter().zip(q.as_chunks::<TOP_K>().0)
+        .map(|(ids, q)| sparse_row(ids, q, vocab).unwrap()).collect();
     assert_eq!(tokens, [7, 3, 44]);
     assert_eq!(proposals.len(), 2);
     assert_eq!(proposals[0].iter().collect::<Vec<_>>(), [(0, 0.25), (3, 0.25), (6, 0.25), (9, 0.25)]);
@@ -2267,7 +2413,7 @@ impl SpecDrafter {
     ) -> Result<(), String> {
         if let Self::Dflash2(d) = self {
             for k in steps {
-                let blk = k.clamp(1, d.cfg.block_size - 1) + 1;
+                let blk = k.clamp(1, d.draft_len()) + 1;
                 d.ensure_draft_graph(DraftTarget::Spec(engine), blk)?;
             }
         }
@@ -3062,5 +3208,253 @@ mod tree_bench {
             assert!(hashes.windows(2).all(|w| w[0] == w[1]), "{name}: output hashes differ: {hashes:x?}");
             eprintln!("{name}: all {} runs identical ({:016x})", hashes.len(), hashes[0]);
         }
+    }
+}
+
+#[cfg(test)]
+mod nemochonk_tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::io::Write;
+
+    // Published config.json files, including the redundant top-level fields in v12.
+    const ANDGINJA: &str = r#"{
+  "architectures": [
+    "DFlash2DraftModel"
+  ],
+  "model_type": "qwen3",
+  "num_hidden_layers": 5,
+  "hidden_size": 3072,
+  "intermediate_size": 6144,
+  "num_attention_heads": 16,
+  "num_key_value_heads": 2,
+  "head_dim": 128,
+  "conv_kernel_size": 2,
+  "conv_group_size": 16,
+  "block_size": 16,
+  "mask_token_id": 999,
+  "vocab_size": 262144,
+  "rope_theta": 10000.0,
+  "rms_norm_eps": 1e-06,
+  "sliding_window": 2048,
+  "use_sliding_window": true,
+  "max_window_layers": 5,
+  "selector_rank": 256,
+  "is_causal": true,
+  "all_sliding": true,
+  "num_target_layers": 72,
+  "target_layer_ids": [
+    5,
+    21,
+    39,
+    57,
+    72
+  ],
+  "no_rope_layers": [],
+  "layer_types": [
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention"
+  ],
+  "dflash_config": {
+    "block_size": 16,
+    "mask_token_id": 999,
+    "target_layer_ids": [
+      5,
+      21,
+      39,
+      57,
+      72
+    ],
+    "tap_mode": "readout",
+    "conv_kernel_size": 2,
+    "conv_group_size": 16,
+    "selector_rank": 256,
+    "selector_top_k": 32,
+    "arch": "A"
+  }
+}"#;
+    const TLWU: &str = r#"{
+  "architectures": [
+    "DFlash2DraftModel"
+  ],
+  "model_type": "qwen3",
+  "hidden_size": 3072,
+  "intermediate_size": 6144,
+  "num_hidden_layers": 5,
+  "num_attention_heads": 16,
+  "num_key_value_heads": 2,
+  "head_dim": 128,
+  "hidden_act": "silu",
+  "rms_norm_eps": 1e-06,
+  "rope_theta": 10000.0,
+  "rope_parameters": {
+    "rope_theta": 10000.0,
+    "rope_type": "default"
+  },
+  "vocab_size": 262144,
+  "max_position_embeddings": 1048576,
+  "attention_bias": false,
+  "attention_dropout": 0.0,
+  "initializer_range": 0.02,
+  "tie_word_embeddings": false,
+  "is_causal": true,
+  "num_target_layers": 72,
+  "sliding_window": 2048,
+  "use_sliding_window": true,
+  "max_window_layers": 5,
+  "layer_types": [
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention"
+  ],
+  "bos_token_id": 1,
+  "eos_token_id": 2,
+  "pad_token_id": 11,
+  "dtype": "bfloat16",
+  "dflash_config": {
+    "block_size": 16,
+    "mask_token_id": 999,
+    "target_layer_ids": [
+      5,
+      21,
+      39,
+      57,
+      72
+    ],
+    "tap_mode": "readout",
+    "conv_kernel_size": 2,
+    "conv_group_size": 16,
+    "selector_rank": 256,
+    "selector_top_k": 32,
+    "arch": "A"
+  }
+}"#;
+
+    fn parse(text: &str) -> Result<DFlash2Config, String> {
+        DFlash2Config::from_raw(serde_json::from_str(text).map_err(|e| e.to_string())?)
+    }
+
+    // Sparse file: exercise the real archive parser without allocating checkpoint data.
+    fn archive(qwen: bool, fault: &str) -> SafetensorsArchive {
+        let (h, inter, q, kv, conv, vocab) = if qwen {
+            (5120, 17408, 4096, 1024, 1280, 248320)
+        } else {
+            (3072, 6144, 2048, 256, 768, 262144)
+        };
+        let mut header = json!({});
+        let mut offset = 0usize;
+        let mut add = |name: &str, dims: &[usize]| {
+            let end = offset + 2 * dims.iter().product::<usize>();
+            let dtype = if fault == "dtype" && name == "norm.weight" { "F16" } else { "BF16" };
+            header[name] = json!({"dtype": dtype, "shape": dims, "data_offsets": [offset, end]});
+            offset = end;
+        };
+        add("fc.weight", &[h, 5 * h]);
+        add("norm.weight", &[h]);
+        add("hidden_norm.weight", &[h]);
+        add("candidate_selector.hidden_projection.weight", &[256, h]);
+        add("candidate_selector.predecessor_codebook", &[vocab, 256]);
+        add("candidate_selector.successor_codebook", &[vocab, 256]);
+        for i in 0..5 {
+            let mut layer = |name: &str, dims: &[usize]| add(&format!("layers.{i}.{name}"), dims);
+            layer("input_layernorm.weight", &[h]);
+            layer("post_attention_layernorm.weight", &[h]);
+            for name in ["attention_conv", "mlp_conv"] {
+                layer(&format!("{name}.base_kernel"), &[2, 2, h]);
+                layer(&format!("{name}.kernel_projection.weight"), &[conv, h]);
+            }
+            layer("self_attn.q_proj.weight", &[q, h]);
+            layer("self_attn.k_proj.weight", &[kv, h]);
+            layer("self_attn.v_proj.weight", &[kv, h]);
+            layer("self_attn.o_proj.weight", &[h, q]);
+            layer("self_attn.q_norm.weight", &[128]);
+            layer("self_attn.k_norm.weight", &[128]);
+            layer("mlp.gate_proj.weight", &[inter, h]);
+            layer("mlp.up_proj.weight", &[inter, h]);
+            layer("mlp.down_proj.weight", &[h, inter]);
+        }
+        match fault {
+            "shape" => header["layers.4.self_attn.k_proj.weight"]["shape"] = json!([h, kv]),
+            "name" => header["renamed"] = header.as_object_mut().unwrap().remove("fc.weight").unwrap(),
+            "extra" => add("unexpected", &[1]),
+            _ => {}
+        }
+        let bytes = serde_json::to_vec(&header).unwrap();
+        let path = std::env::temp_dir().join(format!("dflash2-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let mut file = File::create_new(&path).unwrap();
+        file.write_all(&(bytes.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(&bytes).unwrap();
+        file.set_len((8 + bytes.len() + offset) as u64).unwrap();
+        let result = SafetensorsArchive::open(&path);
+        std::fs::remove_file(path).unwrap();
+        result.unwrap()
+    }
+
+    #[test]
+    fn sparse_rows_never_silently_drop_mass() {
+        let ids: Vec<_> = (0..32).collect();
+        assert!(sparse_row(&ids, &[1.0 / 32.0; 32], 32).is_err());
+    }
+
+    #[test]
+    fn both_configs_and_arena_sizes() {
+        let weights = archive(false, "");
+        assert_eq!(weights.len(), 81);
+        for text in [ANDGINJA, TLWU] {
+            let cfg = parse(text).unwrap();
+            cfg.validate_nemochonk(&weights).unwrap();
+            assert!(cfg.is_causal);
+            assert_eq!(cfg.tap_mode.as_deref(), Some("readout"));
+            assert_eq!(cfg.sampled_layout(), (16, 528, 1040));
+            for size in 0..=17 {
+                assert_eq!(cfg.check_active_block_size(size).is_ok(), (2..=16).contains(&size));
+            }
+            let (base, fp8, ring) = cfg.arena_sizes(&weights, 1048576, 262144).unwrap();
+            assert_eq!(ring, 5 * 4 * 2048 * 256);
+            assert!(base >= weights.file_size_bytes() + ring + 16 * 262144 * 4 + 16 * 16 * 8 * 130 * 4);
+            assert!(fp8 > 0);
+            assert!(cfg.arena_sizes(&weights, 2048, usize::MAX).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_bad_inventory_and_semantics() {
+        let cfg = parse(ANDGINJA).unwrap();
+        for fault in ["shape", "dtype", "name", "extra"] {
+            assert!(cfg.validate_nemochonk(&archive(false, fault)).is_err(), "{fault}");
+        }
+        let weights = archive(false, "");
+        for (field, value) in [
+            ("/hidden_act", json!("gelu")), ("/attention_bias", json!(true)),
+            ("/is_causal", json!(false)), ("/use_sliding_window", json!(false)),
+            ("/rope_parameters/rope_type", json!("linear")), ("/layer_types/2", json!("full_attention")),
+            ("/dflash_config/tap_mode", json!("hidden")), ("/dflash_config/target_layer_ids/4", json!(71)),
+            ("/dflash_config/selector_top_k", json!(16)), ("/dflash_config/block_size", json!(8)),
+            ("/dflash_config/arch", json!("B")),
+        ] {
+            let mut v: Value = serde_json::from_str(TLWU).unwrap();
+            *v.pointer_mut(field).unwrap() = value;
+            assert!(parse(&v.to_string()).unwrap().validate_nemochonk(&weights).is_err(), "{field}");
+        }
+        let mut v: Value = serde_json::from_str(ANDGINJA).unwrap();
+        v["rope_parameters"] = json!({});
+        parse(&v.to_string()).unwrap().validate_nemochonk(&weights).unwrap();
+        v.as_object_mut().unwrap().remove("rope_theta");
+        assert!(parse(&v.to_string()).is_err());
+    }
+
+    #[test]
+    fn qwen_schema_and_negative_cases_without_checkpoint() {
+        let weights = archive(true, "");
+        let cfg = parse(include_str!("qwen35/fixtures/dflash2-config.json")).unwrap();
+        cfg.validate_qwen(&weights).unwrap();
+        assert_eq!(cfg.sampled_layout(), (8, 136, 264));
+        assert!(cfg.check_active_block_size(7).is_err());
+        check_qwen_negative_cases(&weights);
     }
 }
