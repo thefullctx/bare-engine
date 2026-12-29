@@ -6,15 +6,13 @@
 #
 #   bf16        no FP8 flags
 #   fp8-trunk   --fp8-trunk
-#   fp8-gdp     --fp8-trunk --fp8-gdp          (Wave 2, see note below)
-#   fp8-gdp-only --fp8-gdp                     (Wave 2, see note below)
+#   fp8-gdp     --fp8-trunk --fp8-gdp          (experimental opt-in)
+#   fp8-gdp-only --fp8-gdp                     (experimental opt-in)
 #
-# WAVE 2 NOTE: `--fp8-gdp` does NOT exist in crates/bare-cli/src/main.rs yet.
-# It is planned for Wave 2. Until Wave 2 lands, `fp8-gdp` and `fp8-gdp-only`
-# modes will fail at the CLI (unknown argument) and this script reports them
-# as crashed modes (exit 1). The flag mapping above is what Wave 2 must
-# implement: fp8-gdp passes BOTH --fp8-trunk and --fp8-gdp, fp8-trunk passes
-# only --fp8-trunk, and bf16 passes neither.
+# Both `--fp8-trunk` and experimental `--fp8-gdp` are wired in
+# crates/bare-cli/src/main.rs in Wave 2. Flag mapping: fp8-gdp passes BOTH
+# --fp8-trunk and --fp8-gdp, fp8-trunk passes only --fp8-trunk, fp8-gdp-only
+# passes only --fp8-gdp, and bf16 passes neither.
 #
 # Verified against current main.rs / nemochonk_cli.rs:
 #   bare run  <model> --prompt <text> --max-tokens <n> --max-seq-len <n>
@@ -79,8 +77,8 @@ FLAGS
                         Flag mapping: bf16 = no FP8 flags; fp8-trunk =
                         --fp8-trunk; fp8-gdp = --fp8-trunk --fp8-gdp;
                         fp8-gdp-only = --fp8-gdp alone.
-                        NOTE: --fp8-gdp is planned for Wave 2 and does not
-                        exist in main.rs yet; fp8-gdp modes crash until it lands.
+                        NOTE: --fp8-gdp is wired as an experimental opt-in flag
+                        in Wave 2.
   --tokens <n>          Tokens per `bare run` prompt (default: 128, must be > 0).
   --max-seq-len <n>     --max-seq-len for run/bench (default: 8192, must be > 0).
   --json-out <path>     Write the full structured JSON report to this path.
