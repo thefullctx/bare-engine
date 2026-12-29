@@ -41,9 +41,9 @@ use bare_cuda::nemochonk_kernels::{
 };
 use bare_cuda::vmm::{vmm_disabled_by_env, vmm_shrink_enabled_by_env, VmmSlabStats};
 use bare_cuda::{
-    copy_device_async, copy_from_device_on_stream, copy_to_device_sync, current_context_raw,
-    set_current_context_raw, CudaContext, CudaDevice, CudaError, CudaGraphExec, CudaStream,
-    DeviceBuffer,
+    copy_device_async, copy_from_device_on_stream, copy_to_device_async, copy_to_device_sync,
+    current_context_raw, set_current_context_raw, CudaContext, CudaDevice, CudaError,
+    CudaGraphExec, CudaStream, DeviceBuffer,
 };
 use bare_runtime::mem_guard::{HostMemInfo, MemoryGuard, MemoryGuardConfig};
 use bare_runtime::vmm_budget::{plan_vmm_startup, VmmBudgetPolicy, VmmBudgetTracker};
@@ -590,11 +590,10 @@ pub(crate) fn upload(store: &Store, jobs: Vec<CopyJob>, ctx: &CudaContext) -> Re
             )
             .map_err(|e| format!("{}: {e}", path(window.archive)))?;
             advise(file, window.start, window.len, libc::POSIX_FADV_DONTNEED);
-            let from = staging.device_ptr();
-            let enqueued = window
-                .pieces
-                .iter()
-                .try_for_each(|p| copy_device_async(p.dst, from + p.offset as u64, p.len, &stream));
+            let host = staging.as_slice();
+            let enqueued = window.pieces.iter().try_for_each(|p| {
+                copy_to_device_async(p.dst, &host[p.offset..p.offset + p.len], &stream)
+            });
             // The copies read `staging`, so wait even after an error.
             stream.synchronize().and(enqueued).map_err(cuda)?;
         }

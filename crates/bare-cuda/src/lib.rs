@@ -574,6 +574,30 @@ pub fn copy_to_device_sync(dst: u64, src: &[u8]) -> Result<(), CudaError> {
     )
 }
 
+/// Asynchronous host->device copy on `stream`.
+///
+/// Caller must keep `src` alive and unmodified until `stream` completes.
+pub fn copy_to_device_async(
+    dst: u64,
+    src: &[u8],
+    stream: &CudaStream,
+) -> Result<(), CudaError> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    check(
+        unsafe {
+            cuMemcpyHtoDAsync_v2(
+                dst,
+                src.as_ptr() as *const c_void,
+                src.len(),
+                stream.raw(),
+            )
+        },
+        "cuMemcpyHtoDAsync_v2",
+    )
+}
+
 /// Asynchronous device->device copy on `stream`.
 pub fn copy_device_async(dst: u64, src: u64, bytes: usize, stream: &CudaStream) -> Result<(), CudaError> {
     if bytes == 0 {
