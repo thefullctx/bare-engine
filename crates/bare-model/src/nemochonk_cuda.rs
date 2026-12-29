@@ -10,12 +10,14 @@
 //!   (`pos + 1 <= topk`) the indexer query is skipped, and past that it runs.
 //! - **Prefill** runs chunks of up to [`PREFILL_ROWS`] tokens on tensor cores and sorts routed
 //!   pairs by expert, so each expert is read once per chunk instead of once per token.
-//! - **Memory**: tensors go from the mapped shards straight to their final place on the device,
-//!   and their page-cache pages are dropped as they are copied. The attention caches commit
-//!   physical memory as the sequence grows.
+//! - **Load** reads the shards in large windows, copies each window's tensors to their final
+//!   place on the device, and drops the window from the page cache.
+//! - **Memory**: loading needs one small staging buffer per thread next to the weights. The
+//!   attention caches commit physical memory as the sequence grows.
 //! - **Verify** ([`NemoChonkCudaEngine::forward_verify_batch`]) scores up to
 //!   [`MAX_VERIFY_ROWS`] drafted tokens in one pass on the decode kernels, whose rows do not
-//!   depend on how many share a launch, so every row equals a decode step bit for bit. The
+//!   depend on how many share a launch, so every row equals a decode step bit for bit. Tokens
+//!   that pick the same expert share its read. The
 //!   recurrent state from before each row is kept, so
 //!   [`NemoChonkCudaEngine::commit_verified`] can stop after any of them. Rejected cache rows
 //!   lie past the position and are overwritten later.
@@ -25,10 +27,12 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use bare_cuda::ffi::memory::RegisteredStagingBuffer;
 use bare_cuda::nemochonk_kernels::{
     fp8_kv_row_bytes, indexer_row_bytes, max_moe_jobs, DenseOut, GdpIn, GdpShape, IndexerQuery,
     MoeJobs, MoeShape, MqaIn, MxExperts, NemoChonkKernels, WideRead, WideWrite,
@@ -60,7 +64,10 @@ const INDEX_ROWS: usize = 16;
 /// Most tokens per verify pass. More rows would leave the decode kernels.
 pub const MAX_VERIFY_ROWS: usize = GEMV_ROWS;
 const UPLOAD_THREADS: usize = 8;
-const UPLOAD_CHUNK_BYTES: usize = 16 << 20;
+/// Bytes a loader thread reads at once, which is also its pinned staging memory.
+const UPLOAD_WINDOW_BYTES: usize = 16 << 20;
+/// Unneeded bytes between two tensors that are read along rather than skipped.
+const UPLOAD_GAP_BYTES: usize = 256 << 10;
 const KV_GROUP: usize = 128;
 const MX_BLOCK: usize = 32;
 
@@ -481,41 +488,86 @@ pub(crate) struct CopyJob {
     dst: u64,
 }
 
-/// Drops the resident and cached pages that lie entirely inside a mapped file range.
-fn release_pages(archive: &SafetensorsArchive, file: &File, start: usize, len: usize) {
-    // SAFETY: a plain query of a process constant.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as usize;
-    let first = start.next_multiple_of(page);
-    let end = (start + len) / page * page;
-    if first >= end {
-        return;
+/// Part of an [`UploadWindow`] that is contiguous on the device too.
+#[derive(Debug, PartialEq, Eq)]
+struct UploadPiece {
+    /// Offset in the window.
+    offset: usize,
+    len: usize,
+    dst: u64,
+}
+
+/// A byte range of a shard that is read at once, and where its parts go.
+#[derive(Debug, PartialEq, Eq)]
+struct UploadWindow {
+    archive: usize,
+    start: usize,
+    len: usize,
+    pieces: Vec<UploadPiece>,
+}
+
+/// Packs the jobs, in file order, into windows of up to `window_bytes`. Jobs up to `gap_bytes`
+/// apart share a window, larger ones are split.
+fn plan_upload(mut jobs: Vec<CopyJob>, window_bytes: usize, gap_bytes: usize) -> Vec<UploadWindow> {
+    jobs.sort_unstable_by_key(|j| (j.archive, j.start));
+    let mut windows: Vec<UploadWindow> = Vec::new();
+    for job in &jobs {
+        let mut done = 0;
+        while done < job.len {
+            let start = job.start + done;
+            let fits = windows.last().is_some_and(|w| {
+                w.archive == job.archive
+                    && (w.start..w.start + window_bytes).contains(&start)
+                    && start <= w.start + w.len + gap_bytes
+            });
+            if !fits {
+                windows.push(UploadWindow {
+                    archive: job.archive,
+                    start,
+                    len: 0,
+                    pieces: Vec::new(),
+                });
+            }
+            let window = windows.last_mut().expect("just pushed");
+            let offset = start - window.start;
+            let len = (job.len - done).min(window_bytes - offset);
+            let dst = job.dst + done as u64;
+            match window.pieces.last_mut() {
+                Some(p) if p.offset + p.len == offset && p.dst + p.len as u64 == dst => {
+                    p.len += len;
+                }
+                _ => window.pieces.push(UploadPiece { offset, len, dst }),
+            }
+            window.len = window.len.max(offset + len);
+            done += len;
+        }
     }
-    let pages = &archive.raw_file_slice()[first..end];
-    // SAFETY: the range is page aligned (mappings start on a page) and inside a live, private,
-    // read-only file mapping, so dropped pages read back unchanged from the file. Both calls
-    // are hints; ignoring a failure only leaves the pages cached.
+    windows
+}
+
+/// A page-cache hint for a file range; `len = 0` reaches to the end. Failing costs only speed
+/// or cache.
+fn advise(file: &File, start: usize, len: usize, advice: libc::c_int) {
+    // SAFETY: a call on an open descriptor that touches no memory of this process.
     unsafe {
-        libc::madvise(
-            pages.as_ptr() as *mut libc::c_void,
-            pages.len(),
-            libc::MADV_DONTNEED,
-        );
         libc::posix_fadvise(
             file.as_raw_fd(),
-            first as libc::off_t,
-            pages.len() as libc::off_t,
-            libc::POSIX_FADV_DONTNEED,
+            start as libc::off_t,
+            len as libc::off_t,
+            advice,
         );
     }
 }
 
-/// Copies every job from the mapped shards to the device, in file order on a few threads.
-pub(crate) fn upload(
-    store: &Store,
-    mut jobs: Vec<CopyJob>,
-    ctx: &CudaContext,
-) -> Result<(), String> {
-    jobs.sort_unstable_by_key(|j| (j.archive, j.start));
+/// Copies every job from the shards to the device, in file order on a few threads.
+///
+/// Each thread reads a window of the file into its registered staging buffer, enqueues the
+/// copies of all tensors in it, and waits once. Reading instead of touching the mapping avoids
+/// a page fault per page, and there are no mapped pages to tear down when a window leaves the
+/// page cache again.
+pub(crate) fn upload(store: &Store, jobs: Vec<CopyJob>, ctx: &CudaContext) -> Result<(), String> {
+    let windows = plan_upload(jobs, UPLOAD_WINDOW_BYTES, UPLOAD_GAP_BYTES);
+    let path = |archive: usize| store.archives[archive].file_path().display();
     let files = store
         .archives
         .iter()
@@ -526,23 +578,30 @@ pub(crate) fn upload(
     let worker = || -> Result<(), String> {
         // SAFETY: `ctx` retains this context for longer than the scoped threads run.
         unsafe { set_current_context_raw(raw_ctx as bare_cuda::ffi::CUcontext) }.map_err(cuda)?;
-        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-            let archive = &store.archives[job.archive];
-            for done in (0..job.len).step_by(UPLOAD_CHUNK_BYTES) {
-                let start = job.start + done;
-                let len = UPLOAD_CHUNK_BYTES.min(job.len - done);
-                copy_to_device_sync(
-                    job.dst + done as u64,
-                    &archive.raw_file_slice()[start..start + len],
-                )
-                .map_err(cuda)?;
-                release_pages(archive, &files[job.archive], start, len);
-            }
+        let stream = CudaStream::new().map_err(cuda)?;
+        let mut staging = RegisteredStagingBuffer::new(UPLOAD_WINDOW_BYTES).map_err(cuda)?;
+        while let Some(window) = windows.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let file = &files[window.archive];
+            // Queues the whole window at the drive, which the read alone does piecemeal.
+            advise(file, window.start, window.len, libc::POSIX_FADV_WILLNEED);
+            file.read_exact_at(
+                &mut staging.as_mut_slice()[..window.len],
+                window.start as u64,
+            )
+            .map_err(|e| format!("{}: {e}", path(window.archive)))?;
+            advise(file, window.start, window.len, libc::POSIX_FADV_DONTNEED);
+            let from = staging.device_ptr();
+            let enqueued = window
+                .pieces
+                .iter()
+                .try_for_each(|p| copy_device_async(p.dst, from + p.offset as u64, p.len, &stream));
+            // The copies read `staging`, so wait even after an error.
+            stream.synchronize().and(enqueued).map_err(cuda)?;
         }
         Ok(())
     };
     std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..UPLOAD_THREADS.min(jobs.len()))
+        let threads: Vec<_> = (0..UPLOAD_THREADS.min(windows.len()))
             .map(|_| scope.spawn(worker))
             .collect();
         // Join them all before reporting the first error.
@@ -551,6 +610,10 @@ pub(crate) fn upload(
             .into_iter()
             .try_for_each(|r| r.map_err(|_| "weight upload thread panicked".to_string())?)
     })?;
+    // The pages that two windows share, and any read ahead of them.
+    for file in &files {
+        advise(file, 0, 0, libc::POSIX_FADV_DONTNEED);
+    }
     ctx.synchronize().map_err(cuda)
 }
 
@@ -1465,26 +1528,15 @@ impl Layers {
             s.latent_in,
             DenseOut::Bf16,
         )?;
-        let h = s.pair_hidden;
-        if rows > GEMV_ROWS {
+        // Several tokens share the read of an expert that more than one of them picked.
+        let jobs = (rows > 1).then_some(s.jobs);
+        if jobs.is_some() {
             k.moe_align(st, ids, s.jobs, rows, m)?;
-            k.moe_w1(
-                st,
-                s.latent_in,
-                ids,
-                Some(s.jobs),
-                w.w1,
-                h,
-                rows,
-                m,
-                c.clamp,
-            )?;
-            k.moe_w2(st, h, s.jobs, w.w2, s.pair_out, rows, m)?;
-            k.moe_reduce(st, s.pair_out, weights, s.latent_out, rows, m)?;
-        } else {
-            k.moe_w1(st, s.latent_in, ids, None, w.w1, h, rows, m, c.clamp)?;
-            k.moe_w2_reduce(st, h, ids, weights, w.w2, s.latent_out, rows, m)?;
         }
+        let h = s.pair_hidden;
+        k.moe_w1(st, s.latent_in, ids, jobs, w.w1, h, rows, m, c.clamp)?;
+        k.moe_w2(st, h, ids, jobs, w.w2, s.pair_out, rows, m)?;
+        k.moe_reduce(st, s.pair_out, weights, s.latent_out, rows, m)?;
         let packed = |ptr| (ptr, m.latent);
         k.rmsnorm(
             st,
@@ -2506,6 +2558,75 @@ pub(crate) mod tests {
         for bad in ["", "E", "M--", "MX"] {
             assert!(parse_pattern(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn nemochonk_upload_windows_cover_every_job_once() {
+        // Shards of tensors in file order: contiguous, with a small and a large gap, longer than
+        // a window, and split across windows. Device order differs from file order.
+        let layout = [
+            (0, 0, 10),
+            (0, 10, 6),
+            (0, 18, 4),
+            (0, 90, 70),
+            (1, 5, 40),
+            (1, 45, 1),
+        ];
+        let mut dst = 1000;
+        let mut jobs: Vec<CopyJob> = Vec::new();
+        for &(archive, start, len) in layout.iter().rev() {
+            jobs.push(CopyJob {
+                archive,
+                start,
+                len,
+                dst,
+            });
+            dst += len as u64;
+        }
+        let mut want: Vec<(usize, usize, u64)> = jobs
+            .iter()
+            .flat_map(|j| (0..j.len).map(|i| (j.archive, j.start + i, j.dst + i as u64)))
+            .collect();
+        let windows = plan_upload(jobs, 32, 4);
+        let mut got = Vec::new();
+        for w in &windows {
+            assert!(w.len <= 32, "{w:?}");
+            for p in &w.pieces {
+                assert!(p.offset + p.len <= w.len, "{w:?}");
+                let at = |i: usize| (w.archive, w.start + p.offset + i, p.dst + i as u64);
+                got.extend((0..p.len).map(at));
+            }
+        }
+        want.sort_unstable();
+        got.sort_unstable();
+        assert_eq!(got, want);
+        // The first three share a window; the large gap is not read.
+        assert_eq!((windows[0].start, windows[0].len), (0, 22));
+        assert_eq!(windows[0].pieces.len(), 3);
+        assert_eq!(windows[1].start, 90);
+
+        // Neighbors in both places are one copy.
+        let joined = plan_upload(
+            vec![
+                CopyJob {
+                    archive: 0,
+                    start: 8,
+                    len: 8,
+                    dst: 108,
+                },
+                CopyJob {
+                    archive: 0,
+                    start: 0,
+                    len: 8,
+                    dst: 100,
+                },
+            ],
+            32,
+            0,
+        );
+        assert_eq!(joined.len(), 1);
+        assert_eq!(joined[0].pieces.len(), 1);
+        assert!(plan_upload(Vec::new(), 32, 4).is_empty());
     }
 
     #[test]

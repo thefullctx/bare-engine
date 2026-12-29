@@ -38,6 +38,10 @@ pub const ARGMAX_SCRATCH_BYTES: usize = 16;
 pub const MOE_JOB_BYTES: usize = 16;
 
 const MOE_JOB_PAIRS: usize = 8;
+/// Rows (or pairs per job) that each size of the decode kernels handles.
+const ROW_SIZES: [usize; 3] = [1, 4, 8];
+/// SMs of a GB10.
+const SMS: usize = 48;
 const INDEX_BLOCK_KEYS: usize = 512;
 const FP8_GROUP: usize = 128;
 
@@ -184,6 +188,27 @@ pub struct MoeShape {
     pub hidden: usize,
 }
 
+/// Kernel size, grid rows and job buffers that run every pair of `rows` tokens. A token never
+/// picks an expert twice, so a job has at most `rows` pairs.
+fn moe_launch(jobs: Option<MoeJobs>, rows: usize, shape: MoeShape) -> (usize, u32, MoeJobs) {
+    let pairs = rows * shape.topk;
+    match jobs {
+        Some(jobs) => {
+            // The one-pair kernel does not read jobs.
+            let size = row_size(rows.max(2));
+            (size, max_moe_jobs(pairs, shape.experts) as u32, jobs)
+        }
+        None => {
+            let none = MoeJobs {
+                order: 0,
+                jobs: 0,
+                n_jobs: 0,
+            };
+            (0, pairs as u32, none)
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Arg {
     P(u64),
@@ -215,6 +240,19 @@ fn blocks(n: usize, per_block: usize) -> u32 {
     n.div_ceil(per_block) as u32
 }
 
+/// Which of [`ROW_SIZES`] runs `rows` rows: the smallest that fits, or the largest.
+fn row_size(rows: usize) -> usize {
+    let last = ROW_SIZES.len() - 1;
+    ROW_SIZES.iter().position(|&n| rows <= n).unwrap_or(last)
+}
+
+/// Threads per GEMV block for `n` weight rows, of which a warp takes 4: the most that still give
+/// every SM two blocks, so that short matrices do not leave SMs idle.
+fn gemv_block(n: usize) -> usize {
+    let fills = |threads: &usize| n.div_ceil(threads / 8) >= 2 * SMS;
+    [256, 128].into_iter().find(fills).unwrap_or(64)
+}
+
 fn ensure(ok: bool, what: impl FnOnce() -> String) -> Result<(), CudaError> {
     if ok {
         return Ok(());
@@ -233,7 +271,7 @@ pub struct NemoChonkKernels {
     rmsnorm: *mut c_void,
     layernorm: *mut c_void,
     clamped_relu2: *mut c_void,
-    gemv: *mut c_void,
+    gemv: [*mut c_void; 3],
     gemm: *mut c_void,
     argmax: *mut c_void,
     gdp_conv: *mut c_void,
@@ -250,10 +288,9 @@ pub struct NemoChonkKernels {
     attn_bf16: *mut c_void,
     router: *mut c_void,
     moe_align: *mut c_void,
-    moe_w1: *mut c_void,
-    moe_w2: *mut c_void,
+    moe_w1: [*mut c_void; 3],
+    moe_w2: [*mut c_void; 3],
     moe_reduce: *mut c_void,
-    moe_w2_reduce: *mut c_void,
     mtp_concat_norm: *mut c_void,
     mtp_single_add: *mut c_void,
     lm_head_shortlist: *mut c_void,
@@ -275,13 +312,17 @@ impl NemoChonkKernels {
                 .function(&format!("nemochonk_{name}"))
                 .map(|f| f.raw())
         };
+        let sizes = |name: &str| -> Result<[*mut c_void; 3], CudaError> {
+            let [a, b, c] = ROW_SIZES.map(|rows| get(&format!("{name}_r{rows}")));
+            Ok([a?, b?, c?])
+        };
         Ok(Self {
             wide_init: get("wide_init_bf16")?,
             wide_write_read: get("wide_write_read_rmsnorm_bf16")?,
             rmsnorm: get("rmsnorm_bf16")?,
             layernorm: get("layernorm_bf16")?,
             clamped_relu2: get("clamped_relu2_bf16")?,
-            gemv: get("dense_gemv")?,
+            gemv: sizes("dense_gemv")?,
             gemm: get("dense_gemm_mma")?,
             argmax: get("argmax_f32")?,
             gdp_conv: get("gdp_conv1d_silu_bf16")?,
@@ -298,10 +339,9 @@ impl NemoChonkKernels {
             attn_bf16: get("dsa_mqa_attn_bf16")?,
             router: get("router_topk_sigmoid_bias")?,
             moe_align: get("moe_align")?,
-            moe_w1: get("mxfp4_moe_w1_act")?,
-            moe_w2: get("mxfp4_moe_w2")?,
+            moe_w1: sizes("mxfp4_moe_w1_act")?,
+            moe_w2: sizes("mxfp4_moe_w2")?,
             moe_reduce: get("moe_reduce_bf16")?,
-            moe_w2_reduce: get("mxfp4_moe_w2_reduce")?,
             mtp_concat_norm: get("mtp_concat_norm_bf16")?,
             mtp_single_add: get("mtp_single_add_rmsnorm_bf16")?,
             lm_head_shortlist: get("lm_head_shortlist_f32")?,
@@ -537,10 +577,12 @@ impl NemoChonkKernels {
         ensure(k.is_multiple_of(8) && ldx.is_multiple_of(8), || {
             format!("dense: K {k} and stride {ldx} must be multiples of 8")
         })?;
-        let (func, grid) = if rows > GEMV_ROWS && k.is_multiple_of(32) {
-            (self.gemm, (blocks(n, 128), blocks(rows, 64)))
+        let (func, grid, block) = if rows > GEMV_ROWS && k.is_multiple_of(32) {
+            (self.gemm, (blocks(n, 128), blocks(rows, 64)), 256)
         } else {
-            (self.gemv, (blocks(n, 32), blocks(rows, 8)))
+            let (size, block) = (row_size(rows), gemv_block(n));
+            let grid = (blocks(n, block / 8), blocks(rows, ROW_SIZES[size]));
+            (self.gemv[size], grid, block)
         };
         let (mode, clamp) = match out {
             DenseOut::Bf16 => (0, 0.0),
@@ -551,7 +593,7 @@ impl NemoChonkKernels {
             stream,
             func,
             grid,
-            256,
+            block,
             0,
             [
                 Arg::P(x),
@@ -1071,17 +1113,11 @@ impl NemoChonkKernels {
         ensure(shape.latent.is_multiple_of(32) && clamp > 0.0, || {
             format!("moe_w1: {shape:?}, clamp {clamp}")
         })?;
-        let pairs = rows * shape.topk;
-        let grid_jobs = jobs.map_or(pairs, |_| max_moe_jobs(pairs, shape.experts));
-        let jobs = jobs.unwrap_or(MoeJobs {
-            order: 0,
-            jobs: 0,
-            n_jobs: 0,
-        });
+        let (size, grid_jobs, jobs) = moe_launch(jobs, rows, shape);
         self.launch(
             stream,
-            self.moe_w1,
-            (blocks(shape.hidden, 32), grid_jobs as u32),
+            self.moe_w1[size],
+            (blocks(shape.hidden, 32), grid_jobs),
             256,
             0,
             [
@@ -1106,7 +1142,8 @@ impl NemoChonkKernels {
         &self,
         stream: &CudaStream,
         h: u64,
-        jobs: MoeJobs,
+        ids: u64,
+        jobs: Option<MoeJobs>,
         w2: MxExperts,
         y: u64,
         rows: usize,
@@ -1115,15 +1152,16 @@ impl NemoChonkKernels {
         ensure(shape.hidden.is_multiple_of(32), || {
             format!("moe_w2: {shape:?}")
         })?;
-        let grid_jobs = max_moe_jobs(rows * shape.topk, shape.experts);
+        let (size, grid_jobs, jobs) = moe_launch(jobs, rows, shape);
         self.launch(
             stream,
-            self.moe_w2,
-            (blocks(shape.latent, 32), grid_jobs as u32),
+            self.moe_w2[size],
+            (blocks(shape.latent, 32), grid_jobs),
             256,
             0,
             [
                 Arg::P(h),
+                Arg::P(ids),
                 Arg::P(jobs.jobs),
                 Arg::P(jobs.n_jobs),
                 Arg::P(jobs.order),
@@ -1162,43 +1200,6 @@ impl NemoChonkKernels {
                 int(rows),
                 int(shape.topk),
                 int(shape.latent),
-            ],
-        )
-    }
-
-    /// [`Self::moe_w2`] and [`Self::moe_reduce`] in one launch, without sorted pairs. For
-    /// decode; the result is bit-identical.
-    pub fn moe_w2_reduce(
-        &self,
-        stream: &CudaStream,
-        h: u64,
-        ids: u64,
-        weights: u64,
-        w2: MxExperts,
-        out: u64,
-        rows: usize,
-        shape: MoeShape,
-    ) -> Result<(), CudaError> {
-        ensure(shape.hidden.is_multiple_of(32), || {
-            format!("moe_w2_reduce: {shape:?}")
-        })?;
-        self.launch(
-            stream,
-            self.moe_w2_reduce,
-            (blocks(shape.latent, 32), rows as u32),
-            256,
-            0,
-            [
-                Arg::P(h),
-                Arg::P(ids),
-                Arg::P(weights),
-                Arg::P(w2.packed),
-                Arg::P(w2.scales),
-                Arg::P(out),
-                int(rows),
-                int(shape.topk),
-                int(shape.latent),
-                int(shape.hidden),
             ],
         )
     }
@@ -1320,6 +1321,36 @@ mod tests {
                 .sum();
             assert!(jobs <= max_moe_jobs(pairs, counts.len()), "{counts:?}");
         }
+    }
+
+    #[test]
+    fn decode_kernels_cover_every_launch() {
+        assert_eq!([1, 2, 4, 5, 8, 9].map(row_size), [0, 1, 1, 2, 2, 2]);
+        // LM head, GDP, down projection, router.
+        assert_eq!(
+            [262_144, 18_528, 3072, 768, 512].map(gemv_block),
+            [256, 256, 256, 64, 64]
+        );
+        let shape = MoeShape {
+            experts: 512,
+            topk: 10,
+            latent: 768,
+            hidden: 4096,
+        };
+        let jobs = MoeJobs {
+            order: 1,
+            jobs: 2,
+            n_jobs: 3,
+        };
+        let launch = |jobs, rows| {
+            let (size, grid, _) = moe_launch(jobs, rows, shape);
+            (ROW_SIZES[size], grid)
+        };
+        assert_eq!(launch(None, 1), (1, 10));
+        assert_eq!(launch(Some(jobs), 1), (4, 10));
+        assert_eq!(launch(Some(jobs), 4), (4, 40));
+        assert_eq!(launch(Some(jobs), 8), (8, 80));
+        assert_eq!(launch(Some(jobs), 512), (8, 1152));
     }
 
     // --- GPU ---
@@ -1694,6 +1725,121 @@ mod tests {
                 .collect();
             assert_close("normed", &g.download_bf16(&out), &want);
         }
+    }
+
+    /// Every GEMV size and block shape gives a row the same bits.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_gemv_rows_do_not_depend_on_the_launch() {
+        let g = Gpu::new();
+        let k = 3072;
+        let mut next = random(6);
+        let mut noise = |n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|_| (next() % 4096) as f32 / 1024.0 - 2.0)
+                .collect()
+        };
+        let ptr = DeviceBuffer::as_device_ptr;
+        // One matrix per block shape; the first rows of each are the same.
+        let (weight, x) = (noise(4000 * k), noise(GEMV_ROWS * k));
+        let (d_weight, d_x) = (g.upload_bf16(&weight), g.upload_bf16(&x));
+        let run = |row0: usize, rows: usize, n: usize| {
+            let y = DeviceBuffer::alloc(rows * n * 4).unwrap();
+            let from = (ptr(&d_x) + (row0 * k * 2) as u64, k);
+            let to = (ptr(&y), n);
+            g.k.dense(&g.st, from, ptr(&d_weight), to, rows, n, k, DenseOut::F32)
+                .unwrap();
+            g.download::<4>(&y)
+        };
+        let single: Vec<_> = (0..GEMV_ROWS).map(|r| run(r, 1, 4000)).collect();
+        for n in [500, 768, 2000, 4000] {
+            for rows in 1..=GEMV_ROWS {
+                let got = run(0, rows, n);
+                for (r, row) in got.chunks(n).enumerate() {
+                    assert!(row == &single[r][..n], "{n} weight rows, row {r} of {rows}");
+                }
+            }
+        }
+    }
+
+    /// Tokens that share experts get the bits they get alone, whatever the job size.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_grouped_experts_equal_single_tokens_bitwise() {
+        let g = Gpu::new();
+        let shape = MoeShape {
+            experts: 24,
+            topk: 10,
+            latent: 768,
+            hidden: 4096,
+        };
+        let (e, topk, latent, hidden) = (shape.experts, shape.topk, shape.latent, shape.hidden);
+        let mut next = random(7);
+        let ptr = DeviceBuffer::as_device_ptr;
+        let cells = e * latent * hidden;
+        let packed: [Vec<u8>; 2] =
+            std::array::from_fn(|_| (0..cells / 2).map(|_| next() as u8).collect());
+        let scales: [Vec<u8>; 2] =
+            std::array::from_fn(|_| (0..cells / 32).map(|_| 118 + (next() % 6) as u8).collect());
+        let packed = packed.map(|b| g.upload(b.into_iter().map(|b| [b])));
+        let scales = scales.map(|b| g.upload(b.into_iter().map(|b| [b])));
+        let experts: [MxExperts; 2] = std::array::from_fn(|i| MxExperts {
+            packed: ptr(&packed[i]),
+            scales: ptr(&scales[i]),
+        });
+        // Past 12 tokens the pair sort leaves its small path, and past 8 a job can be full.
+        let most = 20;
+        let x: Vec<f32> = (0..most * latent)
+            .map(|_| (next() % 256) as f32 / 128.0 - 1.0)
+            .collect();
+        let ids: Vec<i32> = (0..most)
+            .flat_map(|_| {
+                let first = next() as usize % e;
+                (0..topk).map(move |i| ((first + 7 * i) % e) as i32)
+            })
+            .collect();
+        let weights: Vec<f32> = (0..most * topk)
+            .map(|_| (next() % 1000) as f32 / 1000.0)
+            .collect();
+        let d_x = g.upload_bf16(&x);
+        let d_ids = g.upload(ids.iter().map(|v| v.to_le_bytes()));
+        let d_weights = g.upload(weights.iter().map(|v| v.to_le_bytes()));
+        let run = |row0: usize, rows: usize, grouped: bool| {
+            let pairs = rows * topk;
+            let alloc = |bytes: usize| DeviceBuffer::alloc(bytes).unwrap();
+            let (order, records) = (alloc(pairs * 4), alloc(max_moe_jobs(pairs, e) * 16));
+            let (n_jobs, h) = (alloc(4), alloc(pairs * hidden * 2));
+            let (y, out) = (alloc(pairs * latent * 2), alloc(rows * latent * 2));
+            let from = |b: &DeviceBuffer, bytes: usize| ptr(b) + (row0 * bytes) as u64;
+            let (x, ids) = (from(&d_x, latent * 2), from(&d_ids, topk * 4));
+            let weights = from(&d_weights, topk * 4);
+            let jobs = grouped.then(|| MoeJobs {
+                order: ptr(&order),
+                jobs: ptr(&records),
+                n_jobs: ptr(&n_jobs),
+            });
+            if let Some(jobs) = jobs {
+                g.k.moe_align(&g.st, ids, jobs, rows, shape).unwrap();
+            }
+            let [w1, w2] = experts;
+            let (h, y) = (ptr(&h), ptr(&y));
+            g.k.moe_w1(&g.st, x, ids, jobs, w1, h, rows, shape, 16.0)
+                .unwrap();
+            g.k.moe_w2(&g.st, h, ids, jobs, w2, y, rows, shape).unwrap();
+            g.k.moe_reduce(&g.st, y, weights, ptr(&out), rows, shape)
+                .unwrap();
+            g.download::<2>(&out)
+        };
+        let single: Vec<_> = (0..most).map(|r| run(r, 1, false)).collect();
+        assert!(single.iter().flatten().any(|v| *v != [0, 0]));
+        for rows in [1, 2, 3, 4, 5, 8, 12, 13, most] {
+            let got = run(0, rows, true);
+            assert!(got == single[..rows].concat(), "{rows} tokens, grouped");
+        }
+        assert!(
+            run(0, 4, false) == single[..4].concat(),
+            "4 tokens, ungrouped"
+        );
     }
 
     #[test]
