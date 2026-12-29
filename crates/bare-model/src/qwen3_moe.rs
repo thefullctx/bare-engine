@@ -641,6 +641,7 @@ pub struct Qwen3MoeEngine {
     prefill_chunk: usize,
     resident_tokens: Vec<u32>,
     // Dropped last: every buffer, module and stream above needs the context alive.
+    kv: crate::engine::ContiguousKv,
     ctx: CudaContext,
 }
 
@@ -684,6 +685,7 @@ impl Qwen3MoeEngine {
         // on the GPU: plain tensors by async device copies, expert gate / up rows by strided
         // copies into the fused W13 layout (row 2j = gate j, 2j + 1 = up j) that the shared MoE
         // kernels expect. Embedding and LM head are uploaded directly.
+        let startup = crate::engine::KvStartup::probe(guard)?;
         let mut warena =
             UnifiedArena::allocate_device(binding_bytes(&cfg, st, b)?, guard).map_err(|e| e.to_string())?;
         let scalar = |name: &str| -> Result<f32, String> {
@@ -819,18 +821,18 @@ impl Qwen3MoeEngine {
             max_work * 16,                  // work items
             mb * h * 2,                     // final normed
         ];
-        let arena_bytes = 2 * cfg.num_hidden_layers * (max_seq_len * kv_row + DEFAULT_ARENA_ALIGN)
-            + scratch_sizes.iter().map(|s| s + DEFAULT_ARENA_ALIGN).sum::<usize>();
+        let arena_bytes = scratch_sizes.iter().map(|s| s + DEFAULT_ARENA_ALIGN).sum::<usize>();
+        let managed = 4 * (mb + 1 + mb.div_ceil(ATTN_TILE) + MAX_VERIFY_B + cfg.vocab_size);
+        let fixed = warena.capacity_bytes().checked_add(arena_bytes)
+            .and_then(|n| n.checked_add(managed)).ok_or("fixed size overflow")?;
+        let kv = crate::engine::ContiguousKv::new(
+            startup, guard, fixed, &vec![max_seq_len; cfg.num_hidden_layers], kv_row, max_seq_len,
+        )?;
+        let (k_caches, v_caches) = kv.pointers();
         let mut arena = UnifiedArena::allocate_device(arena_bytes, guard).map_err(|e| e.to_string())?;
         let mut alloc = |bytes: usize| -> Result<u64, String> {
             arena.alloc_aligned(bytes.max(16), DEFAULT_ARENA_ALIGN).map(|s| s.device_ptr).map_err(|e| e.to_string())
         };
-        let mut k_caches = Vec::with_capacity(cfg.num_hidden_layers);
-        let mut v_caches = Vec::with_capacity(cfg.num_hidden_layers);
-        for _ in 0..cfg.num_hidden_layers {
-            k_caches.push(alloc(max_seq_len * kv_row)?);
-            v_caches.push(alloc(max_seq_len * kv_row)?);
-        }
         let mut sp = scratch_sizes.iter().map(|&s| alloc(s)).collect::<Result<Vec<_>, _>>()?.into_iter();
         let mut nx = || sp.next().unwrap();
         let (hidden, normed, q, k, v) = (nx(), nx(), nx(), nx(), nx());
@@ -859,6 +861,7 @@ impl Qwen3MoeEngine {
             lm_head,
             w2_denom,
             layers,
+            kv,
             k_caches,
             v_caches,
             hidden,
@@ -1103,6 +1106,7 @@ impl Qwen3MoeEngine {
         if self.pos + tokens.len() > self.max_seq_len {
             return Err(format!("sequence length {} exceeded max_seq_len {}", self.pos + tokens.len(), self.max_seq_len));
         }
+        self.ensure_kv(self.pos + tokens.len())?;
         unsafe {
             let ids = self.tok_ids.as_host_slice_mut::<i32>();
             for (i, &t) in tokens.iter().enumerate() {
@@ -1173,7 +1177,18 @@ impl Qwen3MoeEngine {
         unsafe { std::slice::from_raw_parts(self.logits_host.as_device_ptr() as *const f32, self.cfg.vocab_size) }
     }
 
+    pub fn vmm_stats(&self) -> bare_cuda::vmm::VmmSlabStats {
+        self.kv.stats()
+    }
+
+    pub(crate) fn ensure_kv(&mut self, tokens: usize) -> Result<(), String> {
+        self.kv.ensure(tokens, &self.stream)
+    }
+
     pub fn reset_caches(&mut self) -> Result<(), String> {
+        self.ctx.set_current().map_err(|e| e.to_string())?;
+        self.kv.clear(&self.stream)?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
         self.pos = 0;
         self.resident_tokens.clear();
         Ok(())
@@ -1221,6 +1236,7 @@ impl Qwen3MoeEngine {
             return Err("Qwen snapshot position exceeds the KV cache capacity".into());
         }
         self.ctx.set_current().map_err(|e| e.to_string())?;
+        self.ensure_kv(rows)?;
         let bytes = rows * self.cfg.kv_dim() * size_of::<u16>();
         let launches = exchange_kv_rows(
             &self.k_caches, &self.v_caches, &snap.kv, bytes,
@@ -1336,6 +1352,7 @@ impl crate::prefix_cache::ssd_cache::SsdStateSource for Qwen3MoeEngine {
             ));
         }
         self.ctx.set_current().map_err(|e| e.to_string())?;
+        self.ensure_kv(pos)?;
         let bytes = pos * self.cfg.kv_dim() * size_of::<u16>();
         let mut off = 0u64;
         for i in 0..self.k_caches.len() {
@@ -1409,6 +1426,20 @@ pub fn render_qwen_chat(messages: &[serde_json::Value], reasoning_effort: f32) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn demand_paged_prefix_and_reset_lengths() {
+        use crate::engine::{kv_targets, reset_bytes};
+        let g = 2 * 1024 * 1024;
+        let max = g + 1024;
+        for (tokens, expected) in [(0, 0), (1, g), (2048, g), (2049, max)] {
+            assert_eq!(kv_targets(&[max; 4], 1024, tokens, g).unwrap(), [expected; 4]);
+        }
+        assert!(kv_targets(&[max], 1024, usize::MAX, g).is_err());
+        assert_eq!(reset_bytes(0, max), 0);
+        assert_eq!(reset_bytes(g, max), g);
+        assert_eq!(reset_bytes(2 * g, max), max);
+    }
 
     #[test]
     fn renders_chatml() {

@@ -20,7 +20,9 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use bare_cuda::kernels::{ConvCommitEntry, KV_PAGE_TOKENS};
-use bare_cuda::{CudaGraphExec, DeviceBuffer};
+use bare_cuda::{CudaGraphExec, CudaStream, DeviceBuffer};
+use bare_cuda::vmm::{VmmBackingMode, VmmSlabStats};
+use crate::qwen4_batch::BudgetedKvSlabs;
 use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
 use bare_runtime::mem_guard::MemoryGuard;
 
@@ -42,9 +44,34 @@ fn alloc_in(arena: &mut UnifiedArena, bytes: usize) -> Result<u64, String> {
     arena.alloc_aligned(bytes.max(16), DEFAULT_ARENA_ALIGN).map(|s| s.device_ptr).map_err(|e| e.to_string())
 }
 
+/// Preview the stack suffix before popping it. On failure neither the
+/// free list, the lane, nor the physical high water mark has changed.
+fn reserve_pages(
+    free: &mut Vec<i32>,
+    pages: &mut Vec<i32>,
+    high_water: &mut usize,
+    need: usize,
+    commit: impl FnOnce(usize) -> Result<(), String>,
+) -> Result<(), String> {
+    let count = need.saturating_sub(pages.len());
+    if count == 0 {
+        return Ok(());
+    }
+    let start = free.len().checked_sub(count).ok_or("KV pool exhausted")?;
+    let end = *free[start..].iter().max().unwrap() as usize + 1;
+    if end > *high_water {
+        commit(end)?;
+        *high_water = end;
+    }
+    pages.extend(free.drain(start..).rev());
+    Ok(())
+}
+
 /// Global-attention KV for all lanes in fixed-size pages.
 pub struct PagedKvPool {
-    _arena: UnifiedArena,
+    slabs: BudgetedKvSlabs,
+    high_water_pages: usize,
+    plane_page_bytes: usize,
     /// Per effective layer: pool bases (0 for sliding-window layers).
     k_pool: Vec<u64>,
     v_pool: Vec<u64>,
@@ -64,28 +91,51 @@ impl PagedKvPool {
     }
 
     /// A pool of up to `capacity_tokens` (rounded to pages), halved until the
-    /// `MemoryGuard` accepts it (at least one page per lane).
+    /// `MemoryGuard` accepts it in eager mode (at least one page per lane).
     pub fn new(engine: &InklingEngine, guard: &MemoryGuard, capacity_tokens: usize, max_lanes: usize) -> Result<Self, String> {
         let is_local = engine.effective_is_local();
         let globals: Vec<usize> = (0..is_local.len()).filter(|&i| !is_local[i]).collect();
-        let page_bytes = Self::page_bytes(engine);
+        engine.ctx.set_current().map_err(|e| e.to_string())?;
+        let plane_page_bytes = PAGE_TOKENS.checked_mul(engine.kv_row_bytes()).ok_or("page size overflow")?;
+        let page_bytes = plane_page_bytes.checked_mul(2 * globals.len()).ok_or("pool size overflow")?;
         let mut n_pages = capacity_tokens.div_ceil(PAGE_TOKENS).max(max_lanes);
-        let slack = 4 * globals.len() * DEFAULT_ARENA_ALIGN;
-        while n_pages > max_lanes && guard.check_headroom((n_pages * page_bytes + slack) as u64).is_err() {
-            n_pages /= 2;
+        if n_pages == 0 || n_pages > i32::MAX as usize || globals.is_empty() || max_lanes == 0 {
+            return Err("invalid Inkling pool geometry".into());
         }
-        let bytes = n_pages * page_bytes + slack;
-        let mut arena = UnifiedArena::allocate_device(bytes, guard).map_err(|e| e.to_string())?;
+        let budget = &engine.kv.budget;
+        let active = engine.kv.slabs.mode() == VmmBackingMode::Vmm;
+        if !active {
+            let limits = budget.snapshot();
+            let resident = limits.fixed_resident_bytes.saturating_add(engine.vmm_stats().committed_bytes as u64);
+            loop {
+                let bytes = n_pages.checked_mul(page_bytes).ok_or("pool size overflow")? as u64;
+                if bytes <= limits.hard_ceiling_bytes.saturating_sub(resident) && guard.check_headroom(bytes).is_ok() {
+                    break;
+                }
+                if n_pages == max_lanes {
+                    return Err("insufficient headroom for eager Inkling KV pool".into());
+                }
+                n_pages = (n_pages / 2).max(max_lanes);
+            }
+        }
+        let bytes = n_pages.checked_mul(page_bytes).ok_or("pool size overflow")?;
+        let layer_bytes = n_pages * plane_page_bytes;
+        let slabs = BudgetedKvSlabs::new(vec![layer_bytes; 2 * globals.len()], budget.clone())?;
+        if (slabs.mode() == VmmBackingMode::Vmm) != active {
+            return Err("Inkling KV backing mode changed during pool creation".into());
+        }
         let (mut k_pool, mut v_pool) = (vec![0u64; is_local.len()], vec![0u64; is_local.len()]);
-        let layer_bytes = n_pages * PAGE_TOKENS * engine.kv_row_bytes();
-        for &i in &globals {
-            k_pool[i] = alloc_in(&mut arena, layer_bytes)?;
-            v_pool[i] = alloc_in(&mut arena, layer_bytes)?;
+        for (index, &i) in globals.iter().enumerate() {
+            k_pool[i] = slabs.ptr(2 * index).unwrap();
+            v_pool[i] = slabs.ptr(2 * index + 1).unwrap();
         }
         let max_pages_per_lane = n_pages;
-        let page_tables = DeviceBuffer::alloc_managed(max_lanes * max_pages_per_lane * 4).map_err(|e| e.to_string())?;
+        let table_bytes = max_lanes.checked_mul(n_pages * 4).ok_or("page table overflow")?;
+        let page_tables = DeviceBuffer::alloc_managed(table_bytes).map_err(|e| e.to_string())?;
         Ok(Self {
-            _arena: arena,
+            slabs,
+            high_water_pages: 0,
+            plane_page_bytes,
             k_pool,
             v_pool,
             n_pages,
@@ -108,7 +158,11 @@ impl PagedKvPool {
         self.n_pages
     }
 
-    /// Device bytes of the pool.
+    pub fn vmm_stats(&self) -> VmmSlabStats {
+        self.slabs.stats()
+    }
+
+    /// Logical capacity in bytes, excluding granule padding.
     pub fn bytes(&self) -> usize {
         self.bytes
     }
@@ -118,16 +172,23 @@ impl PagedKvPool {
     }
 
     /// Grows lane `slot`'s page list to cover `tokens` positions.
-    fn ensure(&mut self, slot: usize, pages: &mut Vec<i32>, tokens: usize) -> Result<(), String> {
+    fn ensure(&mut self, slot: usize, pages: &mut Vec<i32>, tokens: usize, stream: &CudaStream) -> Result<(), String> {
         let need = tokens.div_ceil(PAGE_TOKENS);
         if need > self.max_pages_per_lane {
             return Err(format!("lane needs {need} pages, table holds {}", self.max_pages_per_lane));
         }
-        while pages.len() < need {
-            let p = self.free.pop().ok_or_else(|| format!("KV pool exhausted ({} pages)", self.n_pages))?;
-            unsafe { self.page_tables.as_host_slice_mut::<i32>()[slot * self.max_pages_per_lane + pages.len()] = p };
-            pages.push(p);
+        let old = pages.len();
+        if need <= old {
+            return Ok(());
         }
+        reserve_pages(&mut self.free, pages, &mut self.high_water_pages, need, |end| {
+            self.slabs.ensure_all(end * self.plane_page_bytes, stream)?;
+            // Publish only after zeroing completes, including pages that can be reused.
+            stream.synchronize().map_err(|e| e.to_string())
+        })?;
+        let start = slot * self.max_pages_per_lane;
+        let table = unsafe { self.page_tables.as_host_slice_mut::<i32>() };
+        table[start + old..start + need].copy_from_slice(&pages[old..]);
         Ok(())
     }
 
@@ -254,7 +315,6 @@ struct StepGraph {
 
 /// Multi-lane batched greedy decode with a shared paged global-KV pool.
 pub struct InklingBatchEngine {
-    pool: PagedKvPool,
     _arena: UnifiedArena,
     max_lanes: usize,
     lane_ring: usize,
@@ -266,6 +326,7 @@ pub struct InklingBatchEngine {
     commit_slots: DeviceBuffer, // [max_lanes] i32 (zeros: one-row steps commit save slot 0)
     /// Step graphs keyed by lane set only: adapters are data (`row_adapters`), not topology.
     graphs: HashMap<Vec<usize>, StepGraph>,
+    pool: PagedKvPool,
     /// Per-row LoRA slots of the current step (bound to the engine around capture / launch).
     row_adapters: LoraRowTable,
     /// `engine.loaded_loras().len()` the cached graphs were captured with.
@@ -496,7 +557,7 @@ impl InklingBatchEngine {
         };
         let pos = engine.pos();
         let mut pages = Vec::new();
-        self.pool.ensure(slot, &mut pages, pos + MAX_VERIFY_B)?;
+        self.pool.ensure(slot, &mut pages, pos + MAX_VERIFY_B, &engine.stream)?;
         let tc = &engine.cfg.text_config;
         let kv_dim = (tc.num_key_value_heads * tc.head_dim) as i32;
         let window = tc.sliding_window_size;
@@ -555,11 +616,7 @@ impl InklingBatchEngine {
         self.row_adapters.write(active.iter().map(|&slot| lanes[slot].as_ref().unwrap().lora_slot));
         for (row, &slot) in active.iter().enumerate() {
             let lane = self.lanes[slot].as_mut().unwrap();
-            let mut pages = std::mem::take(&mut lane.pages);
-            let r = self.pool.ensure(slot, &mut pages, lane.pos + MAX_VERIFY_B);
-            let lane = self.lanes[slot].as_mut().unwrap();
-            lane.pages = pages;
-            r?;
+            self.pool.ensure(slot, &mut lane.pages, lane.pos + MAX_VERIFY_B, &engine.stream)?;
             unsafe {
                 engine.batch_tok_ids.as_host_slice_mut::<i32>()[row] = *lane.generated.last().unwrap() as i32;
                 self.base_pos.as_host_slice_mut::<i32>()[slot] = lane.pos as i32;
@@ -678,6 +735,35 @@ mod tests {
     use super::{InklingBatchEngine, DEFAULT_POOL_TOKENS, MAX_LANES};
     use crate::engine::InklingEngine;
     use crate::{BareTokenizer, InklingModelConfig, InklingTextWeights, QuantConfig, SafetensorsArchive, ShardConfig};
+
+    #[test]
+    fn physical_high_water_survives_reuse() {
+        let (mut free, mut pages, mut high) = (vec![2, 1, 4], vec![0], 1);
+        super::reserve_pages(&mut free, &mut pages, &mut high, 3, |end| {
+            assert_eq!(end, 5);
+            Ok(())
+        }).unwrap();
+        assert_eq!(pages, [0, 4, 1]);
+        assert_eq!(high, 5);
+        free.extend(pages.drain(1..).rev());
+        super::reserve_pages(&mut free, &mut pages, &mut high, 4, |_| panic!()).unwrap();
+        assert_eq!(pages, [0, 4, 1, 2]);
+        assert_eq!(high, 5);
+    }
+
+    #[test]
+    fn denied_growth_preserves_page_ownership() {
+        let (mut free, mut pages, mut high) = (vec![3, 2, 1], vec![0], 1);
+        assert!(super::reserve_pages(&mut free, &mut pages, &mut high, 3, |_| Err("OOM".into())).is_err());
+        assert!(super::reserve_pages(&mut free, &mut pages, &mut high, 5, |_| panic!()).is_err());
+        assert_eq!(free, [3, 2, 1]);
+        assert_eq!(pages, [0]);
+        assert_eq!(high, 1);
+        super::reserve_pages(&mut free, &mut pages, &mut high, 3, |_| Ok(())).unwrap();
+        assert_eq!(pages, [0, 1, 2]);
+        assert_eq!(free, [3]);
+        assert_eq!(high, 3);
+    }
 
     fn model_dir() -> Option<PathBuf> {
         if let Ok(d) = std::env::var("BARE_MODEL_DIR") {

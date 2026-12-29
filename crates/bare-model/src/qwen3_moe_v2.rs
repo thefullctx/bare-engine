@@ -136,10 +136,12 @@ pub(crate) struct Regions {
     pub capacity: usize,
     pub planes: Vec<u64>,
     pub fixed: Vec<(u64, usize)>,
+    /// Fixed-size local ring planes immediately following logits.
+    pub ring_planes: usize,
     pub draft: Vec<(u64, usize)>,
 }
 impl Regions {
-    fn mutable(&self, row: usize, pos: usize) -> Vec<(u64, usize)> {
+    pub(crate) fn mutable(&self, row: usize, pos: usize) -> Vec<(u64, usize, usize)> {
         let tail = pos % PAGE_TOKENS;
         let mut spans = self.fixed.clone();
         spans.extend(self.draft.iter().map(|&(ptr, n)| (ptr, n * pos)));
@@ -150,7 +152,16 @@ impl Regions {
                     .map(|&ptr| (ptr + ((pos - tail) * row) as u64, tail * row)),
             );
         }
-        spans
+        // Preserve the wire stride of each ring without reading/writing
+        // unbacked rows. After wrapping, all slots are live.
+        spans.into_iter().enumerate().map(|(i, (ptr, wire))| {
+            let live = if (1..=self.ring_planes).contains(&i) {
+                wire.min(pos * row)
+            } else {
+                wire
+            };
+            (ptr, live, wire)
+        }).collect()
     }
     fn header(&self, pos: usize, len: usize) -> [u8; HEADER] {
         let mut h = [0; HEADER];
@@ -164,11 +175,18 @@ impl Regions {
 }
 
 pub(crate) trait Target {
+    fn prepare_restore(&mut self, pos: usize) -> Result<(), String>;
     fn stream(&self) -> Result<&CudaStream, String>;
     fn publish(&mut self, tokens: Vec<u32>);
     fn reset(&mut self);
 }
 impl Target for Qwen3MoeEngine {
+    fn prepare_restore(&mut self, pos: usize) -> Result<(), String> {
+        self.ctx().set_current().map_err(text)?;
+        self.ensure_kv(pos)?;
+        // Mutable scatter uses synchronous copies on the default stream.
+        self.v2_stream().synchronize().map_err(text)
+    }
     fn stream(&self) -> Result<&CudaStream, String> {
         self.ctx().set_current().map_err(text)?;
         Ok(self.v2_stream())
@@ -229,6 +247,7 @@ impl<'a> Qwen3MoeHybridAdapter<'a> {
         }
         let regions = Regions {
             magic: *b"Q3MM",
+            ring_planes: 0,
             capacity: engine.max_seq_len,
             planes: engine.v2_planes().collect(),
             fixed: vec![(engine.v2_logits_ptr(), engine.config().vocab_size * 4)],
@@ -457,7 +476,7 @@ impl<E: Target> HybridPageSource for ContiguousAdapter<'_, E> {
                 .regions
                 .mutable(self.row, self.pos())
                 .iter()
-                .map(|r| r.1)
+                .map(|r| r.2)
                 .sum::<usize>()
     }
     fn gather_mutable_state(&self, dst: &mut [u8]) -> Result<(), String> {
@@ -470,17 +489,19 @@ impl<E: Target> HybridPageSource for ContiguousAdapter<'_, E> {
         match &self.transfer {
             Transfer::Device(_) => {
                 self.engine.stream()?.synchronize().map_err(text)?;
-                for (ptr, n) in spans {
+                for (ptr, n, wire) in spans {
                     copy_from_device_sync(&mut dst[..n], ptr).map_err(text)?;
-                    dst = &mut dst[n..];
+                    dst[n..wire].fill(0);
+                    dst = &mut dst[wire..];
                 }
             }
             #[cfg(test)]
             Transfer::Host(bytes) => {
                 let bytes = bytes.borrow();
-                for (ptr, n) in spans {
+                for (ptr, n, wire) in spans {
                     dst[..n].copy_from_slice(&bytes[ptr as usize..][..n]);
-                    dst = &mut dst[n..];
+                    dst[n..wire].fill(0);
+                    dst = &mut dst[wire..];
                 }
             }
         }
@@ -502,6 +523,8 @@ impl<E: Target> HybridPageSource for ContiguousAdapter<'_, E> {
         {
             return Err("invalid restore shape".into());
         }
+        // A denied commit leaves the old prefix and page identities intact.
+        self.engine.prepare_restore(pos)?;
         self.engine.publish(Vec::new());
         self.tokens.clear();
         self.sampler = None;
@@ -544,13 +567,18 @@ impl<E: Target> HybridPageSource for ContiguousAdapter<'_, E> {
         match &mut self.transfer {
             Transfer::Device(_) => {
                 self.engine.stream()?;
-                for (ptr, n) in spans {
+                for (ptr, n, wire) in spans {
                     copy_to_device_sync(ptr, &payload[..n]).map_err(text)?;
-                    payload = &payload[n..];
+                    payload = &payload[wire..];
                 }
             }
             #[cfg(test)]
-            Transfer::Host(bytes) => host_upload(bytes.get_mut(), payload, spans),
+            Transfer::Host(bytes) => {
+                for (ptr, n, wire) in spans {
+                    bytes.get_mut()[ptr as usize..][..n].copy_from_slice(&payload[..n]);
+                    payload = &payload[wire..];
+                }
+            }
         }
         self.pending.as_mut().unwrap().mutable = true;
         Ok(())
@@ -602,8 +630,15 @@ pub(crate) mod fixture {
             sm_arch_code: 0,
         }
     }
-    struct Cpu(Vec<u32>);
+    struct Cpu(Vec<u32>, Option<usize>, bool);
     impl Target for Cpu {
+        fn prepare_restore(&mut self, pos: usize) -> Result<(), String> {
+            if self.2 {
+                return Err("denied".into());
+            }
+            self.1 = Some(pos);
+            Ok(())
+        }
         fn stream(&self) -> Result<&CudaStream, String> {
             panic!("CPU fixture must not call CUDA")
         }
@@ -617,7 +652,7 @@ pub(crate) mod fixture {
 
     pub fn mutable(spec: BareCompatSpec, regions: Regions, expected: usize) {
         let magic = regions.magic;
-        let mut cpu = Cpu(vec![]);
+        let mut cpu = Cpu(vec![], None, false);
         let mut a = ContiguousAdapter::build(
             &mut cpu,
             None,
@@ -645,7 +680,14 @@ pub(crate) mod fixture {
         assert!(page[a.spec.raw_page_bytes as usize..]
             .iter()
             .all(|&b| b == 0));
+        assert_eq!(a.engine.1, None);
+        a.engine.2 = true;
+        assert!(a.begin_restore(&[1; 67], 1, 3, None).is_err());
+        assert_eq!(a.committed_tokens(), &[4; 67]);
+        assert_eq!(a.scoped_page_id(0).unwrap(), old);
+        a.engine.2 = false;
         let ids = a.begin_restore(&[1; 67], 1, 3, None).unwrap();
+        assert_eq!(a.engine.1, Some(67));
         assert!(a.scatter_full_page(0, old, &page).is_err());
         assert!(a.finish_restore().is_err());
         if let Transfer::Host(memory) = &mut a.transfer {
@@ -669,7 +711,7 @@ pub(crate) mod fixture {
     }
 
     pub fn lifecycle(spec: BareCompatSpec, regions: Regions) {
-        let mut cpu = Cpu(vec![]);
+        let mut cpu = Cpu(vec![], None, false);
         let mut a = ContiguousAdapter::build(
             &mut cpu,
             None,
@@ -799,6 +841,7 @@ mod tests {
             capacity: 192,
             planes: vec![2048, 4096, 6144, 8192],
             magic: *b"Q3MM",
+            ring_planes: 0,
             fixed: vec![(0, 16)],
             draft: vec![],
         }

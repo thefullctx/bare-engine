@@ -20,6 +20,12 @@ use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
 use bare_runtime::comm::Communicator;
 use bare_runtime::mem_guard::{MemoryGuard, MemoryProfile, GIB};
 
+use crate::kv_slab::align_up_granule;
+use crate::qwen4_batch::BudgetedKvSlabs;
+use bare_cuda::vmm::{current_device_ordinal, vmm_disabled_by_env, VmmBackingMode, VmmSlabStats};
+use bare_runtime::mem_guard::HostMemInfo;
+use bare_runtime::vmm_budget::{plan_vmm_startup, VmmBudgetPolicy, VmmBudgetTracker};
+
 use crate::config::InklingModelConfig;
 use crate::gpu_weights::{
     GpuAttnNorm, GpuExperts, GpuFp8DenseStore, GpuSconv, GpuWeightStore,
@@ -297,7 +303,7 @@ pub struct InklingEngine {
     prefill_chunk: usize,
     /// Rows the per-batch scratch was sized for (MAX_PREFILL_B or DEFAULT_PREFILL_B).
     max_prefill_b: usize,
-    /// Bytes of the engine's device arena (KV, conv state, per-batch scratch).
+    /// Bytes of the engine's device arena (conv state and per-batch scratch).
     arena_bytes: usize,
     prefill_logits_row: usize,
     /// Logits row of the last `BareModelEngine` call (None = prefill logits).
@@ -315,12 +321,195 @@ pub struct InklingEngine {
     lora_moe_dgu: Option<DeviceBuffer>,
     /// Adapter the resident KV prefix was computed under (`LORA_MIXED_FP`: several).
     resident_lora_fp: AdapterFingerprint,
+    kv: ContiguousKv,
     ctx: CudaContext,
+}
+
+/// Capture headroom before uploading weights so they are counted exactly once.
+pub(crate) struct KvStartup {
+    host: HostMemInfo,
+    active: bool,
+}
+
+impl KvStartup {
+    pub(crate) fn probe(guard: &MemoryGuard) -> Result<Self, String> {
+        let active = if vmm_disabled_by_env() {
+            false
+        } else {
+            current_device_ordinal()
+                .and_then(bare_cuda::CudaDevice::get)
+                .and_then(|d| d.supports_vmm())
+                .map_err(|e| e.to_string())?
+        };
+        Ok(Self {
+            host: guard.check_headroom(0).map_err(|e| e.to_string())?,
+            active,
+        })
+    }
+
+    fn validate(&self, guard: &MemoryGuard, fixed: usize, total: usize) -> Result<(), String> {
+        if self.active {
+            let plan = plan_vmm_startup(guard, &self.host, fixed as u64, 0, total as u64)
+                .map_err(|e| e.to_string())?;
+            if let (true, Some(warning)) = (plan.oversubscribed_virtual, plan.warnings.last()) {
+                eprintln!("{warning}");
+            }
+        } else {
+            let eager = fixed.checked_add(total).ok_or("eager KV size overflow")?;
+            guard
+                .compute_budget_from_info(&self.host, eager as u64)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn qwen3_moe_and_inkling2_v2_startup_limits() {
+    let guard = MemoryGuard::new(bare_runtime::mem_guard::MemoryGuardConfig {
+        max_mem_bytes: Some(1024),
+        os_reserve_bytes: Some(0),
+    });
+    let mut startup = KvStartup {
+        host: HostMemInfo {
+            mem_total_bytes: 4096,
+            mem_available_bytes: 2048,
+            swap_total_bytes: 0,
+            swap_free_bytes: 0,
+        },
+        active: true,
+    };
+    assert!(startup.validate(&guard, 512, 2048).is_ok());
+    assert!(startup.validate(&guard, 1025, 1).is_err());
+    startup.active = false;
+    assert!(startup.validate(&guard, 512, 512).is_ok());
+    assert!(startup.validate(&guard, 512, 513).is_err());
+}
+
+/// K and V are adjacent entries for each effective layer. The pool and live
+/// prefix share one physical ceiling, even when both hold a copy of the prompt.
+pub(crate) struct ContiguousKv {
+    slabs: BudgetedKvSlabs,
+    budget: Arc<VmmBudgetTracker>,
+    row: usize,
+    capacity: usize,
+    backed_rows: usize,
+}
+
+pub(crate) fn kv_targets(
+    maxima: &[usize],
+    row: usize,
+    tokens: usize,
+    granule: usize,
+) -> Result<Vec<usize>, String> {
+    let bytes = tokens.checked_mul(row).ok_or("KV prefix overflow")?;
+    let rounded = align_up_granule(bytes, granule)?;
+    Ok(maxima.iter().map(|&max| rounded.min(max)).collect())
+}
+
+pub(crate) fn reset_bytes(committed: usize, max: usize) -> usize {
+    committed.min(max)
+}
+
+impl ContiguousKv {
+    pub(crate) fn new(
+        startup: KvStartup,
+        guard: &MemoryGuard,
+        fixed: usize,
+        caps: &[usize],
+        row: usize,
+        capacity: usize,
+    ) -> Result<Self, String> {
+        if row == 0 || capacity == 0 || caps.is_empty() || caps.iter().any(|&cap| cap == 0 || cap > capacity)
+        {
+            return Err("invalid KV dimensions".into());
+        }
+        let mut maxima = Vec::with_capacity(2 * caps.len());
+        let mut total = 0usize;
+        for &cap in caps {
+            let bytes = cap.checked_mul(row).ok_or("KV plane overflow")?;
+            total = total
+                .checked_add(bytes)
+                .and_then(|n| n.checked_add(bytes))
+                .ok_or("KV size overflow")?;
+            maxima.extend([bytes, bytes]);
+        }
+        startup.validate(guard, fixed, total)?;
+        let policy = VmmBudgetPolicy::from_guard_config(guard.config(), fixed as u64);
+        let budget = Arc::new(VmmBudgetTracker::new(policy).map_err(|e| e.to_string())?);
+        let slabs = BudgetedKvSlabs::new(maxima, Arc::clone(&budget))?;
+        if (slabs.mode() == VmmBackingMode::Vmm) != startup.active {
+            return Err("KV backing mode changed during startup".into());
+        }
+        Ok(Self {
+            slabs,
+            budget,
+            row,
+            capacity,
+            backed_rows: 0,
+        })
+    }
+
+    pub(crate) fn pointers(&self) -> (Vec<u64>, Vec<u64>) {
+        (0..self.slabs.len())
+            .step_by(2)
+            .map(|i| (self.slabs.ptr(i).unwrap(), self.slabs.ptr(i + 1).unwrap()))
+            .unzip()
+    }
+
+    pub(crate) fn stats(&self) -> VmmSlabStats {
+        self.slabs.stats()
+    }
+
+    pub(crate) fn ensure(&mut self, tokens: usize, stream: &CudaStream) -> Result<(), String> {
+        if tokens > self.capacity {
+            return Err("KV prefix exceeds context capacity".into());
+        }
+        if tokens <= self.backed_rows {
+            return Ok(());
+        }
+        let targets = kv_targets(
+            self.slabs.max_bytes(),
+            self.row,
+            tokens,
+            self.slabs.granularity().unwrap(),
+        )?;
+        self.slabs.ensure_each(&targets, stream)?;
+        // Fully backed rings impose no further constraint on the watermark.
+        self.backed_rows = self
+            .slabs
+            .max_bytes()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &max)| {
+                let bytes = self.slabs.committed(i);
+                (bytes < max).then_some(bytes / self.row)
+            })
+            .min()
+            .unwrap_or(self.capacity);
+        Ok(())
+    }
+
+    pub(crate) fn clear(&self, stream: &CudaStream) -> Result<(), String> {
+        for (i, &max) in self.slabs.max_bytes().iter().enumerate() {
+            let n = reset_bytes(self.slabs.committed(i), max);
+            if n != 0 {
+                let ptr = self.slabs.ptr(i).unwrap();
+                bare_cuda::check(
+                    unsafe { bare_cuda::ffi::cuMemsetD8Async(ptr, 0, n, stream.raw()) },
+                    "cuMemsetD8Async",
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl InklingEngine {
     /// Device arena layout for batched-prefill chunks of up to `max_b` rows: the KV
-    /// capacity of every effective layer and the arena size (KV, conv state, scratch).
+    /// capacity of every effective layer and the arena size (conv state and scratch).
     fn arena_plan(tc: &crate::config::TextConfig, max_seq_len: usize, max_b: usize) -> (Vec<usize>, usize) {
         let eff_layers = tc.effective_num_layers();
         let h = tc.hidden_size;
@@ -328,7 +517,6 @@ impl InklingEngine {
         let kv_dim = tc.num_key_value_heads * tc.head_dim;
         let r_dim = tc.num_attention_heads * tc.d_rel;
         let mut kv_caps = Vec::with_capacity(eff_layers);
-        let mut total_kv = 0usize;
         for eff in 0..eff_layers {
             let (phys, _) = tc.effective_to_physical(eff);
             // Local ring buffers hold the window plus max_b - 1 slots: a batch
@@ -342,7 +530,6 @@ impl InklingEngine {
                 max_seq_len
             };
             kv_caps.push(cap);
-            total_kv += 2 * cap * kv_dim * 2;
         }
         let conv_kv_per_layer = 3 * kv_dim * 2;
         let conv_h_per_layer = 3 * h * 2;
@@ -380,7 +567,7 @@ impl InklingEngine {
             + MAX_VERIFY_B * tc.vocab_size * 4
             + 256 * DEFAULT_ARENA_ALIGN
             + 16 * 1024 * 1024;
-        let arena_bytes = total_kv + total_conv + scratch_est + 4 * 1024 * 1024;
+        let arena_bytes = total_conv + scratch_est + 4 * 1024 * 1024;
         (kv_caps, arena_bytes)
     }
 
@@ -396,7 +583,7 @@ impl InklingEngine {
         ctx.set_current().map_err(|e| e.to_string())?;
         let stream = CudaStream::new().map_err(|e| e.to_string())?;
         let kernels = InklingKernels::load().map_err(|e| e.to_string())?;
-        let weights = GpuWeightStore::load(archive, text_weights, &cfg, guard, &stream)?;
+        let startup = KvStartup::probe(guard)?;
 
         let tc = &cfg.text_config;
         let eff_layers = tc.effective_num_layers();
@@ -411,8 +598,13 @@ impl InklingEngine {
         // chunks stream the MoE / dense weights fewer times per prompt; per-row results do
         // not depend on the chunk size.
         let (large_caps, large_bytes) = Self::arena_plan(tc, max_seq_len, MAX_PREFILL_B);
-        let large_ok = guard.compute_budget(text_weights.total_bytes as u64).is_ok_and(|b| {
-            b.profile == MemoryProfile::Spark128GB && large_bytes as u64 + LARGE_PREFILL_RESERVE <= b.kv_arena_bytes
+        let large_kv = if startup.active { 0 } else {
+            large_caps.iter().try_fold(0u64, |sum, &cap| {
+                sum.checked_add((cap as u64).checked_mul(4 * kv_dim as u64)?)
+            }).ok_or("KV size overflow")?
+        };
+        let large_ok = guard.compute_budget_from_info(&startup.host, text_weights.total_bytes as u64).is_ok_and(|b| {
+            b.profile == MemoryProfile::Spark128GB && large_bytes as u64 + LARGE_PREFILL_RESERVE <= b.kv_arena_bytes.saturating_sub(large_kv)
         });
         let (max_b, kv_caps, arena_bytes) = if large_ok {
             (MAX_PREFILL_B, large_caps, large_bytes)
@@ -428,6 +620,15 @@ impl InklingEngine {
         let split_out_bytes = EXACT_B * heads * 12 * tc.head_dim * 4;
         let w2_part_bytes = max_b * topk * h * 4;
 
+        // Managed logits, graph inputs and commit tables live outside the arena.
+        let managed = 4 * (MAX_VERIFY_B * tc.vocab_size + max_b + 3 * MAX_VERIFY_B
+            + TREE_META_INTS + ACC_INTS + 8)
+            + std::mem::size_of::<KvPtrs>() + 4 * eff_layers * std::mem::size_of::<ConvCommitEntry>();
+        let fixed = text_weights.total_bytes.checked_add(arena_bytes)
+            .and_then(|n| n.checked_add(managed)).ok_or("fixed size overflow")?;
+        let weights = GpuWeightStore::load(archive, text_weights, &cfg, guard, &stream)?;
+        let kv = ContiguousKv::new(startup, guard, fixed, &kv_caps, kv_dim * 2, max_seq_len)?;
+        let (k_caches, v_caches) = kv.pointers();
         let mut arena =
             UnifiedArena::allocate_device(arena_bytes, guard).map_err(|e| e.to_string())?;
         let mut alloc = |bytes: usize| -> Result<u64, String> {
@@ -437,8 +638,6 @@ impl InklingEngine {
             Ok(s.device_ptr)
         };
 
-        let mut k_caches = Vec::with_capacity(eff_layers);
-        let mut v_caches = Vec::with_capacity(eff_layers);
         let mut k_conv_caches = Vec::with_capacity(eff_layers);
         let mut v_conv_caches = Vec::with_capacity(eff_layers);
         let mut attn_conv_caches = Vec::with_capacity(eff_layers);
@@ -448,10 +647,7 @@ impl InklingEngine {
         let mut saved_attn_conv = Vec::with_capacity(eff_layers);
         let mut saved_mlp_conv = Vec::with_capacity(eff_layers);
 
-        for &cap in &kv_caps {
-            let kv_bytes = cap * kv_dim * 2;
-            k_caches.push(alloc(kv_bytes)?);
-            v_caches.push(alloc(kv_bytes)?);
+        for _ in &kv_caps {
             k_conv_caches.push(alloc(conv_kv_per_layer)?);
             v_conv_caches.push(alloc(conv_kv_per_layer)?);
             attn_conv_caches.push(alloc(conv_h_per_layer)?);
@@ -595,6 +791,7 @@ impl InklingEngine {
             batch_lora_rows_ptr: std::cell::Cell::new(0),
             last_tree_parents: Vec::new(),
             graph_capture_ms: 0.0,
+            kv,
             k_caches,
             v_caches,
             k_conv_caches,
@@ -681,17 +878,6 @@ impl InklingEngine {
         };
         engine.reset_caches()?;
         engine.fill_kv_ptrs()?;
-        for i in 0..engine.k_caches.len() {
-            let kv_bytes = engine.kv_caps[i] * kv_dim * 2;
-            for cache in [engine.k_caches[i], engine.v_caches[i]] {
-                bare_cuda::check(
-                    unsafe { bare_cuda::ffi::cuMemsetD8Async(cache, 0, kv_bytes, engine.stream.raw()) },
-                    "cuMemsetD8Async",
-                )
-                .map_err(|e| e.to_string())?;
-            }
-        }
-        engine.stream.synchronize().map_err(|e| e.to_string())?;
         Ok(engine)
     }
 
@@ -1165,7 +1351,16 @@ impl InklingEngine {
         &self.kernels
     }
 
+    pub fn vmm_stats(&self) -> VmmSlabStats {
+        self.kv.stats()
+    }
+
+    pub(crate) fn ensure_kv(&mut self, tokens: usize) -> Result<(), String> {
+        self.kv.ensure(tokens, &self.stream)
+    }
+
     pub fn reset_caches(&mut self) -> Result<(), String> {
+        self.kv.clear(&self.stream)?;
         self.pos = 0;
         self.resident_tokens.clear();
         self.resident_multimodal = false;
@@ -2011,6 +2206,7 @@ impl InklingEngine {
             ));
         }
         self.ctx.set_current().map_err(|e| e.to_string())?;
+        self.ensure_kv(self.pos + 1)?;
 
         unsafe {
             let args = self.step_args.as_host_slice_mut::<i32>();
@@ -4137,6 +4333,7 @@ impl InklingEngine {
             ));
         }
         self.ctx.set_current().map_err(|e| e.to_string())?;
+        self.ensure_kv(self.pos + m_tokens)?;
         unsafe {
             let ids = self.batch_tok_ids.as_host_slice_mut::<i32>();
             for (i, &tok) in tokens.iter().enumerate() {
@@ -4179,6 +4376,7 @@ impl InklingEngine {
             ));
         }
         self.ctx.set_current().map_err(|e| e.to_string())?;
+        self.ensure_kv(self.pos + m_tokens)?;
         unsafe {
             let ids = self.batch_tok_ids.as_host_slice_mut::<i32>();
             for (i, &tok) in tokens.iter().enumerate() {
@@ -4236,7 +4434,7 @@ impl InklingEngine {
         self.max_prefill_b
     }
 
-    /// Bytes of the engine's device arena (KV caches, conv state, per-batch scratch).
+    /// Bytes of the engine's device arena (conv state and per-batch scratch).
     pub fn arena_bytes(&self) -> usize {
         self.arena_bytes
     }
@@ -4342,6 +4540,7 @@ impl InklingEngine {
             ));
         }
         self.ctx.set_current().map_err(|e| e.to_string())?;
+        self.ensure_kv(self.pos + m_tokens)?;
         unsafe {
             let ids = self.batch_tok_ids.as_host_slice_mut::<i32>();
             for (i, &tok) in tokens.iter().enumerate() {
@@ -4571,6 +4770,7 @@ impl InklingEngine {
             None => false,
         };
         self.ctx.set_current().map_err(|e| e.to_string())?;
+        self.ensure_kv(self.pos + m_tokens)?;
         if is_tree {
             self.write_tree_meta(parents.unwrap())?;
         }
@@ -4740,6 +4940,7 @@ impl InklingEngine {
             ));
         }
         self.ctx.set_current().map_err(|e| e.to_string())?;
+        self.ensure_kv(self.pos + m_tokens)?;
         self.write_tree_meta(parents)?;
         unsafe {
             let ids = self.batch_tok_ids.as_host_slice_mut::<i32>();
@@ -4935,6 +5136,7 @@ impl InklingEngine {
     /// local rings, conv states, token history and position).
     pub fn swap_state(&mut self, snap: &mut EngineSnapshot) -> Result<(), String> {
         self.ctx.set_current().map_err(|e| e.to_string())?;
+        self.ensure_kv(self.pos.max(snap.pos))?;
         let tc = &self.cfg.text_config;
         let kv_row = self.kv_row_bytes();
         let rows = self.pos.max(snap.pos);
@@ -5025,6 +5227,7 @@ impl crate::prefix_cache::ssd_cache::SsdStateSource for InklingEngine {
             return Err(format!("ssd_scatter: {} tokens for pos {pos} (max {})", tokens.len(), self.max_seq_len));
         }
         self.ctx.set_current().map_err(|e| e.to_string())?;
+        self.ensure_kv(pos)?;
         let mut off = 0u64;
         for (dst, _, bytes) in self.ssd_regions(pos) {
             bare_cuda::copy_device_async(dst, src + off, bytes, &self.stream).map_err(|e| e.to_string())?;
