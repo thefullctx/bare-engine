@@ -6,6 +6,10 @@
 #include "nemochonk_common.cuh"
 #include "nemochonk_dense.cuh"
 
+#ifndef NC_MS
+#define NC_MS 40
+#endif
+
 // One warp owns 4 weight rows. Lane l walks scale blocks l + 32 j, dequantizes 32 E4M3
 // values, and dots them with R activation rows. The K walk and warp_sum order are fixed, so
 // a row's result does not depend on B.
