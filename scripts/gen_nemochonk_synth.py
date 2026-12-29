@@ -335,11 +335,11 @@ def build_tensors(p: dict, gen: torch.Generator) -> dict[str, torch.Tensor]:
             add_connection(tensors, f"{fp}.ffn_connection", gen)
             add_dense_ffn(tensors, f"{fp}.ffn.ffn", p, gen)
         elif ffn == "E":
-            # Quirk: ffn_norm / ffn_connection under ffn sublayer,
-            # everything else MoE under the MIXER sublayer.
-            fp = f"layers.{ffn_idx}"
-            tensors[f"{fp}.ffn_norm.weight"] = norm_bf16((dim,), gen)
-            add_connection(tensors, f"{fp}.ffn_connection", gen)
+            # Verified on d381: for E blocks ALL FFN-side tensors (ffn_norm,
+            # ffn_connection, experts, gate, router_biases, routed_expert_*,
+            # shared_experts, shortcut_moe_*) live under the MIXER sublayer `mp`.
+            tensors[f"{mp}.ffn_norm.weight"] = norm_bf16((dim,), gen)
+            add_connection(tensors, f"{mp}.ffn_connection", gen)
             add_moe(tensors, mp, p, gen)
 
     # MTP drafter: single residual stream, no connections / shortcut reader.

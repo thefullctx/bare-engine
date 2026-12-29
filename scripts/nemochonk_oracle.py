@@ -446,13 +446,14 @@ class Model:
             last_out = mixer_out
             if ffn is not None:
                 fp = f"layers.{ffn_idx}"
-                ffn_in = self.read_norm(streams, self.ck.get(f"{fp}.ffn_connection.reader.read_logit"),
-                                        self.ck.get(f"{fp}.ffn_norm.weight"))
+                fbase = mp if (ffn == "E" and f"{mp}.ffn_norm.weight" in self.ck.weight_map) else fp
+                ffn_in = self.read_norm(streams, self.ck.get(f"{fbase}.ffn_connection.reader.read_logit"),
+                                        self.ck.get(f"{fbase}.ffn_norm.weight"))
                 if ffn == "-":
                     ffn_out = self._dense_ffn(ffn_in, f"{fp}.ffn.ffn")
                 else:
-                    ffn_out = self._moe(shortcut_in, ffn_in, mp, fp)
-                fr, fw, fret = self._conn(f"{fp}.ffn_connection", "ffn")
+                    ffn_out = self._moe(shortcut_in, ffn_in, mp, fbase)
+                fr, fw, fret = self._conn(f"{fbase}.ffn_connection", "ffn")
                 streams = self.write(streams, ffn_out, fw, fret)
                 last_out = ffn_out
             stats[bi] = {"norm": float(last_out.float().norm()),
