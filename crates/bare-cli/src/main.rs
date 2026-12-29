@@ -134,6 +134,7 @@ Sampling defaults (only for requests that omit the field; explicit values always
     --default-temperature <0..=2> (default: BARE_DEFAULT_TEMPERATURE)
     --default-top-p <0..=1> (default: BARE_DEFAULT_TOP_P)
     --default-top-k <N|-1> (default: BARE_DEFAULT_TOP_K; 0 or -1 disables)
+    --default-min-p <0..=1> (default: BARE_DEFAULT_MIN_P)
     --default-presence-penalty <-2..=2> (default: BARE_DEFAULT_PRESENCE_PENALTY)
     --default-repetition-penalty <(0,4]> (default: BARE_DEFAULT_REPETITION_PENALTY)
     Unset keeps the built-in defaults. /v1/messages caps the temperature at 1.0.
@@ -935,6 +936,9 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
         if context.is_some() {
             return Err("inspect --max-seq-len requires qwen3_5".into());
         }
+        if kind == ModelKind::NemoChonk {
+            return run_inspect_nemochonk(&dir, vmm_mode);
+        }
         if !lora_flags.specs.is_empty() {
             print_lora_inspect(&lora_flags)?;
         }
@@ -1013,6 +1017,72 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
     };
     inspect()?;
     print_vmm_inspect_section(vmm_mode);
+    Ok(())
+}
+
+fn run_inspect_nemochonk(
+    dir: &Path,
+    vmm_mode: vmm_cli::VmmEffectiveMode,
+) -> Result<(), String> {
+    let inspect = bare_model::NemoChonkInspect::from_dir(dir)?;
+    let cfg = &inspect.config;
+    let weights = &inspect.weights;
+    let vmm_label = match vmm_mode {
+        vmm_cli::VmmEffectiveMode::Enabled => "enabled",
+        vmm_cli::VmmEffectiveMode::DisabledByFlag => "disabled (--no-vmm-kv)",
+        vmm_cli::VmmEffectiveMode::DisabledByEnv => "disabled (BARE_DISABLE_VMM)",
+    };
+    println!("=== BARE Model Inspect ===");
+    println!("Model dir     : {}", dir.display());
+    println!(
+        "Architecture  : NemoChonk (Mistral 5 Nano) | dim={} vocab={} max_pos={}",
+        cfg.dim, cfg.vocab_size, cfg.max_position_embeddings
+    );
+    println!(
+        "Layers        : {} sublayers -> {} blocks ({} Gated DeltaProduct mixers, {} DSA mixers, {} dense FFNs, {} Shortcut-MoE, {} mixer-only)",
+        inspect.n_sublayers,
+        inspect.n_blocks,
+        inspect.n_gdp,
+        inspect.n_dsa,
+        inspect.n_dense_ffn,
+        inspect.n_moe,
+        inspect.n_mixer_only,
+    );
+    println!(
+        "Active params : {:.2}B per token ({} experts, top-{} routed, shared experts on)",
+        inspect.active_params_per_token as f64 / 1e9,
+        cfg.moe.num_experts,
+        cfg.moe.num_experts_per_tok,
+    );
+    println!(
+        "Weights       : {:.2} GiB total (text trunk + MXFP4 experts + embed/head + MTP)",
+        inspect.estimate_weights_bytes() as f64 / GIB as f64
+    );
+    println!(
+        "  MXFP4 experts : {:.2} GiB",
+        weights.mxfp4_routed_experts as f64 / GIB as f64
+    );
+    println!(
+        "  BF16 trunk    : {:.2} GiB",
+        weights.text_trunk as f64 / GIB as f64
+    );
+    println!(
+        "  Embed + head  : {:.2} GiB",
+        weights.embed_and_head as f64 / GIB as f64
+    );
+    println!("  MTP           : {:.2} GiB", weights.mtp as f64 / GIB as f64);
+    println!(
+        "  Vision skipped: {:.2} GiB (text-only inspect)",
+        weights.vision_skipped as f64 / GIB as f64
+    );
+    println!(
+        "KV bytes/tok  : {} total (target {} FP8 DSA + indexer, MTP {})",
+        inspect.estimate_kv_bytes_per_token(),
+        inspect.kv_bytes_per_token_target,
+        inspect.kv_bytes_per_token_mtp,
+    );
+    println!("Sampling      : recommended temp=1.0, top_p=1.0, min_p=0.005 (see --default-min-p)");
+    println!("VMM KV        : mode={vmm_label} (device status in VMM section below)");
     Ok(())
 }
 
@@ -4763,10 +4833,11 @@ fn run_serve(args: &[String]) -> Result<(), String> {
 
 /// `bare serve` sampling-default flags and their environment fallbacks, in
 /// `SamplingDefaults` field order.
-const SAMPLING_DEFAULT_FLAGS: [(&str, &str); 5] = [
+const SAMPLING_DEFAULT_FLAGS: [(&str, &str); 6] = [
     ("--default-temperature", "BARE_DEFAULT_TEMPERATURE"),
     ("--default-top-p", "BARE_DEFAULT_TOP_P"),
     ("--default-top-k", "BARE_DEFAULT_TOP_K"),
+    ("--default-min-p", "BARE_DEFAULT_MIN_P"),
     ("--default-presence-penalty", "BARE_DEFAULT_PRESENCE_PENALTY"),
     ("--default-repetition-penalty", "BARE_DEFAULT_REPETITION_PENALTY"),
 ];
@@ -4780,7 +4851,8 @@ fn sampling_default_is_set(defaults: &SamplingDefaults, slot: usize) -> bool {
         0 => defaults.temperature.is_some(),
         1 => defaults.top_p.is_some(),
         2 => defaults.top_k.is_some(),
-        3 => defaults.presence_penalty.is_some(),
+        3 => defaults.min_p.is_some(),
+        4 => defaults.presence_penalty.is_some(),
         _ => defaults.repetition_penalty.is_some(),
     }
 }
@@ -4812,13 +4884,15 @@ fn set_sampling_default(
                 format!("invalid {source}: expected a non-negative integer or -1, got {raw:?}")
             })?)
         }
-        3 => one.presence_penalty = Some(float()?),
+        3 => one.min_p = Some(float()?),
+        4 => one.presence_penalty = Some(float()?),
         _ => one.repetition_penalty = Some(float()?),
     }
     one.validate().map_err(|e| format!("invalid {source}: {e}"))?;
     defaults.temperature = one.temperature.or(defaults.temperature);
     defaults.top_p = one.top_p.or(defaults.top_p);
     defaults.top_k = one.top_k.or(defaults.top_k);
+    defaults.min_p = one.min_p.or(defaults.min_p);
     defaults.presence_penalty = one.presence_penalty.or(defaults.presence_penalty);
     defaults.repetition_penalty = one.repetition_penalty.or(defaults.repetition_penalty);
     Ok(())
@@ -5744,8 +5818,9 @@ mod inkling_cli_tests {
             "--max-connections-per-ip", "--first-byte-timeout-ms", "--body-grace-ms",
             "--body-min-bytes-per-sec", "--verbose", "--no-color", "--theme",
             "--default-temperature", "--default-top-p", "--default-top-k",
-            "--default-presence-penalty", "--default-repetition-penalty",
+            "--default-min-p", "--default-presence-penalty", "--default-repetition-penalty",
             "BARE_DEFAULT_TEMPERATURE", "BARE_DEFAULT_TOP_P", "BARE_DEFAULT_TOP_K",
+            "BARE_DEFAULT_MIN_P",
             "BARE_DEFAULT_PRESENCE_PENALTY", "BARE_DEFAULT_REPETITION_PENALTY",
             "--vmm-kv", "--no-vmm-kv", "--vmm-shrink", "BARE_DISABLE_VMM=1",
         ] {
@@ -6726,6 +6801,38 @@ mod sampling_default_cli_tests {
         }
     }
 
+#[test]
+    fn default_min_p_parses_into_sampling_defaults() {
+        let flags = cli(&["--default-min-p", "0.005"]).unwrap();
+        assert_eq!(flags.min_p, Some(0.005));
+        assert_eq!(
+            (flags.temperature, flags.top_p, flags.top_k, flags.presence_penalty, flags.repetition_penalty),
+            (None, None, None, None, None)
+        );
+        // Env fallback, then CLI flag wins over env.
+        let resolved = resolve_sampling_defaults(
+            SamplingDefaults::default(),
+            env_of(&[("BARE_DEFAULT_MIN_P", "0.01")]),
+        )
+        .unwrap();
+        assert_eq!(resolved.min_p, Some(0.01));
+        let resolved = resolve_sampling_defaults(flags, env_of(&[("BARE_DEFAULT_MIN_P", "0.01")])).unwrap();
+        assert_eq!(resolved.min_p, Some(0.005));
+        // Bounds: 0 and 1 are valid; outside, NaN, and non-numbers are not.
+        assert_eq!(cli(&["--default-min-p", "0"]).unwrap().min_p, Some(0.0));
+        assert_eq!(cli(&["--default-min-p", "1"]).unwrap().min_p, Some(1.0));
+        for bad in ["1.5", "-0.1", "NaN", "warm"] {
+            let err = cli(&["--default-min-p", bad]).unwrap_err();
+            assert!(err.contains(&format!("--default-min-p {bad}")), "{bad}: {err}");
+        }
+        let err = resolve_sampling_defaults(
+            SamplingDefaults::default(),
+            env_of(&[("BARE_DEFAULT_MIN_P", "1.01")]),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("invalid BARE_DEFAULT_MIN_P=1.01"), "{err}");
+    }
+
     #[test]
     fn serve_rejects_invalid_defaults_before_resolving_the_model() {
         // The model path does not exist: the sampling error must come first.
@@ -6743,7 +6850,8 @@ mod sampling_default_cli_tests {
     fn every_backend_flag_check_accepts_the_sampling_flags() {
         let args: Vec<String> = [
             "model", "--default-temperature", "0.2", "--default-top-p", "0.8", "--default-top-k", "-1",
-            "--default-presence-penalty", "0.0", "--default-repetition-penalty", "1.0",
+            "--default-min-p", "0.005", "--default-presence-penalty", "0.0",
+            "--default-repetition-penalty", "1.0",
         ]
         .iter()
         .map(|s| (*s).to_owned())
