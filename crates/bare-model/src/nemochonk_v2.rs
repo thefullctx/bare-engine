@@ -53,8 +53,11 @@ fn expect_eq<T: PartialEq + std::fmt::Display>(what: &str, got: T, want: T) -> R
 /// Compatibility inputs the layout cannot supply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NemoChonkCompatIdentity {
+    /// [`ExecModeWire::Exact`] for the FP8 modes too: a restored state continues bit for bit in
+    /// the mode that saved it, and the fingerprint keeps other modes from loading it.
     pub exec_mode: ExecModeWire,
     pub fp8_trunk: bool,
+    pub fp8_gdp: bool,
     pub sm_arch_code: u32,
     pub adapter_fp: [u8; 16],
     pub runtime_build_sha256: [u8; 32],
@@ -65,6 +68,7 @@ impl NemoChonkCompatIdentity {
         Self {
             exec_mode: ExecModeWire::Exact,
             fp8_trunk,
+            fp8_gdp: false,
             sm_arch_code: 0,
             adapter_fp: [0; 16],
             runtime_build_sha256: runtime_build_sha256(),
@@ -249,11 +253,12 @@ pub fn nemochonk_compat_spec(
     layout: &NemoChonkKvLayout,
     identity: &NemoChonkCompatIdentity,
 ) -> Result<BareCompatSpec, String> {
-    let fingerprint = checkpoint_fingerprint(cfg, identity.fp8_trunk, layout.include_mtp);
+    let (trunk, gdp) = (identity.fp8_trunk, identity.fp8_gdp);
+    let fingerprint = checkpoint_fingerprint(cfg, trunk, gdp, layout.include_mtp);
     let mut model_fingerprint = [0u8; 16];
     model_fingerprint.copy_from_slice(&fingerprint[..16]);
     let mut quant = 0u32;
-    if identity.fp8_trunk {
+    if trunk || gdp {
         quant |= quant_flags::FP8_DENSE;
     }
     if layout.include_mtp {
@@ -967,7 +972,7 @@ mod tests {
     ) -> NemoChonkHybridAdapter<CpuNemoChonkDevice> {
         let cfg = tiny_cfg();
         let layout = tiny_layout(mtp);
-        let fp = checkpoint_fingerprint(&cfg, fp8_trunk, mtp);
+        let fp = checkpoint_fingerprint(&cfg, fp8_trunk, false, mtp);
         let mut device = CpuNemoChonkDevice::new(layout.clone(), fp, shrink);
         if !tokens.is_empty() {
             device.fill_prefix(tokens.len(), seed);
@@ -1051,6 +1056,27 @@ mod tests {
         .unwrap();
         assert_ne!(spec, other);
         assert_ne!(spec.layout_sha256, other.layout_sha256);
+    }
+
+    #[test]
+    fn fp8_modes_never_share_checkpoints() {
+        let specs: Vec<_> = [(false, false), (true, false), (false, true), (true, true)]
+            .map(|(fp8_trunk, fp8_gdp)| {
+                let identity = NemoChonkCompatIdentity {
+                    fp8_gdp,
+                    ..NemoChonkCompatIdentity::cpu_exact(fp8_trunk)
+                };
+                nemochonk_compat_spec(&tiny_cfg(), &tiny_layout(true), &identity).unwrap()
+            })
+            .into();
+        assert_eq!(specs[0].quant_flags & quant_flags::FP8_DENSE, 0);
+        for (i, a) in specs.iter().enumerate() {
+            assert_eq!(a.exec_mode, ExecModeWire::Exact);
+            for b in &specs[..i] {
+                assert_ne!(a.model_fingerprint, b.model_fingerprint);
+                assert_ne!(a.layout_sha256, b.layout_sha256);
+            }
+        }
     }
 
     #[test]

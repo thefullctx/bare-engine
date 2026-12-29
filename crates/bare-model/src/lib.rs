@@ -12,6 +12,7 @@ pub mod lora;
 pub mod model_engine;
 pub mod muse_glimmer;
 pub mod nemochonk_cache;
+pub mod nemochonk_codrafter;
 pub mod nemochonk_config;
 pub mod nemochonk_cuda;
 pub mod nemochonk_engine;
@@ -79,6 +80,7 @@ pub use nemochonk_cache::{
     checkpoint_fingerprint as nemochonk_checkpoint_fingerprint, NemoChonkCacheStats, NemoChonkPrefixCache,
     NemoChonkSnapshot,
 };
+pub use nemochonk_codrafter::{NemoChonkCoDrafter, NemoChonkCoDrafterConfig, NemoChonkCoDrafterStats};
 pub use nemochonk_config::{
     is_nemochonk_dir, parse_hybrid_layer_pattern, NemoChonkBlockSpec, NemoChonkConfig, NemoChonkDsaConfig,
     NemoChonkFfnKind, NemoChonkGdpConfig, NemoChonkInspect, NemoChonkMixerKind, NemoChonkMoeConfig,

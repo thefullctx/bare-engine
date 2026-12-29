@@ -2,7 +2,7 @@
 //!
 //! Each slot holds the token prefix, every live DSA KV/indexer row, GDP conv/SSM
 //! snapshots, and optional MTP planes. Fingerprints cover geometry plus
-//! `fp8_trunk` and MTP so a mode change cannot reuse foreign state.
+//! `fp8_trunk`, `fp8_gdp` and MTP so a mode change cannot reuse foreign state.
 
 use std::collections::VecDeque;
 
@@ -17,9 +17,13 @@ use crate::prefix_cache::ssd_cache::v2_store::{V2RestoreReport, V2SaveReport, V2
 const FINGERPRINT_DOMAIN: &[u8] = b"BARE-NEMOCHONK-CHECKPOINT-V1\0";
 
 /// SHA-256 over model geometry and the numeric modes that change KV bytes.
+///
+/// `fp8_gdp` enters only when set, so every other mode keeps the fingerprint it had before that
+/// mode existed.
 pub fn checkpoint_fingerprint(
     cfg: &NemoChonkConfig,
     fp8_trunk: bool,
+    fp8_gdp: bool,
     mtp_enabled: bool,
 ) -> [u8; 32] {
     let mut hash = Sha256::new();
@@ -63,6 +67,9 @@ pub fn checkpoint_fingerprint(
                 hash.update((dsa.head_dim as u64).to_le_bytes());
             }
         }
+    }
+    if fp8_gdp {
+        hash.update(b"fp8-gdp");
     }
     hash.finalize().into()
 }
@@ -350,20 +357,39 @@ mod tests {
     #[test]
     fn fingerprint_changes_with_fp8_trunk_and_mtp() {
         let cfg = cfg();
-        let base = checkpoint_fingerprint(&cfg, false, false);
-        assert_eq!(base, checkpoint_fingerprint(&cfg, false, false));
-        assert_ne!(base, checkpoint_fingerprint(&cfg, true, false));
-        assert_ne!(base, checkpoint_fingerprint(&cfg, false, true));
+        let base = checkpoint_fingerprint(&cfg, false, false, false);
+        assert_eq!(base, checkpoint_fingerprint(&cfg, false, false, false));
+        assert_ne!(base, checkpoint_fingerprint(&cfg, true, false, false));
+        assert_ne!(base, checkpoint_fingerprint(&cfg, false, false, true));
         assert_ne!(
-            checkpoint_fingerprint(&cfg, true, false),
-            checkpoint_fingerprint(&cfg, true, true)
+            checkpoint_fingerprint(&cfg, true, false, false),
+            checkpoint_fingerprint(&cfg, true, false, true)
         );
+    }
+
+    #[test]
+    fn fingerprint_tells_every_fp8_mode_apart() {
+        let cfg = cfg();
+        let modes = [false, true].map(|trunk| {
+            [false, true].map(|gdp| {
+                [false, true].map(|mtp| checkpoint_fingerprint(&cfg, trunk, gdp, mtp))
+            })
+        });
+        let all = modes.concat().concat();
+        for (i, a) in all.iter().enumerate() {
+            assert!(!all[..i].contains(a), "mode {i}");
+        }
+        // Checkpoints from before the FP8 modes (v0.14.0) stay valid.
+        let hex: String = all[0].iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "f0ff181e2cc7fd6eed61e5cec97f9fb063d51097341fb872f5eb57993b88f0fb");
+        let hex: String = all[1].iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "e98b28ffb8bf4f917947af6ff245253297232393db52cb38ff223f622ab85439");
     }
 
     #[test]
     fn l1_lru_eviction_and_longest_prefix() {
         let cfg = cfg();
-        let fp = checkpoint_fingerprint(&cfg, false, true);
+        let fp = checkpoint_fingerprint(&cfg, false, false, true);
         let short_tokens: Vec<u32> = (1..=8).collect();
         let long_tokens: Vec<u32> = (1..=20).collect();
         let short = NemoChonkSnapshot::capture(&device(fp, 8, 1), &short_tokens, fp).unwrap();
@@ -393,8 +419,8 @@ mod tests {
     #[test]
     fn fingerprint_mismatch_is_rejected_and_l1_roundtrip_restores_bytes() {
         let cfg = cfg();
-        let fp = checkpoint_fingerprint(&cfg, false, true);
-        let other = checkpoint_fingerprint(&cfg, true, true);
+        let fp = checkpoint_fingerprint(&cfg, false, false, true);
+        let other = checkpoint_fingerprint(&cfg, true, false, true);
         let tokens: Vec<u32> = (1..=12).collect();
         let source = device(fp, 12, 7);
         let snap = NemoChonkSnapshot::capture(&source, &tokens, fp).unwrap();
@@ -422,7 +448,7 @@ mod tests {
     #[test]
     fn l2_save_and_restore_roundtrip() {
         let cfg = cfg();
-        let fp = checkpoint_fingerprint(&cfg, false, true);
+        let fp = checkpoint_fingerprint(&cfg, false, false, true);
         let dir = std::env::temp_dir().join(format!(
             "bare-nemochonk-cache-{}-{}",
             std::process::id(),

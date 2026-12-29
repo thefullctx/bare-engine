@@ -22,7 +22,8 @@ use bare_model::sampling::Rng;
 use bare_model::structured::{Constraints, Schema, StructuredEvent, StructuredSampler, TokenVocabulary};
 use bare_model::{
     find_stop_suffix, reject_multimodal_inputs, render_nemochonk_prompt_tokens, sampling_defaults,
-    DraftShortlist, NemoChonkChatMessage, NemoChonkChatOptions, NemoChonkConfig, NemoChonkEngine,
+    DraftShortlist, NemoChonkChatMessage, NemoChonkChatOptions, NemoChonkCoDrafterConfig,
+    NemoChonkCoDrafterStats, NemoChonkConfig, NemoChonkEngine,
     NemoChonkEngineOptions, NemoChonkMtpStats, NemoChonkReasoningEffort, NemoChonkStreamEvent,
     NemoChonkStreamParser, NemoChonkToolCall, SamplingParams, TekkenStreamDecoder, TekkenTokenizer,
 };
@@ -106,12 +107,65 @@ pub fn nemochonk_mtp_head_mode(
     }
 }
 
-fn mtp_stats_delta(before: NemoChonkMtpStats, after: NemoChonkMtpStats) -> NemoChonkMtpStats {
-    NemoChonkMtpStats {
-        drafted_tokens: after.drafted_tokens.saturating_sub(before.drafted_tokens),
-        accepted_tokens: after.accepted_tokens.saturating_sub(before.accepted_tokens),
-        rounds: after.rounds.saturating_sub(before.rounds),
+/// Drafting totals of every drafter, for one request or several.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SpecStats {
+    mtp: NemoChonkMtpStats,
+    dflash2: NemoChonkMtpStats,
+    codrafter: NemoChonkCoDrafterStats,
+}
+
+impl SpecStats {
+    fn read(engine: &NemoChonkEngine) -> Self {
+        Self {
+            mtp: engine.mtp_stats(),
+            dflash2: engine.dflash2_stats(),
+            codrafter: engine.codrafter_stats(),
+        }
     }
+
+    fn zip(self, other: Self, f: impl Fn(u64, u64) -> u64) -> Self {
+        let rounds = |a: NemoChonkMtpStats, b: NemoChonkMtpStats| NemoChonkMtpStats {
+            drafted_tokens: f(a.drafted_tokens, b.drafted_tokens),
+            accepted_tokens: f(a.accepted_tokens, b.accepted_tokens),
+            rounds: f(a.rounds, b.rounds),
+        };
+        Self {
+            mtp: rounds(self.mtp, other.mtp),
+            dflash2: rounds(self.dflash2, other.dflash2),
+            codrafter: NemoChonkCoDrafterStats {
+                queries: f(self.codrafter.queries, other.codrafter.queries),
+                hits: f(self.codrafter.hits, other.codrafter.hits),
+                drafted_tokens: f(self.codrafter.drafted_tokens, other.codrafter.drafted_tokens),
+                accepted_tokens: f(self.codrafter.accepted_tokens, other.codrafter.accepted_tokens),
+            },
+        }
+    }
+
+    fn since(self, before: Self) -> Self {
+        self.zip(before, u64::saturating_sub)
+    }
+
+    fn plus(self, other: Self) -> Self {
+        self.zip(other, u64::saturating_add)
+    }
+
+    /// All drafters together. A co-drafter hit is one round.
+    fn total(self) -> NemoChonkMtpStats {
+        let (m, d, c) = (self.mtp, self.dflash2, self.codrafter);
+        NemoChonkMtpStats {
+            drafted_tokens: m.drafted_tokens + d.drafted_tokens + c.drafted_tokens,
+            accepted_tokens: m.accepted_tokens + d.accepted_tokens + c.accepted_tokens,
+            rounds: m.rounds + d.rounds + c.hits,
+        }
+    }
+}
+
+fn accept_rate_pct(stats: NemoChonkMtpStats) -> f64 {
+    if stats.drafted_tokens == 0 {
+        return 0.0;
+    }
+    100.0 * stats.accepted_tokens as f64 / stats.drafted_tokens as f64
 }
 
 fn format_mtp_stats(stats: NemoChonkMtpStats) -> String {
@@ -122,6 +176,82 @@ fn format_mtp_stats(stats: NemoChonkMtpStats) -> String {
         stats.rounds,
         stats.mean_accepted_per_round()
     )
+}
+
+/// Precision and drafters the engine was loaded with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ActiveModes {
+    fp8_trunk: bool,
+    fp8_gdp: bool,
+    codrafter: bool,
+    mtp: bool,
+    dflash2: bool,
+}
+
+impl ActiveModes {
+    fn drafter_kind(self) -> &'static str {
+        match (self.dflash2, self.mtp) {
+            (true, _) => "dflash2",
+            (false, true) => "mtp",
+            (false, false) => "none",
+        }
+    }
+
+    fn drafts(self) -> bool {
+        self.dflash2 || self.mtp || self.codrafter
+    }
+
+    /// Name for the benchmark report.
+    fn drafter_label(self) -> Option<&'static str> {
+        match (self.drafter_kind(), self.codrafter) {
+            ("dflash2", false) => Some("DFlash2"),
+            ("dflash2", true) => Some("Suffix+DFlash2"),
+            ("mtp", false) => Some("MTP-3"),
+            ("mtp", true) => Some("Suffix+MTP-3"),
+            (_, true) => Some("Suffix"),
+            _ => None,
+        }
+    }
+
+    fn weights_label(self) -> &'static str {
+        match (self.fp8_trunk, self.fp8_gdp) {
+            (false, false) => "MXFP4+BF16",
+            (true, false) => "MXFP4+FP8",
+            (false, true) => "MXFP4+BF16+FP8-GDP",
+            (true, true) => "MXFP4+FP8+FP8-GDP",
+        }
+    }
+
+    /// The fields that `bare bench` JSON and the stderr summary share.
+    fn stats_json(self, stats: SpecStats) -> serde_json::Map<String, Value> {
+        let fields = serde_json::json!({
+            "fp8_trunk": self.fp8_trunk,
+            "fp8_gdp": self.fp8_gdp,
+            "codrafter": self.codrafter,
+            "drafter_kind": self.drafter_kind(),
+            "dflash2_mean_accepted": stats.dflash2.mean_accepted_per_round(),
+            "codrafter_hits": stats.codrafter.hits,
+            "codrafter_accepted": stats.codrafter.accepted_tokens,
+        });
+        match fields {
+            Value::Object(map) => map,
+            _ => unreachable!("json! built an object"),
+        }
+    }
+
+    fn summary(self, stats: SpecStats) -> String {
+        format!(
+            "nemochonk stats: fp8_trunk={} fp8_gdp={} codrafter={} drafter_kind={} \
+             dflash2_mean_accepted={:.2} codrafter_hits={} codrafter_accepted={}",
+            self.fp8_trunk,
+            self.fp8_gdp,
+            self.codrafter,
+            self.drafter_kind(),
+            stats.dflash2.mean_accepted_per_round(),
+            stats.codrafter.hits,
+            stats.codrafter.accepted_tokens,
+        )
+    }
 }
 
 /// Rank the first-step FP32 logits and keep the top `k` `(token_id, logit)` pairs.
@@ -154,6 +284,135 @@ fn dump_first_step_logits(logits: &[f32], vocab: usize) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", Path::new(&path).display()))
 }
 
+/// Most tokens a DFlash-2 round can draft: the 16-token block without its anchor.
+const MAX_DFLASH2_STEPS: usize = 15;
+const DFLASH2_DIR_ENV: &str = "BARE_DFLASH2_DIR";
+const DFLASH2_STEPS_ENV: &str = "BARE_NEMOCHONK_DFLASH_K";
+
+/// Flags of `run`, `bench`, `serve` and `chat` that only NemoChonk has.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NemoChonkFlags {
+    pub fp8_gdp: bool,
+    pub drafter_dir: Option<PathBuf>,
+}
+
+impl NemoChonkFlags {
+    pub fn parse_flag(&mut self, args: &[String], i: &mut usize) -> Result<bool, String> {
+        match args[*i].as_str() {
+            "--fp8-gdp" => self.fp8_gdp = true,
+            "--drafter-dir" => {
+                self.drafter_dir = Some(crate::parse_str_flag(args, i, "--drafter-dir")?.into());
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    pub fn check_model(&self, nemochonk: bool) -> Result<(), String> {
+        if !nemochonk && self.fp8_gdp {
+            return Err("--fp8-gdp requires NemoChonk".into());
+        }
+        if !nemochonk && self.drafter_dir.is_some() {
+            return Err("--drafter-dir requires NemoChonk".into());
+        }
+        Ok(())
+    }
+}
+
+/// Precision and drafters to load, resolved from the flags and the environment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NemoChonkModes {
+    pub fp8_trunk: bool,
+    pub fp8_gdp: bool,
+    pub use_mtp: bool,
+    pub codrafter: bool,
+    pub dflash2_dir: Option<PathBuf>,
+    /// Drafted tokens per DFlash-2 round, without the anchor. `None` is the engine's default.
+    pub dflash2_steps: Option<usize>,
+}
+
+impl NemoChonkModes {
+    /// `draft_steps` is `None` for `auto`. `env` reads the environment.
+    pub(crate) fn resolve(
+        flags: &NemoChonkFlags,
+        choice: &crate::DrafterChoice,
+        no_mtp: bool,
+        fp8_trunk: bool,
+        codrafter: bool,
+        draft_steps: Option<usize>,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, String> {
+        let use_mtp = crate::nemochonk_mtp(choice, false)? && !no_mtp;
+        let env = |name: &str| env(name).filter(|value| !value.trim().is_empty());
+        let dflash2_dir = match choice {
+            crate::DrafterChoice::Dflash2(None) => Some(
+                flags
+                    .drafter_dir
+                    .clone()
+                    .or_else(|| env(DFLASH2_DIR_ENV).map(PathBuf::from))
+                    .ok_or_else(|| {
+                        format!(
+                            "NemoChonk --drafter dflash2 needs --drafter-dir <path> or {DFLASH2_DIR_ENV}"
+                        )
+                    })?,
+            ),
+            _ if flags.drafter_dir.is_some() => {
+                return Err("--drafter-dir requires --drafter dflash2".into());
+            }
+            crate::DrafterChoice::Dflash2(Some(path)) if !crate::is_builtin_drafter(path) => {
+                Some(path.clone())
+            }
+            _ => None,
+        };
+        if let Some(dir) = &dflash2_dir {
+            crate::resolve_dflash2_dir(Some(dir))?;
+        }
+        let dflash2_steps = match (&dflash2_dir, draft_steps) {
+            (Some(_), Some(steps)) => Some(steps),
+            (Some(_), None) => env(DFLASH2_STEPS_ENV)
+                .map(|raw| match raw.trim().parse::<usize>() {
+                    Ok(k) if (1..=MAX_DFLASH2_STEPS).contains(&k) => Ok(k),
+                    _ => Err(format!(
+                        "{DFLASH2_STEPS_ENV} must be 1..={MAX_DFLASH2_STEPS}, got {raw:?}"
+                    )),
+                })
+                .transpose()?,
+            (None, Some(steps)) if steps > 7 => {
+                return Err(format!("--draft-steps {steps} requires --drafter dflash2 on NemoChonk"));
+            }
+            (None, _) => None,
+        };
+        Ok(Self {
+            fp8_trunk,
+            fp8_gdp: flags.fp8_gdp,
+            use_mtp,
+            codrafter,
+            dflash2_dir,
+            dflash2_steps,
+        })
+    }
+
+    /// `dense=` value of the execution label.
+    pub fn dense_label(&self) -> &'static str {
+        match (self.fp8_trunk, self.fp8_gdp) {
+            (false, false) => "bf16",
+            (true, false) => "fp8-trunk",
+            (false, true) => "fp8-gdp",
+            (true, true) => "fp8-trunk+fp8-gdp",
+        }
+    }
+}
+
+/// `bare chat` builds its options with [`NemoChonkCliOptions::from_vmm_env`] and knows only some
+/// of the modes, so `run_chat` leaves all of them here first.
+static CHAT_MODES: OnceLock<NemoChonkModes> = OnceLock::new();
+
+pub fn set_chat_modes(modes: NemoChonkModes) -> Result<(), String> {
+    CHAT_MODES
+        .set(modes)
+        .map_err(|_| "NemoChonk chat modes are already set".into())
+}
+
 #[derive(Clone, Debug)]
 pub struct NemoChonkCliOptions {
     pub max_seq_len: Option<usize>,
@@ -161,7 +420,11 @@ pub struct NemoChonkCliOptions {
     pub use_vmm_kv: bool,
     pub vmm_shrink: bool,
     pub fp8_trunk: bool,
+    pub fp8_gdp: bool,
     pub use_mtp: bool,
+    pub codrafter: bool,
+    pub dflash2_dir: Option<PathBuf>,
+    pub dflash2_steps: Option<usize>,
     pub prefix_slots: Option<usize>,
     pub ssd_cache: Option<SsdCacheConfig>,
     pub reasoning_effort: NemoChonkReasoningEffort,
@@ -181,7 +444,11 @@ impl Default for NemoChonkCliOptions {
             use_vmm_kv: true,
             vmm_shrink: false,
             fp8_trunk: false,
+            fp8_gdp: false,
             use_mtp: true,
+            codrafter: false,
+            dflash2_dir: None,
+            dflash2_steps: None,
             prefix_slots: None,
             ssd_cache: None,
             reasoning_effort: NemoChonkReasoningEffort::High,
@@ -197,10 +464,49 @@ impl Default for NemoChonkCliOptions {
 
 impl NemoChonkCliOptions {
     pub fn from_vmm_env() -> Self {
-        Self {
+        let mut opts = Self {
             use_vmm_kv: !bare_cuda::vmm::vmm_disabled_by_env(),
             vmm_shrink: bare_cuda::vmm::vmm_shrink_enabled_by_env(),
             ..Self::default()
+        };
+        if let Some(modes) = CHAT_MODES.get() {
+            opts.set_modes(modes.clone());
+        }
+        opts
+    }
+
+    pub fn set_modes(&mut self, modes: NemoChonkModes) {
+        self.fp8_trunk = modes.fp8_trunk;
+        self.fp8_gdp = modes.fp8_gdp;
+        self.use_mtp = modes.use_mtp;
+        self.codrafter = modes.codrafter;
+        self.dflash2_dir = modes.dflash2_dir;
+        self.dflash2_steps = modes.dflash2_steps;
+    }
+
+    fn engine_options(&self, max_seq_len: usize) -> NemoChonkEngineOptions {
+        NemoChonkEngineOptions {
+            cuda: NemoChonkCudaOptions {
+                max_seq_len,
+                use_vmm_kv: self.use_vmm_kv,
+                vmm_shrink: self.vmm_shrink,
+                use_cuda_graph: true,
+                max_mem_gb: self.max_mem_gb,
+                fp8_trunk: self.fp8_trunk,
+                fp8_gdp: self.fp8_gdp,
+                ..NemoChonkCudaOptions::default()
+            },
+            load_mtp: self.use_mtp,
+            draft_depth: self.use_mtp.then_some(NEMOCHONK_MTP_DEPTH),
+            prefix_cache_bytes: l1_bytes(self.prefix_slots),
+            prefix_store: None,
+            codrafter: self.codrafter.then(|| NemoChonkCoDrafterConfig {
+                enabled: true,
+                ..NemoChonkCoDrafterConfig::default()
+            }),
+            dflash2_dir: self.dflash2_dir.clone(),
+            // The block counts the anchor.
+            dflash2_active_block_size: self.dflash2_steps.map(|steps| steps + 1),
         }
     }
 }
@@ -231,24 +537,7 @@ impl Loaded {
         if max_seq_len == 0 {
             return Err("--max-seq-len must be > 0".into());
         }
-        let cuda_opts = NemoChonkCudaOptions {
-            max_seq_len,
-            use_vmm_kv: opts.use_vmm_kv,
-            vmm_shrink: opts.vmm_shrink,
-            use_cuda_graph: true,
-            max_mem_gb: opts.max_mem_gb,
-            ..NemoChonkCudaOptions::default()
-        };
-        let mut engine = NemoChonkEngine::load(
-            dir,
-            NemoChonkEngineOptions {
-                cuda: cuda_opts,
-                load_mtp: opts.use_mtp,
-                draft_depth: opts.use_mtp.then_some(NEMOCHONK_MTP_DEPTH),
-                prefix_cache_bytes: l1_bytes(opts.prefix_slots),
-                prefix_store: None,
-            },
-        )?;
+        let mut engine = NemoChonkEngine::load(dir, opts.engine_options(max_seq_len))?;
         attach_shortlist(&mut engine, dir, opts)?;
         Ok(Self {
             engine,
@@ -256,6 +545,16 @@ impl Loaded {
             load_ms: t0.elapsed().as_secs_f64() * 1000.0,
             opts: opts.clone(),
         })
+    }
+
+    fn modes(&self) -> ActiveModes {
+        ActiveModes {
+            fp8_trunk: self.engine.fp8_trunk(),
+            fp8_gdp: self.engine.fp8_gdp(),
+            codrafter: self.opts.codrafter,
+            mtp: self.engine.has_mtp(),
+            dflash2: self.engine.has_dflash2(),
+        }
     }
 
     fn reset(&mut self) -> Result<(), String> {
@@ -726,7 +1025,7 @@ struct GenResult {
     decode_ms: f64,
     decode_tok_s: f64,
     ttft_ms: f64,
-    mtp: NemoChonkMtpStats,
+    spec: SpecStats,
 }
 
 fn argmax_token(logits: &[f32], vocab: usize) -> u32 {
@@ -751,7 +1050,7 @@ fn generate(
     allow_thinking: bool,
     on_token: impl FnMut(u32, &str) -> Result<bool, String>,
 ) -> Result<GenResult, String> {
-    let before = loaded.engine.mtp_stats();
+    let before = SpecStats::read(&loaded.engine);
     let dump = std::env::var_os("BARE_NEMOCHONK_DUMP_LOGITS").is_some();
     let result = if schema.is_none() && !dump {
         generate_speculative(loaded, prompt, max_new, sampling, on_token)?
@@ -760,7 +1059,7 @@ fn generate(
     };
     loaded.store_prefix()?;
     Ok(GenResult {
-        mtp: mtp_stats_delta(before, loaded.engine.mtp_stats()),
+        spec: SpecStats::read(&loaded.engine).since(before),
         ..result
     })
 }
@@ -840,7 +1139,7 @@ fn generate_speculative(
         decode_ms: out.decode_ms,
         decode_tok_s: out.decode_tok_s,
         ttft_ms,
-        mtp: NemoChonkMtpStats::default(),
+        spec: SpecStats::default(),
     })
 }
 
@@ -943,7 +1242,7 @@ fn generate_plain(
         decode_ms,
         decode_tok_s,
         ttft_ms,
-        mtp: NemoChonkMtpStats::default(),
+        spec: SpecStats::default(),
     })
 }
 
@@ -1012,10 +1311,25 @@ pub fn run_nemochonk(dir: &Path, opts: &NemoChonkCliOptions, req: &RunRequest<'_
     println!("TTFT       : {:.1} ms", result.ttft_ms);
     println!("Total toks : {}", prompt.len() + result.token_ids.len());
     if loaded.engine.has_mtp() {
-        println!("MTP        : {}", format_mtp_stats(result.mtp));
+        println!("MTP        : {}", format_mtp_stats(result.spec.mtp));
+    }
+    if loaded.engine.has_dflash2() {
+        println!(
+            "DFlash-2   : K={} {}",
+            loaded.engine.dflash2_draft_len(),
+            format_mtp_stats(result.spec.dflash2)
+        );
+    }
+    if opts.codrafter {
+        let stats = result.spec.codrafter;
+        println!(
+            "Co-drafter : hits {} drafted {} accepted {}",
+            stats.hits, stats.drafted_tokens, stats.accepted_tokens
+        );
     }
     print_vmm(loaded.engine.vmm_stats());
     println!("Output Hash: {}", output_hash(&result.token_ids));
+    eprintln!("{}", loaded.modes().summary(result.spec));
     Ok(())
 }
 
@@ -1043,8 +1357,7 @@ pub fn bench_nemochonk(
     }
     let mut samples = Vec::new();
     let mut hashes = Vec::new();
-    let mut mtp_rounds = 0.0;
-    let mut mtp_accepted = 0.0;
+    let mut spec = SpecStats::default();
     let iters = opts.iters.max(1);
     for _ in 0..iters {
         loaded.reset()?;
@@ -1060,13 +1373,8 @@ pub fn bench_nemochonk(
         )?;
         hashes.push(output_hash(&result.token_ids));
         let prefill_tok_s = prompt.len() as f64 / (result.prefill_ms / 1000.0).max(f64::EPSILON);
-        let accept_rate_pct = if result.mtp.drafted_tokens > 0 {
-            100.0 * result.mtp.accepted_tokens as f64 / result.mtp.drafted_tokens as f64
-        } else {
-            0.0
-        };
-        mtp_rounds += result.mtp.rounds as f64;
-        mtp_accepted += result.mtp.accepted_tokens as f64;
+        spec = spec.plus(result.spec);
+        let drafts = result.spec.total();
         samples.push(crate::bench_cli::IterStat {
             solospec: None,
             prompt_tokens: prompt.len(),
@@ -1076,8 +1384,8 @@ pub fn bench_nemochonk(
             ttft_ms: result.ttft_ms,
             took_ms: t.elapsed().as_secs_f64() * 1000.0,
             prefill_tok_s,
-            accept_rate_pct,
-            mean_k: result.mtp.mean_accepted_per_round(),
+            accept_rate_pct: accept_rate_pct(drafts),
+            mean_k: drafts.mean_accepted_per_round(),
             decode_gpu_joules: None,
             decode_gpu_watts: None,
             gpu_tok_per_j: None,
@@ -1092,15 +1400,11 @@ pub fn bench_nemochonk(
     let stats = loaded.engine.vmm_stats();
     let prefill_tok_s = samples.iter().map(|s| s.prefill_tok_s).sum::<f64>() / iters as f64;
     let decode_tok_s = samples.iter().map(|s| s.decode_tok_s).sum::<f64>() / iters as f64;
-    let mtp_mean = if mtp_rounds > 0.0 {
-        mtp_accepted / mtp_rounds
-    } else {
-        0.0
-    };
-    let json = serde_json::json!({
+    let mtp_mean = spec.mtp.mean_accepted_per_round();
+    let modes = loaded.modes();
+    let mut json = serde_json::json!({
         "model": dir.to_string_lossy(),
-        "spec": loaded.engine.has_mtp(),
-        "fp8_trunk": opts.fp8_trunk,
+        "spec": modes.drafts(),
         "prompt_tokens": prompt.len(),
         "completion_tokens": samples.last().map(|s| s.output_tokens).unwrap_or(0),
         "cold_load_ms": loaded.load_ms,
@@ -1115,11 +1419,28 @@ pub fn bench_nemochonk(
         "warmup": opts.warmup,
         "iters": iters,
     });
+    if let Value::Object(fields) = &mut json {
+        fields.extend(modes.stats_json(spec));
+    }
+    eprintln!("{}", modes.summary(spec));
     let mut prefix = format!(
         "Prefill tok/s: {prefill_tok_s:.2}\nDecode tok/s: {decode_tok_s:.2}\n"
     );
     if loaded.engine.has_mtp() {
         prefix.push_str(&format!("MTP mean accepted: {mtp_mean:.2}\n"));
+    }
+    if modes.dflash2 {
+        prefix.push_str(&format!(
+            "DFlash-2 mean accepted (K={}): {:.2}\n",
+            loaded.engine.dflash2_draft_len(),
+            spec.dflash2.mean_accepted_per_round()
+        ));
+    }
+    if modes.codrafter {
+        prefix.push_str(&format!(
+            "Co-drafter hits/accepted: {} / {}\n",
+            spec.codrafter.hits, spec.codrafter.accepted_tokens
+        ));
     }
     prefix.push_str(&format!(
         "Output Hash: {hash}\nVMM committed/peak: {} / {}\n",
@@ -1128,11 +1449,11 @@ pub fn bench_nemochonk(
     ));
     let mut provenance = crate::bench_cli::Provenance::new(
         crate::bench_cli::path_label(dir),
-        if opts.fp8_trunk { "MXFP4+FP8" } else { "MXFP4+BF16" }.to_owned(),
-        loaded.engine.has_mtp(),
+        modes.weights_label().to_owned(),
+        modes.drafts(),
         Some(loaded.engine.max_seq_len()),
     );
-    provenance.linear_drafter = loaded.engine.has_mtp().then_some("MTP-3");
+    provenance.linear_drafter = modes.drafter_label();
     let report = crate::bench_cli::LocalReport {
         model_id: crate::bench_cli::path_label(dir),
         mode_summary: crate::bench_cli::join_mode("local", &[], opts.warmup, iters),
@@ -1395,14 +1716,11 @@ impl NemoChonkBackend {
         stats.completion_tokens = result.token_ids.len();
         stats.decode_tok_s = Some(result.decode_tok_s);
         stats.reasoning_tokens = chat.then_some(reasoning_tokens);
-        if result.mtp.rounds > 0 {
-            stats.accept_rate_pct = Some(if result.mtp.drafted_tokens > 0 {
-                100.0 * result.mtp.accepted_tokens as f64 / result.mtp.drafted_tokens as f64
-            } else {
-                0.0
-            });
-            stats.mean_k = Some(result.mtp.drafted_tokens as f64 / result.mtp.rounds as f64);
-            stats.accepted_per_round = Some(result.mtp.mean_accepted_per_round());
+        let drafts = result.spec.total();
+        if drafts.rounds > 0 {
+            stats.accept_rate_pct = Some(accept_rate_pct(drafts));
+            stats.mean_k = Some(drafts.drafted_tokens as f64 / drafts.rounds as f64);
+            stats.accepted_per_round = Some(drafts.mean_accepted_per_round());
         }
         if cancelled {
             stats.finish_reason = "cancelled".into();
@@ -1962,6 +2280,251 @@ mod tests {
             false
         )
         .unwrap());
+    }
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    /// A directory with the two files of a DFlash-2 drafter.
+    fn drafter_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("bare-nemochonk-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in ["config.json", "model.safetensors"] {
+            std::fs::write(dir.join(file), b"{}").unwrap();
+        }
+        dir
+    }
+
+    fn resolve(
+        flags: &NemoChonkFlags,
+        choice: crate::DrafterChoice,
+        steps: Option<usize>,
+        env: &[(&str, &str)],
+    ) -> Result<NemoChonkModes, String> {
+        NemoChonkModes::resolve(flags, &choice, false, false, false, steps, |name| {
+            env.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string())
+        })
+    }
+
+    #[test]
+    fn nemochonk_flags_parse_and_need_nemochonk() {
+        let list = args(&["--fp8-gdp", "--drafter-dir", "/d", "--other"]);
+        let mut flags = NemoChonkFlags::default();
+        let mut i = 0;
+        assert!(flags.parse_flag(&list, &mut i).unwrap());
+        i += 1;
+        assert!(flags.parse_flag(&list, &mut i).unwrap());
+        assert_eq!(i, 2);
+        i += 1;
+        assert!(!flags.parse_flag(&list, &mut i).unwrap());
+        assert_eq!(flags, NemoChonkFlags { fp8_gdp: true, drafter_dir: Some("/d".into()) });
+        assert!(flags.check_model(true).is_ok());
+        assert_eq!(flags.check_model(false).unwrap_err(), "--fp8-gdp requires NemoChonk");
+        flags.fp8_gdp = false;
+        assert_eq!(flags.check_model(false).unwrap_err(), "--drafter-dir requires NemoChonk");
+        assert!(NemoChonkFlags::default().check_model(false).is_ok());
+    }
+
+    #[test]
+    fn drafter_selection_resolves_to_one_drafter() {
+        use crate::DrafterChoice::{Auto, Dflash2};
+        let dir = drafter_dir("select");
+        let path = dir.to_str().unwrap();
+        let none = NemoChonkFlags::default();
+        let with_dir = NemoChonkFlags { drafter_dir: Some(dir.clone()), ..none.clone() };
+        let env = [(DFLASH2_DIR_ENV, path), (DFLASH2_STEPS_ENV, "15")];
+
+        // The environment alone selects nothing.
+        let auto = resolve(&none, Auto, None, &env).unwrap();
+        assert_eq!(auto, NemoChonkModes { use_mtp: true, ..Default::default() });
+        let off = resolve(&none, Dflash2(Some("none".into())), None, &env).unwrap();
+        assert_eq!(off, NemoChonkModes::default());
+        assert!(resolve(&none, Dflash2(Some("mtp".into())), None, &env).unwrap().use_mtp);
+
+        for (flags, choice, env, steps) in [
+            (&none, Dflash2(Some(dir.clone())), &[][..], None),
+            (&with_dir, Dflash2(None), &[][..], None),
+            (&none, Dflash2(None), &env[..], Some(15)),
+        ] {
+            let modes = resolve(flags, choice, None, env).unwrap();
+            assert_eq!(modes.dflash2_dir.as_deref(), Some(dir.as_path()));
+            assert!(!modes.use_mtp);
+            assert_eq!(modes.dflash2_steps, steps);
+        }
+
+        let error = resolve(&none, Dflash2(None), None, &[]).unwrap_err();
+        assert!(error.contains("--drafter-dir") && error.contains(DFLASH2_DIR_ENV), "{error}");
+        assert!(resolve(&with_dir, Auto, None, &[]).is_err());
+        assert!(resolve(&none, Dflash2(Some("/no/such/drafter".into())), None, &[]).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn draft_steps_set_the_dflash2_block() {
+        use crate::DrafterChoice::{Auto, Dflash2};
+        let dir = drafter_dir("steps");
+        let none = NemoChonkFlags::default();
+        let choice = Dflash2(Some(dir.clone()));
+        for (steps, env, block) in [
+            (None, None, None),
+            (Some(7), None, Some(8)),
+            (Some(15), None, Some(16)),
+            (None, Some("7"), Some(8)),
+            (None, Some("15"), Some(16)),
+            (None, Some(""), None),
+            // The flag wins.
+            (Some(7), Some("15"), Some(8)),
+        ] {
+            let env: Vec<_> = env.map(|value| (DFLASH2_STEPS_ENV, value)).into_iter().collect();
+            let modes = resolve(&none, choice.clone(), steps, &env).unwrap();
+            let mut opts = NemoChonkCliOptions::default();
+            opts.set_modes(modes);
+            let engine = opts.engine_options(64);
+            assert_eq!(engine.dflash2_active_block_size, block, "{steps:?} {env:?}");
+            assert_eq!(engine.dflash2_dir.as_deref(), Some(dir.as_path()));
+            assert!(!engine.load_mtp);
+        }
+        for bad in ["0", "16", "x"] {
+            assert!(resolve(&none, choice.clone(), None, &[(DFLASH2_STEPS_ENV, bad)]).is_err());
+        }
+        assert!(resolve(&none, Auto, Some(7), &[]).is_ok());
+        assert!(resolve(&none, Auto, Some(8), &[]).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn modes_reach_the_engine_and_default_to_exact() {
+        let engine = NemoChonkCliOptions::default().engine_options(64);
+        assert!(!engine.cuda.fp8_trunk && !engine.cuda.fp8_gdp);
+        assert!(engine.codrafter.is_none() && engine.dflash2_dir.is_none());
+        assert!(engine.dflash2_active_block_size.is_none() && engine.load_mtp);
+
+        let mut opts = NemoChonkCliOptions::default();
+        opts.set_modes(NemoChonkModes {
+            fp8_trunk: true,
+            fp8_gdp: true,
+            codrafter: true,
+            ..Default::default()
+        });
+        let engine = opts.engine_options(64);
+        assert!(engine.cuda.fp8_trunk && engine.cuda.fp8_gdp && !engine.load_mtp);
+        assert!(engine.codrafter.unwrap().enabled);
+    }
+
+    #[test]
+    fn chat_arguments_become_modes_and_a_drafter_chat_knows() {
+        let drafter = drafter_dir("chat");
+        let model = std::env::temp_dir().join(format!("bare-nemochonk-model-{}", std::process::id()));
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(
+            model.join("params.json"),
+            r#"{"hybrid_layer_pattern":"M-","gdp":{},"residual":{"wide_residual":{}}}"#,
+        )
+        .unwrap();
+        let (dir, d2) = (model.to_str().unwrap(), drafter.to_str().unwrap());
+        assert_eq!(
+            bare_model::model_engine::ModelKind::detect(&model).unwrap(),
+            bare_model::model_engine::ModelKind::NemoChonk
+        );
+
+        let all = args(&[
+            dir, "--system", "--codrafter", "--fp8-trunk", "--fp8-gdp", "--codrafter",
+            "--drafter", "dflash2", "--drafter-dir", d2, "--draft-steps", "15",
+            "--max-seq-len", "4096",
+        ]);
+        let (rest, modes) = crate::nemochonk_chat(&all).unwrap().unwrap();
+        assert_eq!(
+            rest,
+            args(&[
+                dir, "--system", "--codrafter", "--fp8-trunk", "--max-seq-len", "4096",
+                "--drafter", "none",
+            ])
+        );
+        assert_eq!(
+            modes,
+            NemoChonkModes {
+                fp8_trunk: true,
+                fp8_gdp: true,
+                use_mtp: false,
+                codrafter: true,
+                dflash2_dir: Some(drafter.clone()),
+                dflash2_steps: Some(15),
+            }
+        );
+
+        for (flags, drafter) in [
+            (&[][..], "mtp"),
+            (&["--no-mtp"], "none"),
+            (&["--drafter", "none"], "none"),
+            (&["--drafter", "mtp"], "mtp"),
+            (&["--no-mtp", "--drafter", "mtp"], "none"),
+            (&["--drafter", d2, "--no-mtp"], "none"),
+            (&["--no-mtp", "--drafter", d2], "none"),
+        ] {
+            let list = args(&[&[dir], flags].concat());
+            let (rest, modes) = crate::nemochonk_chat(&list).unwrap().unwrap();
+            assert_eq!(rest, args(&[dir, "--drafter", drafter]), "{flags:?}");
+            assert_eq!(modes.dflash2_dir.is_some(), flags.contains(&d2), "{flags:?}");
+        }
+
+        assert!(crate::nemochonk_chat(&args(&["--no-stats"])).unwrap().is_none());
+        assert!(crate::nemochonk_chat(&args(&["--url", "http://h", dir])).unwrap().is_none());
+        let error = crate::nemochonk_chat(&args(&["other", "--fp8-gdp"])).unwrap_err();
+        assert!(error.starts_with("--fp8-gdp requires NemoChonk"), "{error}");
+        std::fs::remove_dir_all(model).unwrap();
+        std::fs::remove_dir_all(drafter).unwrap();
+    }
+
+    #[test]
+    fn codrafter_is_allowed_for_nemochonk_only_beside_muse_glimmer() {
+        use bare_model::model_engine::ModelKind;
+        assert!(crate::check_codrafter(true, ModelKind::NemoChonk).is_ok());
+        assert!(crate::check_codrafter(true, ModelKind::MuseGlimmer).is_ok());
+        assert!(crate::check_codrafter(true, ModelKind::Qwen4Moe).is_err());
+        assert!(crate::check_model_flags(ModelKind::NemoChonk, 15, None).is_ok());
+        assert!(crate::check_model_flags(ModelKind::Qwen4Moe, 15, None).is_err());
+    }
+
+    #[test]
+    fn stats_report_every_mode_and_drafter() {
+        let rounds = |drafted_tokens, accepted_tokens, rounds| NemoChonkMtpStats {
+            drafted_tokens,
+            accepted_tokens,
+            rounds,
+        };
+        let one = SpecStats {
+            mtp: rounds(3, 1, 1),
+            dflash2: rounds(14, 5, 2),
+            codrafter: NemoChonkCoDrafterStats {
+                queries: 9,
+                hits: 2,
+                drafted_tokens: 8,
+                accepted_tokens: 6,
+            },
+        };
+        assert_eq!(one.plus(one).since(one), one);
+        assert_eq!(one.total(), rounds(25, 12, 5));
+        let modes = ActiveModes {
+            fp8_trunk: true,
+            fp8_gdp: false,
+            codrafter: true,
+            mtp: false,
+            dflash2: true,
+        };
+        let json = Value::Object(modes.stats_json(one));
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "fp8_trunk": true, "fp8_gdp": false, "codrafter": true,
+                "drafter_kind": "dflash2", "dflash2_mean_accepted": 2.5,
+                "codrafter_hits": 2, "codrafter_accepted": 6,
+            })
+        );
+        let summary = modes.summary(one);
+        for field in json.as_object().unwrap().keys() {
+            assert!(summary.contains(&format!("{field}=")), "{field}: {summary}");
+        }
     }
 
     #[test]

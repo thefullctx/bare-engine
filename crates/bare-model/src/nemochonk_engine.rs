@@ -5,19 +5,49 @@
 //! verify pass, then answers the following steps from it for as long as they feed back the
 //! predicted tokens. The verify pass is committed only as far as it was consumed, so the engine
 //! can stop or change course after any token. The output is that of plain decoding, bit for bit.
+//!
+//! Up to three drafters share that round, in this order:
+//!
+//! 1. the suffix co-drafter, on the host, if the text so far suggests a continuation;
+//! 2. DFlash-2, if it is loaded and has seen the target's features for its whole window;
+//! 3. the MTP drafter.
+//!
+//! The target verifies every draft the same way, so none of them can change what greedy decoding
+//! or sampling yields. Rounds of up to [`EXACT_VERIFY_ROWS`] tokens reproduce decoding bit for
+//! bit. A DFlash-2 block of more verifies on the prefill kernels instead: each token is still the
+//! target's own choice, but from logits that round like a prefill's, so near-ties may resolve
+//! differently than in plain decoding.
+//!
+//! DFlash-2 keeps the last rows of its context by position. Every prefill, plain step and
+//! committed round extends it with the target's features. A restore cannot, because snapshots and
+//! checkpoints do not hold them; DFlash-2 then rests, and the MTP drafter or plain decoding takes
+//! over, until its window has filled again or the state is reset.
 
-use std::path::Path;
-use std::sync::OnceLock;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use bare_cuda::vmm::{vmm_disabled_by_env, VmmSlabStats};
-use bare_cuda::DeviceBuffer;
+use bare_cuda::fp8_kernels::Fp8DenseKernels;
+use bare_cuda::kernels::InklingKernels;
+use bare_cuda::{CudaContext, CudaStream, DeviceBuffer};
+use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig};
 
-use crate::engine::GenOutput;
-use crate::model_engine::{generate_stream_after, BareModelEngine};
+use crate::codrafter::WorkspaceSuffixIndex;
+use crate::dflash2::{DFlash2Config, DFlash2Engine};
+use crate::engine::{AcceptOutcome, GenOutput};
+use crate::model_engine::{
+    generate_stream_after, BareModelEngine, SpecTargetEngine, SpecTargetHead, TapSink,
+};
 use crate::nemochonk_cache::{checkpoint_fingerprint, NemoChonkPrefixCache, NemoChonkSnapshot};
+use crate::nemochonk_codrafter::{
+    NemoChonkCoDrafter, NemoChonkCoDrafterConfig, NemoChonkCoDrafterStats,
+};
 use crate::nemochonk_config::NemoChonkConfig;
-use crate::nemochonk_cuda::{NemoChonkCudaEngine, NemoChonkCudaOptions, PREFILL_ROWS};
+use crate::nemochonk_cuda::{
+    NemoChonkCudaEngine, NemoChonkCudaOptions, EXACT_VERIFY_ROWS, PREFILL_ROWS,
+};
 use crate::nemochonk_kv::{NemoChonkGdpSnapshot, NemoChonkKvLayout, NEMOCHONK_PAGE_TOKENS};
 use crate::nemochonk_mtp::{
     accepted_drafts, verify_row, DraftHeadRef, NemoChonkMtpDrafter, Q4DraftHead, MAX_DRAFT_DEPTH,
@@ -29,16 +59,22 @@ use crate::prefix_cache::ssd_cache::sampler_bridge::runtime_build_sha256;
 use crate::prefix_cache::ssd_cache::v2_store::{
     V2RestoreReport, V2SaveReport, V2Selector, V2Store,
 };
-use crate::sampling::{Rng, SamplingParams, SamplingScratch};
+use crate::sampling::{Rng, SamplingParams, SamplingScratch, TargetProbs, TokenHistory};
 use crate::tekken::TekkenTokenizer;
 
 /// `</s>`.
 const EOS_TOKEN_ID: u32 = 2;
+const MODEL_TYPE: &str = "mistral_large5";
 /// The kernels are built for sm_121a.
 const SM_ARCH_CODE: u32 = 1210;
+/// Context tokens per suffix query, the longest match the indexes know.
+const SUFFIX_CONTEXT: usize = 16;
+/// DFlash-2 rows per round, the anchor included, unless the caller picks another number: the
+/// most that verify bit for bit.
+const DFLASH2_BLOCK: usize = EXACT_VERIFY_ROWS;
 
 pub struct NemoChonkEngineOptions {
-    /// `verify_rows` and `extra_resident_bytes` are set for the drafter.
+    /// `verify_rows`, `extra_resident_bytes` and `tap_layers` are set for the drafters.
     pub cuda: NemoChonkCudaOptions,
     /// Load the MTP drafter if the checkpoint has one.
     pub load_mtp: bool,
@@ -49,6 +85,15 @@ pub struct NemoChonkEngineOptions {
     pub prefix_cache_bytes: usize,
     /// Checkpoint store behind the prefix snapshots.
     pub prefix_store: Option<V2Store>,
+    /// Draft from repeated text before asking the MTP drafter, or without one. Its
+    /// `max_draft_len` raises the rows per verify pass, whose memory is allocated at load.
+    pub codrafter: Option<NemoChonkCoDrafterConfig>,
+    /// Directory of a DFlash-2 drafter to load, with `config.json` and `model.safetensors`. It
+    /// drafts ahead of the MTP drafter, which may be loaded too.
+    pub dflash2_dir: Option<PathBuf>,
+    /// Tokens per DFlash-2 round, the anchor included; 8 by default. Up to
+    /// [`EXACT_VERIFY_ROWS`] verify bit for bit like decoding; up to 16 are possible.
+    pub dflash2_active_block_size: Option<usize>,
 }
 
 impl Default for NemoChonkEngineOptions {
@@ -59,11 +104,342 @@ impl Default for NemoChonkEngineOptions {
             draft_depth: None,
             prefix_cache_bytes: 0,
             prefix_store: None,
+            codrafter: None,
+            dflash2_dir: None,
+            dflash2_active_block_size: None,
         }
     }
 }
 
-/// Drafting totals since the engine was loaded.
+/// Tokens a verify pass must take: the anchor and the longest draft of any drafter, or none
+/// without a drafter. `mtp_depth` is 0 without the MTP drafter, and `dflash2_block`, which counts
+/// the anchor, without DFlash-2. Only the latter may exceed [`EXACT_VERIFY_ROWS`].
+fn planned_verify_rows(
+    mtp_depth: usize,
+    codrafter: Option<&NemoChonkCoDrafterConfig>,
+    dflash2_block: usize,
+) -> usize {
+    let suffix = codrafter.filter(|c| c.enabled).map_or(0, |c| c.max_draft_len);
+    let rows = match mtp_depth.max(suffix) {
+        0 => 0,
+        drafts => drafts.saturating_add(1).min(EXACT_VERIFY_ROWS),
+    };
+    rows.max(dflash2_block)
+}
+
+/// `anchor`, which follows `prefix`, and up to `max_drafts` tokens that may come next. `None` if
+/// the co-drafter knows none. `vocab` guards against an index made with another tokenizer.
+fn suffix_draft(
+    codrafter: &mut NemoChonkCoDrafter,
+    prefix: &[u32],
+    anchor: u32,
+    max_drafts: usize,
+    vocab: usize,
+) -> Option<Vec<u32>> {
+    let mut context = [anchor; SUFFIX_CONTEXT];
+    let tail = &prefix[prefix.len().saturating_sub(SUFFIX_CONTEXT - 1)..];
+    context[..tail.len()].copy_from_slice(tail);
+    let drafts = codrafter.propose(&context[..tail.len() + 1], max_drafts)?;
+    let valid = drafts.iter().take_while(|&&t| (t as usize) < vocab);
+    let tokens: Vec<u32> = std::iter::once(anchor).chain(valid.copied()).collect();
+    (tokens.len() > 1).then_some(tokens)
+}
+
+/// Where the drafts of a round come from.
+enum Draft {
+    /// The anchor and the co-drafter's tokens.
+    Suffix(Vec<u32>),
+    /// Up to this many tokens of DFlash-2, which has not run yet.
+    Dflash2(usize),
+    /// This many tokens of the MTP drafter, which has not run yet.
+    Mtp(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DraftSource {
+    Suffix,
+    Dflash2,
+    Mtp,
+}
+
+/// The anchor and the drafts to verify after it.
+struct Drafted {
+    tokens: Vec<u32>,
+    source: DraftSource,
+    /// The distribution each draft was sampled from. Empty if they were chosen, not sampled.
+    proposals: Vec<Vec<(u32, f32)>>,
+}
+
+/// What sampled drafts are drawn with.
+struct DraftSampling<'a> {
+    params: &'a SamplingParams,
+    history: &'a TokenHistory,
+    rng: &'a mut Rng,
+}
+
+/// The token after one verified row, distributed exactly as the target's `p`, given a `draft`
+/// that was sampled from `q`: speculative rejection sampling, as in [`verify_row`] for a `q` with
+/// all its mass on one token.
+fn verify_sampled(p: TargetProbs<'_>, draft: u32, q: &[(u32, f32)], rng: &mut Rng) -> u32 {
+    let proposed = |token: u32| q.iter().find(|e| e.0 == token).map_or(0.0, |e| e.1);
+    let mass = proposed(draft);
+    if mass > 0.0 && rng.next_f32() * mass < p.prob(draft) {
+        return draft;
+    }
+    // The part of `p` that `q` does not cover.
+    let mut left: Vec<(u32, f32)> = match p {
+        TargetProbs::Dense(p) => (0..).zip(p.iter().copied()).collect(),
+        TargetProbs::Sparse { entries, .. } => entries.to_vec(),
+    };
+    for (token, prob) in &mut left {
+        // Most of a dense `p` is not in `q`, whose entries are few.
+        if *prob > 0.0 {
+            *prob = (*prob - proposed(*token)).max(0.0);
+        }
+    }
+    let sum: f64 = left.iter().map(|e| f64::from(e.1)).sum();
+    if sum <= 1e-12 {
+        return p.sample(rng);
+    }
+    let target = f64::from(rng.next_f32()) * sum;
+    let (mut covered, mut last) = (0.0, draft);
+    for (token, prob) in left.into_iter().filter(|e| e.1 > 0.0) {
+        covered += f64::from(prob);
+        last = token;
+        if target < covered {
+            break;
+        }
+    }
+    last
+}
+
+/// The target as DFlash-2 sees it: weights, kernels and a stream. DFlash-2 never steps it.
+struct NemoChonkDflashTarget<'a>(&'a NemoChonkCudaEngine);
+
+/// [`NemoChonkEngine`] runs the target itself.
+fn read_only<T>() -> Result<T, String> {
+    Err("DFlash-2 cannot step the NemoChonk target".into())
+}
+
+impl BareModelEngine for NemoChonkDflashTarget<'_> {
+    fn model_type(&self) -> &'static str {
+        MODEL_TYPE
+    }
+
+    fn eos_token_id(&self) -> u32 {
+        EOS_TOKEN_ID
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.0.vocab_size()
+    }
+
+    fn max_seq_len(&self) -> usize {
+        self.0.max_seq_len()
+    }
+
+    fn pos(&self) -> usize {
+        self.0.pos()
+    }
+
+    fn reset_caches(&mut self) -> Result<(), String> {
+        read_only()
+    }
+
+    fn prefix_reuse_len(&self, _: &[u32]) -> usize {
+        0
+    }
+
+    fn prefill(&mut self, _: &[u32]) -> Result<u32, String> {
+        read_only()
+    }
+
+    fn decode_step(&mut self, _: u32) -> Result<u32, String> {
+        read_only()
+    }
+
+    fn logits(&self) -> &[f32] {
+        self.0.logits()
+    }
+}
+
+impl SpecTargetEngine for NemoChonkDflashTarget<'_> {
+    fn eos_token_ids(&self) -> &[u32] {
+        &[EOS_TOKEN_ID]
+    }
+
+    fn hidden_size(&self) -> usize {
+        self.0.dim()
+    }
+
+    fn num_tap_layers(&self) -> usize {
+        self.0.num_taps()
+    }
+
+    fn target_head(&self) -> SpecTargetHead<'_> {
+        SpecTargetHead::new(self.ctx(), self.stream(), self.unembed_ptr(), None, None)
+    }
+
+    fn ctx(&self) -> &CudaContext {
+        self.0.ctx()
+    }
+
+    fn stream(&self) -> &CudaStream {
+        self.0.stream()
+    }
+
+    fn common_kernels(&self) -> &InklingKernels {
+        self.0.common_kernels()
+    }
+
+    fn fp8_kernels(&self) -> Option<&Fp8DenseKernels> {
+        None
+    }
+
+    fn embed_ptr(&self) -> u64 {
+        self.0.embed_ptr()
+    }
+
+    fn embed_norm_ptr(&self) -> Option<(u64, f32)> {
+        None
+    }
+
+    fn unembed_ptr(&self) -> u64 {
+        self.0.unembed_ptr()
+    }
+
+    /// The head stays BF16 in every mode, so DFlash-2 needs no copy of its own.
+    fn fp8_unembed(&self) -> Option<(u64, u64)> {
+        None
+    }
+
+    fn prewarm_verify_graphs(&mut self, _: &[usize]) -> Result<(), String> {
+        read_only()
+    }
+
+    fn prewarm_accept_graphs(&mut self, _: &[(usize, bool)]) -> Result<(), String> {
+        read_only()
+    }
+
+    fn verify_block_argmax(&mut self, _: &[u32]) -> Result<(Vec<u32>, u64), String> {
+        read_only()
+    }
+
+    fn commit_verified(&mut self, _: usize) -> Result<(), String> {
+        read_only()
+    }
+
+    fn verify_accept_commit(
+        &mut self,
+        _: &[u32],
+        _: Option<&[i32]>,
+        _: usize,
+    ) -> Result<AcceptOutcome, String> {
+        read_only()
+    }
+
+    fn prefill_with_taps(&mut self, _: &[u32], _: &mut TapSink<'_>) -> Result<u32, String> {
+        read_only()
+    }
+}
+
+/// Which positions of the sequence DFlash-2 has context for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SyncedContext(Range<usize>);
+
+impl SyncedContext {
+    /// Rows `start .. start + count` were just written.
+    fn extend(&mut self, start: usize, count: usize) {
+        if self.0.end != start || self.0.is_empty() {
+            self.0.start = start;
+        }
+        self.0.end = start + count;
+    }
+
+    /// Whether a draft at `pos` finds every row it attends, of at most `window`.
+    fn covers(&self, pos: usize, window: usize) -> bool {
+        pos > 0 && self.0.end == pos && self.0.start <= pos.saturating_sub(window)
+    }
+}
+
+/// DFlash-2 bound to the target, and how far its context follows.
+struct DflashDrafter {
+    engine: DFlash2Engine,
+    context: SyncedContext,
+}
+
+impl DflashDrafter {
+    fn load(
+        dir: &Path,
+        target: &NemoChonkCudaEngine,
+        block: usize,
+        max_mem_gb: Option<f64>,
+    ) -> Result<Self, String> {
+        let guard = MemoryGuard::new(MemoryGuardConfig {
+            max_mem_bytes: max_mem_gb.map(|gb| (gb * (1u64 << 30) as f64) as u64),
+            os_reserve_bytes: None,
+        });
+        let view = NemoChonkDflashTarget(target);
+        let mut engine = DFlash2Engine::load(dir, &view, &guard, target.max_seq_len())?;
+        engine.set_active_block_size(block)?;
+        engine.prewarm_draft_graphs(&view, [engine.draft_len()])?;
+        Ok(Self {
+            engine,
+            context: SyncedContext::default(),
+        })
+    }
+
+    /// Shows it the first `count` tokens of the target's last pass, which starts at `start`.
+    fn sync(
+        &mut self,
+        target: &NemoChonkCudaEngine,
+        start: usize,
+        count: usize,
+    ) -> Result<(), String> {
+        let (view, taps) = (NemoChonkDflashTarget(target), target.taps_device_ptr());
+        self.engine.commit_context(&view, taps, start, count)?;
+        self.context.extend(start, count);
+        Ok(())
+    }
+
+    fn ready(&self, pos: usize) -> bool {
+        self.context.covers(pos, self.engine.ctx_ring_len())
+    }
+
+    /// `anchor`, at the target's position, and up to `most` drafts, with their distributions if
+    /// they are sampled. Always drafts whole blocks, so that one captured graph serves them all.
+    fn draft(
+        &mut self,
+        target: &NemoChonkCudaEngine,
+        anchor: u32,
+        most: usize,
+        sampling: Option<DraftSampling<'_>>,
+    ) -> Result<Drafted, String> {
+        let (view, pos, len) = (
+            NemoChonkDflashTarget(target),
+            target.pos(),
+            self.engine.draft_len(),
+        );
+        let (mut tokens, mut proposals) = match sampling {
+            None => (self.engine.draft_block(&view, anchor, pos, len)?, Vec::new()),
+            Some(s) => self.engine.draft_block_sampled_candidates(
+                &view, anchor, pos, len, s.params, s.history, s.rng,
+            )?,
+        };
+        tokens.truncate(most + 1);
+        proposals.truncate(most);
+        Ok(Drafted {
+            tokens,
+            source: DraftSource::Dflash2,
+            proposals,
+        })
+    }
+}
+
+/// Totals of the DFlash-2 drafter, in the MTP drafter's terms.
+pub type NemoChonkSpecStats = NemoChonkMtpStats;
+
+/// Drafting totals of one drafter since the engine was loaded.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NemoChonkMtpStats {
     pub drafted_tokens: u64,
@@ -125,10 +501,18 @@ impl Round {
 
 /// Single-sequence NemoChonk engine with speculative decoding and checkpoints.
 pub struct NemoChonkEngine {
+    /// First, because its graphs and buffers live in the target's context.
+    dflash2: Option<DflashDrafter>,
     target: NemoChonkCudaEngine,
     drafter: Option<NemoChonkMtpDrafter>,
     tokenizer: TekkenTokenizer,
     depth: usize,
+    /// Most tokens per verify pass.
+    verify_rows: usize,
+    /// Only present while enabled. Its session index holds the tokens of `prefix`.
+    codrafter: Option<NemoChonkCoDrafter>,
+    /// Kept here too, so that it outlives changes of the co-drafter.
+    workspace: Option<Arc<WorkspaceSuffixIndex>>,
     /// At most one of `shortlist` and `q4_head` is set.
     shortlist: Option<DeviceBuffer>,
     q4_head: Option<Q4DraftHead>,
@@ -143,6 +527,7 @@ pub struct NemoChonkEngine {
     /// Logits after the round's last consumed token, once someone asked for them.
     round_logits: OnceLock<Vec<f32>>,
     stats: NemoChonkMtpStats,
+    dflash2_stats: NemoChonkSpecStats,
     /// A step failed, so target, drafter and prefix may disagree.
     broken: bool,
 }
@@ -173,28 +558,59 @@ impl NemoChonkEngine {
         let with_mtp = depth > 0;
         let max_seq_len = opts.cuda.max_seq_len;
         let mut cuda = opts.cuda;
-        cuda.verify_rows = 0;
+        let (fp8_trunk, fp8_gdp, max_mem_gb) = (cuda.fp8_trunk, cuda.fp8_gdp, cuda.max_mem_gb);
+        let dflash2 = opts.dflash2_dir.as_deref();
+        let block = match (dflash2, opts.dflash2_active_block_size) {
+            (None, None) => 0,
+            (None, Some(_)) => return Err("a DFlash-2 block size needs its drafter".into()),
+            (Some(dir), block) => {
+                let config = DFlash2Config::from_dir(dir)?;
+                let block = block.unwrap_or(DFLASH2_BLOCK.min(config.block_size));
+                if !(2..=config.block_size).contains(&block) {
+                    return Err(format!(
+                        "NemoChonk DFlash-2 block of {block} rows is outside 2..={}",
+                        config.block_size
+                    ));
+                }
+                let bytes =
+                    config.qwen4_device_bytes(dir, max_seq_len, config.vocab_size, false, 0)?;
+                cuda.extra_resident_bytes += bytes as u64;
+                cuda.tap_layers = config.target_layer_ids;
+                block
+            }
+        };
+        let verify_rows = planned_verify_rows(depth, opts.codrafter.as_ref(), block);
+        cuda.verify_rows = verify_rows;
         if with_mtp {
             let paged = cuda.use_vmm_kv && !vmm_disabled_by_env();
-            cuda.verify_rows = 1 + depth;
             cuda.extra_resident_bytes +=
-                NemoChonkMtpDrafter::planned_bytes(model_dir, max_seq_len, paged)?;
+                NemoChonkMtpDrafter::planned_bytes(model_dir, max_seq_len, paged, fp8_trunk)?;
         }
         let target = NemoChonkCudaEngine::load(model_dir, cuda)?;
         let drafter = with_mtp
             .then(|| NemoChonkMtpDrafter::load(model_dir, &target))
             .transpose()?;
-        let fingerprint = checkpoint_fingerprint(&config, false, with_mtp);
+        let dflash2 = dflash2
+            .map(|dir| DflashDrafter::load(dir, &target, block, max_mem_gb))
+            .transpose()?;
+        let fingerprint = checkpoint_fingerprint(&config, fp8_trunk, fp8_gdp, with_mtp);
         let (bytes, store) = (opts.prefix_cache_bytes, opts.prefix_store);
         let cache = (bytes > 0 || store.is_some())
             .then(|| NemoChonkPrefixCache::new(bytes, fingerprint, store))
             .transpose()?;
         Ok(Self {
             layout: NemoChonkKvLayout::from_config(&config, max_seq_len, with_mtp)?,
+            dflash2,
             target,
             drafter,
             tokenizer,
             depth,
+            verify_rows,
+            codrafter: opts
+                .codrafter
+                .filter(|c| c.enabled)
+                .map(NemoChonkCoDrafter::new),
+            workspace: None,
             shortlist: None,
             q4_head: None,
             fingerprint,
@@ -204,6 +620,7 @@ impl NemoChonkEngine {
             round: None,
             round_logits: OnceLock::new(),
             stats: NemoChonkMtpStats::default(),
+            dflash2_stats: NemoChonkSpecStats::default(),
             broken: false,
         })
     }
@@ -228,6 +645,54 @@ impl NemoChonkEngine {
 
     pub fn mtp_stats(&self) -> NemoChonkMtpStats {
         self.stats
+    }
+
+    /// Whether the DFlash-2 drafter is loaded.
+    pub fn has_dflash2(&self) -> bool {
+        self.dflash2.is_some()
+    }
+
+    /// Tokens per DFlash-2 draft; 0 without it.
+    pub fn dflash2_draft_len(&self) -> usize {
+        self.dflash2.as_ref().map_or(0, |d| d.engine.draft_len())
+    }
+
+    pub fn dflash2_stats(&self) -> NemoChonkSpecStats {
+        self.dflash2_stats
+    }
+
+    pub fn fp8_trunk(&self) -> bool {
+        self.target.fp8_trunk()
+    }
+
+    pub fn fp8_gdp(&self) -> bool {
+        self.target.fp8_gdp()
+    }
+
+    /// Turns the suffix co-drafter on, with fresh stats, or off. The output of greedy decoding
+    /// does not depend on it. Drafts are limited to the verify rows allocated at load, so an
+    /// engine loaded without any drafter cannot draft; see [`NemoChonkEngineOptions::codrafter`].
+    pub fn set_codrafter(&mut self, cfg: Option<NemoChonkCoDrafterConfig>) {
+        self.codrafter = cfg.filter(|c| c.enabled).map(|cfg| {
+            let mut codrafter = NemoChonkCoDrafter::new(cfg);
+            codrafter.set_workspace(self.workspace.clone());
+            codrafter.observe_tokens(&self.prefix);
+            codrafter
+        });
+    }
+
+    /// Lets the co-drafter, now or once it is turned on, also draft from workspace files.
+    pub fn set_workspace_suffix_index(&mut self, ws: Option<Arc<WorkspaceSuffixIndex>>) {
+        if let Some(codrafter) = &mut self.codrafter {
+            codrafter.set_workspace(ws.clone());
+        }
+        self.workspace = ws;
+    }
+
+    /// All zero while the co-drafter is off.
+    pub fn codrafter_stats(&self) -> NemoChonkCoDrafterStats {
+        let codrafter = self.codrafter.as_ref();
+        codrafter.map_or_else(Default::default, NemoChonkCoDrafter::stats)
     }
 
     /// Attention cache memory of the target and the drafter.
@@ -310,23 +775,109 @@ impl NemoChonkEngine {
         self.guarded(|e| e.commit(&round.tokens[..round.used]))
     }
 
-    /// Commits `tokens`, the start of the last verify pass, in the target and the drafter.
+    /// Commits `tokens`, the start of the last verify pass, in the target and the drafters.
     fn commit(&mut self, tokens: &[u32]) -> Result<(), String> {
+        let start = self.target.pos();
         self.target.commit_verified(tokens.len())?;
+        if let Some(dflash2) = &mut self.dflash2 {
+            dflash2.sync(&self.target, start, tokens.len())?;
+        }
         match &mut self.drafter {
             Some(drafter) => drafter.prefill_sync(tokens, self.target.hiddens_device_ptr()),
             None => Ok(()),
         }
     }
 
-    /// Tokens to draft when at most `outputs` more predictions are useful. The first token of a
-    /// sequence, or after a restore, has no hidden state to draft from.
-    fn draft_len(&self, outputs: usize) -> usize {
-        let room = self.target.max_seq_len() - self.prefix.len();
-        if self.drafter.is_none() || !self.target.has_prediction() {
-            return 0;
+    /// Whether a verify pass can hold a draft of the co-drafter.
+    fn can_codraft(&self) -> bool {
+        self.codrafter.is_some() && self.verify_rows >= 2
+    }
+
+    /// Appends consumed tokens to the sequence.
+    fn extend_prefix(&mut self, tokens: &[u32]) {
+        self.prefix.extend(tokens);
+        if let Some(codrafter) = &mut self.codrafter {
+            codrafter.observe_tokens(tokens);
         }
-        self.depth.min(outputs.min(room).saturating_sub(1))
+    }
+
+    /// DFlash-2 does not draft from what it has seen so far.
+    fn forget_dflash2_context(&mut self) {
+        if let Some(dflash2) = &mut self.dflash2 {
+            dflash2.context = SyncedContext::default();
+        }
+    }
+
+    /// Forgets the tokens of the sequence.
+    fn clear_prefix(&mut self) {
+        self.prefix.clear();
+        if let Some(codrafter) = &mut self.codrafter {
+            codrafter.reset_session();
+        }
+    }
+
+    /// How to draft after `anchor` when at most `outputs` more predictions are useful, or `None`
+    /// to decode plainly. Expects a settled state.
+    fn plan_draft(&mut self, anchor: u32, outputs: usize) -> Option<Draft> {
+        // The anchor takes a row of the cache too.
+        let room = self.target.max_seq_len() - self.prefix.len();
+        let most = outputs.min(room).saturating_sub(1);
+        let (rows, vocab) = (self.verify_rows, self.target.vocab_size());
+        if let Some(codrafter) = self.codrafter.as_mut().filter(|_| rows >= 2) {
+            let most = most.min(rows.min(EXACT_VERIFY_ROWS) - 1);
+            if let Some(tokens) = suffix_draft(codrafter, &self.prefix, anchor, most, vocab) {
+                return Some(Draft::Suffix(tokens));
+            }
+        }
+        let dflash2 = self.dflash2.as_ref();
+        if let Some(dflash2) = dflash2.filter(|d| most > 0 && d.ready(self.target.pos())) {
+            return Some(Draft::Dflash2(most.min(dflash2.engine.draft_len())));
+        }
+        // The first token of a sequence, or after a restore, has no hidden state to draft from.
+        let depth = self.depth.min(most);
+        let ready = self.drafter.is_some() && self.target.has_prediction();
+        (ready && depth > 0).then_some(Draft::Mtp(depth))
+    }
+
+    /// Runs the drafter that `draft` names. Only DFlash-2 samples its drafts, if `sampling` is
+    /// given; the others choose them.
+    fn draft_tokens(
+        &mut self,
+        anchor: u32,
+        draft: Draft,
+        sampling: Option<DraftSampling<'_>>,
+    ) -> Result<Drafted, String> {
+        let chosen = |tokens, source| Drafted {
+            tokens,
+            source,
+            proposals: Vec::new(),
+        };
+        match draft {
+            Draft::Suffix(tokens) => Ok(chosen(tokens, DraftSource::Suffix)),
+            Draft::Dflash2(most) => {
+                let dflash2 = self.dflash2.as_mut().ok_or("no DFlash-2 drafter")?;
+                dflash2.draft(&self.target, anchor, most, sampling)
+            }
+            Draft::Mtp(depth) => {
+                let mut tokens = vec![anchor];
+                tokens.extend(self.draft(anchor, depth)?);
+                Ok(chosen(tokens, DraftSource::Mtp))
+            }
+        }
+    }
+
+    /// Counts a round for the drafter it came from.
+    fn record_round(&mut self, source: DraftSource, drafted: usize, accepted: usize) {
+        match source {
+            DraftSource::Suffix => {
+                // It counted its drafted tokens itself.
+                if let Some(codrafter) = &mut self.codrafter {
+                    codrafter.record_accepted(accepted);
+                }
+            }
+            DraftSource::Dflash2 => self.dflash2_stats.record(drafted, accepted),
+            DraftSource::Mtp => self.stats.record(drafted, accepted),
+        }
     }
 
     fn draft(&mut self, anchor: u32, depth: usize) -> Result<Vec<u32>, String> {
@@ -344,11 +895,15 @@ impl NemoChonkEngine {
     fn plain_step(&mut self, token: u32) -> Result<u32, String> {
         self.target.check(&[token])?;
         self.guarded(|e| {
+            let start = e.target.pos();
             let next = e.target.decode_step(token)?;
+            if let Some(dflash2) = &mut e.dflash2 {
+                dflash2.sync(&e.target, start, 1)?;
+            }
             if let Some(drafter) = &mut e.drafter {
                 drafter.prefill_sync(&[token], e.target.last_hidden_device_ptr())?;
             }
-            e.prefix.push(token);
+            e.extend_prefix(&[token]);
             Ok(next)
         })
     }
@@ -371,11 +926,11 @@ impl NemoChonkEngine {
     }
 
     /// Generates up to `max_new_tokens` after `prompt`, reusing what [`Self::prepare_prompt`]
-    /// finds, and speculating if the drafter is loaded. `on_tokens` may return `false` to stop.
+    /// finds, and speculating if there is a drafter. `on_tokens` may return `false` to stop.
     ///
     /// Greedy output equals plain decoding token for token. Sampled tokens follow the target's
     /// distribution exactly, penalties and truncations included, but a seed draws other tokens
-    /// than it would without the drafter.
+    /// than it would without the drafters.
     pub fn generate_speculative(
         &mut self,
         prompt: &[u32],
@@ -388,7 +943,8 @@ impl NemoChonkEngine {
         }
         let started = Instant::now();
         let (resident, rest) = prompt.split_at(self.prepare_prompt(prompt)?);
-        if sampling.is_greedy() || self.drafter.is_none() {
+        let drafts = self.drafter.is_some() || self.dflash2.is_some() || self.can_codraft();
+        if sampling.is_greedy() || !drafts {
             return generate_stream_after(
                 self,
                 resident,
@@ -431,8 +987,7 @@ impl NemoChonkEngine {
             open = on_tokens(&[next]) && next != EOS_TOKEN_ID && limit > 1;
         }
         while open && self.prefix.len() < self.target.max_seq_len() {
-            let depth = self.draft_len(limit - generated.len());
-            if depth == 0 {
+            let Some(draft) = self.plan_draft(next, limit - generated.len()) else {
                 self.plain_step(next)?;
                 let logits = self.target.logits();
                 let probs = scratch.target_probs(sampling, logits, vocab, &history, &[]);
@@ -441,19 +996,27 @@ impl NemoChonkEngine {
                 generated.push(next);
                 open = on_tokens(&[next]) && next != EOS_TOKEN_ID && generated.len() < limit;
                 continue;
-            }
-            let (tokens, rows) = self.guarded(|e| {
-                let mut tokens = vec![next];
-                tokens.extend(e.draft(next, depth)?);
-                let rows = e.target.forward_verify_batch(&tokens)?;
-                Ok((tokens, rows))
+            };
+            let (drafted, rows) = self.guarded(|e| {
+                let with = DraftSampling {
+                    params: sampling,
+                    history: &history,
+                    rng: &mut rng,
+                };
+                let drafted = e.draft_tokens(next, draft, Some(with))?;
+                let rows = e.target.forward_verify_batch(&drafted.tokens)?;
+                Ok((drafted, rows))
             })?;
+            let tokens = &drafted.tokens;
             let (mut used, mut accepted) = (0, 0);
             for logits in &rows {
                 used += 1;
                 let draft = tokens.get(used).copied();
                 let probs = scratch.target_probs(sampling, logits, vocab, &history, &[]);
-                next = verify_row(probs, draft, &mut rng);
+                next = match (draft, drafted.proposals.get(used - 1)) {
+                    (Some(draft), Some(q)) => verify_sampled(probs, draft, q, &mut rng),
+                    (draft, _) => verify_row(probs, draft, &mut rng),
+                };
                 accepted += usize::from(draft == Some(next));
                 history.push(next);
                 generated.push(next);
@@ -463,8 +1026,8 @@ impl NemoChonkEngine {
                 }
             }
             self.guarded(|e| e.commit(&tokens[..used]))?;
-            self.prefix.extend(&tokens[..used]);
-            self.stats.record(depth, accepted);
+            self.extend_prefix(&tokens[..used]);
+            self.record_round(drafted.source, tokens.len() - 1, accepted);
         }
         let decode_ms = decode.elapsed().as_secs_f64() * 1000.0;
         let decode_tok_s = if generated.len() > 1 && decode_ms > 0.0 {
@@ -587,7 +1150,8 @@ impl NemoChonkEngine {
     ) -> Result<T, String> {
         let identity = NemoChonkCompatIdentity {
             exec_mode: ExecModeWire::Exact,
-            fp8_trunk: false,
+            fp8_trunk: self.target.fp8_trunk(),
+            fp8_gdp: self.target.fp8_gdp(),
             sm_arch_code: SM_ARCH_CODE,
             adapter_fp: [0; 16],
             runtime_build_sha256: runtime_build_sha256(),
@@ -624,9 +1188,10 @@ impl NemoChonkEngine {
 
     /// Forgets the current sequence, whose state a restore overwrites.
     fn begin_restore(&mut self) {
+        self.forget_dflash2_context();
         self.round = None;
         self.round_logits.take();
-        self.prefix.clear();
+        self.clear_prefix();
         self.pages.reset_all();
         self.broken = true;
     }
@@ -644,7 +1209,8 @@ impl NemoChonkEngine {
         });
         match adopted {
             Ok(tokens) => {
-                self.prefix = tokens;
+                self.clear_prefix();
+                self.extend_prefix(&tokens);
                 self.broken = false;
                 Ok(())
             }
@@ -674,7 +1240,7 @@ fn add_stats(a: VmmSlabStats, b: VmmSlabStats) -> VmmSlabStats {
 
 impl BareModelEngine for NemoChonkEngine {
     fn model_type(&self) -> &'static str {
-        "mistral_large5"
+        MODEL_TYPE
     }
 
     fn eos_token_id(&self) -> u32 {
@@ -697,8 +1263,9 @@ impl BareModelEngine for NemoChonkEngine {
         self.broken = true;
         self.round = None;
         self.round_logits.take();
-        self.prefix.clear();
+        self.clear_prefix();
         self.pages.reset_all();
+        self.forget_dflash2_context();
         self.target.reset_caches()?;
         if let Some(drafter) = &mut self.drafter {
             drafter.reset()?;
@@ -726,11 +1293,15 @@ impl BareModelEngine for NemoChonkEngine {
             let mut next = None;
             let chunks = tokens.len().div_ceil(PREFILL_ROWS);
             for (i, chunk) in tokens.chunks(PREFILL_ROWS).enumerate() {
+                let start = e.target.pos();
                 next = e.target.prefill_chunk(chunk, i + 1 == chunks)?;
+                if let Some(dflash2) = &mut e.dflash2 {
+                    dflash2.sync(&e.target, start, chunk.len())?;
+                }
                 if let Some(drafter) = &mut e.drafter {
                     drafter.prefill_sync(chunk, e.target.hiddens_device_ptr())?;
                 }
-                e.prefix.extend(chunk);
+                e.extend_prefix(chunk);
             }
             next.ok_or_else(|| "prefill made no prediction".into())
         })
@@ -744,24 +1315,22 @@ impl BareModelEngine for NemoChonkEngine {
     fn greedy_step(&mut self, token: u32, remaining: usize) -> Result<u32, String> {
         if let Some(next) = self.round.as_mut().and_then(|round| round.advance(token)) {
             self.round_logits.take();
-            self.prefix.push(token);
+            self.extend_prefix(&[token]);
             return Ok(next);
         }
         self.settle()?;
-        let depth = self.draft_len(remaining);
-        if depth == 0 {
-            return self.plain_step(token);
-        }
         self.target.check(&[token])?;
+        let Some(draft) = self.plan_draft(token, remaining) else {
+            return self.plain_step(token);
+        };
         self.guarded(|e| {
-            let drafts = e.draft(token, depth)?;
-            let tokens: Vec<u32> = std::iter::once(token).chain(drafts).collect();
+            let Drafted { tokens, source, .. } = e.draft_tokens(token, draft, None)?;
             let greedy = e.target.forward_verify_greedy(&tokens)?;
             let round = Round::new(token, &tokens[1..], greedy);
-            e.stats.record(depth, round.tokens.len() - 1);
+            e.record_round(source, tokens.len() - 1, round.tokens.len() - 1);
             let next = round.next[0];
             e.round = Some(round);
-            e.prefix.push(token);
+            e.extend_prefix(&[token]);
             Ok(next)
         })
     }
@@ -883,6 +1452,7 @@ impl NemoChonkStateDevice for EngineState<'_> {
 pub(crate) mod tests {
     use super::*;
     use crate::nemochonk_cuda::tests::realdims_dir;
+    use crate::nemochonk_cuda::MAX_VERIFY_ROWS;
     use crate::prefix_cache::ssd_cache::v2_store::V2StoreConfig;
 
     /// The tokenizer of a synthetic checkpoint. The generator names the fields of the special
@@ -934,6 +1504,233 @@ pub(crate) mod tests {
         assert_eq!(stats.mean_accepted_per_round(), 1.5);
     }
 
+    fn suffix_config(max_draft_len: usize) -> NemoChonkCoDrafterConfig {
+        NemoChonkCoDrafterConfig {
+            enabled: true,
+            max_draft_len,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn nemochonk_verify_rows_fit_the_longest_draft() {
+        let off = NemoChonkCoDrafterConfig::default();
+        assert!(NemoChonkEngineOptions::default().codrafter.is_none());
+        assert_eq!(planned_verify_rows(0, None, 0), 0);
+        assert_eq!(planned_verify_rows(0, Some(&off), 0), 0);
+        for depth in 1..=MAX_DRAFT_DEPTH {
+            assert_eq!(planned_verify_rows(depth, None, 0), depth + 1);
+            assert_eq!(planned_verify_rows(depth, Some(&off), 0), depth + 1);
+        }
+        assert_eq!(planned_verify_rows(0, Some(&suffix_config(2)), 0), 3);
+        assert_eq!(planned_verify_rows(3, Some(&suffix_config(2)), 0), 4);
+        assert_eq!(planned_verify_rows(3, Some(&suffix_config(5)), 0), 6);
+        // Suffix drafts stay on the kernels that equal decoding, whatever their length.
+        for long in [MAX_DRAFT_DEPTH, 16, usize::MAX] {
+            let rows = planned_verify_rows(3, Some(&suffix_config(long)), 0);
+            assert_eq!(rows, EXACT_VERIFY_ROWS);
+        }
+        // DFlash-2 with 7 and with 15 drafts, alone and with the others.
+        for block in [8, 16] {
+            assert_eq!(planned_verify_rows(0, None, block), block);
+            let rows = planned_verify_rows(3, Some(&suffix_config(usize::MAX)), block);
+            assert_eq!(rows, block);
+        }
+        assert_eq!(planned_verify_rows(3, None, 2), 4);
+        const { assert!(MAX_VERIFY_ROWS == 16) };
+    }
+
+    #[test]
+    fn nemochonk_dflash2_drafts_only_from_a_complete_context() {
+        let window = 100;
+        let mut context = SyncedContext::default();
+        assert!(!context.covers(0, window));
+        context.extend(0, 5);
+        context.extend(5, 1);
+        assert!(context.covers(6, window) && !context.covers(5, window));
+        context.extend(6, 200);
+        assert!(context.covers(206, window));
+        // A restore to 206 tokens leaves it nothing until the window has filled again.
+        context = SyncedContext::default();
+        assert!(!context.covers(206, window));
+        context.extend(206, 99);
+        assert!(!context.covers(305, window));
+        context.extend(305, 1);
+        assert!(context.covers(306, window));
+        // Neither does a gap.
+        context.extend(400, 10);
+        assert!(!context.covers(410, window));
+    }
+
+    /// Whatever drafts are sampled from, the outcome follows the target.
+    #[test]
+    fn nemochonk_sampled_drafts_follow_the_target() {
+        const RUNS: usize = 200_000;
+        let p = [0.5f32, 0.0, 0.2, 0.3];
+        let sparse: Vec<(u32, f32)> = (0..).zip(p).filter(|e| e.1 > 0.0).collect();
+        let entries = &sparse[..];
+        for p_form in [TargetProbs::Dense(&p), TargetProbs::Sparse { n: 4, entries }] {
+            for q in [
+                &[(0, 0.5f32), (1, 0.25), (3, 0.25)][..],
+                &[(3, 0.9), (2, 0.1)],
+                &[(1, 1.0)],
+                &[(0, 0.5), (2, 0.2), (3, 0.3)],
+            ] {
+                let mut rng = Rng::from_seed(Some(5));
+                let mut counts = [0u32; 4];
+                for _ in 0..RUNS {
+                    let (mut left, mut draft) = (rng.next_f32(), q[0].0);
+                    for &(token, prob) in q {
+                        draft = token;
+                        if left < prob {
+                            break;
+                        }
+                        left -= prob;
+                    }
+                    counts[verify_sampled(p_form, draft, q, &mut rng) as usize] += 1;
+                }
+                for (count, want) in counts.iter().zip(p) {
+                    let got = *count as f32 / RUNS as f32;
+                    assert!((got - want).abs() < 0.006, "{q:?}: {got} for {want}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nemochonk_suffix_drafts_start_with_the_anchor_once() {
+        let prefix: Vec<u32> = (0..30).chain(0..5).collect();
+        let mut codrafter = NemoChonkCoDrafter::new(suffix_config(7));
+        codrafter.observe_tokens(&prefix);
+        let mut draft = |prefix: &[u32], anchor, most, vocab| {
+            suffix_draft(&mut codrafter, prefix, anchor, most, vocab)
+        };
+        assert_eq!(draft(&prefix, 5, 3, 512), Some(vec![5, 6, 7, 8]));
+        assert_eq!(draft(&prefix, 5, 0, 512), None);
+        // The anchor counts for the match: 4 was never followed by 9.
+        assert_eq!(draft(&prefix, 9, 3, 512), None);
+        // Tokens the target does not know end the draft.
+        assert_eq!(draft(&prefix, 5, 3, 8), Some(vec![5, 6, 7]));
+        assert_eq!(draft(&prefix, 5, 3, 6), None);
+        // Contexts shorter than the query window, and none at all.
+        assert_eq!(draft(&[0, 1], 2, 2, 512), Some(vec![2, 3, 4]));
+        assert_eq!(draft(&[], 2, 2, 512), None);
+    }
+
+    /// A stand-in for the target: mostly periodic, so that drafts hit, but broken up by a
+    /// dependence on the position, so that they also miss.
+    fn toy_logits(history: &[u32]) -> Vec<f32> {
+        let (n, last) = (history.len(), history[history.len() - 1]);
+        let mut logits = vec![0.0; 8];
+        logits[((last + 1) % 6) as usize] = 2.0;
+        if n % 11 == 0 {
+            logits[7] = 3.0;
+        }
+        logits
+    }
+
+    /// The co-drafted round loop of the engine on [`toy_logits`]. `verify` consumes the rows
+    /// after the anchor and the drafts, given the tokens before, and returns what follows them.
+    fn codrafted(
+        prompt: &[u32],
+        outputs: usize,
+        mut verify: impl FnMut(&[u32], &[u32], Vec<Vec<f32>>) -> Vec<u32>,
+    ) -> (Vec<u32>, NemoChonkCoDrafterStats) {
+        let mut codrafter = NemoChonkCoDrafter::new(suffix_config(7));
+        let (&anchor, prefix) = prompt.split_last().unwrap();
+        let (mut anchor, mut prefix) = (anchor, prefix.to_vec());
+        codrafter.observe_tokens(&prefix);
+        let end = prompt.len() + outputs;
+        while prefix.len() + 1 < end {
+            let most = (end - prefix.len() - 2).min(EXACT_VERIFY_ROWS - 1);
+            let tokens = suffix_draft(&mut codrafter, &prefix, anchor, most, 8);
+            let tokens = tokens.unwrap_or_else(|| vec![anchor]);
+            let rows = (1..=tokens.len())
+                .map(|n| toy_logits(&[&prefix, &tokens[..n]].concat()))
+                .collect();
+            let next = verify(&prefix, &tokens, rows);
+            assert_eq!(next[..next.len() - 1], tokens[1..next.len()]);
+            codrafter.record_accepted(next.len() - 1);
+            prefix.extend(&tokens[..next.len()]);
+            codrafter.observe_tokens(&tokens[..next.len()]);
+            anchor = next[next.len() - 1];
+        }
+        prefix.push(anchor);
+        (prefix, codrafter.stats())
+    }
+
+    fn argmax(logits: &[f32]) -> u32 {
+        let best = (0..logits.len()).max_by(|&a, &b| logits[a].total_cmp(&logits[b]));
+        best.unwrap() as u32
+    }
+
+    #[test]
+    fn nemochonk_codrafted_greedy_rounds_equal_plain_decoding() {
+        let mut want = vec![0, 1, 2];
+        while want.len() < 203 {
+            want.push(argmax(&toy_logits(&want)));
+        }
+        let (got, stats) = codrafted(&want[..3], 200, |_, tokens, rows| {
+            let greedy = rows.iter().map(|row| argmax(row)).collect();
+            Round::new(tokens[0], &tokens[1..], greedy).next
+        });
+        assert_eq!(got, want);
+        assert!(stats.accepted_tokens > 0, "{stats:?}");
+        assert!(stats.accepted_tokens < stats.drafted_tokens, "{stats:?}");
+    }
+
+    /// Two sampled tokens, the first of which the co-drafter drafts, have the target's joint
+    /// distribution.
+    #[test]
+    fn nemochonk_codrafted_samples_follow_the_target() {
+        const RUNS: usize = 100_000;
+        let sampling = SamplingParams {
+            temperature: 1.0,
+            ..Default::default()
+        };
+        let prompt = [0, 1, 2, 3, 4, 5, 0, 1, 2];
+        let mut scratch = SamplingScratch::default();
+        let mut rng = Rng::from_seed(Some(11));
+        let mut counts = [[0usize; 8]; 8];
+        let mut accepted = 0;
+        for _ in 0..RUNS {
+            let (got, stats) = codrafted(&prompt, 2, |prefix, tokens, rows| {
+                let history = sampling.history(prefix);
+                let mut next = Vec::new();
+                for (i, row) in rows.iter().enumerate() {
+                    let draft = tokens.get(i + 1).copied();
+                    let probs = scratch.target_probs(&sampling, row, 8, &history, &[]);
+                    next.push(verify_row(probs, draft, &mut rng));
+                    if draft != Some(next[i]) {
+                        break;
+                    }
+                }
+                next
+            });
+            counts[got[9] as usize][got[10] as usize] += 1;
+            accepted += stats.accepted_tokens;
+        }
+        assert!(accepted > 0);
+        let softmax = |history: &[u32]| {
+            let exp: Vec<f64> = toy_logits(history)
+                .iter()
+                .map(|&l| f64::from(l).exp())
+                .collect();
+            let sum: f64 = exp.iter().sum();
+            exp.iter().map(|e| e / sum).collect::<Vec<_>>()
+        };
+        let first = softmax(&prompt);
+        for (a, row) in counts.iter().enumerate() {
+            let second = softmax(&[&prompt[..], &[a as u32]].concat());
+            for (b, &count) in row.iter().enumerate() {
+                let p = first[a] * second[b];
+                let sigma = (p * (1.0 - p) / RUNS as f64).sqrt();
+                let got = count as f64 / RUNS as f64;
+                assert!((got - p).abs() < 5.0 * sigma, "{a} {b}: {got} for {p}");
+            }
+        }
+    }
+
     /// Everything `load` reads on the host, and the checkpoint layout against the caches'.
     #[test]
     #[ignore = "requires the synthetic checkpoint"]
@@ -944,8 +1741,8 @@ pub(crate) mod tests {
         let tokenizer = synth_tokenizer(&dir);
         assert_eq!(tokenizer.vocab_size(), config.vocab_size);
         assert_ne!(
-            checkpoint_fingerprint(&config, false, true),
-            checkpoint_fingerprint(&config, false, false)
+            checkpoint_fingerprint(&config, false, false, true),
+            checkpoint_fingerprint(&config, false, false, false)
         );
         let params = read_json(&dir.join("params.json")).unwrap();
         let [kv, index] = Config::parse(&params).unwrap().cache_row_bytes();
@@ -1038,6 +1835,52 @@ pub(crate) mod tests {
         assert!(stats.accepted_tokens > 0, "no draft was ever accepted");
     }
 
+    /// The co-drafter changes no token, alone or before the MTP drafter, which stays in step.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_engine_codrafter_is_lossless_realdims() {
+        let mut plain = load(false, 0);
+        let greedy = SamplingParams::default();
+        let top1 = SamplingParams {
+            temperature: 1.0,
+            top_k: 1,
+            seed: Some(3),
+            ..Default::default()
+        };
+        for load_mtp in [false, true] {
+            let opts = NemoChonkEngineOptions {
+                cuda: NemoChonkCudaOptions {
+                    max_seq_len: 1024,
+                    ..Default::default()
+                },
+                load_mtp,
+                codrafter: Some(suffix_config(7)),
+                ..Default::default()
+            };
+            let dir = realdims_dir();
+            let tokenizer = synth_tokenizer(&dir);
+            let mut engine = NemoChonkEngine::load_with_tokenizer(&dir, tokenizer, opts).unwrap();
+            assert_eq!(engine.has_mtp(), load_mtp);
+            for n in [1, 7, 60, 530, 1000] {
+                let prompt = prompt(n);
+                engine.set_workspace_suffix_index(None);
+                let want = generate(&mut plain, &prompt, &greedy);
+                assert_eq!(generate(&mut engine, &prompt, &greedy), want, "{n}");
+                // An index of the answer itself, which makes drafts that are accepted.
+                let text = [&prompt[..], &want].concat();
+                let index = Arc::new(WorkspaceSuffixIndex::build(&[text]));
+                engine.set_workspace_suffix_index(Some(index));
+                for sampling in [&greedy, &top1] {
+                    assert_eq!(generate(&mut engine, &prompt, sampling), want, "{n}");
+                }
+            }
+            let stats = engine.codrafter_stats();
+            eprintln!("mtp={load_mtp}: {stats:?}, {:?}", engine.mtp_stats());
+            assert!(stats.accepted_tokens > 0, "no draft was ever accepted");
+            assert!(load_mtp || engine.mtp_stats().rounds == 0);
+        }
+    }
+
     /// Drafting with the Q4 head changes no token, with and without captured graphs, and also
     /// right after another head was in use.
     #[test]
@@ -1109,6 +1952,70 @@ pub(crate) mod tests {
                     "leave {leave_after}, step {step}"
                 );
                 next = want;
+            }
+        }
+    }
+
+    /// A `NEMOCHONK_DIR` target with the `BARE_DFLASH2_DIR` drafter generates what it does
+    /// without, at 7 drafts exactly and at 15 up to near-ties. A restore leaves DFlash-2 out
+    /// until its window is full.
+    #[test]
+    #[ignore = "requires GB10 GPU and the published NemoChonk and DFlash-2 checkpoints"]
+    fn nemochonk_engine_dflash2_is_lossless() {
+        let path = |name: &str| PathBuf::from(std::env::var_os(name).expect(name));
+        let (dir, drafter) = (path("NEMOCHONK_DIR"), path("BARE_DFLASH2_DIR"));
+        let load = |block: Option<usize>, fp8_trunk| {
+            let opts = NemoChonkEngineOptions {
+                cuda: NemoChonkCudaOptions {
+                    max_seq_len: 4096,
+                    fp8_trunk,
+                    ..Default::default()
+                },
+                load_mtp: false,
+                dflash2_dir: block.map(|_| drafter.clone()),
+                dflash2_active_block_size: block,
+                codrafter: block.map(|_| suffix_config(7)),
+                prefix_cache_bytes: 1 << 30,
+                ..Default::default()
+            };
+            NemoChonkEngine::load(&dir, opts).unwrap()
+        };
+        let texts = ["The capital of France is", "def fibonacci(n):\n    "];
+        let greedy = SamplingParams::default();
+        let top1 = SamplingParams {
+            temperature: 1.0,
+            top_k: 1,
+            seed: Some(3),
+            ..Default::default()
+        };
+        for fp8_trunk in [false, true] {
+            // One model fits the machine at a time.
+            let mut plain = load(None, fp8_trunk);
+            let prompts = texts.map(|t| plain.tokenizer().encode(t, true).unwrap());
+            let want = prompts.each_ref().map(|p| generate(&mut plain, p, &greedy));
+            drop(plain);
+            for block in [8, 16] {
+                let mut engine = load(Some(block), fp8_trunk);
+                assert_eq!(engine.dflash2_draft_len(), block - 1);
+                for (prompt, want) in prompts.iter().zip(&want) {
+                    for sampling in [&greedy, &top1] {
+                        let got = generate(&mut engine, prompt, sampling);
+                        let same = got.iter().zip(want).take_while(|(a, b)| a == b).count();
+                        eprintln!("fp8={fp8_trunk} block={block}: {same} of {} equal", want.len());
+                        assert!(block > EXACT_VERIFY_ROWS || got == *want);
+                    }
+                }
+                let stats = engine.dflash2_stats();
+                eprintln!("{stats:?}, {:.3} per round", stats.mean_accepted_per_round());
+                assert!(stats.accepted_tokens > 0, "no draft was ever accepted");
+
+                engine.store_prefix().unwrap();
+                let longer = [engine.resident_tokens(), &[9]].concat();
+                engine.reset_caches().unwrap();
+                engine.prepare_prompt(&longer).unwrap();
+                engine.prefill(&[9]).unwrap();
+                assert!(!engine.dflash2.as_ref().unwrap().ready(engine.pos()));
+                engine.greedy_step(5, 4).unwrap();
             }
         }
     }

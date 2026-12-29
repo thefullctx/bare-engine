@@ -6,6 +6,12 @@ pub const DFLASH2_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dflas
 
 pub struct Dflash2Kernels {
     _module: CudaModule,
+    topk32_stage1_f32: *mut c_void,
+    topk32_stage1_bf16: *mut c_void,
+    topk32_stage2_f32: *mut c_void,
+    select_step_k32_f32: *mut c_void,
+    select_step_sampled_k32_f32: *mut c_void,
+    select_step_sampled_k16_f32: *mut c_void,
     topk_bf16: *mut c_void,
     dyn_conv: *mut c_void,
     gather_shortlist: *mut c_void,
@@ -25,7 +31,7 @@ pub struct Dflash2Kernels {
     write_context_kv: *mut c_void,
     embed_gather: *mut c_void,
     quantize_nvfp4: *mut c_void,
-    linear_nvfp4: [*mut c_void; 7],
+    linear_nvfp4: [*mut c_void; 8],
 }
 
 // SAFETY: `Dflash2Kernels` holds its `CudaModule`(s) (`Send + Sync`) plus `CUfunction`
@@ -72,6 +78,9 @@ fn launch_raw(
 
 /// f32 words of the sampled selector's `io` buffer (see [`Dflash2Kernels::select_step_sampled`]).
 pub const SAMPLED_IO_WORDS: usize = 264;
+pub const SAMPLED_IO_K32_FLAGS: usize = 16;
+pub const SAMPLED_IO_K32_Q: usize = 16 + 16 * 32;
+pub const SAMPLED_IO_K32_WORDS: usize = 16 + 32 * 32;
 /// Word offset of the i32 penalty states in the sampled selector's `io` buffer.
 pub const SAMPLED_IO_FLAGS: usize = 8;
 /// Word offset of the output proposal probabilities in the sampled selector's `io` buffer.
@@ -82,7 +91,7 @@ pub const SAMPLED_IO_Q: usize = 136;
 pub struct SampledSelectParams {
     pub temperature: f32,
     pub top_p: f32,
-    /// `0` or `>= 16` keeps all 16 candidates.
+    /// Zero or a limit at least as large as the selector width keeps all candidates.
     pub top_k: i32,
     pub presence: f32,
     pub repetition: f32,
@@ -97,6 +106,12 @@ impl Dflash2Kernels {
         let module = CudaModule::from_cubin(DFLASH2_CUBIN)?;
         let get = |name: &str| module.function(name).map(|f| f.raw());
         Ok(Self {
+            topk32_stage1_f32: get("dflash2_topk32_stage1_f32")?,
+            topk32_stage1_bf16: get("dflash2_topk32_stage1_bf16")?,
+            topk32_stage2_f32: get("dflash2_topk32_stage2_f32")?,
+            select_step_k32_f32: get("dflash2_select_step_k32_f32")?,
+            select_step_sampled_k32_f32: get("dflash2_select_step_sampled_k32_f32")?,
+            select_step_sampled_k16_f32: get("dflash2_select_step_sampled_k16_f32")?,
             topk_bf16: get("dflash2_topk16_stage1_bf16")?,
             dyn_conv: get("dflash2_dyn_conv_bf16")?,
             gather_shortlist: get("dflash2_gather_shortlist_rows")?,
@@ -124,6 +139,7 @@ impl Dflash2Kernels {
                 get("dflash2_linear_nvfp4_batched_f32_m5")?,
                 get("dflash2_linear_nvfp4_batched_f32_m6")?,
                 get("dflash2_linear_nvfp4_batched_f32_m7")?,
+                get("dflash2_linear_nvfp4_batched_f32_m8")?,
             ],
             _module: module,
         })
@@ -244,7 +260,7 @@ impl Dflash2Kernels {
         vocab: i32,
         num_chunks: i32,
     ) -> Result<(), CudaError> {
-        self.topk_impl(self.topk16_stage1, stream, top_vals, top_ids, stage1_vals, stage1_ids,
+        self.topk_impl(self.topk16_stage1, 16, stream, top_vals, top_ids, stage1_vals, stage1_ids,
                        logits, rows, vocab, num_chunks)
     }
 
@@ -262,14 +278,36 @@ impl Dflash2Kernels {
         vocab: i32,
     ) -> Result<(), CudaError> {
         assert!((1..=128 * 256 * 8).contains(&vocab));
-        self.topk_impl(self.topk_bf16, stream, top_vals, top_ids, stage1_vals, stage1_ids,
+        self.topk_impl(self.topk_bf16, 16, stream, top_vals, top_ids, stage1_vals, stage1_ids,
                        logits, rows, vocab, 128)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn topk32(
+        &self, stream: &CudaStream, top_vals: u64, top_ids: u64, stage1_vals: u64,
+        stage1_ids: u64, logits: u64, rows: i32, vocab: i32, num_chunks: i32,
+    ) -> Result<(), CudaError> {
+        assert!((1..=128).contains(&num_chunks) && (1..=num_chunks * 4096).contains(&vocab));
+        self.topk_impl(self.topk32_stage1_f32, 32, stream, top_vals, top_ids, stage1_vals,
+                       stage1_ids, logits, rows, vocab, num_chunks)
+    }
+
+    /// BF16 requires 128 * 32 scratch entries per row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn topk32_bf16(
+        &self, stream: &CudaStream, top_vals: u64, top_ids: u64, stage1_vals: u64,
+        stage1_ids: u64, logits: u64, rows: i32, vocab: i32,
+    ) -> Result<(), CudaError> {
+        assert!((1..=262144).contains(&vocab));
+        self.topk_impl(self.topk32_stage1_bf16, 32, stream, top_vals, top_ids, stage1_vals,
+                       stage1_ids, logits, rows, vocab, 128)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn topk_impl(
         &self,
         stage1: *mut c_void,
+        width: i32,
         stream: &CudaStream,
         mut top_vals: u64,
         mut top_ids: u64,
@@ -297,7 +335,7 @@ impl Dflash2Kernels {
             stream,
             &mut p1,
         )?;
-        let mut num_candidates = num_chunks * 16;
+        let mut num_candidates = num_chunks * width;
         let mut p2 = [
             &mut top_vals as *mut _ as *mut c_void,
             &mut top_ids as *mut _ as *mut c_void,
@@ -306,7 +344,7 @@ impl Dflash2Kernels {
             &mut num_candidates as *mut _ as *mut c_void,
         ];
         launch_raw(
-            self.topk16_stage2,
+            if width == 32 { self.topk32_stage2_f32 } else { self.topk16_stage2 },
             (rows as u32, 1, 1),
             (256, 1, 1),
             stream,
@@ -320,6 +358,27 @@ impl Dflash2Kernels {
     pub fn select_step(
         &self,
         stream: &CudaStream,
+        out_tokens: u64,
+        out_scores: u64,
+        top_ids: u64,
+        top_vals: u64,
+        h_proj: u64,
+        pred_cb: u64,
+        succ_cb: u64,
+        softcap: f32,
+        m: i32,
+        vocab: i32,
+    ) -> Result<(), CudaError> {
+        self.select_step_with_options(
+            stream, out_tokens, out_scores, top_ids, top_vals, h_proj, pred_cb,
+            succ_cb, softcap, m, vocab, 16,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_step_with_options(
+        &self,
+        stream: &CudaStream,
         mut out_tokens: u64,
         mut out_scores: u64,
         mut top_ids: u64,
@@ -330,6 +389,7 @@ impl Dflash2Kernels {
         mut softcap: f32,
         mut m: i32,
         mut vocab: i32,
+        width: usize,
     ) -> Result<(), CudaError> {
         if m <= 0 {
             return Ok(());
@@ -346,7 +406,12 @@ impl Dflash2Kernels {
             &mut m as *mut _ as *mut c_void,
             &mut vocab as *mut _ as *mut c_void,
         ];
-        launch_raw(self.select_step, (1, 1, 1), (256, 1, 1), stream, &mut p)
+        let kernel = match width {
+            16 => self.select_step,
+            32 => self.select_step_k32_f32,
+            _ => panic!("unsupported selector width"),
+        };
+        launch_raw(kernel, (1, 1, 1), (256, 1, 1), stream, &mut p)
     }
 
     /// `select_step` plus per-step runner-up, its greedy successor and the top-1 / top-2
@@ -395,6 +460,27 @@ impl Dflash2Kernels {
     pub fn select_step_sampled(
         &self,
         stream: &CudaStream,
+        out_tokens: u64,
+        io: u64,
+        top_ids: u64,
+        top_vals: u64,
+        h_proj: u64,
+        pred_cb: u64,
+        succ_cb: u64,
+        softcap: f32,
+        m: i32,
+        params: SampledSelectParams,
+    ) -> Result<(), CudaError> {
+        self.select_step_sampled_with_options(
+            stream, out_tokens, io, top_ids, top_vals, h_proj, pred_cb,
+            succ_cb, softcap, m, params, 16, false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_step_sampled_with_options(
+        &self,
+        stream: &CudaStream,
         mut out_tokens: u64,
         mut io: u64,
         mut top_ids: u64,
@@ -405,8 +491,10 @@ impl Dflash2Kernels {
         mut softcap: f32,
         mut m: i32,
         params: SampledSelectParams,
+        width: usize,
+        extended: bool,
     ) -> Result<(), CudaError> {
-        if m <= 0 || m > 8 {
+        if m <= 0 || m > (if extended { 15 } else { 8 }) {
             return Ok(());
         }
         let SampledSelectParams {
@@ -430,7 +518,13 @@ impl Dflash2Kernels {
             &mut vocab as *mut _ as *mut c_void,
             &mut codebook_rows as *mut _ as *mut c_void,
         ];
-        launch_raw(self.select_step_sampled, (1, 1, 1), (256, 1, 1), stream, &mut p)
+        let kernel = match (width, extended) {
+            (16, false) => self.select_step_sampled,
+            (16, true) => self.select_step_sampled_k16_f32,
+            (32, true) => self.select_step_sampled_k32_f32,
+            _ => panic!("unsupported sampled selector layout"),
+        };
+        launch_raw(kernel, (1, 1, 1), (256, 1, 1), stream, &mut p)
     }
 
     pub fn mask_embed_fill(
@@ -562,6 +656,34 @@ impl Dflash2Kernels {
     pub fn attn_flash_splitk_window(
         &self,
         stream: &CudaStream,
+        q: u64,
+        k_ctx: u64,
+        v_ctx: u64,
+        k_blk: u64,
+        v_blk: u64,
+        ctx_len: u64,
+        blk_len: i32,
+        num_q_heads: i32,
+        num_kv_heads: i32,
+        window_size: i32,
+        num_splits: i32,
+        attn_scale: f32,
+        part_out: u64,
+        part_m: u64,
+        part_l: u64,
+        kv_cap: i32,
+        per_query_window: bool,
+    ) -> Result<(), CudaError> {
+        self.attn_flash_splitk_window_with_options(
+            stream, q, k_ctx, v_ctx, k_blk, v_blk, ctx_len,
+            blk_len, num_q_heads, num_kv_heads, window_size, num_splits, attn_scale, part_out, part_m, part_l, kv_cap, per_query_window, false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_flash_splitk_window_with_options(
+        &self,
+        stream: &CudaStream,
         mut q: u64,
         mut k_ctx: u64,
         mut v_ctx: u64,
@@ -579,22 +701,18 @@ impl Dflash2Kernels {
         mut part_l: u64,
         mut kv_cap: i32,
         per_query_window: bool,
+        causal_block: bool,
     ) -> Result<(), CudaError> {
         let mut per_query_window = i32::from(per_query_window);
-        let g = num_q_heads / num_kv_heads;
-        if g <= 0 || blk_len <= 0 || 32 * g > 1024 {
+        let Some((threads, groups)) = attention_geometry(num_q_heads, num_kv_heads, blk_len, causal_block) else {
             return Err(CudaError {
                 code: -1,
                 name: String::from("DFLASH2_ATTN_SHAPE"),
                 message: format!("unsupported GQA shape: {num_q_heads} q heads / {num_kv_heads} kv heads, block {blk_len}"),
                 op: "dflash2_attn_flash_splitk_posptr",
             });
-        }
-        // Whole block in one CTA when it fits (the historical launch); otherwise token
-        // groups along grid z (e.g. 8 query heads per KV head x 8 block tokens).
-        let toks_per_cta = (1024 / (32 * g)).min(blk_len);
-        let threads = (32 * g * toks_per_cta) as u32;
-        let groups = (blk_len as u32).div_ceil(toks_per_cta as u32);
+        };
+        let mut causal_block = i32::from(causal_block);
         let mut p = [
             &mut q as *mut _ as *mut c_void,
             &mut k_ctx as *mut _ as *mut c_void,
@@ -613,6 +731,7 @@ impl Dflash2Kernels {
             &mut part_l as *mut _ as *mut c_void,
             &mut kv_cap as *mut _ as *mut c_void,
             &mut per_query_window as *mut _ as *mut c_void,
+            &mut causal_block as *mut _ as *mut c_void,
         ];
         launch_raw(
             self.attn_flash_splitk_posptr,
@@ -709,6 +828,13 @@ impl Dflash2Kernels {
         mut out: u64,
     ) -> Result<(), CudaError> {
         nvfp4_head_shape(n, k, m)?;
+        if m > 8 {
+            self.linear_nvfp4_batched_f32(stream, x, packed, block_scales, row_scales, 8, k, n, out)?;
+            return self.linear_nvfp4_batched_f32(
+                stream, x + 8 * k as u64 * 2, packed, block_scales, row_scales,
+                m - 8, k, n, out + 8 * n as u64 * 4,
+            );
+        }
         let mut p = [
             &mut x as *mut _ as *mut c_void,
             &mut packed as *mut _ as *mut c_void,
@@ -728,14 +854,35 @@ impl Dflash2Kernels {
     }
 }
 
+fn attention_geometry(q: i32, kv: i32, block: i32, causal: bool) -> Option<(u32, u32)> {
+    if kv <= 0 || q <= 0 || q % kv != 0 || block <= 0 || q / kv > 32 {
+        return None;
+    }
+    let threads_per_token = 32 * (q / kv) as u32;
+    // Keep legacy token grouping. A causal CTA stages KV for one query position.
+    let tokens = if causal { 1 } else { (1024 / threads_per_token).min(block as u32) };
+    Some((threads_per_token * tokens, (block as u32).div_ceil(tokens)))
+}
+
+#[test]
+fn dflash2_launch_limits() {
+    for block in 2..=16 {
+        assert_eq!(attention_geometry(16, 2, block, true), Some((256, block as u32)));
+        nvfp4_head_shape(262144, 3072, block - 1).unwrap();
+    }
+    assert!(nvfp4_head_shape(262144, 3072, 16).is_err());
+    assert_eq!(attention_geometry(16, 2, 8, false), Some((1024, 2)));
+    assert_eq!(attention_geometry(32, 8, 8, false), Some((1024, 1)));
+}
+
 fn nvfp4_head_shape(n: i32, k: i32, m: i32) -> Result<(), CudaError> {
-    if n > 0 && k > 0 && k % 16 == 0 && (1..=7).contains(&m) {
+    if n > 0 && k > 0 && k % 16 == 0 && (1..=15).contains(&m) {
         return Ok(());
     }
     Err(CudaError {
         code: -1,
         name: "SHAPE".into(),
-        message: format!("NVFP4 head needs N > 0, positive K divisible by 16 and 1 <= M <= 7 (M={m}, N={n}, K={k})"),
+        message: format!("NVFP4 head needs N > 0, positive K divisible by 16 and 1 <= M <= 15 (M={m}, N={n}, K={k})"),
         op: "dflash2 NVFP4 head",
     })
 
@@ -1154,11 +1301,24 @@ mod tests {
     /// launches as token groups along grid z and matches a CPU softmax reference.
     #[test]
     fn dflash2_attention_supports_wide_gqa_groups() {
-        let Some(dev) = crate::test_device() else { return };
+        check_attention(8, false);
+    }
+
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn dflash2_causal_attention_matches_cpu() {
+        check_attention(16, true);
+    }
+
+    fn check_attention(blk: usize, causal: bool) {
+        let Some(dev) = crate::test_device() else {
+            assert!(!causal, "requires GB10 GPU");
+            return;
+        };
         let _ctx = CudaContext::primary(&dev).unwrap();
         let stream = CudaStream::new().unwrap();
         let kernels = Dflash2Kernels::load().unwrap();
-        let (blk, q_heads, kv_heads, dim, splits, window, ring) = (8usize, 16usize, 2usize, 128usize, 8usize, 32usize, 32usize);
+        let (q_heads, kv_heads, dim, splits, window, ring) = (16usize, 2usize, 128usize, 8usize, 32usize, 32usize);
         let ctx_len = 75usize;
         let kv_dim = kv_heads * dim;
         let sequence = |n: usize, salt: usize| {
@@ -1181,11 +1341,11 @@ mod tests {
         );
         let scale = (dim as f32).powf(-0.5);
         kernels
-            .attn_flash_splitk_posptr(
+            .attn_flash_splitk_window_with_options(
                 &stream, q.as_device_ptr(), k.as_device_ptr(), v.as_device_ptr(), bk.as_device_ptr(),
                 bv.as_device_ptr(), pos.as_device_ptr(), blk as i32, q_heads as i32, kv_heads as i32,
                 window as i32, splits as i32, scale, po.as_device_ptr(), pm.as_device_ptr(), pl.as_device_ptr(),
-                ring as i32,
+                ring as i32, false, causal,
             )
             .unwrap();
         let (po, pm, pl) = (download::<f32>(&stream, &po, rows * dim), download::<f32>(&stream, &pm, rows), download::<f32>(&stream, &pl, rows));
@@ -1196,7 +1356,7 @@ mod tests {
                 // Keys: the last `window` context positions (ring slots), then the block.
                 let keys: Vec<(&[u16], &[u16], usize)> = (ctx_len - window..ctx_len)
                     .map(|p| (k_bits.as_slice(), v_bits.as_slice(), (p % ring) * kv_dim + kvh * dim))
-                    .chain((0..blk).map(|b| (bk_bits.as_slice(), bv_bits.as_slice(), b * kv_dim + kvh * dim)))
+                    .chain((0..if causal { t + 1 } else { blk }).map(|b| (bk_bits.as_slice(), bv_bits.as_slice(), b * kv_dim + kvh * dim)))
                     .collect();
                 let qo = (t * q_heads + h) * dim;
                 let scores: Vec<f32> = keys
@@ -1241,7 +1401,7 @@ mod tests {
     fn dflash2_nvfp4_quantizer_and_head_match_cpu() {
         const K: usize = 2304;
         const N: usize = 13;
-        const M: usize = 7;
+        const M: usize = 15;
         const E2M1: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
 
         fn decode_e4m3(bits: u8) -> f32 {
@@ -1336,7 +1496,7 @@ mod tests {
             }
         }
 
-        for m in [1, 5, 7] {
+        for m in [1, 5, 7, 8, 9, 15] {
             kernels
                 .linear_nvfp4_batched_f32(
                     &stream,
@@ -1371,16 +1531,16 @@ mod tests {
     /// CPU mirror of `dflash2_select_step_sampled_f32` for one step: proposal `q` over the
     /// 16 candidates and the sampled candidate index.
     #[allow(clippy::too_many_arguments)]
-    fn sampled_step_reference(
+    fn sampled_step_reference<const K: usize>(
         scores: &[f32],
         ids: &[i32],
         states: &[i32],
         sampled_so_far: &[i32],
         params: SampledSelectParams,
         u: f32,
-    ) -> ([f32; 16], usize) {
-        let mut v = [0.0f32; 16];
-        for j in 0..16 {
+    ) -> ([f32; K], usize) {
+        let mut v = [0.0f32; K];
+        for j in 0..K {
             let mut s = scores[j];
             if ids[j] < 0 || ids[j] >= params.vocab || s.is_nan() {
                 s = f32::NEG_INFINITY;
@@ -1395,11 +1555,11 @@ mod tests {
             }
             v[j] = s;
         }
-        let k = if params.top_k > 0 && params.top_k < 16 { params.top_k as usize } else { 16 };
+        let k = if params.top_k > 0 && params.top_k < K as i32 { params.top_k as usize } else { K };
         let orig = v;
         let mut best = None::<usize>;
-        for j in 0..16 {
-            let rank = (0..16).filter(|&i| orig[i] > orig[j] || (orig[i] == orig[j] && i < j)).count();
+        for j in 0..K {
+            let rank = (0..K).filter(|&i| orig[i] > orig[j] || (orig[i] == orig[j] && i < j)).count();
             if rank >= k || !orig[j].is_finite() {
                 v[j] = f32::NEG_INFINITY;
             }
@@ -1407,22 +1567,22 @@ mod tests {
                 best = Some(j);
             }
         }
-        let mut prob = [0.0f32; 16];
+        let mut prob = [0.0f32; K];
         let best_j = best.unwrap_or(0);
         if best.is_none() || params.temperature <= 0.0 {
             prob[best_j] = 1.0;
         } else {
             let inv_t = 1.0 / params.temperature.max(1e-6);
-            for j in 0..16 {
+            for j in 0..K {
                 prob[j] = if v[j].is_finite() { ((v[j] - v[best_j]) * inv_t).exp() } else { 0.0 };
             }
             let sum: f32 = prob.iter().sum();
             prob.iter_mut().for_each(|p| *p /= sum);
             if params.top_p < 1.0 {
-                let mut keep = [false; 16];
+                let mut keep = [false; K];
                 let mut kept = 0.0f32;
-                for j in 0..16 {
-                    let before: f32 = (0..16)
+                for j in 0..K {
+                    let before: f32 = (0..K)
                         .filter(|&i| prob[i] > prob[j] || (prob[i] == prob[j] && i < j))
                         .map(|i| prob[i])
                         .sum();
@@ -1431,14 +1591,14 @@ mod tests {
                         kept += prob[j];
                     }
                 }
-                for j in 0..16 {
+                for j in 0..K {
                     prob[j] = if keep[j] { prob[j] / kept } else { 0.0 };
                 }
             }
         }
         let mut cum = 0.0f32;
         let mut last = best_j;
-        for j in 0..16 {
+        for j in 0..K {
             if prob[j] > 0.0 {
                 last = j;
                 cum += prob[j];
@@ -1452,26 +1612,80 @@ mod tests {
 
     #[test]
     fn dflash2_sampled_selector_conditions_on_sampled_tokens_and_matches_cpu() {
-        let Some(dev) = crate::test_device() else { return };
+        check_selectors::<16>();
+    }
+
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn dflash2_k32_selectors_match_cpu() {
+        check_selectors::<32>();
+    }
+
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn dflash2_topk32_matches_cpu_sort() {
+        let dev = crate::test_device().expect("requires GB10 GPU");
+        let _ctx = CudaContext::primary(&dev).unwrap();
+        let stream = CudaStream::new().unwrap();
+        let kernels = Dflash2Kernels::load().unwrap();
+        const V: usize = 262144;
+        let mut data: Vec<f32> = (0..2 * V).map(|i| ((i * 7919) % 65521) as f32 - 32768.).collect();
+        // Exercise the final chunk and all 32 winners from a single chunk.
+        data[V - 32..V].fill(40000.);
+        let bits: Vec<_> = data.iter().copied().map(f32_to_bf16).collect();
+        let vals = DeviceBuffer::alloc(64 * 4).unwrap();
+        let ids = DeviceBuffer::alloc(64 * 4).unwrap();
+        let sv = DeviceBuffer::alloc(2 * 128 * 32 * 4).unwrap();
+        let si = DeviceBuffer::alloc(2 * 128 * 32 * 4).unwrap();
+        for bf16 in [false, true] {
+            let input = if bf16 { upload(&stream, &bits) } else { upload(&stream, &data) };
+            if bf16 {
+                kernels.topk32_bf16(&stream, vals.ptr, ids.ptr, sv.ptr, si.ptr, input.ptr, 2, V as i32).unwrap();
+                data.iter_mut().zip(&bits).for_each(|(v, &b)| *v = bf16_to_f32(b));
+            } else {
+                kernels.topk32(&stream, vals.ptr, ids.ptr, sv.ptr, si.ptr, input.ptr, 2, V as i32, 64).unwrap();
+            }
+            let got = download::<i32>(&stream, &ids, 64);
+            let scores = download::<f32>(&stream, &vals, 64);
+            for (r, row) in data.as_chunks::<V>().0.iter().enumerate() {
+                let mut order: Vec<_> = (0..V).collect();
+                order.sort_unstable_by(|&a, &b| row[b].total_cmp(&row[a]).then(a.cmp(&b)));
+                for (j, &id) in order[..32].iter().enumerate() {
+                    assert_eq!(got[r * 32 + j], id as i32);
+                    assert_eq!(scores[r * 32 + j], row[id]);
+                }
+            }
+        }
+    }
+
+    fn check_selectors<const K: usize>() {
+        let Some(dev) = crate::test_device() else {
+            assert_ne!(K, 32, "requires GB10 GPU");
+            return;
+        };
         let _ctx = CudaContext::primary(&dev).expect("cuda init");
         let stream = CudaStream::new().expect("stream");
         let kernels = Dflash2Kernels::load().expect("load dflash2 cubin");
 
-        let m = 6usize;
+        let (m, words, flags, q_offset) = if K == 32 {
+            (15, SAMPLED_IO_K32_WORDS, SAMPLED_IO_K32_FLAGS, SAMPLED_IO_K32_Q)
+        } else {
+            (6, SAMPLED_IO_WORDS, SAMPLED_IO_FLAGS, SAMPLED_IO_Q)
+        };
         let rows = 64usize;
         let rank = 256usize;
         let softcap = 30.0f32;
         let vocab = 60i32; // ids 60.. are padding and must never be proposed
 
-        let mut top_ids = vec![0i32; m * 16];
-        let mut top_vals = vec![0.0f32; m * 16];
+        let mut top_ids = vec![0i32; m * K];
+        let mut top_vals = vec![0.0f32; m * K];
         for p in 0..m {
-            for j in 0..16 {
-                top_ids[p * 16 + j] = ((p * 11 + j * 4 + 1) % rows) as i32;
-                top_vals[p * 16 + j] = 2.0 - j as f32 * 0.15;
+            for j in 0..K {
+                top_ids[p * K + j] = ((p * 11 + j * (64 / K) + 1) % rows) as i32;
+                top_vals[p * K + j] = 2.0 - j as f32 * 0.15;
             }
         }
-        top_ids[2 * 16 + 3] = 61;
+        top_ids[2 * K + 3] = 61;
         let h_proj: Vec<u16> =
             (0..m * rank).map(|i| f32_to_bf16((((i * 7) % 19) as f32 - 9.0) * 0.02)).collect();
         let pred_cb: Vec<u16> =
@@ -1485,16 +1699,39 @@ mod tests {
         let d_succ = upload(&stream, &succ_cb);
 
         let score = |prev: i32, p: usize, j: usize| {
-            let cand = top_ids[p * 16 + j] as usize;
+            let cand = top_ids[p * K + j] as usize;
             let mut dot = 0.0f32;
             for r in 0..rank {
                 dot += bf16_to_f32(pred_cb[prev as usize * rank + r])
                     * bf16_to_f32(h_proj[p * rank + r])
                     * bf16_to_f32(succ_cb[cand * rank + r]);
             }
-            let s = top_vals[p * 16 + j] + dot;
+            let s = top_vals[p * K + j] + dot;
             softcap * (s / softcap).tanh()
         };
+
+        if K == 32 {
+            let tokens = upload(&stream, &[0i32; 16]);
+            let scores = DeviceBuffer::alloc(m * K * 4).unwrap();
+            kernels.select_step_with_options(
+                &stream, tokens.ptr, scores.ptr, d_ids.ptr, d_vals.ptr, d_h.ptr,
+                d_pred.ptr, d_succ.ptr, softcap, m as i32, rows as i32, K,
+            ).unwrap();
+            let got = download::<i32>(&stream, &tokens, m + 1);
+            let actual = download::<f32>(&stream, &scores, m * K);
+            for p in 0..m {
+                let mut best = (f32::NEG_INFINITY, i32::MAX);
+                for j in 0..K {
+                    let s = score(got[p], p, j);
+                    let id = top_ids[p * K + j];
+                    assert!((actual[p * K + j] - s).abs() < 1e-4);
+                    if s > best.0 || (s == best.0 && id < best.1) {
+                        best = (s, id);
+                    }
+                }
+                assert_eq!(got[p + 1], best.1);
+            }
+        }
 
         let base = SampledSelectParams {
             temperature: 0.7,
@@ -1516,17 +1753,17 @@ mod tests {
         let mut distinct_paths = std::collections::HashSet::new();
         for (case, params) in cases.iter().enumerate() {
             for trial in 0..24 {
-                let mut io = vec![0.0f32; SAMPLED_IO_WORDS];
-                for u in io.iter_mut().take(8) {
+                let mut io = vec![0.0f32; words];
+                for u in io.iter_mut().take(if K == 32 { 16 } else { 8 }) {
                     seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                     *u = (seed >> 8) as f32 / (1u32 << 24) as f32;
                 }
-                let mut states = vec![0i32; m * 16];
+                let mut states = vec![0i32; m * K];
                 for (i, s) in states.iter_mut().enumerate() {
                     *s = ((i * 7 + trial) % 5).min(2) as i32 * i32::from(i % 3 == 0);
                 }
                 for (i, &s) in states.iter().enumerate() {
-                    io[SAMPLED_IO_FLAGS + i] = f32::from_bits(s as u32);
+                    io[flags + i] = f32::from_bits(s as u32);
                 }
                 let anchor = (trial * 5 % rows) as i32;
                 let mut toks = vec![0i32; m + 1];
@@ -1534,34 +1771,34 @@ mod tests {
                 let d_toks = upload(&stream, &toks);
                 let d_io = upload(&stream, &io);
                 kernels
-                    .select_step_sampled(
+                    .select_step_sampled_with_options(
                         &stream, d_toks.ptr, d_io.ptr, d_ids.ptr, d_vals.ptr, d_h.ptr, d_pred.ptr,
-                        d_succ.ptr, softcap, m as i32, *params,
+                        d_succ.ptr, softcap, m as i32, *params, K, K == 32,
                     )
                     .expect("select_step_sampled");
                 let gpu_toks: Vec<i32> = download(&stream, &d_toks, m + 1);
-                let gpu_io: Vec<f32> = download(&stream, &d_io, SAMPLED_IO_WORDS);
+                let gpu_io: Vec<f32> = download(&stream, &d_io, words);
                 assert_eq!(gpu_toks[0], anchor);
                 for p in 0..m {
                     let prev = gpu_toks[p];
-                    let scores: Vec<f32> = (0..16).map(|j| score(prev, p, j)).collect();
-                    let (q, chosen) = sampled_step_reference(
+                    let scores: Vec<f32> = (0..K).map(|j| score(prev, p, j)).collect();
+                    let (q, chosen) = sampled_step_reference::<K>(
                         &scores,
-                        &top_ids[p * 16..p * 16 + 16],
-                        &states[p * 16..p * 16 + 16],
+                        &top_ids[p * K..p * K + K],
+                        &states[p * K..p * K + K],
                         &gpu_toks[1..=p],
                         *params,
                         io[p],
                     );
-                    let gpu_q = &gpu_io[SAMPLED_IO_Q + p * 16..SAMPLED_IO_Q + p * 16 + 16];
-                    for j in 0..16 {
+                    let gpu_q = &gpu_io[q_offset + p * K..q_offset + p * K + K];
+                    for j in 0..K {
                         assert!((gpu_q[j] - q[j]).abs() < 1e-4, "case {case} anchor={anchor} p={p} j={j}: {} vs {}", gpu_q[j], q[j]);
-                        if top_ids[p * 16 + j] >= vocab {
+                        if top_ids[p * K + j] >= vocab {
                             assert_eq!(gpu_q[j], 0.0);
                         }
                     }
                     assert!((gpu_q.iter().sum::<f32>() - 1.0).abs() < 1e-5);
-                    assert_eq!(gpu_toks[p + 1], top_ids[p * 16 + chosen], "case {case} trial {trial} p={p}");
+                    assert_eq!(gpu_toks[p + 1], top_ids[p * K + chosen], "case {case} trial {trial} p={p}");
                     if params.top_k == 5 {
                         assert!(gpu_q.iter().filter(|&&v| v > 0.0).count() <= 5);
                     }

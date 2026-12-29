@@ -194,6 +194,75 @@ Flash-MQA DSA attention. Prefill splits cut at multiples of 16 tokens (`>= 16`
 per pass) are bit-exact; unaligned cuts differ only in low-order FP32
 summation bits (`max |diff| 0.01775`, cosine `0.9999773` on realdims).
 
+### Wave 2: Native DFlash-2, Suffix Co-Drafter, and Option A FP8
+
+CLI flags (default remains lossless BF16 trunk + MXFP4 routed experts):
+
+```sh
+# Native causal DFlash-2 (tap_mode: "readout" on [5, 21, 39, 57, 72], K=1..=15; default K=7)
+bare serve /home/spark/NemoChonk-Nano-95B-A7B-Preview \
+  --drafter dflash2 --drafter-dir /home/spark/models/NemoChonk-Nano-95B-A7B-DFlash2-v12 \
+  --draft-steps 7 --codrafter
+
+# Option A FP8 (opt-in; LM head stays BF16)
+bare serve /home/spark/NemoChonk-Nano-95B-A7B-Preview --drafter mtp --fp8-trunk
+bare serve /home/spark/NemoChonk-Nano-95B-A7B-Preview --drafter mtp --fp8-trunk --fp8-gdp
+```
+
+#### Option A FP8 quality gate (`scripts/verify_nemochonk_fp8_quality.sh`, real 95B on `d381`)
+
+| Mode | Flags | Verdict | Top-1 | Min Top-20 Overlap | Max `|diff|` | Exact | Needle | Plain Decode × | Prefill × | Bench Hash |
+|---|---|---|---:|---:|---:|---:|---|---:|---:|---|
+| `bf16` | (default) | `BASELINE` | — | — | — | — | — | `1.000×` | `1.000×` | — |
+| `fp8-trunk` | `--fp8-trunk` | `WARN` | `3/3` | `15/20` | `1.650` | `0/3` | `True` | `1.136×` | `0.977×` | `True` |
+| `fp8-gdp` | `--fp8-trunk --fp8-gdp` | `WARN` | `3/3` | `17/20` | `1.134` | `0/3` | `True` | `1.432×` | `0.948×` | `True` |
+| `fp8-gdp-only` | `--fp8-gdp` | `WARN` | `3/3` | `17/20` | `1.154` | `1/3` | `True` | `1.231×` | `0.973×` | `True` |
+
+`WARN` reflects the script's strict `max |diff| < 0.25` threshold; both modes keep
+`3/3` first-step top-1, `100%` needle recall (`ZEBRA-QUARTZ-7391`), and coherent
+math/Rust completions (`fp8-gdp-only` matches `math` `20/20` exact). `--fp8-gdp`
+remains experimental opt-in.
+
+#### Real-95B DFlash-2, MTP-3, Co-Drafter & FP8 benchmarks (`d381`, `max_seq_len=8192`)
+
+**Rust coding prompt (`192` tok, BF16 baseline hash `ddf5161560a3`):**
+
+| Case | TTFT (ms) | Prefill (tok/s) | Decode (tok/s) | Acc/Rd | Co-Drafter (hits/acc) | Hash | Match |
+|---|---:|---:|---:|---:|---:|---|---|
+| `none` (BF16) | `191.99` | `364.9` | `24.14` | — | — | `ddf5161560a3` | `BASE` |
+| `mtp` (BF16, MTP-3 Q4) | `191.72` | `365.4` | `52.38` | `2.17` | — | `ddf5161560a3` | `MATCH` |
+| `v12 K=3` (BF16) | `192.49` | `363.9` | `47.50` | `1.97` | — | `ddf5161560a3` | `MATCH` |
+| `v12 K=4` (BF16) | `193.70` | `361.6` | `48.20` | `2.22` | — | `ddf5161560a3` | `MATCH` |
+| `v12 K=5` (BF16) | `194.60` | `360.0` | `48.24` | `2.39` | — | `ddf5161560a3` | `MATCH` |
+| `v12 K=7` (BF16) | `194.19` | `360.7` | `47.30` | `2.65` | — | `ddf5161560a3` | `MATCH` |
+| `v12 K=15` (BF16) | `194.93` | `359.3` | `31.54` | `2.80` | — | `ddf5161560a3` | `MATCH` |
+| `tlwu K=7` (BF16) | `194.75` | `359.7` | `46.62` | `2.58` | — | `ddf5161560a3` | `MATCH` |
+| `tlwu K=15` (BF16) | `195.48` | `358.3` | `32.01` | `2.88` | — | `ddf5161560a3` | `MATCH` |
+| `v12 K=7 + --codrafter` (BF16) | `194.49` | `360.1` | `46.81` | `2.61` | `4/9` | `ddf5161560a3` | `MATCH` |
+| `--fp8-trunk + v12 K=7` | `194.86` | `359.5` | `52.94` | `2.80` | — | `e81f63415715` | FP8 |
+| `--fp8-trunk + mtp` | `194.57` | `360.0` | `58.96` | `2.18` | — | `e81f63415715` | FP8 |
+| `--fp8-trunk --fp8-gdp + v12 K=7` | `195.24` | `358.8` | `56.49` | `2.58` | — | `d76e9c55b54c` | FP8 |
+| `--fp8-trunk --fp8-gdp + v12 K=4` | `191.29` | `366.2` | `59.68` | `2.22` | — | `d76e9c55b54c` | FP8 |
+| `--fp8-trunk --fp8-gdp + mtp` | `190.40` | `367.9` | **`65.78`** | `2.06` | — | `d76e9c55b54c` | FP8 |
+
+**Repetitive 506-word prompt (`128` tok, BF16 baseline hash `fe6715797ff1`):**
+
+| Case | TTFT (ms) | Prefill (tok/s) | Decode (tok/s) | Speedup vs `none` | Acc/Rd | Hash |
+|---|---:|---:|---:|---:|---:|---|
+| `none` (BF16) | `185.42` | `2,741.7` | `24.12` | `1.00×` | — | `fe6715797ff1` |
+| `mtp` (BF16, MTP-3 Q4) | `186.24` | `2,729.6` | `48.75` | `2.02×` | `1.86` | `fe6715797ff1` |
+| `v12 K=7` (BF16) | `187.14` | `2,716.6` | `122.66` | **`5.09×`** | `6.94` | `fe6715797ff1` |
+| `v12 K=15` (BF16) | `188.28` | `2,699.9` | **`191.03`** | **`7.92×`** | `14.88` | `fe6715797ff1` |
+
+`K <= 7` (`<= 8` verify rows) stays on the decode GEMV path for exact parity
+with plain decoding; `K=15` (`16` verify rows) uses tensor-core verification,
+which boosts repetitive/copy-heavy workloads to **`191.03 tok/s` (`14.88/15`
+accepted)** while reading more routed experts per round when acceptance is low
+(`~2.8` on free-form Rust coding, where `K=4..5` or MTP-3 wins). DFlash-2 uses
+`74 MiB` device arena (`10 MiB` 2048-row KV ring, 5 taps); `--fp8-trunk
+--fp8-gdp + mtp` lowers unified memory footprint to `59.6 / 121.6 GiB`
+(`62.0 GiB` free, `1.52` GPU tok/J).
+
 ## Invariants
 
 - CPU-only builds/tests: `CUDA_VISIBLE_DEVICES=""` and

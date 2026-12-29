@@ -687,8 +687,23 @@ enum Format {
     Bf16,
     /// BF16 weights, fake-quantized to E4M3 with these FP32 block-32 scales.
     Fp8(Span),
+    /// BF16 weights, fake-quantized to E4M3 with dynamic UE8M0 block-32 scales.
+    Fp8Dynamic,
     /// MXFP4 weights with these UE8M0 block-32 scales.
     Mxfp4(Span),
+}
+
+fn mxfp8_dynamic_scale(amax: f32) -> f32 {
+    let bits = (amax / FP8_MAX).to_bits();
+    let mant = bits & 0x007F_FFFF;
+    let exp = (bits >> 23) & 0xFF;
+    let round_up = u32::from(mant != 0 && (exp != 0 || mant > 0x0040_0000));
+    let e = (exp + round_up).min(254);
+    if e == 0 {
+        f32::from_bits(0x0040_0000)
+    } else {
+        f32::from_bits(e << 23)
+    }
 }
 
 /// A weight matrix, decoded from the mapped file one row at a time.
@@ -715,6 +730,15 @@ impl Matrix {
         }
         if let Format::Fp8(scales) = &self.format {
             for (x, scale) in out.chunks_mut(MX_BLOCK).zip(f32s_from_bytes(slice(scales))) {
+                for x in x {
+                    let q = f32_to_e4m3fn((*x / scale).clamp(-FP8_MAX, FP8_MAX));
+                    *x = e4m3fn_to_f32(q) * scale;
+                }
+            }
+        } else if let Format::Fp8Dynamic = &self.format {
+            for x in out.chunks_mut(MX_BLOCK) {
+                let amax = x.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                let scale = mxfp8_dynamic_scale(amax);
                 for x in x {
                     let q = f32_to_e4m3fn((*x / scale).clamp(-FP8_MAX, FP8_MAX));
                     *x = e4m3fn_to_f32(q) * scale;
@@ -761,6 +785,7 @@ struct Loader<'a> {
     store: &'a Store,
     prefixes: Vec<String>,
     fp8: bool,
+    fp8_gdp: bool,
 }
 
 impl Loader<'_> {
@@ -798,6 +823,22 @@ impl Loader<'_> {
                 self.store
                     .span(&scale, DType::F32, &[rows, cols.div_ceil(MX_BLOCK)])?,
             )
+        } else {
+            Format::Bf16
+        };
+        Ok(Matrix {
+            data,
+            format,
+            rows,
+            cols,
+        })
+    }
+
+    fn gdp_matrix(&self, module: &str, rows: usize, cols: usize) -> Result<Matrix, String> {
+        let name = self.name(&format!("{module}.weight"));
+        let data = self.store.span(&name, DType::BF16, &[rows, cols])?;
+        let format = if self.fp8_gdp {
+            Format::Fp8Dynamic
         } else {
             Format::Bf16
         };
@@ -1003,13 +1044,13 @@ impl Gdp {
         conv.extend(l.floats("attention.v_conv1d.weight", &[v, g.conv])?);
         Ok(Self {
             eps: cfg.eps,
-            wq: l.matrix("attention.wq", q, cfg.dim)?,
-            wk: l.matrix("attention.wk", k, cfg.dim)?,
-            wv: l.matrix("attention.wv", v, cfg.dim)?,
-            wo_gate: l.matrix("attention.wo_gate", out, cfg.dim)?,
-            w_decay: l.matrix("attention.w_decay", g.heads, cfg.dim)?,
-            w_beta: l.matrix("attention.w_beta", g.heads * g.householder, cfg.dim)?,
-            wo: l.matrix("attention.wo", cfg.dim, out)?,
+            wq: l.gdp_matrix("attention.wq", q, cfg.dim)?,
+            wk: l.gdp_matrix("attention.wk", k, cfg.dim)?,
+            wv: l.gdp_matrix("attention.wv", v, cfg.dim)?,
+            wo_gate: l.gdp_matrix("attention.wo_gate", out, cfg.dim)?,
+            w_decay: l.gdp_matrix("attention.w_decay", g.heads, cfg.dim)?,
+            w_beta: l.gdp_matrix("attention.w_beta", g.heads * g.householder, cfg.dim)?,
+            wo: l.gdp_matrix("attention.wo", cfg.dim, out)?,
             conv,
             a_log: l.floats("attention.decay.A_log", &[g.heads])?,
             dt_bias: l.floats("attention.decay.dt_bias", &[g.heads])?,
@@ -1430,12 +1471,19 @@ struct Block {
 }
 
 impl Block {
-    fn load(store: &Store, cfg: &Config, spec: BlockSpec, fp8: bool) -> Result<Self, String> {
+    fn load(
+        store: &Store,
+        cfg: &Config,
+        spec: BlockSpec,
+        fp8: bool,
+        fp8_gdp: bool,
+    ) -> Result<Self, String> {
         let sublayer = |i: usize| format!("layers.{i}.");
         let mixer = Loader {
             store,
             prefixes: vec![sublayer(spec.mixer)],
             fp8,
+            fp8_gdp,
         };
         // The published checkpoint keeps dense FFN tensors at the FFN sublayer and
         // every MoE block tensor, `ffn_norm` and `ffn_connection` included, at the
@@ -1448,6 +1496,7 @@ impl Block {
             store,
             prefixes: vec![sublayer(own), sublayer(other)],
             fp8,
+            fp8_gdp: false,
         };
         Ok(Self {
             connection: Connection::load(&mixer, "attention", cfg)?,
@@ -1536,11 +1585,13 @@ impl Mtp {
             store,
             prefixes: vec!["mtp_".into()],
             fp8,
+            fp8_gdp: false,
         };
         let layer = Loader {
             store,
             prefixes: vec!["mtp_layers.0.".into()],
             fp8,
+            fp8_gdp: false,
         };
         let norm = |l: &Loader, name: &str| l.floats(&format!("{name}.weight"), &[cfg.dim]);
         Ok(Self {
@@ -1591,6 +1642,8 @@ impl Mtp {
 pub struct RefOptions {
     /// Quantize to FP8 every trunk weight that ships a `qscale_weight`.
     pub fp8_trunk: bool,
+    /// Dynamically quantize Gated DeltaProduct projections to MXFP8.
+    pub fp8_gdp: bool,
     /// Load the MTP drafter.
     pub load_mtp: bool,
 }
@@ -1615,12 +1668,13 @@ impl NemoChonkRefEngine {
         let store = Store::open(model_dir)?;
         let blocks = parse_pattern(&cfg.pattern)?
             .into_iter()
-            .map(|spec| Block::load(&store, &cfg, spec, opts.fp8_trunk))
+            .map(|spec| Block::load(&store, &cfg, spec, opts.fp8_trunk, opts.fp8_gdp))
             .collect::<Result<Vec<_>, _>>()?;
         let top = Loader {
             store: &store,
             prefixes: vec![String::new()],
             fp8: opts.fp8_trunk,
+            fp8_gdp: false,
         };
         let embeddings = top.matrix("tok_embeddings", cfg.vocab, cfg.dim)?;
         let output = top.matrix("output", cfg.vocab, cfg.dim)?;
@@ -2395,6 +2449,7 @@ mod tests {
 
     const MTP: RefOptions = RefOptions {
         fp8_trunk: false,
+        fp8_gdp: false,
         load_mtp: true,
     };
     const PROMPT: [u32; 11] = [1, 17, 95, 3, 3, 42, 8, 60, 0, 77, 21];
@@ -2411,6 +2466,7 @@ mod tests {
         for fp8_trunk in [false, true] {
             let opts = RefOptions {
                 fp8_trunk,
+                fp8_gdp: false,
                 load_mtp: false,
             };
             let mut whole = model.load(opts);
@@ -2671,6 +2727,7 @@ mod tests {
         let plain = model.load(MTP);
         let fp8 = model.load(RefOptions {
             fp8_trunk: true,
+            fp8_gdp: false,
             load_mtp: true,
         });
         let row = |engine: &NemoChonkRefEngine, m: &Matrix| {
@@ -2874,6 +2931,7 @@ mod tests {
         let drafts = steps("mtp");
         let opts = RefOptions {
             fp8_trunk: false,
+            fp8_gdp: false,
             load_mtp: !drafts.is_empty(),
         };
         let mut engine = NemoChonkRefEngine::load(dir, opts).unwrap();

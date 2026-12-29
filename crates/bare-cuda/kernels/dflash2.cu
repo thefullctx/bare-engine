@@ -443,7 +443,8 @@ extern "C" __global__ void dflash2_attn_flash_splitk_posptr_bf16(
     float* __restrict__ part_m,
     float* __restrict__ part_l,
     int kv_cap,
-    int per_query_window
+    int per_query_window,
+    int causal_block
 ) {
     int ctx_len = *position;
     int kv_h = blockIdx.x;
@@ -510,6 +511,7 @@ extern "C" __global__ void dflash2_attn_flash_splitk_posptr_bf16(
         __syncthreads();
 
         for (int ti = 0; ti < tile_len; ++ti) {
+            if (causal_block && t_tile + ti > ctx_count + t_tok) continue;
             // Qwen's noncausal local attention uses each query's own sliding window.
             if (per_query_window && window_size > 0 && ctx_len + t_tok - (ctx_start + t_tile + ti) >= window_size) continue;
             const uint2* sm_k2 = reinterpret_cast<const uint2*>(smem_k[ti]);
@@ -714,6 +716,7 @@ DFLASH2_NVFP4_HEAD(4)
 DFLASH2_NVFP4_HEAD(5)
 DFLASH2_NVFP4_HEAD(6)
 DFLASH2_NVFP4_HEAD(7)
+DFLASH2_NVFP4_HEAD(8)
 #undef DFLASH2_NVFP4_HEAD
 
 // Tree-drafting selector: the greedy chain of dflash2_select_step_f32 (same tokens and
@@ -1023,3 +1026,342 @@ extern "C" __global__ void dflash2_reference_rope(
     xh[d]        = f32_to_bf16(x0 * c - x1 * s);
     xh[d + half] = f32_to_bf16(x1 * c + x0 * s);
 }
+
+// K=32 uses 64 chunks of 4096 F32 or 128 chunks of 2048 BF16.
+// Both merge paths fit 16 items per thread, including all 4096 BF16 winners.
+extern "C" __global__ void dflash2_topk32_stage1_bf16(
+    float *values, int *ids, const uint16_t *head, int vocab, int chunks
+) {
+    int tid = threadIdx.x, width = (vocab + chunks - 1) / chunks;
+    int start = blockIdx.x * width, count = min(width, vocab - start);
+    int dst = (blockIdx.y * chunks + blockIdx.x) * 32;
+    head += blockIdx.y * vocab;
+    unsigned keys[8] = {};
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int j = tid + 256 * i;
+        if (j < count) {
+            unsigned bits = head[start+j];
+            // draft_logits maps every non-finite to +infinity. Both zeros
+            // tie, but the winning value must retain its original sign.
+            if ((bits & 0x7fff) >= 0x7f80) bits = 0x7f80;
+            if (bits == 0x8000) bits = 0;
+            unsigned ordered = bits ^ ((bits & 0x8000) ? 0xffff : 0x8000);
+            keys[i] = (ordered << 16) | (0xffff - j);
+        }
+    }
+    __shared__ unsigned winners[8], chosen_ids[32];
+    int warp = tid / 32, lane = tid % 32;
+    for (int rank = 0; rank < 32; ++rank) {
+        unsigned key = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) key = max(key, keys[i]);
+        key = __reduce_max_sync(0xffffffff, key);
+        if (!lane) winners[warp] = key;
+        __syncthreads();
+        if (!warp) {
+            key = __reduce_max_sync(0xffffffff, lane < 8 ? winners[lane] : 0u);
+            if (!lane) {
+                chosen_ids[rank] = key;
+            }
+        }
+        __syncthreads();
+        unsigned chosen = chosen_ids[rank];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) if (keys[i] == chosen) keys[i] = 0;
+    }
+    if (tid < 32) {
+        unsigned key = chosen_ids[tid];
+        int id = key ? start + (0xffff - (key & 0xffff)) : INT32_MAX;
+        float v = key ? bf16_to_f32(head[id]) : 0;
+        ids[dst+tid] = id;
+        values[dst+tid] = key ? (isfinite(v) ? v : INFINITY) : -INFINITY;
+    }
+}
+
+
+template<bool Merge>
+__device__ __forceinline__ void top32_reduce(
+    float* values, int* ids, const float* input, const int* input_ids, int count, int start
+) {
+    int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    float vals[16];
+    int tokens[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        int j = tid + i * 256;
+        float v = j < count ? input[j] : -INFINITY;
+        vals[i] = isnan(v) ? INFINITY : v;
+        tokens[i] = j < count ? (Merge ? input_ids[j] : start + j) : INT32_MAX;
+    }
+    __shared__ float scores[8];
+    __shared__ int winners[8], selected[32];
+    for (int rank = 0; rank < 32; ++rank) {
+        float best = -INFINITY;
+        int id = INT32_MAX;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            if (vals[i] > best || (vals[i] == best && tokens[i] < id)) {
+                best = vals[i];
+                id = tokens[i];
+            }
+        }
+        warp_reduce_argmax(best, id);
+        if (!lane) {
+            scores[warp] = best;
+            winners[warp] = id;
+        }
+        __syncthreads();
+        if (!warp) {
+            best = lane < 8 ? scores[lane] : -INFINITY;
+            id = lane < 8 ? winners[lane] : INT32_MAX;
+            warp_reduce_argmax(best, id);
+            if (!lane) {
+                values[rank] = best;
+                ids[rank] = selected[rank] = id;
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            if (tokens[i] == selected[rank]) {
+                tokens[i] = INT32_MAX;
+                vals[i] = -INFINITY;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void dflash2_topk32_stage1_f32(
+    float* values, int* ids, const float* logits, int vocab, int chunks
+) {
+    int width = (vocab + chunks - 1) / chunks;
+    int start = min(int(blockIdx.x) * width, vocab);
+    int dst = (blockIdx.y * chunks + blockIdx.x) * 32;
+    top32_reduce<false>(values + dst, ids + dst, logits + blockIdx.y * vocab + start,
+                        nullptr, min(width, vocab - start), start);
+}
+
+extern "C" __global__ void dflash2_topk32_stage2_f32(
+    float* values, int* ids, const float* scores, const int* tokens, int count
+) {
+    int row = blockIdx.x;
+    top32_reduce<true>(values + row * 32, ids + row * 32, scores + row * count,
+                       tokens + row * count, count, 0);
+}
+
+template<int K>
+__device__ __forceinline__ void score_wide(
+    int32_t prev, int p, int vocab,
+    const int32_t* __restrict__ top_ids, const float* __restrict__ top_vals,
+    const uint16_t* __restrict__ h_proj, const uint16_t* __restrict__ pred_cb,
+    const uint16_t* __restrict__ succ_cb, float softcap,
+    float* smem_q, float* cand_scores
+) {
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    bool valid_prev = prev >= 0 && prev < vocab;
+    smem_q[tid] = valid_prev ? bf16_to_f32(pred_cb[(size_t)prev * 256 + tid]) *
+                              bf16_to_f32(h_proj[(size_t)p * 256 + tid]) : NAN;
+    __syncthreads();
+    for (int pass = 0; pass < K / 8; ++pass) {
+        int j = warp + pass * 8;
+        int32_t cand = top_ids[p * K + j];
+        if (cand < 0 || cand >= vocab) {
+            if (lane == 0) cand_scores[j] = NAN;
+            continue;
+        }
+        float dot = 0.0f;
+        const uint16_t* s_row = succ_cb + (size_t)cand * 256;
+        for (int k = 0; k < 8; ++k) {
+            int r = lane + k * 32;
+            dot += smem_q[r] * bf16_to_f32(s_row[r]);
+        }
+        dot = warp_reduce_sum(dot);
+        if (lane == 0) {
+            float score = top_vals[p * K + j] + dot;
+            if (softcap > 0.0f && isfinite(score)) {
+                score = softcap * tanhf(score / softcap);
+            }
+            cand_scores[j] = score;
+        }
+    }
+    __syncthreads();
+}
+
+extern "C" __global__ void dflash2_select_step_k32_f32(
+    int32_t* __restrict__ out_tokens,     // [M + 1]
+    float* __restrict__ out_scores,       // [M, 32] or nullptr
+    const int32_t* __restrict__ top_ids,  // [M, 32]
+    const float* __restrict__ top_vals,   // [M, 32]
+    const uint16_t* __restrict__ h_proj,  // [M, 256] BF16
+    const uint16_t* __restrict__ pred_cb, // [V_pad, 256] BF16
+    const uint16_t* __restrict__ succ_cb, // [V_pad, 256] BF16
+    float softcap,
+    int M, int vocab
+) {
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+
+    __shared__ float smem_q[256];
+    __shared__ float cand_scores[32];
+    __shared__ int32_t prev_token;
+
+    if (tid == 0) {
+        prev_token = out_tokens[0];
+    }
+    __syncthreads();
+
+    for (int p = 0; p < M; ++p) {
+        score_wide<32>(prev_token, p, vocab, top_ids, top_vals, h_proj, pred_cb, succ_cb,
+                           softcap, smem_q, cand_scores);
+
+        if (warp == 0) {
+            float v = cand_scores[lane];
+            int32_t id = top_ids[p * 32 + lane];
+            if (out_scores != nullptr) out_scores[p * 32 + lane] = v;
+            bool invalid = __any_sync(0xFFFFFFFFu, !isfinite(v));
+            warp_reduce_argmax(v, id);
+            if (lane == 0) {
+                prev_token = invalid ? -1 : id;
+                out_tokens[p + 1] = prev_token;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template<int K>
+__device__ __forceinline__ void sample_wide(
+    int32_t* __restrict__ out_tokens,     // [M + 1]
+    float* __restrict__ io,               // [16 + 32*K]
+    const int32_t* __restrict__ top_ids,  // [M, K]
+    const float* __restrict__ top_vals,   // [M, K]
+    const uint16_t* __restrict__ h_proj,  // [M, 256] BF16
+    const uint16_t* __restrict__ pred_cb, // [V_pad, 256] BF16
+    const uint16_t* __restrict__ succ_cb, // [V_pad, 256] BF16
+    float softcap,
+    int M,
+    float temperature,
+    float top_p,
+    int top_k,
+    float presence,
+    float repetition,
+    int vocab,
+    int codebook_rows
+) {
+    int tid = threadIdx.x;
+    __shared__ float smem_q[256];
+    __shared__ float cand_scores[K];
+    __shared__ int32_t prev_token;
+
+    const float* u = io;
+    const int32_t* flags = reinterpret_cast<const int32_t*>(io + 16);
+    float* q_out = io + 16 + 16 * K;
+
+    if (tid == 0) {
+        prev_token = out_tokens[0];
+    }
+    __syncthreads();
+
+    for (int p = 0; p < M; ++p) {
+        // A padded anchor can index the codebook but cannot be proposed.
+        score_wide<K>(prev_token, p, codebook_rows, top_ids, top_vals, h_proj, pred_cb, succ_cb, softcap,
+                           smem_q, cand_scores);
+        if (tid == 0) {
+            __shared__ float v[K];
+            __shared__ int32_t id[K];
+            __shared__ float prob[K];
+            for (int j = 0; j < K; ++j) {
+                id[j] = top_ids[p * K + j];
+                float s = cand_scores[j];
+                if (id[j] < 0 || id[j] >= vocab || isnan(s)) {
+                    s = -INFINITY;
+                } else {
+                    int state = flags[p * K + j];
+                    for (int t = 1; t <= p; ++t) {
+                        if (out_tokens[t] == id[j]) state = 2;
+                    }
+                    if (state >= 1 && repetition != 1.0f) {
+                        s = s > 0.0f ? s / repetition : s * repetition;
+                    }
+                    if (state == 2) s -= presence;
+                }
+                v[j] = s;
+            }
+            int k = (top_k > 0 && top_k < K) ? top_k : K;
+            bool any = false;
+            float max_v = -INFINITY;
+            int best = 0;
+            for (int j = 0; j < K; ++j) {
+                int rank = 0;
+                for (int i = 0; i < K; ++i) {
+                    if (v[i] > v[j] || (v[i] == v[j] && i < j)) ++rank;
+                }
+                if (rank >= k || !isfinite(v[j])) v[j] = -INFINITY;
+                if (isfinite(v[j])) {
+                    if (!any || v[j] > max_v) {
+                        max_v = v[j];
+                        best = j;
+                    }
+                    any = true;
+                }
+            }
+            if (!any || temperature <= 0.0f) {
+                for (int j = 0; j < K; ++j) prob[j] = j == best ? 1.0f : 0.0f;
+            } else {
+                float inv_t = 1.0f / fmaxf(temperature, 1e-6f);
+                float sum = 0.0f;
+                for (int j = 0; j < K; ++j) {
+                    prob[j] = isfinite(v[j]) ? expf((v[j] - max_v) * inv_t) : 0.0f;
+                    sum += prob[j];
+                }
+                for (int j = 0; j < K; ++j) prob[j] /= sum;
+                if (top_p < 1.0f) {
+                    // Keep the smallest most-likely prefix whose mass reaches top_p.
+                    __shared__ bool keep[K];
+                    float kept = 0.0f;
+                    for (int j = 0; j < K; ++j) {
+                        float before = 0.0f;
+                        for (int i = 0; i < K; ++i) {
+                            if (prob[i] > prob[j] || (prob[i] == prob[j] && i < j)) before += prob[i];
+                        }
+                        keep[j] = prob[j] > 0.0f && (j == best || before < top_p);
+                        if (keep[j]) kept += prob[j];
+                    }
+                    for (int j = 0; j < K; ++j) prob[j] = keep[j] ? prob[j] / kept : 0.0f;
+                }
+            }
+            float cum = 0.0f;
+            int chosen = -1;
+            int last = best;
+            for (int j = 0; j < K; ++j) {
+                if (prob[j] > 0.0f) {
+                    last = j;
+                    cum += prob[j];
+                    if (chosen < 0 && u[p] < cum) chosen = j;
+                }
+                q_out[p * K + j] = prob[j];
+            }
+            if (chosen < 0) chosen = last;
+            out_tokens[p + 1] = id[chosen];
+            prev_token = id[chosen];
+        }
+        __syncthreads();
+    }
+}
+
+
+// Extended layout also supports K=16 checkpoints with more than eight steps.
+#define DFLASH2_WIDE_SAMPLE(K) \
+extern "C" __global__ void dflash2_select_step_sampled_k##K##_f32( \
+    int* tokens, float* io, const int* ids, const float* vals, const uint16_t* h, \
+    const uint16_t* pred, const uint16_t* succ, float cap, int m, float temp, \
+    float p, int k, float presence, float repetition, int vocab, int rows) { \
+    sample_wide<K>(tokens, io, ids, vals, h, pred, succ, cap, m, temp, p, k, \
+                   presence, repetition, vocab, rows); \
+}
+DFLASH2_WIDE_SAMPLE(16)
+DFLASH2_WIDE_SAMPLE(32)
