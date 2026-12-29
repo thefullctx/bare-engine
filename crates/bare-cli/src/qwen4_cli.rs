@@ -3067,9 +3067,7 @@ impl BatchInferenceBackend for Qwen4MultiLaneServeBackend {
     }
 
     fn vmm_stats(&self) -> Option<bare_server::VmmMetricsSnapshot> {
-        // The shared paged pool lives inside `Qwen4ServingBackend`; the budget
-        // tracker is not exposed outside `qwen4_batch` / `qwen4_engine`.
-        None
+        self.inner.vmm_stats().map(|stats| vmm_metrics_snapshot(stats, 0))
     }
 
     fn run_batch(&mut self, jobs: Vec<BatchRequest>) {

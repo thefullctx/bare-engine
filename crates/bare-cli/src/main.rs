@@ -904,111 +904,136 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    vmm.apply()?;
-    let model_spec = model_dir.ok_or_else(|| String::from("usage: bare inspect <model_dir_or_hf_repo>"))?;
-    let dir = resolve_model_dir(&model_spec.to_string_lossy(), true, mtp != 0)?;
-    let kind = ModelKind::detect(&dir)?;
-    check_model_flags(kind, draft_steps, adapter.as_deref())?;
-    if kind == ModelKind::Qwen35 {
-        return qwen35_cli::inspect(&dir, context, mem_cfg, mtp);
-    }
-    if mtp != 0 {
-        return Err("--mtp requires qwen3_5".into());
-    }
-    if kind == ModelKind::MuseGlimmer {
-        muse_glimmer_cli::check_flags(args, !matches!(drafter, DrafterChoice::Auto))?;
-        return muse_glimmer_cli::inspect(
-            &dir,
-            context,
-            mem_cfg,
-            &drafter,
-            draft_steps,
-            exec_mode,
-            adapter.as_deref(),
+    let vmm_mode = vmm.apply()?;
+    let inspect = || -> Result<(), String> {
+        let model_spec = model_dir.ok_or_else(|| String::from("usage: bare inspect <model_dir_or_hf_repo>"))?;
+        let dir = resolve_model_dir(&model_spec.to_string_lossy(), true, mtp != 0)?;
+        let kind = ModelKind::detect(&dir)?;
+        check_model_flags(kind, draft_steps, adapter.as_deref())?;
+        if kind == ModelKind::Qwen35 {
+            return qwen35_cli::inspect(&dir, context, mem_cfg, mtp);
+        }
+        if mtp != 0 {
+            return Err("--mtp requires qwen3_5".into());
+        }
+        if kind == ModelKind::MuseGlimmer {
+            muse_glimmer_cli::check_flags(args, !matches!(drafter, DrafterChoice::Auto))?;
+            return muse_glimmer_cli::inspect(
+                &dir,
+                context,
+                mem_cfg,
+                &drafter,
+                draft_steps,
+                exec_mode,
+                adapter.as_deref(),
+            );
+        }
+        let drafter_path = match &drafter {
+            DrafterChoice::Dflash2(Some(path)) => Some(path.as_path()),
+            _ => None,
+        };
+        if context.is_some() {
+            return Err("inspect --max-seq-len requires qwen3_5".into());
+        }
+        if !lora_flags.specs.is_empty() {
+            print_lora_inspect(&lora_flags)?;
+        }
+        if Qwen4Config::is_qwen4_dir(&dir) {
+            return run_inspect_qwen4(&dir, &mem_cfg, drafter_path, fp8_dense);
+        }
+        if drafter_path.is_some() || fp8_dense {
+            return Err(String::from(
+                "--drafter/--fp8-dense apply to Qwen4 checkpoints; use --spec for Inkling",
+            ));
+        }
+        let t0 = Instant::now();
+
+        let cfg = InklingModelConfig::from_file(dir.join("config.json"))?;
+        let quant = QuantConfig::from_file(dir.join("hf_quant_config.json"))?;
+
+        let main_st = SafetensorsArchive::open(dir.join("model-00001-of-00001.safetensors"))?;
+        let mtp_st = SafetensorsArchive::open(dir.join("mtp.safetensors"))?;
+
+        let text_weights = InklingTextWeights::bind(&main_st, &cfg, &quant, ShardConfig::default())?;
+        let dspark_weights = DsparkWeights::bind(&mtp_st, &cfg.mtp_config, cfg.text_config.vocab_size)?;
+
+        let tokenizer = BareTokenizer::from_dir(&dir)?;
+        let sample = "Hello, DGX Spark!";
+        let ids = tokenizer.encode(sample, false)?;
+        let decoded = tokenizer.decode(&ids, true)?;
+        if decoded != sample {
+            return Err(format!(
+                "tokenizer round-trip mismatch: '{sample}' -> {ids:?} -> '{decoded}'"
+            ));
+        }
+
+        let total_weights_bytes = (text_weights.total_bytes + dspark_weights.total_bytes) as u64;
+        let guard = MemoryGuard::new(mem_cfg);
+        let budget = guard
+            .compute_budget(total_weights_bytes)
+            .map_err(|e| e.to_string())?;
+
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        println!("=== BARE Model Inspect ===");
+        println!("Model dir     : {}", dir.display());
+        println!(
+            "Architecture  : {} physical layers -> {} effective passes (loop {}..{} x{})",
+            cfg.text_config.num_hidden_layers,
+            cfg.text_config.effective_num_layers(),
+            cfg.text_config.loop_config.core_start,
+            cfg.text_config.loop_config.core_end,
+            cfg.text_config.loop_config.num_passes
         );
-    }
-    let drafter_path = match &drafter {
-        DrafterChoice::Dflash2(Some(path)) => Some(path.as_path()),
-        _ => None,
+        println!(
+            "Main Weights  : {} bound tensors ({:.2} GiB) from {} total archive tensors",
+            text_weights.tensor_count,
+            text_weights.total_bytes as f64 / GIB as f64,
+            main_st.len()
+        );
+        println!(
+            "DSpark Weights: {} bound tensors ({:.2} MiB) from {} total archive tensors",
+            dspark_weights.tensor_count,
+            dspark_weights.total_bytes as f64 / MIB as f64,
+            mtp_st.len()
+        );
+        println!(
+            "Tokenizer     : vocab={} | round-trip PASS ({} tokens)",
+            tokenizer.vocab_size(),
+            ids.len()
+        );
+        println!(
+            "Anti-Zombie   : profile={} | weights={:.2} GiB | max_kv_arena={:.2} GiB",
+            budget.profile,
+            budget.weights_bytes as f64 / GIB as f64,
+            budget.kv_arena_bytes as f64 / GIB as f64
+        );
+        println!("Cold-Load Time: {:.1} ms", elapsed_ms);
+        Ok(())
     };
-    if context.is_some() {
-        return Err("inspect --max-seq-len requires qwen3_5".into());
-    }
-    if !lora_flags.specs.is_empty() {
-        print_lora_inspect(&lora_flags)?;
-    }
-    if Qwen4Config::is_qwen4_dir(&dir) {
-        return run_inspect_qwen4(&dir, &mem_cfg, drafter_path, fp8_dense);
-    }
-    if drafter_path.is_some() || fp8_dense {
-        return Err(String::from(
-            "--drafter/--fp8-dense apply to Qwen4 checkpoints; use --spec for Inkling",
-        ));
-    }
-    let t0 = Instant::now();
-
-    let cfg = InklingModelConfig::from_file(dir.join("config.json"))?;
-    let quant = QuantConfig::from_file(dir.join("hf_quant_config.json"))?;
-
-    let main_st = SafetensorsArchive::open(dir.join("model-00001-of-00001.safetensors"))?;
-    let mtp_st = SafetensorsArchive::open(dir.join("mtp.safetensors"))?;
-
-    let text_weights = InklingTextWeights::bind(&main_st, &cfg, &quant, ShardConfig::default())?;
-    let dspark_weights = DsparkWeights::bind(&mtp_st, &cfg.mtp_config, cfg.text_config.vocab_size)?;
-
-    let tokenizer = BareTokenizer::from_dir(&dir)?;
-    let sample = "Hello, DGX Spark!";
-    let ids = tokenizer.encode(sample, false)?;
-    let decoded = tokenizer.decode(&ids, true)?;
-    if decoded != sample {
-        return Err(format!(
-            "tokenizer round-trip mismatch: '{sample}' -> {ids:?} -> '{decoded}'"
-        ));
-    }
-
-    let total_weights_bytes = (text_weights.total_bytes + dspark_weights.total_bytes) as u64;
-    let guard = MemoryGuard::new(mem_cfg);
-    let budget = guard
-        .compute_budget(total_weights_bytes)
-        .map_err(|e| e.to_string())?;
-
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-    println!("=== BARE Model Inspect ===");
-    println!("Model dir     : {}", dir.display());
-    println!(
-        "Architecture  : {} physical layers -> {} effective passes (loop {}..{} x{})",
-        cfg.text_config.num_hidden_layers,
-        cfg.text_config.effective_num_layers(),
-        cfg.text_config.loop_config.core_start,
-        cfg.text_config.loop_config.core_end,
-        cfg.text_config.loop_config.num_passes
-    );
-    println!(
-        "Main Weights  : {} bound tensors ({:.2} GiB) from {} total archive tensors",
-        text_weights.tensor_count,
-        text_weights.total_bytes as f64 / GIB as f64,
-        main_st.len()
-    );
-    println!(
-        "DSpark Weights: {} bound tensors ({:.2} MiB) from {} total archive tensors",
-        dspark_weights.tensor_count,
-        dspark_weights.total_bytes as f64 / MIB as f64,
-        mtp_st.len()
-    );
-    println!(
-        "Tokenizer     : vocab={} | round-trip PASS ({} tokens)",
-        tokenizer.vocab_size(),
-        ids.len()
-    );
-    println!(
-        "Anti-Zombie   : profile={} | weights={:.2} GiB | max_kv_arena={:.2} GiB",
-        budget.profile,
-        budget.weights_bytes as f64 / GIB as f64,
-        budget.kv_arena_bytes as f64 / GIB as f64
-    );
-    println!("Cold-Load Time: {:.1} ms", elapsed_ms);
+    inspect()?;
+    print_vmm_inspect_section(vmm_mode);
     Ok(())
+}
+
+fn print_vmm_inspect_section(vmm_mode: vmm_cli::VmmEffectiveMode) {
+    let (device_supported, granularity_bytes) = CudaDevice::get(0)
+        .and_then(|device| bare_cuda::vmm::VmmCapabilities::probe(&device))
+        .map(|caps| (caps.supported, caps.recommended_granularity_bytes))
+        .unwrap_or((false, 0));
+    let view = vmm_cli::VmmStatusView {
+        mode: vmm_mode,
+        device_supported,
+        fallback_eager: vmm_mode != vmm_cli::VmmEffectiveMode::Enabled || !device_supported,
+        granularity_bytes,
+        reserved_virtual_bytes: 0,
+        committed_physical_bytes: 0,
+        peak_committed_bytes: 0,
+    };
+    println!();
+    for line in vmm_cli::format_vmm_inspect_section(&view) {
+        println!("{line}");
+    }
 }
 
 fn with_commas(n: usize) -> String {
@@ -3341,6 +3366,16 @@ impl InferenceBackend for BareBackend {
         &self.model_id
     }
 
+    fn vmm_stats(&self) -> Option<bare_server::VmmMetricsSnapshot> {
+        let s = self.engine.vmm_stats();
+        Some(bare_server::VmmMetricsSnapshot {
+            reserved_virtual_bytes: s.reserved_bytes as u64,
+            committed_physical_bytes: s.committed_bytes as u64,
+            peak_committed_bytes: s.peak_committed_bytes as u64,
+            denied_total: 0,
+        })
+    }
+
     fn listed_models(&self) -> Vec<bare_server::ServedModelInfo> {
         qwen4_cli::listed_lora_models(&self.model_id, &self.lora)
     }
@@ -3860,6 +3895,16 @@ impl InferenceBackend for QwenServingBackend {
 
     fn model_id(&self) -> &str {
         &self.model_id
+    }
+
+    fn vmm_stats(&self) -> Option<bare_server::VmmMetricsSnapshot> {
+        let s = self.q.vmm_stats();
+        Some(bare_server::VmmMetricsSnapshot {
+            reserved_virtual_bytes: s.reserved_bytes as u64,
+            committed_physical_bytes: s.committed_bytes as u64,
+            peak_committed_bytes: s.peak_committed_bytes as u64,
+            denied_total: 0,
+        })
     }
 
     fn validate_response_format(format: &ResponseFormat) -> Result<(), String> {

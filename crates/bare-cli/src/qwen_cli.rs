@@ -1047,6 +1047,10 @@ pub fn request_tokens(q: &LoadedQwen, params: &GenerateParams) -> Result<Vec<u32
 }
 
 impl LoadedQwen {
+    pub fn vmm_stats(&self) -> bare_cuda::vmm::VmmSlabStats {
+        self.engine.vmm_stats()
+    }
+
     pub(crate) fn after_turn(&mut self) -> bool {
         self.v2.as_mut().is_some_and(|v2| v2.after_turn(&mut self.engine))
     }
@@ -1167,6 +1171,16 @@ impl InferenceBackend for QwenBackend {
 
     fn model_id(&self) -> &str {
         &self.model_id
+    }
+
+    fn vmm_stats(&self) -> Option<bare_server::VmmMetricsSnapshot> {
+        let s = self.q.vmm_stats();
+        Some(bare_server::VmmMetricsSnapshot {
+            reserved_virtual_bytes: s.reserved_bytes as u64,
+            committed_physical_bytes: s.committed_bytes as u64,
+            peak_committed_bytes: s.peak_committed_bytes as u64,
+            denied_total: 0,
+        })
     }
 
     fn count_tokens(&mut self, params: &GenerateParams) -> Result<usize, String> {

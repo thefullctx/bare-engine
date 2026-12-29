@@ -1087,6 +1087,9 @@ pub trait Qwen4ServingLane: BareModelEngine + Send {
     fn commit(&mut self, _count: usize) -> Result<(), String> {
         Err("this Qwen4 lane does not expose speculative commit".into())
     }
+    fn vmm_stats(&self) -> Option<VmmSlabStats> {
+        None
+    }
 }
 
 pub struct ServingDraft {
@@ -1460,6 +1463,12 @@ impl Qwen4ServingBackend {
 
     pub fn tokenizer(&self) -> Arc<Qwen4Tokenizer> {
         self.tokenizer.clone()
+    }
+
+    /// Shared paged-pool VMM accounting. Every lane holds the same
+    /// `Arc<Mutex<Qwen4PagedKvPool>>`, so lane 0 is sufficient.
+    pub fn vmm_stats(&self) -> Option<VmmSlabStats> {
+        self.lanes.first().and_then(|l| l.vmm_stats())
     }
 
     pub fn count_tokens(&self, request: &Qwen4ServeRequest<'_>) -> Result<usize, String> {
@@ -2703,6 +2712,10 @@ impl<E: Qwen4PagedEngine> Qwen4ServingLane for Qwen4PagedLane<E> {
     fn commit(&mut self, count: usize) -> Result<(), String> {
         self.inner.commit(count)?;
         self.trim(self.pos())
+    }
+
+    fn vmm_stats(&self) -> Option<VmmSlabStats> {
+        self.pool.lock().ok().map(|p| p.vmm_stats())
     }
 }
 
@@ -4166,5 +4179,78 @@ mod tests {
         let job = Qwen4ServeJob { request: request(Some("ghost")), on_event: &mut emit };
         let err = cold.serve_batch(vec![job]).unwrap().remove(0).unwrap_err();
         assert!(err.starts_with("model_not_found:"), "{err}");
+    }
+
+    struct VmmStatsLane {
+        stats: VmmSlabStats,
+        logits: Vec<f32>,
+    }
+
+    impl BareModelEngine for VmmStatsLane {
+        fn model_type(&self) -> &'static str {
+            "qwen4_moe"
+        }
+        fn eos_token_id(&self) -> u32 {
+            EOS_TOKEN_IDS[0]
+        }
+        fn vocab_size(&self) -> usize {
+            248_320
+        }
+        fn max_seq_len(&self) -> usize {
+            8192
+        }
+        fn pos(&self) -> usize {
+            0
+        }
+        fn reset_caches(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn prefix_reuse_len(&self, _: &[u32]) -> usize {
+            0
+        }
+        fn prefill(&mut self, _: &[u32]) -> Result<u32, String> {
+            Ok(EOS_TOKEN_IDS[0])
+        }
+        fn decode_step(&mut self, token: u32) -> Result<u32, String> {
+            self.prefill(&[token])
+        }
+        fn logits(&self) -> &[f32] {
+            &self.logits
+        }
+    }
+
+    impl Qwen4ServingLane for VmmStatsLane {
+        fn eos_ids(&self) -> &[u32] {
+            &EOS_TOKEN_IDS
+        }
+        fn vmm_stats(&self) -> Option<VmmSlabStats> {
+            Some(self.stats)
+        }
+    }
+
+    #[test]
+    fn qwen4_serving_backend_vmm_stats_surfaces_lane_zero() {
+        let dir = Scratch::new();
+        tokenizer_fixture(&dir.0);
+        let lane0 = VmmSlabStats {
+            reserved_bytes: 8 * 1024 * 1024,
+            committed_bytes: 2 * 1024 * 1024,
+            peak_committed_bytes: 4 * 1024 * 1024,
+            ..Default::default()
+        };
+        let lane1 = VmmSlabStats {
+            reserved_bytes: 1,
+            committed_bytes: 1,
+            peak_committed_bytes: 1,
+            ..Default::default()
+        };
+        let backend = Qwen4ServingBackend::from_factory(&dir.0, 2, None, |index| {
+            Ok(Box::new(VmmStatsLane {
+                stats: if index == 0 { lane0 } else { lane1 },
+                logits: vec![f32::NEG_INFINITY; 248_320],
+            }))
+        })
+        .unwrap();
+        assert_eq!(backend.vmm_stats(), Some(lane0));
     }
 }

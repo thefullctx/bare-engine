@@ -3343,6 +3343,9 @@ impl crate::qwen4_batch::Qwen4ServingLane for CudaPagedQwen4Lane {
         self.ctx().set_current().map_err(cuda_err)?;
         self.lane_mut().commit(count)
     }
+    fn vmm_stats(&self) -> Option<bare_cuda::vmm::VmmSlabStats> {
+        self.lane().vmm_stats()
+    }
 }
 
 #[cfg(test)]
