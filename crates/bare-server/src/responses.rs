@@ -40,6 +40,7 @@ struct Request {
     temperature: Option<f32>,
     top_p: Option<f32>,
     top_k: Option<i64>,
+    min_p: Option<f32>,
     presence_penalty: Option<f32>,
     repetition_penalty: Option<f32>,
     seed: Option<u64>,
@@ -354,6 +355,7 @@ pub(crate) fn parse_with_effort(
         req.temperature,
         req.top_p,
         req.top_k,
+        req.min_p,
         req.presence_penalty,
         req.repetition_penalty,
     )?;
@@ -462,6 +464,7 @@ pub(crate) fn parse_with_effort(
             temperature: sampling.temperature,
             top_p: sampling.top_p,
             top_k: sampling.top_k,
+            min_p: sampling.min_p,
             presence_penalty: sampling.presence_penalty,
             repetition_penalty: sampling.repetition_penalty,
             seed: req.seed,
