@@ -6,6 +6,7 @@
 pub mod dflash2_kernels;
 pub mod dspark_kernels;
 pub mod ffi;
+pub mod vmm;
 pub mod fp8_kernels;
 pub mod kernels;
 pub mod lora_kernels;
@@ -142,6 +143,34 @@ impl CudaDevice {
             "cuDeviceGetAttribute",
         )?;
         Ok(val)
+    }
+
+    pub fn supports_vmm(&self) -> Result<bool, CudaError> {
+        Ok(self.attribute(CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED)? != 0)
+    }
+
+    pub fn vmm_granularity_bytes(&self) -> Result<usize, CudaError> {
+        let prop = vmm::allocation_prop(self.handle());
+        let mut bytes = 0;
+        check(
+            unsafe {
+                cuMemGetAllocationGranularity(
+                    &mut bytes,
+                    &prop,
+                    CU_MEM_ALLOC_GRANULARITY_RECOMMENDED,
+                )
+            },
+            "cuMemGetAllocationGranularity",
+        )?;
+        if !bytes.is_power_of_two() {
+            return Err(CudaError {
+                code: 1,
+                name: "CUDA_ERROR_INVALID_VALUE".into(),
+                message: format!("invalid VMM granularity {bytes}"),
+                op: "cuMemGetAllocationGranularity",
+            });
+        }
+        Ok(bytes)
     }
 
     pub fn info(&self) -> Result<DeviceInfo, CudaError> {

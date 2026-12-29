@@ -51,7 +51,86 @@ pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 pub const CU_DEVICE_ATTRIBUTE_MANAGED_MEMORY: c_int = 83;
 pub const CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS: c_int = 89;
 
+pub const CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED: c_int = 102;
+pub type CUmemGenericAllocationHandle = u64;
+pub const CU_MEM_ALLOCATION_TYPE_PINNED: c_uint = 1;
+pub const CU_MEM_HANDLE_TYPE_NONE: c_uint = 0;
+pub const CU_MEM_LOCATION_TYPE_DEVICE: c_uint = 1;
+pub const CU_MEM_ACCESS_FLAGS_PROT_NONE: c_uint = 0;
+pub const CU_MEM_ACCESS_FLAGS_PROT_READ: c_uint = 1;
+pub const CU_MEM_ACCESS_FLAGS_PROT_READWRITE: c_uint = 3;
+pub const CU_MEM_ALLOC_GRANULARITY_MINIMUM: c_uint = 0;
+pub const CU_MEM_ALLOC_GRANULARITY_RECOMMENDED: c_uint = 1;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CUmemLocation {
+    pub location_type: c_uint,
+    pub id: c_int,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CUmemAllocationPropAllocFlags {
+    pub compression_type: u8,
+    pub gpu_direct_rdma_capable: u8,
+    pub usage: u16,
+    pub reserved: [u8; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CUmemAllocationProp {
+    pub allocation_type: c_uint,
+    pub requested_handle_types: c_uint,
+    pub location: CUmemLocation,
+    pub win32_handle_meta_data: *mut c_void,
+    pub alloc_flags: CUmemAllocationPropAllocFlags,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CUmemAccessDesc {
+    pub location: CUmemLocation,
+    pub flags: c_uint,
+}
+
 extern "C" {
+    pub fn cuMemAddressReserve(
+        ptr: *mut CUdeviceptr,
+        size: usize,
+        alignment: usize,
+        addr: CUdeviceptr,
+        flags: u64,
+    ) -> CUresult;
+    pub fn cuMemAddressFree(ptr: CUdeviceptr, size: usize) -> CUresult;
+    pub fn cuMemGetAllocationGranularity(
+        granularity: *mut usize,
+        prop: *const CUmemAllocationProp,
+        option: c_uint,
+    ) -> CUresult;
+    pub fn cuMemCreate(
+        handle: *mut CUmemGenericAllocationHandle,
+        size: usize,
+        prop: *const CUmemAllocationProp,
+        flags: u64,
+    ) -> CUresult;
+    pub fn cuMemRelease(handle: CUmemGenericAllocationHandle) -> CUresult;
+    pub fn cuMemMap(
+        ptr: CUdeviceptr,
+        size: usize,
+        offset: usize,
+        handle: CUmemGenericAllocationHandle,
+        flags: u64,
+    ) -> CUresult;
+    pub fn cuMemUnmap(ptr: CUdeviceptr, size: usize) -> CUresult;
+    pub fn cuMemSetAccess(
+        ptr: CUdeviceptr,
+        size: usize,
+        desc: *const CUmemAccessDesc,
+        count: usize,
+    ) -> CUresult;
+
     pub fn cuTensorMapEncodeTiled(
         map: *mut CUtensorMap,
         datatype: c_int,
