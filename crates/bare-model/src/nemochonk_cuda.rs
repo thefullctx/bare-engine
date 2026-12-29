@@ -1,4 +1,4 @@
-//! CUDA engine for NemoChonk-Nano-95B-A7B-Preview (text only, single sequence, no drafter).
+//! CUDA engine for NemoChonk-Nano-95B-A7B-Preview (text only, single sequence).
 //!
 //! The forward pass runs entirely on the GPU. The host uploads token ids and a position and
 //! reads back one `{ argmax, max }` pair per call; the full logits row is copied only when
@@ -13,6 +13,12 @@
 //! - **Memory**: tensors go from the mapped shards straight to their final place on the device,
 //!   and their page-cache pages are dropped as they are copied. The attention caches commit
 //!   physical memory as the sequence grows.
+//! - **Verify** ([`NemoChonkCudaEngine::forward_verify_batch`]) scores up to
+//!   [`MAX_VERIFY_ROWS`] drafted tokens in one pass on the decode kernels, whose rows do not
+//!   depend on how many share a launch, so every row equals a decode step bit for bit. The
+//!   recurrent state from before each row is kept, so
+//!   [`NemoChonkCudaEngine::commit_verified`] can stop after any of them. Rejected cache rows
+//!   lie past the position and are overwritten later.
 //!
 //! `nemochonk_ref.rs` is the numeric reference. It shares no code with this file on purpose.
 
@@ -31,13 +37,18 @@ use bare_cuda::nemochonk_kernels::{
 };
 use bare_cuda::vmm::{vmm_disabled_by_env, vmm_shrink_enabled_by_env, VmmSlabStats};
 use bare_cuda::{
-    copy_from_device_on_stream, copy_to_device_sync, current_context_raw, set_current_context_raw,
-    CudaContext, CudaDevice, CudaError, CudaGraphExec, CudaStream, DeviceBuffer,
+    copy_device_async, copy_from_device_on_stream, copy_to_device_sync, current_context_raw,
+    set_current_context_raw, CudaContext, CudaDevice, CudaError, CudaGraphExec, CudaStream,
+    DeviceBuffer,
 };
 use bare_runtime::mem_guard::{HostMemInfo, MemoryGuard, MemoryGuardConfig};
 use bare_runtime::vmm_budget::{plan_vmm_startup, VmmBudgetPolicy, VmmBudgetTracker};
 use serde_json::Value;
 
+use crate::nemochonk_cache::checkpoint_fingerprint;
+use crate::nemochonk_config::NemoChonkConfig;
+use crate::nemochonk_kv::{NemoChonkGdpSnapshot, NemoChonkKvLayout};
+use crate::nemochonk_v2::NemoChonkStateDevice;
 use crate::qwen4_batch::BudgetedKvSlabs;
 use crate::safetensors::{DType, SafetensorsArchive, TensorView};
 
@@ -46,6 +57,8 @@ use crate::safetensors::{DType, SafetensorsArchive, TensorView};
 pub const PREFILL_ROWS: usize = 512;
 /// Rows per indexer launch, which bounds the `[rows, max_seq_len]` score scratch.
 const INDEX_ROWS: usize = 16;
+/// Most tokens per verify pass. More rows would leave the decode kernels.
+pub const MAX_VERIFY_ROWS: usize = GEMV_ROWS;
 const UPLOAD_THREADS: usize = 8;
 const UPLOAD_CHUNK_BYTES: usize = 16 << 20;
 const KV_GROUP: usize = 128;
@@ -64,6 +77,13 @@ pub struct NemoChonkCudaOptions {
     pub use_cuda_graph: bool,
     /// Memory ceiling in GiB; by default the machine's profile decides.
     pub max_mem_gb: Option<f64>,
+    /// Most tokens of one [`NemoChonkCudaEngine::forward_verify_batch`], up to
+    /// [`MAX_VERIFY_ROWS`]. Each one takes a copy of the recurrent state (27 MiB on the
+    /// published model) and a logits row, allocated at load.
+    pub verify_rows: usize,
+    /// Memory the caller will allocate next to this engine, such as a drafter's weights.
+    /// Counted against the ceiling.
+    pub extra_resident_bytes: u64,
 }
 
 impl Default for NemoChonkCudaOptions {
@@ -74,6 +94,8 @@ impl Default for NemoChonkCudaOptions {
             vmm_shrink: false,
             use_cuda_graph: true,
             max_mem_gb: None,
+            verify_rows: 4,
+            extra_resident_bytes: 0,
         }
     }
 }
@@ -109,6 +131,20 @@ fn supported(ok: bool, what: &str) -> Result<(), String> {
     } else {
         Err(format!("params.json: NemoChonk CUDA engine needs {what}"))
     }
+}
+
+/// The kernels scale each group by its own maximum, without a lower bound.
+fn no_fp8_floors(p: &Value, dsa: &str) -> Result<(), String> {
+    [
+        "fp8_indexer_k_amax_floor",
+        "fp8_indexer_q_amax_floor",
+        "fp8_kv_cache_scale_floor",
+    ]
+    .iter()
+    .try_for_each(|floor| {
+        let value = field(p, &format!("{dsa}.{floor}")).map_or(Some(0.0), Value::as_f64);
+        supported(value == Some(0.0), &format!("{dsa}.{floor} = 0"))
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,29 +189,31 @@ fn parse_pattern(pattern: &str) -> Result<Vec<BlockSpec>, String> {
 }
 
 #[derive(Debug, Clone)]
-struct Config {
-    dim: usize,
-    vocab: usize,
-    eps: f32,
+pub(crate) struct Config {
+    pub(crate) dim: usize,
+    pub(crate) vocab: usize,
+    pub(crate) eps: f32,
     heads: usize,
-    head_dim: usize,
+    pub(crate) head_dim: usize,
     dense_hidden: usize,
     streams: usize,
     max_forget: f32,
     clamp: f32,
     blocks: Vec<BlockSpec>,
     gdp: GdpShape,
-    topk: usize,
+    pub(crate) topk: usize,
     index_heads: usize,
-    index_dim: usize,
-    index_eps: f32,
+    pub(crate) index_dim: usize,
+    pub(crate) index_eps: f32,
+    /// FP8 cache rows, otherwise BF16.
+    fp8_kv: bool,
     moe: MoeShape,
     shared_hidden: usize,
     routed_scale: f32,
 }
 
 impl Config {
-    fn parse(p: &Value) -> Result<Self, String> {
+    pub(crate) fn parse(p: &Value) -> Result<Self, String> {
         let text = |path: &str| field(p, path).and_then(Value::as_str);
         let flag = |path: &str, default: bool| {
             field(p, path).map_or(Some(default), Value::as_bool) == Some(true)
@@ -192,14 +230,7 @@ impl Config {
         supported(flag("moe.shortcut_moe_pos1", false), "shortcut MoE")?;
         supported(flag("dsa.fp8_indexer", true), "an FP8 indexer")?;
         supported(flag("dsa.fp8_kv_cache", true), "an FP8 KV cache")?;
-        for floor in [
-            "fp8_indexer_k_amax_floor",
-            "fp8_indexer_q_amax_floor",
-            "fp8_kv_cache_scale_floor",
-        ] {
-            let value = field(p, &format!("dsa.{floor}")).map_or(Some(0.0), Value::as_f64);
-            supported(value == Some(0.0), &format!("dsa.{floor} = 0"))?;
-        }
+        no_fp8_floors(p, "dsa")?;
         supported(
             !flag("residual.wide_residual.wide_embedding", false),
             "wide_embedding = false",
@@ -246,6 +277,7 @@ impl Config {
             index_heads: int(p, "dsa.n_heads")?,
             index_dim: int(p, "dsa.head_dim")?,
             index_eps: float(p, "dsa.norm_eps")?,
+            fp8_kv: true,
             moe: MoeShape {
                 experts: int(p, "moe.num_experts")?,
                 topk: int(p, "moe.num_experts_per_tok")?,
@@ -257,6 +289,36 @@ impl Config {
         };
         c.check_kernel_limits()?;
         Ok(c)
+    }
+
+    /// The drafter's layer, which shares the target's shapes but for its attention, and the
+    /// number of tokens it was trained to draft.
+    pub(crate) fn parse_mtp(p: &Value) -> Result<(Self, usize), String> {
+        let flag = |path: &str, default: bool| {
+            field(p, path).map_or(Some(default), Value::as_bool) == Some(true)
+        };
+        supported(field(p, "mtp").is_some(), "an mtp block for the drafter")?;
+        supported(int(p, "mtp.n_layers")? == 1, "mtp.n_layers = 1")?;
+        supported(
+            field(p, "mtp.norm_strategy").and_then(Value::as_str) == Some("megatron"),
+            "mtp.norm_strategy \"megatron\"",
+        )?;
+        supported(
+            flag("mtp.is_moe", false) && flag("mtp.shortcut_moe", false),
+            "a shortcut-MoE mtp layer",
+        )?;
+        supported(flag("mtp.dsa.fp8_indexer", true), "an FP8 mtp indexer")?;
+        no_fp8_floors(p, "mtp.dsa")?;
+        let c = Self {
+            topk: int(p, "mtp.dsa.topk")?,
+            index_heads: int(p, "mtp.dsa.n_heads")?,
+            index_dim: int(p, "mtp.dsa.head_dim")?,
+            index_eps: float(p, "mtp.dsa.norm_eps")?,
+            fp8_kv: flag("mtp.dsa.fp8_kv_cache", true),
+            ..Self::parse(p)?
+        };
+        c.check_kernel_limits()?;
+        Ok((c, int(p, "mtp.depth")?))
     }
 
     /// The shapes the kernels are written for.
@@ -316,11 +378,18 @@ impl Config {
     }
 
     /// Bytes per token of a DSA layer's KV and indexer caches.
-    fn cache_row_bytes(&self) -> [usize; 2] {
-        [
-            fp8_kv_row_bytes(self.head_dim),
-            indexer_row_bytes(self.index_dim),
-        ]
+    pub(crate) fn cache_row_bytes(&self) -> [usize; 2] {
+        let kv = if self.fp8_kv {
+            fp8_kv_row_bytes(self.head_dim)
+        } else {
+            4 * self.head_dim
+        };
+        [kv, indexer_row_bytes(self.index_dim)]
+    }
+
+    /// Width of a DSA layer's query projection, which starts its joint projection.
+    pub(crate) fn query_dim(&self) -> usize {
+        self.heads * self.head_dim
     }
 }
 
@@ -328,20 +397,20 @@ impl Config {
 // Checkpoint
 // ---------------------------------------------------------------------------
 
-fn read_json(path: &Path) -> Result<Value, String> {
+pub(crate) fn read_json(path: &Path) -> Result<Value, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     serde_json::from_str(&text).map_err(|e| format!("invalid JSON in {}: {e}", path.display()))
 }
 
 /// The mapped checkpoint shards.
-struct Store {
+pub(crate) struct Store {
     archives: Vec<SafetensorsArchive>,
     by_name: HashMap<String, usize>,
 }
 
 impl Store {
-    fn open(dir: &Path) -> Result<Self, String> {
+    pub(crate) fn open(dir: &Path) -> Result<Self, String> {
         let index = dir.join("consolidated.safetensors.index.json");
         let files: BTreeSet<String> = if index.is_file() {
             read_json(&index)?
@@ -405,7 +474,7 @@ impl Store {
 }
 
 /// A byte range of a shard and its place on the device.
-struct CopyJob {
+pub(crate) struct CopyJob {
     archive: usize,
     start: usize,
     len: usize,
@@ -441,7 +510,11 @@ fn release_pages(archive: &SafetensorsArchive, file: &File, start: usize, len: u
 }
 
 /// Copies every job from the mapped shards to the device, in file order on a few threads.
-fn upload(store: &Store, mut jobs: Vec<CopyJob>, ctx: &CudaContext) -> Result<(), String> {
+pub(crate) fn upload(
+    store: &Store,
+    mut jobs: Vec<CopyJob>,
+    ctx: &CudaContext,
+) -> Result<(), String> {
     jobs.sort_unstable_by_key(|j| (j.archive, j.start));
     let files = store
         .archives
@@ -487,14 +560,14 @@ fn upload(store: &Store, mut jobs: Vec<CopyJob>, ctx: &CudaContext) -> Result<()
 
 /// Owns device buffers. A dry arena only adds up their sizes and hands out null addresses, so
 /// the same code first measures a model and then builds it.
-struct Arena {
+pub(crate) struct Arena {
     dry: bool,
-    bytes: u64,
+    pub(crate) bytes: u64,
     buffers: Vec<DeviceBuffer>,
 }
 
 impl Arena {
-    fn new(dry: bool) -> Self {
+    pub(crate) fn new(dry: bool) -> Self {
         Self {
             dry,
             bytes: 0,
@@ -502,7 +575,7 @@ impl Arena {
         }
     }
 
-    fn alloc(&mut self, bytes: usize) -> Result<u64, String> {
+    pub(crate) fn alloc(&mut self, bytes: usize) -> Result<u64, String> {
         self.bytes += bytes as u64;
         if self.dry {
             return Ok(0);
@@ -513,7 +586,7 @@ impl Arena {
         Ok(ptr)
     }
 
-    fn zero(&mut self, stream: &CudaStream) -> Result<(), String> {
+    pub(crate) fn zero(&mut self, stream: &CudaStream) -> Result<(), String> {
         self.buffers
             .iter_mut()
             .try_for_each(|b| b.memset_zero(stream))
@@ -523,10 +596,10 @@ impl Arena {
 
 /// Allocates weights and records the copies that fill them. `at` lists name prefixes to try in
 /// order.
-struct Loader<'a> {
-    store: &'a Store,
-    arena: Arena,
-    copies: Vec<CopyJob>,
+pub(crate) struct Loader<'a> {
+    pub(crate) store: &'a Store,
+    pub(crate) arena: Arena,
+    pub(crate) copies: Vec<CopyJob>,
 }
 
 impl Loader<'_> {
@@ -560,7 +633,11 @@ impl Loader<'_> {
     }
 
     /// Small tensors, joined along the first axis, as FP32: exact for either stored type.
-    fn floats(&mut self, at: &[String], parts: &[(&str, &[usize])]) -> Result<u64, String> {
+    pub(crate) fn floats(
+        &mut self,
+        at: &[String],
+        parts: &[(&str, &[usize])],
+    ) -> Result<u64, String> {
         let mut bytes = Vec::new();
         for (suffix, shape) in parts {
             let values = self.store.floats(&self.name(at, suffix), shape)?;
@@ -574,7 +651,7 @@ impl Loader<'_> {
     }
 
     /// BF16 matrices with the same input, stacked by rows so that one linear computes them all.
-    fn matrix(
+    pub(crate) fn matrix(
         &mut self,
         at: &[String],
         cols: usize,
@@ -618,7 +695,7 @@ impl Loader<'_> {
 //
 // Everything below holds device addresses. The arenas in the engine own the memory.
 
-struct Read {
+pub(crate) struct Read {
     logit: u64,
     norm: u64,
 }
@@ -679,10 +756,19 @@ struct Gdp {
     conv_state: u64,
     /// `[heads, v_dim, k_dim]` FP32.
     state: u64,
+    /// Both states from before each row of the last verify pass, `[verify_rows, ..]`.
+    conv_snap: u64,
+    state_snap: u64,
 }
 
 impl Gdp {
-    fn load(l: &mut Loader, state: &mut Arena, at: &[String], c: &Config) -> Result<Self, String> {
+    fn load(
+        l: &mut Loader,
+        (state, scratch): (&mut Arena, &mut Arena),
+        at: &[String],
+        c: &Config,
+        verify_rows: usize,
+    ) -> Result<Self, String> {
         let g = c.gdp;
         let q = g.heads * g.k_dim;
         let (k, v) = (q * g.householder, g.out_dim() * g.householder);
@@ -713,6 +799,8 @@ impl Gdp {
             wo: l.matrix(at, g.out_dim(), &[("attention.wo", c.dim)])?,
             conv_state: state.alloc(conv_state_bytes(g))?,
             state: state.alloc(recurrent_state_bytes(g))?,
+            conv_snap: scratch.alloc(verify_rows * conv_state_bytes(g))?,
+            state_snap: scratch.alloc(verify_rows * recurrent_state_bytes(g))?,
         })
     }
 }
@@ -725,20 +813,25 @@ fn recurrent_state_bytes(g: GdpShape) -> usize {
     g.heads * g.v_dim * g.k_dim * 4
 }
 
-struct Dsa {
+pub(crate) struct Dsa {
     /// `[wq | wk | wv | indexer.wk | indexer.weights_proj]`.
-    proj: u64,
+    pub(crate) proj: u64,
     wo: u64,
     /// `(weight, bias)`.
     q_norm: (u64, u64),
-    k_norm: (u64, u64),
+    pub(crate) k_norm: (u64, u64),
     index_wq: u64,
     /// Which of the engine's cache pairs is this layer's.
-    cache: usize,
+    pub(crate) cache: usize,
 }
 
 impl Dsa {
-    fn load(l: &mut Loader, at: &[String], cache: usize, c: &Config) -> Result<Self, String> {
+    pub(crate) fn load(
+        l: &mut Loader,
+        at: &[String],
+        cache: usize,
+        c: &Config,
+    ) -> Result<Self, String> {
         let width = c.heads * c.head_dim;
         let mut norm = |name: &str, n: usize| -> Result<(u64, u64), String> {
             let name = |part: &str| format!("attention.indexer.{name}.{part}");
@@ -772,7 +865,7 @@ impl Dsa {
     }
 }
 
-struct Mlp {
+pub(crate) struct Mlp {
     w1: u64,
     w2: u64,
     hidden: usize,
@@ -794,8 +887,7 @@ impl Mlp {
     }
 }
 
-struct Moe {
-    shortcut: Read,
+pub(crate) struct Moe {
     gate: u64,
     biases: u64,
     down: u64,
@@ -803,11 +895,11 @@ struct Moe {
     w2: MxExperts,
     norm: u64,
     up: u64,
-    shared: Mlp,
+    pub(crate) shared: Mlp,
 }
 
 impl Moe {
-    fn load(l: &mut Loader, at: &[String], c: &Config) -> Result<Self, String> {
+    pub(crate) fn load(l: &mut Loader, at: &[String], c: &Config) -> Result<Self, String> {
         let MoeShape {
             experts,
             latent,
@@ -815,13 +907,6 @@ impl Moe {
             ..
         } = c.moe;
         Ok(Self {
-            shortcut: Read::load(
-                l,
-                at,
-                "shortcut_moe_reader.read_logit",
-                "shortcut_moe_pre_norm.weight",
-                c,
-            )?,
             gate: l.matrix(at, c.dim, &[("gate", experts)])?,
             biases: l.floats(at, &[("router_biases", &[experts])])?,
             down: l.matrix(at, c.dim, &[("routed_expert_down_proj", latent)])?,
@@ -842,7 +927,8 @@ enum Mixer {
 enum Ffn {
     None,
     Dense(Connection, Mlp),
-    Moe(Connection, Box<Moe>),
+    /// The FFN connection, the read that feeds the routed experts, and the experts.
+    Moe(Connection, Read, Box<Moe>),
 }
 
 struct Block {
@@ -852,11 +938,11 @@ struct Block {
 }
 
 /// Activations of one pass, `[rows, ..]` BF16 unless noted.
-struct Scratch {
+pub(crate) struct Scratch {
     streams: u64,
-    mixer_in: u64,
-    shortcut_in: u64,
-    ffn_in: u64,
+    pub(crate) mixer_in: u64,
+    pub(crate) shortcut_in: u64,
+    pub(crate) ffn_in: u64,
     /// A mixer's joint projection.
     proj: u64,
     ld_proj: usize,
@@ -864,7 +950,7 @@ struct Scratch {
     gdp_out: u64,
     /// Input of the mixer's output projection.
     mixed: u64,
-    mixer_out: u64,
+    pub(crate) mixer_out: u64,
     index_in: u64,
     index_q: u64,
     index_k: u64,
@@ -885,19 +971,26 @@ struct Scratch {
     pair_out: u64,
     latent_out: u64,
     latent_normed: u64,
-    routed: u64,
+    pub(crate) routed: u64,
     ffn_hidden: u64,
-    ffn_out: u64,
+    pub(crate) ffn_out: u64,
     /// `[dim]`: the last token's hidden state after the final norm.
-    hidden: u64,
+    pub(crate) hidden: u64,
+    /// `[rows, dim]`: every row's, when a pass reads them all out.
+    hiddens: u64,
     /// `[vocab]` FP32.
-    logits: u64,
+    pub(crate) logits: u64,
     /// `{ i32 id, f32 max }`.
     argmax: u64,
 }
 
 impl Scratch {
-    fn new(a: &mut Arena, c: &Config, rows: usize, max_seq_len: usize) -> Result<Self, String> {
+    pub(crate) fn new(
+        a: &mut Arena,
+        c: &Config,
+        rows: usize,
+        max_seq_len: usize,
+    ) -> Result<Self, String> {
         let width = c.heads * c.head_dim;
         let ld_proj = c.gdp_proj().max(c.dsa_proj()).next_multiple_of(8);
         let ld_scores = max_seq_len.next_multiple_of(4);
@@ -926,6 +1019,7 @@ impl Scratch {
             ffn_hidden: bf16(rows * c.shared_hidden.max(c.dense_hidden))?,
             ffn_out: bf16(rows * c.dim)?,
             hidden: bf16(c.dim)?,
+            hiddens: bf16(rows * c.dim)?,
             scores: a.alloc(rows.min(INDEX_ROWS) * ld_scores * 4)?,
             ld_scores,
             selected: a.alloc(rows * c.topk.min(max_seq_len) * 4)?,
@@ -943,29 +1037,59 @@ impl Scratch {
     }
 }
 
-/// One pass over `rows` tokens that starts at the device position.
+/// What a pass computes past the last block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Readout {
+    Nothing,
+    /// The last row's hidden state, logits and argmax.
+    Last,
+    /// Every row's hidden state, and with `predict` also what `Last` computes.
+    Hiddens {
+        predict: bool,
+    },
+    /// Every row's hidden state, logits and argmax, and the recurrent state before each row.
+    Verify,
+}
+
+/// One pass over `rows` tokens.
 #[derive(Clone, Copy, Debug)]
-struct Pass {
-    rows: usize,
+pub(crate) struct Pass {
+    pub(crate) rows: usize,
+    /// Device address of the first row's position, one i32.
+    pub(crate) pos: u64,
     /// Bound on the positions any row sees. Sizes the indexer grid.
-    keys: usize,
+    pub(crate) keys: usize,
     /// Some row sees more than `topk` positions.
-    sparse: bool,
-    /// Compute the last row's hidden state, logits and argmax.
-    predict: bool,
+    pub(crate) sparse: bool,
+    pub(crate) readout: Readout,
+}
+
+/// Logits and argmax of every row of a verify pass.
+struct VerifyOut {
+    /// `[verify_rows, vocab]` FP32.
+    logits: u64,
+    /// `[verify_rows]` of `{ i32 id, f32 max }`.
+    argmax: u64,
+}
+
+/// The layers a target block and the drafter have in common, on one stream and one set of
+/// activations.
+pub(crate) struct Layers {
+    pub(crate) kernels: Arc<NemoChonkKernels>,
+    pub(crate) stream: CudaStream,
+    pub(crate) cfg: Config,
+    pub(crate) s: Scratch,
+    /// `[kv, indexer]` cache base of each DSA layer.
+    pub(crate) caches: Vec<[u64; 2]>,
 }
 
 struct Net {
-    kernels: NemoChonkKernels,
-    stream: CudaStream,
-    cfg: Config,
+    layers: Layers,
     embeddings: u64,
     output: u64,
     readout: Read,
     blocks: Vec<Block>,
-    s: Scratch,
-    /// `[kv, indexer]` cache base of each DSA layer.
-    caches: Vec<[u64; 2]>,
+    verify: VerifyOut,
     /// `[PREFILL_ROWS]` u32 and one i32.
     d_tokens: DeviceBuffer,
     d_pos: DeviceBuffer,
@@ -973,20 +1097,17 @@ struct Net {
 }
 
 /// Address of BF16 element `n`.
-fn bf16_at(ptr: u64, n: usize) -> u64 {
+pub(crate) fn bf16_at(ptr: u64, n: usize) -> u64 {
     ptr + 2 * n as u64
 }
 
-type Launch = Result<(), CudaError>;
+pub(crate) type Launch = Result<(), CudaError>;
 
 impl Net {
-    fn pos(&self) -> u64 {
-        self.d_pos.as_device_ptr()
-    }
-
     /// Enqueues one pass. Every launch depends only on `pass`, so it can be captured.
     fn forward(&self, pass: Pass) -> Launch {
-        let (k, st, c, s) = (&self.kernels, &self.stream, &self.cfg, &self.s);
+        let l = &self.layers;
+        let (k, st, c, s) = (&l.kernels, &l.stream, &l.cfg, &l.s);
         let Pass { rows, .. } = pass;
         let wide = |write, read, second| {
             k.wide_write_read(
@@ -1017,46 +1138,43 @@ impl Net {
         for block in &self.blocks {
             // Routed experts read the streams from before the mixer's write.
             let shortcut = match &block.ffn {
-                Ffn::Moe(_, moe) => Some(moe.shortcut.to(s.shortcut_in)),
+                Ffn::Moe(_, shortcut, _) => Some(shortcut.to(s.shortcut_in)),
                 _ => None,
             };
             wide(pending, block.connection.read.to(s.mixer_in), shortcut)?;
             match &block.mixer {
-                Mixer::Gdp(gdp) => self.gdp(gdp, rows)?,
-                Mixer::Dsa(dsa) => self.dsa(dsa, pass)?,
+                Mixer::Gdp(gdp) => l.gdp(gdp, rows, pass.readout == Readout::Verify)?,
+                Mixer::Dsa(dsa) => l.dsa(dsa, pass)?,
             }
             pending = write(&block.connection, s.mixer_out, 0);
             match &block.ffn {
                 Ffn::None => {}
                 Ffn::Dense(connection, mlp) => {
                     wide(pending, connection.read.to(s.ffn_in), None)?;
-                    self.mlp(mlp, rows)?;
+                    l.mlp(mlp, rows)?;
                     pending = write(connection, s.ffn_out, 0);
                 }
-                Ffn::Moe(connection, moe) => {
+                Ffn::Moe(connection, _, moe) => {
                     wide(pending, connection.read.to(s.ffn_in), None)?;
-                    self.routed(moe, rows)?;
-                    self.mlp(&moe.shared, rows)?;
+                    l.routed(moe, rows)?;
+                    l.mlp(&moe.shared, rows)?;
                     pending = write(connection, s.routed, s.ffn_out);
                 }
             }
         }
-        if !pass.predict {
-            return Ok(());
-        }
-        // Only the last token is read out.
-        let last = rows - 1;
-        let row = |ptr: u64| {
-            if ptr == 0 {
-                0
-            } else {
-                bf16_at(ptr, last * c.dim)
-            }
+        let (first, count, hidden) = match pass.readout {
+            Readout::Nothing => return Ok(()),
+            Readout::Last => (rows - 1, 1, s.hidden),
+            Readout::Hiddens { .. } | Readout::Verify => (0, rows, s.hiddens),
+        };
+        let row = |ptr: u64| match ptr {
+            0 => 0,
+            ptr => bf16_at(ptr, first * c.dim),
         };
         k.wide_write_read(
             st,
-            bf16_at(s.streams, last * c.streams * c.dim),
-            1,
+            bf16_at(s.streams, first * c.streams * c.dim),
+            count,
             c.streams,
             c.dim,
             c.eps,
@@ -1065,24 +1183,38 @@ impl Net {
                 extra: row(w.extra),
                 ..w
             }),
-            self.readout.to(s.hidden),
+            self.readout.to(hidden),
             None,
         )?;
-        k.dense(
-            st,
-            (s.hidden, c.dim),
-            self.output,
-            (s.logits, c.vocab),
-            1,
-            c.vocab,
-            c.dim,
-            DenseOut::F32,
-        )?;
+        let head = |hidden, logits, rows| {
+            let weight = (c.vocab, c.dim);
+            l.dense(rows, hidden, self.output, weight, logits, DenseOut::F32)
+        };
+        match pass.readout {
+            Readout::Hiddens { predict: false } | Readout::Nothing => return Ok(()),
+            Readout::Hiddens { predict: true } => {
+                let last = bf16_at(s.hiddens, (rows - 1) * c.dim);
+                copy_device_async(s.hidden, last, c.dim * 2, st)?;
+            }
+            Readout::Last => {}
+            Readout::Verify => {
+                let out = &self.verify;
+                head(s.hiddens, out.logits, rows)?;
+                return (0..rows).try_for_each(|r| {
+                    let logits = out.logits + (r * c.vocab * 4) as u64;
+                    let argmax = out.argmax + (r * 8) as u64;
+                    k.argmax(st, logits, c.vocab, self.argmax_scratch, argmax)
+                });
+            }
+        }
+        head(s.hidden, s.logits, 1)?;
         k.argmax(st, s.logits, c.vocab, self.argmax_scratch, s.argmax)
     }
+}
 
+impl Layers {
     /// `y [rows, n] = x [rows, k] W [n, k]^T`, tightly packed.
-    fn dense(
+    pub(crate) fn dense(
         &self,
         rows: usize,
         x: u64,
@@ -1095,7 +1227,7 @@ impl Net {
             .dense(&self.stream, (x, k), w, (y, n), rows, n, k, out)
     }
 
-    fn mlp(&self, mlp: &Mlp, rows: usize) -> Launch {
+    pub(crate) fn mlp(&self, mlp: &Mlp, rows: usize) -> Launch {
         let (c, s) = (&self.cfg, &self.s);
         let act = DenseOut::ClampedRelu2(c.clamp);
         self.dense(
@@ -1116,7 +1248,8 @@ impl Net {
         )
     }
 
-    fn gdp(&self, w: &Gdp, rows: usize) -> Launch {
+    /// With `snap`, also keeps the recurrent state from before each row.
+    fn gdp(&self, w: &Gdp, rows: usize, snap: bool) -> Launch {
         let (k, st, c, s, g) = (
             &self.kernels,
             &self.stream,
@@ -1125,6 +1258,7 @@ impl Net {
             self.cfg.gdp,
         );
         let channels = g.conv_dim();
+        let kept = |at: u64| if snap { at } else { 0 };
         k.dense(
             st,
             (s.mixer_in, c.dim),
@@ -1140,6 +1274,7 @@ impl Net {
             (s.proj, s.ld_proj),
             w.conv,
             w.conv_state,
+            kept(w.conv_snap),
             (s.conv, channels),
             rows,
             channels,
@@ -1157,6 +1292,7 @@ impl Net {
                 dt_bias: w.dt_bias,
             },
             w.state,
+            kept(w.state_snap),
             s.gdp_out,
             rows,
             g,
@@ -1173,7 +1309,24 @@ impl Net {
         )
     }
 
-    fn dsa(&self, w: &Dsa, pass: Pass) -> Launch {
+    /// Appends `keys`, `values [rows, ld]` to a layer's KV cache at the device position `pos`.
+    pub(crate) fn write_kv(
+        &self,
+        (keys, values, ld): (u64, u64, usize),
+        cache: usize,
+        pos: u64,
+        rows: usize,
+    ) -> Launch {
+        let (k, st, hd) = (&self.kernels, &self.stream, self.cfg.head_dim);
+        let [kv, _] = self.caches[cache];
+        if self.cfg.fp8_kv {
+            k.kv_write_fp8(st, keys, values, ld, kv, pos, rows, hd)
+        } else {
+            k.kv_write_bf16(st, keys, values, ld, kv, pos, rows, hd)
+        }
+    }
+
+    pub(crate) fn dsa(&self, w: &Dsa, pass: Pass) -> Launch {
         let (k, st, c, s, rows) = (&self.kernels, &self.stream, &self.cfg, &self.s, pass.rows);
         let [kv, index] = self.caches[w.cache];
         let width = c.heads * c.head_dim;
@@ -1193,7 +1346,7 @@ impl Net {
         let index_keys = bf16_at(values, c.head_dim);
         let index_weights = bf16_at(index_keys, c.index_dim);
         // All rows enter the caches first. Each row then reads up to its own position.
-        k.kv_write_fp8(st, keys, values, ld, kv, self.pos(), rows, c.head_dim)?;
+        self.write_kv((keys, values, ld), w.cache, pass.pos, rows)?;
         let (weight, bias) = w.k_norm;
         let normed = (s.index_k, c.index_dim);
         k.layernorm(
@@ -1206,7 +1359,7 @@ impl Net {
             c.index_dim,
             c.index_eps,
         )?;
-        k.indexer_k_write(st, normed, index, self.pos(), rows, c.index_dim)?;
+        k.indexer_k_write(st, normed, index, pass.pos, rows, c.index_dim)?;
 
         if pass.sparse {
             let query_width = c.index_heads * c.index_dim;
@@ -1243,7 +1396,7 @@ impl Net {
                         dim: c.index_dim,
                         row0,
                     },
-                    self.pos(),
+                    pass.pos,
                     c.topk,
                     (s.scores, s.ld_scores),
                     pass.keys,
@@ -1261,7 +1414,11 @@ impl Net {
             heads: c.heads,
             head_dim: c.head_dim,
         };
-        k.attn_fp8(st, input, self.pos(), s.mixed, rows)?;
+        if c.fp8_kv {
+            k.attn_fp8(st, input, pass.pos, s.mixed, rows)?;
+        } else {
+            k.attn_bf16(st, input, pass.pos, s.mixed, rows)?;
+        }
         self.dense(
             rows,
             s.mixed,
@@ -1273,7 +1430,7 @@ impl Net {
     }
 
     /// Routed experts: `s.shortcut_in` to `s.routed`.
-    fn routed(&self, w: &Moe, rows: usize) -> Launch {
+    pub(crate) fn routed(&self, w: &Moe, rows: usize) -> Launch {
         let (k, st, c, s, m) = (
             &self.kernels,
             &self.stream,
@@ -1360,12 +1517,19 @@ struct Parts {
     readout: Read,
     blocks: Vec<Block>,
     s: Scratch,
+    verify: VerifyOut,
     argmax_scratch: u64,
 }
 
 impl Parts {
     /// With `dry`, checks every tensor and measures the arenas without touching the device.
-    fn build(store: &Store, c: &Config, max_seq_len: usize, dry: bool) -> Result<Self, String> {
+    fn build(
+        store: &Store,
+        c: &Config,
+        max_seq_len: usize,
+        verify_rows: usize,
+        dry: bool,
+    ) -> Result<Self, String> {
         let mut l = Loader {
             store,
             arena: Arena::new(dry),
@@ -1386,7 +1550,8 @@ impl Parts {
             blocks.push(Block {
                 connection: Connection::load(&mut l, &mixer_at, "attention", c)?,
                 mixer: if spec.gdp {
-                    Mixer::Gdp(Gdp::load(&mut l, &mut state, &mixer_at, c)?)
+                    let arenas = (&mut state, &mut scratch);
+                    Mixer::Gdp(Gdp::load(&mut l, arenas, &mixer_at, c, verify_rows)?)
                 } else {
                     caches += 1;
                     Mixer::Dsa(Dsa::load(&mut l, &mixer_at, caches - 1, c)?)
@@ -1399,6 +1564,13 @@ impl Parts {
                     ),
                     FfnKind::Moe => Ffn::Moe(
                         Connection::load(&mut l, &ffn_at, "ffn", c)?,
+                        Read::load(
+                            &mut l,
+                            &ffn_at,
+                            "shortcut_moe_reader.read_logit",
+                            "shortcut_moe_pre_norm.weight",
+                            c,
+                        )?,
                         Box::new(Moe::load(&mut l, &ffn_at, c)?),
                     ),
                 },
@@ -1416,6 +1588,10 @@ impl Parts {
                 c,
             )?,
             s: Scratch::new(&mut scratch, c, PREFILL_ROWS.min(max_seq_len), max_seq_len)?,
+            verify: VerifyOut {
+                logits: scratch.alloc(verify_rows * c.vocab * 4)?,
+                argmax: scratch.alloc(verify_rows * 8)?,
+            },
             argmax_scratch: state.alloc(ARGMAX_SCRATCH_BYTES)?,
             weights: l.arena,
             copies: l.copies,
@@ -1435,20 +1611,65 @@ impl Parts {
 // ---------------------------------------------------------------------------
 
 /// The `[kv, indexer]` planes of every DSA layer, in layer order.
-enum CachePlanes {
+pub(crate) enum CachePlanes {
     Paged(BudgetedKvSlabs),
     Eager(Vec<DeviceBuffer>),
 }
 
 impl CachePlanes {
-    fn ptrs(&self) -> Vec<u64> {
+    pub(crate) fn new(
+        max_bytes: Vec<usize>,
+        tracker: Option<Arc<VmmBudgetTracker>>,
+    ) -> Result<Self, String> {
+        Ok(match tracker {
+            Some(tracker) => Self::Paged(BudgetedKvSlabs::new(max_bytes, tracker)?),
+            None => {
+                let buffers = max_bytes.into_iter().map(DeviceBuffer::alloc);
+                Self::Eager(buffers.collect::<Result<_, _>>().map_err(cuda)?)
+            }
+        })
+    }
+
+    /// Backs the first `tokens` rows of every plane.
+    pub(crate) fn ensure(
+        &mut self,
+        row_bytes: [usize; 2],
+        tokens: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if let Self::Paged(slabs) = self {
+            let needed = plane_bytes(row_bytes, slabs.len() / 2, tokens);
+            slabs.ensure_each(&needed, stream)?;
+        }
+        Ok(())
+    }
+
+    /// Rows backed on every plane, of at most `max` that exist.
+    pub(crate) fn mapped_rows(&self, row_bytes: [usize; 2], max: usize) -> usize {
+        match self {
+            Self::Paged(slabs) => (0..slabs.len())
+                .map(|i| slabs.committed(i) / row_bytes[i % 2])
+                .fold(max, usize::min),
+            Self::Eager(_) => max,
+        }
+    }
+
+    /// Releases every row. `stream` must be the only one that uses them.
+    pub(crate) fn release(&mut self, stream: &CudaStream) -> Result<(), String> {
+        if let Self::Paged(slabs) = self {
+            slabs.shrink_each(&vec![0; slabs.len()], stream)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ptrs(&self) -> Vec<u64> {
         match self {
             Self::Paged(slabs) => (0..slabs.len()).filter_map(|i| slabs.ptr(i)).collect(),
             Self::Eager(buffers) => buffers.iter().map(DeviceBuffer::as_device_ptr).collect(),
         }
     }
 
-    fn stats(&self) -> VmmSlabStats {
+    pub(crate) fn stats(&self) -> VmmSlabStats {
         match self {
             Self::Paged(slabs) => slabs.stats(),
             Self::Eager(buffers) => {
@@ -1465,7 +1686,7 @@ impl CachePlanes {
 }
 
 /// Bytes that `tokens` rows take in each of `layers` plane pairs.
-fn plane_bytes(row_bytes: [usize; 2], layers: usize, tokens: usize) -> Vec<usize> {
+pub(crate) fn plane_bytes(row_bytes: [usize; 2], layers: usize, tokens: usize) -> Vec<usize> {
     row_bytes.map(|b| b * tokens).repeat(layers)
 }
 
@@ -1484,11 +1705,51 @@ pub struct GdpStatePtrs {
     pub recurrent_bytes: usize,
 }
 
-enum GraphSlot {
+pub(crate) enum GraphSlot {
     Empty,
     Ready(CudaGraphExec),
     /// Capture or launch failed; this regime decodes eagerly.
     Unavailable,
+}
+
+impl GraphSlot {
+    /// Enqueues `pass` through its graph, which the first call captures, or directly once
+    /// that has failed.
+    pub(crate) fn run(&mut self, stream: &CudaStream, pass: impl Fn() -> Launch) -> Launch {
+        if matches!(self, Self::Empty) {
+            *self = match CudaGraphExec::capture(stream, &pass) {
+                Ok(exec) => Self::Ready(exec),
+                Err(e) => {
+                    eprintln!("NemoChonk: CUDA graph capture failed, running eagerly: {e}");
+                    Self::Unavailable
+                }
+            };
+        }
+        if let Self::Ready(exec) = self {
+            match exec.launch(stream) {
+                Ok(()) => return Ok(()),
+                // Nothing was enqueued, so the eager pass below still starts clean.
+                Err(e) => {
+                    eprintln!("NemoChonk: CUDA graph launch failed, running eagerly: {e}");
+                    *self = Self::Unavailable;
+                }
+            }
+        }
+        pass()
+    }
+}
+
+/// What a drafter borrows from its target. The weights stay alive as long as this does.
+pub(crate) struct TargetShare {
+    pub(crate) kernels: Arc<NemoChonkKernels>,
+    pub(crate) weights: Arc<Arena>,
+    pub(crate) embeddings: u64,
+    pub(crate) output: u64,
+    /// `None` when the caches are allocated up front.
+    pub(crate) tracker: Option<Arc<VmmBudgetTracker>>,
+    pub(crate) max_seq_len: usize,
+    pub(crate) shrink: bool,
+    pub(crate) use_graph: bool,
 }
 
 /// Single-sequence NemoChonk engine on one GB10.
@@ -1496,23 +1757,35 @@ pub struct NemoChonkCudaEngine {
     // Fields drop in this order: graphs, then the memory they use, then the context.
     /// Decode graphs: every key attended, and top-k selected.
     graphs: [GraphSlot; 2],
+    /// Verify graphs by row count, minus one, and then as above.
+    verify_graphs: Vec<[GraphSlot; 2]>,
     net: Net,
     planes: CachePlanes,
     state: Arena,
     _scratch: Arena,
-    _weights: Arena,
+    weights: Arc<Arena>,
     ctx: CudaContext,
     max_seq_len: usize,
     shrink: bool,
     use_graph: bool,
+    tracker: Option<Arc<VmmBudgetTracker>>,
+    model: NemoChonkConfig,
+    layout: NemoChonkKvLayout,
+    fingerprint: [u8; 32],
     pos: usize,
     /// A pass failed after it may have advanced the recurrent state.
     broken: bool,
+    /// The logits describe the token before `pos`.
+    predicted: bool,
+    /// Rows of a verify pass that waits for its commit.
+    unverified: Option<usize>,
+    /// Rows a restore announced, until it writes the recurrent state.
+    restoring: Option<usize>,
     /// The last logits row, once someone asked for it.
     host_logits: OnceLock<Vec<f32>>,
 }
 
-fn cuda(e: CudaError) -> String {
+pub(crate) fn cuda(e: CudaError) -> String {
     e.to_string()
 }
 
@@ -1528,8 +1801,20 @@ impl NemoChonkCudaEngine {
                 limit.unwrap_or(u64::MAX)
             ));
         }
+        let verify_rows = opts.verify_rows;
+        if verify_rows > MAX_VERIFY_ROWS {
+            return Err(format!(
+                "NemoChonk verify_rows {verify_rows} exceeds {MAX_VERIFY_ROWS}"
+            ));
+        }
+        let model = NemoChonkConfig::from_dir(model_dir)?;
+        let layout = NemoChonkKvLayout::from_config(&model, max_seq_len, false)?;
+        if [layout.kv_row_bytes, layout.idx_row_bytes] != cfg.cache_row_bytes() {
+            return Err("NemoChonk checkpoint layout and kernel cache rows differ".into());
+        }
         let store = Store::open(model_dir)?;
-        let planned = Parts::build(&store, &cfg, max_seq_len, true)?.bytes();
+        let planned = Parts::build(&store, &cfg, max_seq_len, verify_rows, true)?.bytes()
+            + opts.extra_resident_bytes;
 
         let device = CudaDevice::get(0).map_err(cuda)?;
         let ctx = CudaContext::primary(&device).map_err(cuda)?;
@@ -1558,63 +1843,97 @@ impl NemoChonkCudaEngine {
             }
         }
 
-        let kernels = NemoChonkKernels::load().map_err(cuda)?;
+        let kernels = Arc::new(NemoChonkKernels::load().map_err(cuda)?);
         let stream = CudaStream::new().map_err(cuda)?;
-        let mut parts = Parts::build(&store, &cfg, max_seq_len, false)?;
+        let mut parts = Parts::build(&store, &cfg, max_seq_len, verify_rows, false)?;
         upload(&store, std::mem::take(&mut parts.copies), &ctx)?;
         drop(store);
         parts.state.zero(&stream)?;
 
-        let planes = if paged {
-            let policy = VmmBudgetPolicy::from_guard_config(guard.config(), fixed);
-            let tracker = VmmBudgetTracker::new(policy).map_err(|e| e.to_string())?;
-            CachePlanes::Paged(BudgetedKvSlabs::new(planes, Arc::new(tracker))?)
-        } else {
-            let buffers = planes.into_iter().map(DeviceBuffer::alloc);
-            CachePlanes::Eager(buffers.collect::<Result<_, _>>().map_err(cuda)?)
-        };
+        let tracker = paged
+            .then(|| {
+                let policy = VmmBudgetPolicy::from_guard_config(guard.config(), fixed);
+                VmmBudgetTracker::new(policy).map(Arc::new)
+            })
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let planes = CachePlanes::new(planes, tracker.clone())?;
         let caches = planes.ptrs().as_chunks().0.to_vec();
         Ok(Self {
             graphs: [GraphSlot::Empty, GraphSlot::Empty],
+            verify_graphs: (0..verify_rows)
+                .map(|_| [GraphSlot::Empty, GraphSlot::Empty])
+                .collect(),
             net: Net {
-                kernels,
-                stream,
+                layers: Layers {
+                    kernels,
+                    stream,
+                    cfg,
+                    s: parts.s,
+                    caches,
+                },
                 embeddings: parts.embeddings,
                 output: parts.output,
                 readout: parts.readout,
                 blocks: parts.blocks,
-                s: parts.s,
-                caches,
+                verify: parts.verify,
                 d_tokens: DeviceBuffer::alloc(PREFILL_ROWS * 4).map_err(cuda)?,
                 d_pos: DeviceBuffer::alloc(4).map_err(cuda)?,
                 argmax_scratch: parts.argmax_scratch,
-                cfg,
             },
             planes,
             state: parts.state,
             _scratch: parts.scratch,
-            _weights: parts.weights,
+            weights: Arc::new(parts.weights),
             ctx,
             max_seq_len,
             shrink: opts.vmm_shrink || vmm_shrink_enabled_by_env(),
             use_graph: opts.use_cuda_graph,
+            tracker,
+            fingerprint: checkpoint_fingerprint(&model, false, false),
+            model,
+            layout,
             pos: 0,
             broken: false,
+            predicted: false,
+            unverified: None,
+            restoring: None,
             host_logits: OnceLock::new(),
         })
+    }
+
+    pub(crate) fn share(&self) -> TargetShare {
+        TargetShare {
+            kernels: self.net.layers.kernels.clone(),
+            weights: self.weights.clone(),
+            embeddings: self.net.embeddings,
+            output: self.net.output,
+            tracker: self.tracker.clone(),
+            max_seq_len: self.max_seq_len,
+            shrink: self.shrink,
+            use_graph: self.use_graph,
+        }
+    }
+
+    /// The parsed `params.json`.
+    pub fn config(&self) -> &NemoChonkConfig {
+        &self.model
     }
 
     /// Starts a new sequence.
     pub fn reset_caches(&mut self) -> Result<(), String> {
         self.ctx.set_current().map_err(cuda)?;
         self.pos = 0;
+        self.predicted = false;
+        self.unverified = None;
+        self.restoring = None;
         self.host_logits.take();
         // Until the zeroing below is known to have been enqueued.
         self.broken = true;
         // Cache rows need no clearing: nothing reads past the position.
-        self.state.zero(&self.net.stream)?;
-        if let (true, CachePlanes::Paged(slabs)) = (self.shrink, &mut self.planes) {
-            slabs.shrink_each(&vec![0; slabs.len()], &self.net.stream)?;
+        self.state.zero(&self.net.layers.stream)?;
+        if self.shrink {
+            self.planes.release(&self.net.layers.stream)?;
         }
         self.broken = false;
         Ok(())
@@ -1630,11 +1949,11 @@ impl NemoChonkCudaEngine {
     }
 
     pub fn vocab_size(&self) -> usize {
-        self.net.cfg.vocab
+        self.net.layers.cfg.vocab
     }
 
     pub fn dim(&self) -> usize {
-        self.net.cfg.dim
+        self.net.layers.cfg.dim
     }
 
     /// Appends `tokens` to the sequence and returns the greedy next token.
@@ -1646,7 +1965,12 @@ impl NemoChonkCudaEngine {
         let mut left = tokens.len();
         for chunk in tokens.chunks(PREFILL_ROWS) {
             left -= chunk.len();
-            self.run(chunk, left == 0, false)?;
+            let readout = if left == 0 {
+                Readout::Last
+            } else {
+                Readout::Nothing
+            };
+            self.run(chunk, readout)?;
         }
         self.download_argmax()
     }
@@ -1654,8 +1978,120 @@ impl NemoChonkCudaEngine {
     /// Appends one token and returns the greedy next token.
     pub fn decode_step(&mut self, token: u32) -> Result<u32, String> {
         self.begin(&[token])?;
-        self.run(&[token], true, self.use_graph)?;
+        self.run(&[token], Readout::Last)?;
         self.download_argmax()
+    }
+
+    /// [`Self::prefill`] for at most [`PREFILL_ROWS`] tokens, which also keeps the hidden
+    /// state of each ([`Self::hiddens_device_ptr`]). Returns the greedy next token if
+    /// `predict`, without which [`Self::logits`] is empty.
+    pub fn prefill_chunk(&mut self, tokens: &[u32], predict: bool) -> Result<Option<u32>, String> {
+        if tokens.is_empty() || tokens.len() > PREFILL_ROWS {
+            return Err(format!(
+                "a prefill chunk has 1..={PREFILL_ROWS} tokens, not {}",
+                tokens.len()
+            ));
+        }
+        self.begin(tokens)?;
+        self.run(tokens, Readout::Hiddens { predict })?;
+        predict.then(|| self.download_argmax()).transpose()
+    }
+
+    /// Runs `tokens` after the sequence without appending them and returns the FP32 logits
+    /// after each, which equal those of decoding them one by one bit for bit. Follow with
+    /// [`Self::commit_verified`]; until then only that, a reset, and reads are possible.
+    ///
+    /// Takes up to [`NemoChonkCudaOptions::verify_rows`] tokens.
+    pub fn forward_verify_batch(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, String> {
+        self.verify(tokens)?;
+        (0..tokens.len()).map(|r| self.verify_logits(r)).collect()
+    }
+
+    /// [`Self::forward_verify_batch`] that returns the greedy token after each, and leaves
+    /// the logits on the device for [`Self::verify_logits`].
+    pub fn forward_verify_greedy(&mut self, tokens: &[u32]) -> Result<Vec<u32>, String> {
+        self.verify(tokens)?;
+        let mut bytes = vec![0u8; tokens.len() * 8];
+        let (from, stream) = (self.net.verify.argmax, &self.net.layers.stream);
+        copy_from_device_on_stream(&mut bytes, from, stream).map_err(cuda)?;
+        let rows = bytes.as_chunks::<8>().0.iter();
+        Ok(rows
+            .map(|r| u32::from_le_bytes([r[0], r[1], r[2], r[3]]))
+            .collect())
+    }
+
+    /// Logits after token `row` of a verify pass that is not yet committed.
+    pub fn verify_logits(&self, row: usize) -> Result<Vec<f32>, String> {
+        if self.unverified.is_none_or(|rows| row >= rows) {
+            return Err(format!("no uncommitted verify row {row}"));
+        }
+        let bytes = row * self.net.layers.cfg.vocab * 4;
+        self.download_floats(self.net.verify.logits + bytes as u64)
+    }
+
+    /// Appends the first `accepted` tokens of the last verify pass to the sequence and drops
+    /// the others. The logits and the hidden state then describe the last accepted token; if
+    /// there is none, everything is as before the pass.
+    pub fn commit_verified(&mut self, accepted: usize) -> Result<(), String> {
+        let rows = self.unverified.ok_or("no verify pass to commit")?;
+        if accepted > rows {
+            return Err(format!(
+                "cannot commit {accepted} of {rows} verified tokens"
+            ));
+        }
+        self.ctx.set_current().map_err(cuda)?;
+        self.unverified = None;
+        self.broken = true;
+        let enqueued = self.keep_rows(rows, accepted);
+        self.net
+            .layers
+            .stream
+            .synchronize()
+            .and(enqueued)
+            .map_err(cuda)?;
+        self.broken = false;
+        if accepted > 0 {
+            self.pos += accepted;
+            self.predicted = true;
+            self.host_logits.take();
+        }
+        Ok(())
+    }
+
+    /// Enqueues the copies that make the live state that of the first `accepted` of `rows`.
+    fn keep_rows(&self, rows: usize, accepted: usize) -> Launch {
+        let l = &self.net.layers;
+        let (st, c, s) = (&l.stream, &l.cfg, &l.s);
+        if accepted < rows {
+            let (conv, state) = (conv_state_bytes(c.gdp), recurrent_state_bytes(c.gdp));
+            for block in &self.net.blocks {
+                if let Mixer::Gdp(gdp) = &block.mixer {
+                    let kept = |base: u64, bytes: usize| base + (accepted * bytes) as u64;
+                    copy_device_async(gdp.conv_state, kept(gdp.conv_snap, conv), conv, st)?;
+                    copy_device_async(gdp.state, kept(gdp.state_snap, state), state, st)?;
+                }
+            }
+        }
+        if let Some(last) = accepted.checked_sub(1) {
+            let hidden = bf16_at(s.hiddens, last * c.dim);
+            copy_device_async(s.hidden, hidden, c.dim * 2, st)?;
+            let row = c.vocab * 4;
+            let logits = self.net.verify.logits + (last * row) as u64;
+            copy_device_async(s.logits, logits, row, st)?;
+        }
+        Ok(())
+    }
+
+    fn verify(&mut self, tokens: &[u32]) -> Result<(), String> {
+        let most = self.verify_graphs.len();
+        if tokens.is_empty() || tokens.len() > most {
+            return Err(format!(
+                "a verify pass has 1..={most} tokens, not {}",
+                tokens.len()
+            ));
+        }
+        self.begin(tokens)?;
+        self.run(tokens, Readout::Verify)
     }
 
     /// Logits after the last token, or empty before the first. The first call after a step
@@ -1677,24 +2113,36 @@ impl NemoChonkCudaEngine {
         self.host_logits.get_mut().expect("just initialized")
     }
 
+    /// Whether [`Self::logits`] and [`Self::last_hidden_device_ptr`] describe the last token.
+    /// Not at the start of a sequence, nor right after a restore.
+    pub fn has_prediction(&self) -> bool {
+        self.predicted
+    }
+
     /// Device address of the last token's hidden state after the final norm, `[dim]` BF16.
     /// Valid until the next step.
     pub fn last_hidden_device_ptr(&self) -> u64 {
-        self.net.s.hidden
+        self.net.layers.s.hidden
+    }
+
+    /// Device address of the hidden states after the final norm of every token of the last
+    /// [`Self::prefill_chunk`] or verify pass, `[tokens, dim]` BF16.
+    pub fn hiddens_device_ptr(&self) -> u64 {
+        self.net.layers.s.hiddens
     }
 
     /// `(device address, bytes per token)` of each attention-cache plane: for every DSA layer
     /// in order, its FP8 KV rows and then its FP8 indexer rows. Only the first
     /// [`Self::pos`] rows are backed by memory and valid.
     pub fn kv_plane_ptrs(&self) -> Vec<(u64, usize)> {
-        let rows = self.net.cfg.cache_row_bytes();
+        let rows = self.net.layers.cfg.cache_row_bytes();
         let ptrs = self.planes.ptrs().into_iter();
         ptrs.zip(rows.into_iter().cycle()).collect()
     }
 
     /// Recurrent state of each Gated DeltaProduct layer, in order.
     pub fn gdp_state_ptrs(&self) -> Vec<GdpStatePtrs> {
-        let shape = self.net.cfg.gdp;
+        let shape = self.net.layers.cfg.gdp;
         let blocks = self.net.blocks.iter();
         blocks
             .filter_map(|b| match &b.mixer {
@@ -1716,10 +2164,21 @@ impl NemoChonkCudaEngine {
 
     /// Checks a request before anything changes, and backs the cache rows it will write.
     fn begin(&mut self, tokens: &[u32]) -> Result<(), String> {
-        if self.broken {
+        let end = self.check(tokens)?;
+        self.ctx.set_current().map_err(cuda)?;
+        let row_bytes = self.net.layers.cfg.cache_row_bytes();
+        self.planes.ensure(row_bytes, end, &self.net.layers.stream)
+    }
+
+    /// Whether `tokens` can be appended now, and the length of the sequence if they are.
+    pub(crate) fn check(&self, tokens: &[u32]) -> Result<usize, String> {
+        if self.broken || self.restoring.is_some() {
             return Err("NemoChonk state is invalid after a failed step; reset first".into());
         }
-        let vocab = self.net.cfg.vocab;
+        if self.unverified.is_some() {
+            return Err("a NemoChonk verify pass waits for its commit".into());
+        }
+        let vocab = self.net.layers.cfg.vocab;
         if let Some(token) = tokens.iter().find(|&&t| t as usize >= vocab) {
             return Err(format!(
                 "token {token} is outside the vocabulary of {vocab}"
@@ -1732,108 +2191,248 @@ impl NemoChonkCudaEngine {
                 self.max_seq_len
             ));
         }
-        self.ctx.set_current().map_err(cuda)?;
-        if let CachePlanes::Paged(slabs) = &mut self.planes {
-            let layers = slabs.len() / 2;
-            let needed = plane_bytes(self.net.cfg.cache_row_bytes(), layers, end);
-            slabs.ensure_each(&needed, &self.net.stream)?;
-        }
-        Ok(())
+        Ok(end)
     }
 
     /// Runs one pass and waits for it.
-    fn run(&mut self, tokens: &[u32], predict: bool, graph: bool) -> Result<(), String> {
-        let end = self.pos + tokens.len();
+    fn run(&mut self, tokens: &[u32], readout: Readout) -> Result<(), String> {
+        let (rows, verify) = (tokens.len(), readout == Readout::Verify);
+        let end = self.pos + rows;
+        // Prefill chunks vary too much in size to be worth a graph.
+        let graph = self.use_graph && (verify || (rows == 1 && readout == Readout::Last));
         let pass = Pass {
-            rows: tokens.len(),
+            rows,
+            pos: self.net.d_pos.as_device_ptr(),
             // A graph's grid must cover every later position too.
             keys: if graph { self.max_seq_len } else { end },
-            sparse: end > self.net.cfg.topk,
-            predict,
+            sparse: end > self.net.layers.cfg.topk,
+            readout,
         };
-        self.host_logits.take();
         self.broken = true;
         let ids: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
         let pos = (self.pos as i32).to_le_bytes();
         let enqueued = self.enqueue(&ids, &pos, pass, graph);
         // `ids` and `pos` must outlive the copies, so wait even after an error.
-        self.net.stream.synchronize().and(enqueued).map_err(cuda)?;
+        self.net
+            .layers
+            .stream
+            .synchronize()
+            .and(enqueued)
+            .map_err(cuda)?;
         self.broken = false;
+        if verify {
+            self.unverified = Some(rows);
+            return Ok(());
+        }
+        self.host_logits.take();
+        self.predicted = matches!(readout, Readout::Last | Readout::Hiddens { predict: true });
         self.pos = end;
         Ok(())
     }
 
     fn enqueue(&mut self, ids: &[u8], pos: &[u8], pass: Pass, graph: bool) -> Launch {
         let net = &mut self.net;
-        net.d_tokens.copy_from_host(ids, &net.stream)?;
-        net.d_pos.copy_from_host(pos, &net.stream)?;
+        net.d_tokens.copy_from_host(ids, &net.layers.stream)?;
+        net.d_pos.copy_from_host(pos, &net.layers.stream)?;
         let net = &self.net;
         if !graph {
             return net.forward(pass);
         }
-        let slot = &mut self.graphs[usize::from(pass.sparse)];
-        if matches!(slot, GraphSlot::Empty) {
-            *slot = match CudaGraphExec::capture(&net.stream, || net.forward(pass)) {
-                Ok(exec) => GraphSlot::Ready(exec),
-                Err(e) => {
-                    eprintln!("NemoChonk: CUDA graph capture failed, decoding eagerly: {e}");
-                    GraphSlot::Unavailable
-                }
-            };
-        }
-        if let GraphSlot::Ready(exec) = slot {
-            match exec.launch(&net.stream) {
-                Ok(()) => return Ok(()),
-                // Nothing was enqueued, so the eager pass below still starts clean.
-                Err(e) => {
-                    eprintln!("NemoChonk: CUDA graph launch failed, decoding eagerly: {e}");
-                    *slot = GraphSlot::Unavailable;
-                }
-            }
-        }
-        net.forward(pass)
+        let slots = match pass.readout {
+            Readout::Verify => &mut self.verify_graphs[pass.rows - 1],
+            _ => &mut self.graphs,
+        };
+        slots[usize::from(pass.sparse)].run(&net.layers.stream, || net.forward(pass))
     }
 
     fn download_argmax(&self) -> Result<u32, String> {
         let mut id = [0u8; 4];
-        copy_from_device_on_stream(&mut id, self.net.s.argmax, &self.net.stream).map_err(cuda)?;
+        copy_from_device_on_stream(&mut id, self.net.layers.s.argmax, &self.net.layers.stream)
+            .map_err(cuda)?;
         Ok(u32::from_le_bytes(id))
     }
 
     fn download_logits(&self) -> Result<Vec<f32>, String> {
-        if self.pos == 0 {
+        if !self.predicted {
             return Ok(Vec::new());
         }
-        self.ctx.set_current().map_err(cuda)?;
-        let mut bytes = vec![0u8; self.net.cfg.vocab * 4];
-        copy_from_device_on_stream(&mut bytes, self.net.s.logits, &self.net.stream)
-            .map_err(cuda)?;
-        Ok(bytes
-            .as_chunks()
-            .0
-            .iter()
-            .map(|&b| f32::from_le_bytes(b))
-            .collect())
+        self.download_floats(self.net.layers.s.logits)
     }
+
+    /// One FP32 logits row.
+    fn download_floats(&self, from: u64) -> Result<Vec<f32>, String> {
+        self.ctx.set_current().map_err(cuda)?;
+        download_f32(from, self.net.layers.cfg.vocab, &self.net.layers.stream)
+    }
+}
+
+pub(crate) fn download_f32(from: u64, n: usize, stream: &CudaStream) -> Result<Vec<f32>, String> {
+    let mut bytes = vec![0u8; n * 4];
+    copy_from_device_on_stream(&mut bytes, from, stream).map_err(cuda)?;
+    let values = bytes.as_chunks().0.iter();
+    Ok(values.map(|&b| f32::from_le_bytes(b)).collect())
+}
+
+/// Checkpoints and prefix snapshots of the target's state.
+///
+/// A restore is `commit_through(tokens)`, then the cache rows and [`Self::restore_gdp`] in
+/// either order. The engine moves to position `tokens` once the recurrent state is written,
+/// and refuses to run in between. The checkpoint holds no logits, so [`Self::logits`] is empty
+/// until the next step.
+impl NemoChonkStateDevice for NemoChonkCudaEngine {
+    fn layout(&self) -> &NemoChonkKvLayout {
+        &self.layout
+    }
+
+    fn fingerprint(&self) -> [u8; 32] {
+        self.fingerprint
+    }
+
+    fn commit_through(&mut self, token_count: usize) -> Result<(), String> {
+        if token_count > self.max_seq_len {
+            return Err(format!(
+                "sequence of {token_count} tokens exceeds max_seq_len {}",
+                self.max_seq_len
+            ));
+        }
+        self.ctx.set_current().map_err(cuda)?;
+        let row_bytes = self.net.layers.cfg.cache_row_bytes();
+        let stream = &self.net.layers.stream;
+        self.planes.ensure(row_bytes, token_count, stream)?;
+        stream.synchronize().map_err(cuda)?;
+        self.unverified = None;
+        self.restoring = Some(token_count);
+        Ok(())
+    }
+
+    fn mapped_tokens(&self) -> usize {
+        let row_bytes = self.net.layers.cfg.cache_row_bytes();
+        self.planes.mapped_rows(row_bytes, self.max_seq_len)
+    }
+
+    fn read_plane(
+        &self,
+        plane: usize,
+        start_token: usize,
+        tokens: usize,
+        dst: &mut [u8],
+    ) -> Result<(), String> {
+        let at = self.plane_range(plane, start_token, tokens, dst.len())?;
+        self.ctx.set_current().map_err(cuda)?;
+        copy_from_device_on_stream(dst, at, &self.net.layers.stream).map_err(cuda)
+    }
+
+    fn write_plane(
+        &mut self,
+        plane: usize,
+        start_token: usize,
+        tokens: usize,
+        src: &[u8],
+    ) -> Result<(), String> {
+        let at = self.plane_range(plane, start_token, tokens, src.len())?;
+        self.ctx.set_current().map_err(cuda)?;
+        copy_to_device_sync(at, src).map_err(|e| {
+            self.broken = true;
+            cuda(e)
+        })
+    }
+
+    fn snapshot_gdp(&self) -> Result<NemoChonkGdpSnapshot, String> {
+        if self.broken || self.unverified.is_some() {
+            return Err("the NemoChonk recurrent state is not at a token boundary".into());
+        }
+        self.ctx.set_current().map_err(cuda)?;
+        let mut snap = NemoChonkGdpSnapshot::zeroed(&self.layout);
+        let hosts = snap.conv.iter_mut().zip(&mut snap.ssm);
+        for (state, (conv, ssm)) in self.gdp_state_ptrs().iter().zip(hosts) {
+            let stream = &self.net.layers.stream;
+            copy_from_device_on_stream(conv, state.conv, stream).map_err(cuda)?;
+            copy_from_device_on_stream(ssm, state.recurrent, stream).map_err(cuda)?;
+        }
+        Ok(snap)
+    }
+
+    fn restore_gdp(&mut self, snap: &NemoChonkGdpSnapshot) -> Result<(), String> {
+        snap.check(&self.layout)?;
+        let pos = self
+            .restoring
+            .ok_or("a NemoChonk restore starts with commit_through")?;
+        self.ctx.set_current().map_err(cuda)?;
+        self.broken = true;
+        let hosts = snap.conv.iter().zip(&snap.ssm);
+        for (state, (conv, ssm)) in self.gdp_state_ptrs().iter().zip(hosts) {
+            copy_to_device_sync(state.conv, conv).map_err(cuda)?;
+            copy_to_device_sync(state.recurrent, ssm).map_err(cuda)?;
+        }
+        self.broken = false;
+        self.restoring = None;
+        self.predicted = false;
+        self.host_logits.take();
+        self.pos = pos;
+        Ok(())
+    }
+}
+
+impl NemoChonkCudaEngine {
+    /// Device address of backed rows `start ..` of a plane in the checkpoint layout: the KV
+    /// planes of all layers, then their indexer planes.
+    fn plane_range(
+        &self,
+        plane: usize,
+        start: usize,
+        tokens: usize,
+        bytes: usize,
+    ) -> Result<u64, String> {
+        let layers = self.layout.num_dsa;
+        let (layer, kind) = (plane % layers, plane / layers);
+        let caches = &self.net.layers.caches;
+        let base = caches.get(layer).and_then(|pair| pair.get(kind));
+        let base = base.ok_or_else(|| format!("NemoChonk plane {plane} is out of range"))?;
+        let row = self.net.layers.cfg.cache_row_bytes()[kind];
+        plane_rows_at(*base, row, (start, tokens), bytes, self.mapped_tokens())
+    }
+}
+
+/// Address of rows `start .. start + tokens`, which must be backed and take `bytes`.
+pub(crate) fn plane_rows_at(
+    base: u64,
+    row_bytes: usize,
+    (start, tokens): (usize, usize),
+    bytes: usize,
+    mapped: usize,
+) -> Result<u64, String> {
+    if bytes != tokens * row_bytes {
+        return Err(format!(
+            "NemoChonk plane rows take {} bytes, not {bytes}",
+            tokens * row_bytes
+        ));
+    }
+    if tokens > 0 && start + tokens > mapped {
+        return Err(format!(
+            "NemoChonk cache rows {start}..{} exceed the {mapped} backed ones",
+            start + tokens
+        ));
+    }
+    Ok(base + (start * row_bytes) as u64)
 }
 
 impl Drop for NemoChonkCudaEngine {
     fn drop(&mut self) {
         // The fields free device memory, so finish its users first. Nothing to do on failure.
         let _ = self.ctx.set_current();
-        let _ = self.net.stream.synchronize();
+        let _ = self.net.layers.stream.synchronize();
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::nemochonk_ref::{NemoChonkRefEngine, RefOptions};
     use serde_json::json;
     use std::path::PathBuf;
 
     /// The published model's dimensions.
-    fn full_params() -> Value {
+    pub(crate) fn full_params() -> Value {
         json!({
             "dim": 3072, "n_layers": 72, "head_dim": 256, "hidden_dim": 12288, "n_heads": 16,
             "n_kv_heads": 1, "norm_eps": 1e-5, "vocab_size": 262144, "nope": "nope",
@@ -1915,9 +2514,17 @@ mod tests {
         assert_eq!(plane_bytes([528, 132], 0, 10), Vec::<usize>::new());
     }
 
+    #[test]
+    fn nemochonk_plane_rows_stay_in_backed_memory() {
+        assert_eq!(plane_rows_at(1000, 132, (3, 2), 264, 5), Ok(1000 + 3 * 132));
+        assert_eq!(plane_rows_at(1000, 132, (9, 0), 0, 5), Ok(1000 + 9 * 132));
+        assert!(plane_rows_at(1000, 132, (4, 2), 264, 5).is_err());
+        assert!(plane_rows_at(1000, 132, (3, 2), 263, 5).is_err());
+    }
+
     // --- GPU ---
 
-    fn realdims_dir() -> PathBuf {
+    pub(crate) fn realdims_dir() -> PathBuf {
         let dir = std::env::var_os("NEMOCHONK_REALDIMS_DIR")
             .map_or_else(|| "/tmp/nemochonk-synth-realdims".into(), PathBuf::from);
         assert!(
@@ -1929,7 +2536,7 @@ mod tests {
         dir
     }
 
-    fn argmax(x: &[f32]) -> u32 {
+    pub(crate) fn argmax(x: &[f32]) -> u32 {
         let mut best = 0;
         for (i, &v) in x.iter().enumerate() {
             if v > x[best] {
@@ -1940,7 +2547,7 @@ mod tests {
     }
 
     /// Checks the cosine and returns the largest absolute difference.
-    fn compare(label: &str, got: &[f32], want: &[f32]) -> f32 {
+    pub(crate) fn compare(label: &str, got: &[f32], want: &[f32]) -> f32 {
         assert_eq!(got.len(), want.len(), "{label}: length");
         let (mut gw, mut gg, mut ww, mut worst) = (0f64, 0f64, 0f64, 0f32);
         for (&g, &w) in got.iter().zip(want) {
@@ -2020,7 +2627,7 @@ mod tests {
                 use_vmm_kv,
                 vmm_shrink: true,
                 use_cuda_graph,
-                max_mem_gb: None,
+                ..Default::default()
             };
             let mut engine = NemoChonkCudaEngine::load(&dir, opts).unwrap();
             assert!(engine.logits().is_empty());
@@ -2118,5 +2725,55 @@ mod tests {
         assert_eq!(engine.pos(), 16);
         engine.logits_mut()[0] = f32::INFINITY;
         assert_eq!(engine.logits()[0], f32::INFINITY);
+    }
+
+    /// A verify pass gives the logits of plain decoding, and any part of it can be kept, over
+    /// the attention's dense and sparse regimes and the switch between them.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_cuda_verify_equals_decoding_bitwise() {
+        for (use_cuda_graph, use_vmm_kv) in [(false, false), (true, true)] {
+            let load = || {
+                let opts = NemoChonkCudaOptions {
+                    max_seq_len: 1024,
+                    use_cuda_graph,
+                    use_vmm_kv,
+                    verify_rows: MAX_VERIFY_ROWS,
+                    ..Default::default()
+                };
+                NemoChonkCudaEngine::load(&realdims_dir(), opts).unwrap()
+            };
+            let (mut plain, mut spec) = (load(), load());
+            let vocab = plain.vocab_size() as u32;
+            for n in [2u32, 6, 30] {
+                for rows in 1..=MAX_VERIFY_ROWS {
+                    for kept in 0..=rows {
+                        let label = format!("graph={use_cuda_graph} n={n} rows={rows} kept={kept}");
+                        let prompt: Vec<u32> = (0..n).map(|i| (i * 29 + 3) % vocab).collect();
+                        let tokens: Vec<u32> =
+                            (0..rows as u32).map(|i| (i * 71 + 5) % vocab).collect();
+                        for engine in [&mut plain, &mut spec] {
+                            engine.reset_caches().unwrap();
+                            engine.prefill(&prompt).unwrap();
+                        }
+                        let before = spec.logits().to_vec();
+                        let got = spec.forward_verify_batch(&tokens).unwrap();
+                        assert!(spec.decode_step(1).is_err(), "{label}: uncommitted");
+                        for (token, got) in tokens[..kept].iter().zip(&got) {
+                            plain.decode_step(*token).unwrap();
+                            assert!(plain.logits() == got, "{label}: verify logits");
+                        }
+                        spec.commit_verified(kept).unwrap();
+                        assert_eq!(spec.pos(), plain.pos(), "{label}");
+                        let want = kept.checked_sub(1).map_or(&before, |last| &got[last]);
+                        assert!(spec.logits() == want, "{label}: committed logits");
+                        for token in [9, 2, 77] {
+                            assert_eq!(plain.decode_step(token), spec.decode_step(token));
+                            assert!(plain.logits() == spec.logits(), "{label}: continuation");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

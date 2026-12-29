@@ -14,7 +14,9 @@ pub mod muse_glimmer;
 pub mod nemochonk_cache;
 pub mod nemochonk_config;
 pub mod nemochonk_cuda;
+pub mod nemochonk_engine;
 pub mod nemochonk_kv;
+pub mod nemochonk_mtp;
 pub mod nemochonk_mxfp8;
 pub mod nemochonk_protocol;
 pub mod nemochonk_ref;
@@ -82,6 +84,9 @@ pub use nemochonk_config::{
     NemoChonkFfnKind, NemoChonkGdpConfig, NemoChonkInspect, NemoChonkMixerKind, NemoChonkMoeConfig,
     NemoChonkMtpConfig, NemoChonkQuantConfig, NemoChonkWeightBytes, NemoChonkWideResidualConfig,
 };
+pub use nemochonk_cuda::{NemoChonkCudaEngine, NemoChonkCudaOptions};
+pub use nemochonk_engine::{NemoChonkEngine, NemoChonkEngineOptions, NemoChonkMtpStats};
+pub use nemochonk_mtp::NemoChonkMtpDrafter;
 pub use nemochonk_protocol::{
     dumps_python, render_nemochonk_prompt_tokens, sampling_defaults, NemoChonkChatMessage, NemoChonkChatOptions,
     NemoChonkReasoningEffort, NemoChonkStreamEvent, NemoChonkStreamParser, NemoChonkToolCall,

@@ -1,0 +1,1022 @@
+//! NemoChonk's built-in sequential MTP drafter on CUDA.
+//!
+//! One shortcut-MoE layer over a single residual stream. It borrows the target's embeddings and
+//! LM head and brings its own sparse attention cache, BF16 keys and values plus an FP8 indexer.
+//!
+//! # Alignment
+//!
+//! The drafter is `MTP(tok[i + 1], h[i]) -> tok[i + 2]`, where `h[i]` is the target's hidden
+//! state after token `i` (after its final norm). Cache row `i` belongs to that pair, so once the
+//! target has consumed `n` tokens the drafter has `n - 1` rows: the pair of the last hidden state
+//! still lacks its token. That token is the anchor the target just chose, and it opens the next
+//! round:
+//!
+//! ```text
+//! target consumed tok[0..n]        rows 0..n-1 synced
+//! draft step 0   (anchor, h[n-1])  -> d1, m0     row n-1
+//! draft step 1   (d1, m0)          -> d2, m1     row n
+//! draft step 2   (d2, m1)          -> d3, m2     row n+1
+//! target verifies [anchor, d1, d2, d3] and commits a of them
+//! prefill_sync(committed tokens, their target hidden states)   rows 0..n-1+a synced
+//! ```
+//!
+//! Drafted rows after step 0 come from the drafter's own hidden states `m`, so
+//! [`NemoChonkMtpDrafter::prefill_sync`] drops them and writes the accepted pairs again from the
+//! target's. A cache row depends only on its own pair, not on the attention or the experts, so
+//! syncing a prompt costs a fusion and a projection per token.
+//!
+//! # Losslessness
+//!
+//! Drafts never decide a token. [`accepted_drafts`] keeps the drafts that the target would have
+//! chosen greedily; [`verify_row`] samples exactly from the target's distribution. Whatever the
+//! drafter's state, a wrong draft costs only time.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use bare_cuda::nemochonk_kernels::{DenseOut, ARGMAX_SCRATCH_BYTES};
+use bare_cuda::vmm::VmmSlabStats;
+use bare_cuda::{
+    copy_device_async, copy_from_device_on_stream, copy_to_device_sync, CudaContext, CudaDevice,
+    CudaStream, DeviceBuffer,
+};
+use bare_runtime::mem_guard::{HostMemInfo, MemoryGuard, MemoryGuardConfig};
+use bare_runtime::vmm_budget::plan_vmm_startup;
+
+use crate::nemochonk_cuda::{
+    bf16_at, cuda, download_f32, plane_bytes, plane_rows_at, read_json, upload, Arena, CachePlanes,
+    Config, CopyJob, Dsa, GraphSlot, Launch, Layers, Loader, Moe, NemoChonkCudaEngine, Pass,
+    Readout, Scratch, Store, MAX_VERIFY_ROWS, PREFILL_ROWS,
+};
+use crate::sampling::{Rng, TargetProbs};
+
+/// Most tokens per draft: a verify pass also holds the anchor.
+pub const MAX_DRAFT_DEPTH: usize = MAX_VERIFY_ROWS - 1;
+
+/// How many leading drafts the target agrees with. `greedy[i]` is its choice after the anchor
+/// and `drafts[..i]`, so `greedy[accepted]` is its own next token.
+pub fn accepted_drafts(drafts: &[u32], greedy: &[u32]) -> usize {
+    drafts
+        .iter()
+        .zip(greedy)
+        .take_while(|(draft, choice)| draft == choice)
+        .count()
+}
+
+/// The token after one verified row, distributed exactly as the target's `p`.
+///
+/// Drafts are the drafter's argmax, a proposal with all its mass on one token. Speculative
+/// rejection sampling (Leviathan et al., Chen et al.) then accepts the draft with probability
+/// `p(draft)` and otherwise samples `p` without it. The caller goes on to the next row only if
+/// this returns the draft.
+pub fn verify_row(p: TargetProbs<'_>, draft: Option<u32>, rng: &mut Rng) -> u32 {
+    match draft {
+        Some(draft) => p.sample_fixed(draft, rng),
+        None => p.sample(rng),
+    }
+}
+
+/// The drafter's own tensors.
+struct Weights {
+    norm_e: u64,
+    norm_h: u64,
+    linear: u64,
+    attention_norm: u64,
+    shortcut_norm: u64,
+    ffn_norm: u64,
+    dsa: Dsa,
+    moe: Moe,
+    norm: u64,
+}
+
+impl Weights {
+    fn load(l: &mut Loader, c: &Config) -> Result<Self, String> {
+        let (top, layer) = ([String::new()], ["mtp_layers.0.".to_string()]);
+        let norm = |l: &mut Loader, at: &[String], name: &str| {
+            l.floats(at, &[(&format!("{name}.weight"), &[c.dim])])
+        };
+        Ok(Self {
+            norm_e: norm(l, &top, "mtp_norm_e")?,
+            norm_h: norm(l, &top, "mtp_norm_h")?,
+            linear: l.matrix(&top, 2 * c.dim, &[("mtp_linear", c.dim)])?,
+            attention_norm: norm(l, &layer, "attention_norm")?,
+            shortcut_norm: norm(l, &layer, "shortcut_moe_pre_norm")?,
+            ffn_norm: norm(l, &layer, "ffn_norm")?,
+            dsa: Dsa::load(l, &layer, 0, c)?,
+            moe: Moe::load(l, &layer, c)?,
+            norm: norm(l, &top, "mtp_norm")?,
+        })
+    }
+}
+
+/// Activations and inputs outside the shared layers. `rows` is up to [`PREFILL_ROWS`].
+struct Io {
+    /// `[rows]` u32.
+    tokens: u64,
+    /// `[MAX_DRAFT_DEPTH]` i32: the position of each draft step.
+    pos: u64,
+    /// `[rows, 2 dim]`: normalized embedding and hidden state.
+    fused: u64,
+    /// `[rows, dim]`: the residual stream.
+    residual: u64,
+    /// `[rows, dim]`.
+    attention_in: u64,
+    /// `[rows, ld_cached]`: key, value and indexer key.
+    cached: u64,
+    ld_cached: usize,
+    /// `[rows, index_dim]`.
+    index_k: u64,
+    /// `[dim]`: the target hidden state that starts a draft.
+    hidden_in: u64,
+    /// `[MAX_DRAFT_DEPTH]` of `{ i32 id, f32 max }`.
+    drafts: u64,
+    /// `[dim]`: the target's hidden state after the last synced token; zero if unknown.
+    carry: u64,
+    argmax_scratch: u64,
+}
+
+struct Parts {
+    weights: Arena,
+    copies: Vec<CopyJob>,
+    /// Starts zeroed: the carry and the argmax scratch.
+    state: Arena,
+    scratch: Arena,
+    w: Weights,
+    s: Scratch,
+    io: Io,
+}
+
+impl Parts {
+    /// With `dry`, checks every tensor and measures the arenas without touching the device.
+    fn build(store: &Store, c: &Config, max_seq_len: usize, dry: bool) -> Result<Self, String> {
+        let mut l = Loader {
+            store,
+            arena: Arena::new(dry),
+            copies: Vec::new(),
+        };
+        let w = Weights::load(&mut l, c)?;
+        let (mut state, mut a) = (Arena::new(dry), Arena::new(dry));
+        let rows = PREFILL_ROWS.min(max_seq_len);
+        let ld_cached = (2 * c.head_dim + c.index_dim).next_multiple_of(8);
+        Ok(Self {
+            io: Io {
+                tokens: a.alloc(rows * 4)?,
+                pos: a.alloc(MAX_DRAFT_DEPTH * 4)?,
+                fused: a.alloc(rows * 2 * c.dim * 2)?,
+                residual: a.alloc(rows * c.dim * 2)?,
+                attention_in: a.alloc(rows * c.dim * 2)?,
+                cached: a.alloc(rows * ld_cached * 2)?,
+                ld_cached,
+                index_k: a.alloc(rows * c.index_dim * 2)?,
+                hidden_in: a.alloc(c.dim * 2)?,
+                drafts: a.alloc(MAX_DRAFT_DEPTH * 8)?,
+                carry: state.alloc(c.dim * 2)?,
+                argmax_scratch: state.alloc(ARGMAX_SCRATCH_BYTES)?,
+            },
+            s: Scratch::new(&mut a, c, 1, max_seq_len)?,
+            weights: l.arena,
+            copies: l.copies,
+            state,
+            scratch: a,
+            w,
+        })
+    }
+
+    fn bytes(&self) -> u64 {
+        self.weights.bytes + self.state.bytes + self.scratch.bytes
+    }
+}
+
+/// A shortlist as `(device address, tokens)`.
+type Shortlist = Option<(u64, usize)>;
+
+fn empty_graphs() -> Vec<[GraphSlot; 2]> {
+    (0..MAX_DRAFT_DEPTH)
+        .map(|_| [GraphSlot::Empty, GraphSlot::Empty])
+        .collect()
+}
+
+/// The launches of the drafter, apart from its sequence state so that graphs can borrow both.
+struct Net {
+    layers: Layers,
+    w: Weights,
+    io: Io,
+    embeddings: u64,
+    output: u64,
+}
+
+impl Net {
+    /// Residual stream of `rows` pairs from row `row0`: `residual = linear([e | h])`.
+    fn fuse(&self, (row0, rows): (usize, usize), tokens: u64, hiddens: u64) -> Launch {
+        let (l, w, io) = (&self.layers, &self.w, &self.io);
+        let dim = l.cfg.dim;
+        let fused = bf16_at(io.fused, row0 * 2 * dim);
+        l.kernels.mtp_concat_norm(
+            &l.stream,
+            tokens,
+            self.embeddings,
+            hiddens,
+            (w.norm_e, w.norm_h),
+            fused,
+            rows,
+            dim,
+            l.cfg.eps,
+        )
+    }
+
+    fn norm(&self, rows: usize, weight: u64, out: u64) -> Launch {
+        let (l, dim) = (&self.layers, self.layers.cfg.dim);
+        let (x, y) = ((self.io.residual, dim), (out, dim));
+        l.kernels
+            .rmsnorm(&l.stream, x, weight, y, rows, dim, l.cfg.eps)
+    }
+
+    fn project(&self, rows: usize) -> Launch {
+        let (l, io, dim) = (&self.layers, &self.io, self.layers.cfg.dim);
+        let shape = (dim, 2 * dim);
+        l.dense(
+            rows,
+            io.fused,
+            self.w.linear,
+            shape,
+            io.residual,
+            DenseOut::Bf16,
+        )
+    }
+
+    /// `depth` chained steps. Depends only on its arguments, so it can be captured.
+    fn draft(&self, depth: usize, keys: usize, sparse: bool, shortlist: Shortlist) -> Launch {
+        let (l, w, io) = (&self.layers, &self.w, &self.io);
+        let (k, st, c, s) = (&l.kernels, &l.stream, &l.cfg, &l.s);
+        let add = |update, norm, out| {
+            k.mtp_single_add_rmsnorm(st, io.residual, update, norm, out, 1, c.dim, c.eps)
+        };
+        let draft = |step: usize| io.drafts + 8 * step as u64;
+        for step in 0..depth {
+            let (token, hidden) = match step {
+                0 => (io.tokens, io.hidden_in),
+                _ => (draft(step - 1), s.hidden),
+            };
+            self.fuse((0, 1), token, hidden)?;
+            self.project(1)?;
+            self.norm(1, w.shortcut_norm, s.shortcut_in)?;
+            self.norm(1, w.attention_norm, s.mixer_in)?;
+            let pass = Pass {
+                rows: 1,
+                pos: io.pos + 4 * step as u64,
+                keys,
+                sparse,
+                readout: Readout::Nothing,
+            };
+            l.dsa(&w.dsa, pass)?;
+            add((s.mixer_out, 0), w.ffn_norm, s.ffn_in)?;
+            l.routed(&w.moe, 1)?;
+            l.mlp(&w.moe.shared, 1)?;
+            add((s.routed, s.ffn_out), w.norm, s.hidden)?;
+            let (ids, n) = match shortlist {
+                Some((ids, n)) => {
+                    k.lm_head_shortlist(st, s.hidden, self.output, ids, s.logits, n, c.dim)?;
+                    (ids, n)
+                }
+                None => {
+                    let shape = (c.vocab, c.dim);
+                    l.dense(1, s.hidden, self.output, shape, s.logits, DenseOut::F32)?;
+                    (0, c.vocab)
+                }
+            };
+            k.argmax_mapped(st, s.logits, n, ids, io.argmax_scratch, draft(step))?;
+        }
+        Ok(())
+    }
+
+    /// Writes the cache rows of `rows` pairs whose fusion inputs are ready.
+    fn write_cache(&self, rows: usize) -> Launch {
+        let (l, w, io) = (&self.layers, &self.w, &self.io);
+        let (k, st, c) = (&l.kernels, &l.stream, &l.cfg);
+        self.project(rows)?;
+        self.norm(rows, w.attention_norm, io.attention_in)?;
+        // The rows of the joint projection between the queries and the indexer weights.
+        let weight = bf16_at(w.dsa.proj, c.query_dim() * c.dim);
+        let ld = io.ld_cached;
+        k.dense(
+            st,
+            (io.attention_in, c.dim),
+            weight,
+            (io.cached, ld),
+            rows,
+            2 * c.head_dim + c.index_dim,
+            c.dim,
+            DenseOut::Bf16,
+        )?;
+        let values = bf16_at(io.cached, c.head_dim);
+        let index_keys = bf16_at(values, c.head_dim);
+        l.write_kv((io.cached, values, ld), w.dsa.cache, io.pos, rows)?;
+        let (weight, bias) = w.dsa.k_norm;
+        let normed = (io.index_k, c.index_dim);
+        let from = (index_keys, ld);
+        k.layernorm(
+            st,
+            from,
+            weight,
+            bias,
+            normed,
+            rows,
+            c.index_dim,
+            c.index_eps,
+        )?;
+        let [_, index] = l.caches[w.dsa.cache];
+        k.indexer_k_write(st, normed, index, io.pos, rows, c.index_dim)
+    }
+}
+
+/// NemoChonk's MTP drafter, bound to one target engine's weights.
+pub struct NemoChonkMtpDrafter {
+    // Fields drop in this order: graphs, then the memory they use, then the context.
+    /// By depth, minus one: every key attended, and top-k selected.
+    graphs: Vec<[GraphSlot; 2]>,
+    /// The shortlist the graphs were captured with.
+    graph_shortlist: Shortlist,
+    net: Net,
+    planes: CachePlanes,
+    state: Arena,
+    _scratch: Arena,
+    _weights: Arena,
+    _target: Arc<Arena>,
+    ctx: CudaContext,
+    depth: usize,
+    max_seq_len: usize,
+    shrink: bool,
+    use_graph: bool,
+    /// Tokens of the target's sequence it has been shown.
+    seen: usize,
+    /// Cache rows, drafted ones included.
+    pos: usize,
+    /// A pass failed.
+    broken: bool,
+}
+
+impl NemoChonkMtpDrafter {
+    /// Device memory that [`Self::load`] will take, without touching the device. `paged` caches
+    /// are not counted: they grow with the sequence.
+    pub fn planned_bytes(model_dir: &Path, max_seq_len: usize, paged: bool) -> Result<u64, String> {
+        let (cfg, _) = Config::parse_mtp(&read_json(&model_dir.join("params.json"))?)?;
+        let parts = Parts::build(&Store::open(model_dir)?, &cfg, max_seq_len, true)?;
+        let planes = plane_bytes(cfg.cache_row_bytes(), 1, max_seq_len);
+        let eager = if paged { 0 } else { planes.iter().sum() };
+        Ok(parts.bytes() + eager as u64)
+    }
+
+    /// Loads the drafter of the checkpoint `target` came from. It keeps the target's weights
+    /// alive and follows its context length, cache paging, and graph options.
+    pub fn load(model_dir: &Path, target: &NemoChonkCudaEngine) -> Result<Self, String> {
+        let share = target.share();
+        let max_seq_len = share.max_seq_len;
+        let (cfg, depth) = Config::parse_mtp(&read_json(&model_dir.join("params.json"))?)?;
+        if (cfg.dim, cfg.vocab) != (target.dim(), target.vocab_size()) {
+            return Err("the MTP drafter and the target are from different models".into());
+        }
+        let planned = Self::planned_bytes(model_dir, max_seq_len, share.tracker.is_some())?;
+        let host = HostMemInfo::read_proc_meminfo().map_err(|e| e.to_string())?;
+        let guard = MemoryGuard::new(MemoryGuardConfig {
+            max_mem_bytes: None,
+            os_reserve_bytes: None,
+        });
+        plan_vmm_startup(&guard, &host, planned, 0, 0)
+            .map_err(|e| format!("NemoChonk MTP memory budget: {e}"))?;
+
+        let device = CudaDevice::get(0).map_err(cuda)?;
+        let ctx = CudaContext::primary(&device).map_err(cuda)?;
+        ctx.set_current().map_err(cuda)?;
+        let stream = CudaStream::new().map_err(cuda)?;
+        let store = Store::open(model_dir)?;
+        let mut parts = Parts::build(&store, &cfg, max_seq_len, false)?;
+        upload(&store, std::mem::take(&mut parts.copies), &ctx)?;
+        parts.state.zero(&stream)?;
+        stream.synchronize().map_err(cuda)?;
+        let planes = plane_bytes(cfg.cache_row_bytes(), 1, max_seq_len);
+        let planes = CachePlanes::new(planes, share.tracker)?;
+        Ok(Self {
+            graphs: empty_graphs(),
+            graph_shortlist: None,
+            net: Net {
+                layers: Layers {
+                    kernels: share.kernels,
+                    stream,
+                    cfg,
+                    s: parts.s,
+                    caches: planes.ptrs().as_chunks().0.to_vec(),
+                },
+                w: parts.w,
+                io: parts.io,
+                embeddings: share.embeddings,
+                output: share.output,
+            },
+            planes,
+            state: parts.state,
+            _scratch: parts.scratch,
+            _weights: parts.weights,
+            _target: share.weights,
+            ctx,
+            depth,
+            max_seq_len,
+            shrink: share.shrink,
+            use_graph: share.use_graph,
+            seen: 0,
+            pos: 0,
+            broken: false,
+        })
+    }
+
+    /// Tokens per draft the checkpoint was trained for.
+    pub fn trained_depth(&self) -> usize {
+        self.depth
+    }
+
+    /// Cache rows, including those of drafts that were not rewound.
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
+    /// Cache rows that hold pairs of the target's sequence.
+    pub fn synced_pos(&self) -> usize {
+        self.seen.saturating_sub(1)
+    }
+
+    pub fn vmm_stats(&self) -> VmmSlabStats {
+        self.planes.stats()
+    }
+
+    /// Hidden state after the last draft step, `[dim]` BF16. Feeds the step after it.
+    pub fn last_hidden_device_ptr(&self) -> u64 {
+        self.net.layers.s.hidden
+    }
+
+    /// FP32 logits of the last draft step over the whole vocabulary. Not meaningful after a
+    /// draft from a shortlist.
+    pub fn logits(&self) -> Result<Vec<f32>, String> {
+        self.ctx.set_current().map_err(cuda)?;
+        let l = &self.net.layers;
+        download_f32(l.s.logits, l.cfg.vocab, &l.stream)
+    }
+
+    /// Uploads a shortlist for [`Self::draft_chain`]. Tokens must ascend.
+    pub fn upload_shortlist(&self, ids: &[u32]) -> Result<DeviceBuffer, String> {
+        check_shortlist(ids, self.net.layers.cfg.vocab)?;
+        self.ctx.set_current().map_err(cuda)?;
+        let buffer = DeviceBuffer::alloc(ids.len() * 4).map_err(cuda)?;
+        let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+        copy_to_device_sync(buffer.as_device_ptr(), &bytes).map_err(cuda)?;
+        Ok(buffer)
+    }
+
+    /// Drafts `depth` tokens after `anchor_token`, which the target chose from the hidden state
+    /// at `target_hidden_ptr` (`[dim]` BF16 on the device), and appends `depth` cache rows.
+    ///
+    /// `shortlist_ids`, from [`Self::upload_shortlist`], limits the drafts to those tokens and
+    /// the LM head to their rows.
+    pub fn draft_chain(
+        &mut self,
+        anchor_token: u32,
+        target_hidden_ptr: u64,
+        depth: usize,
+        shortlist_ids: Option<&DeviceBuffer>,
+    ) -> Result<Vec<u32>, String> {
+        self.check(&[anchor_token])?;
+        if depth == 0 || depth > MAX_DRAFT_DEPTH {
+            return Err(format!(
+                "a draft has 1..={MAX_DRAFT_DEPTH} tokens, not {depth}"
+            ));
+        }
+        self.map_rows(self.pos + depth)?;
+        let shortlist = shortlist_ids.map(|ids| (ids.as_device_ptr(), ids.len_bytes() / 4));
+        if shortlist != self.graph_shortlist {
+            self.graphs = empty_graphs();
+            self.graph_shortlist = shortlist;
+        }
+        let pos: Vec<u8> = (self.pos..self.pos + depth)
+            .flat_map(|p| (p as i32).to_le_bytes())
+            .collect();
+        self.broken = true;
+        let end = self.pos + depth;
+        let enqueued = self.enqueue_draft(anchor_token, &pos, target_hidden_ptr, depth, shortlist);
+        let stream = &self.net.layers.stream;
+        stream.synchronize().map_err(cuda).and(enqueued)?;
+        let mut bytes = vec![0u8; depth * 8];
+        copy_from_device_on_stream(&mut bytes, self.net.io.drafts, stream).map_err(cuda)?;
+        self.broken = false;
+        self.pos = end;
+        let drafts = bytes.as_chunks::<8>().0.iter();
+        Ok(drafts
+            .map(|d| u32::from_le_bytes([d[0], d[1], d[2], d[3]]))
+            .collect())
+    }
+
+    fn enqueue_draft(
+        &mut self,
+        anchor: u32,
+        pos: &[u8],
+        hidden: u64,
+        depth: usize,
+        shortlist: Shortlist,
+    ) -> Result<(), String> {
+        let (net, end) = (&self.net, self.pos + depth);
+        let (st, c) = (&net.layers.stream, &net.layers.cfg);
+        copy_to_device_sync(net.io.tokens, &anchor.to_le_bytes()).map_err(cuda)?;
+        copy_to_device_sync(net.io.pos, pos).map_err(cuda)?;
+        copy_device_async(net.io.hidden_in, hidden, c.dim * 2, st).map_err(cuda)?;
+        let sparse = end > c.topk;
+        // A graph's grid must cover every later position too.
+        let keys = if self.use_graph {
+            self.max_seq_len
+        } else {
+            end
+        };
+        let pass = || net.draft(depth, keys, sparse, shortlist);
+        if self.use_graph {
+            self.graphs[depth - 1][usize::from(sparse)].run(st, pass)
+        } else {
+            pass()
+        }
+        .map_err(cuda)
+    }
+
+    /// Shows the drafter tokens the target has appended to its sequence, with the target's
+    /// hidden state after each at `target_hiddens` (`[tokens, dim]` BF16 on the device).
+    ///
+    /// Every appended token must be shown once and in order: prompt chunks, single decode steps,
+    /// and the committed part of a verify pass. Rows drafted since the last call are dropped.
+    pub fn prefill_sync(&mut self, tokens: &[u32], target_hiddens: u64) -> Result<(), String> {
+        self.check(tokens)?;
+        self.pos = self.synced_pos();
+        self.map_rows(self.seen + tokens.len())?;
+        for (i, chunk) in tokens.chunks(PREFILL_ROWS).enumerate() {
+            let hiddens = bf16_at(target_hiddens, i * PREFILL_ROWS * self.net.layers.cfg.dim);
+            self.broken = true;
+            let enqueued = self.enqueue_sync(chunk, hiddens);
+            let stream = &self.net.layers.stream;
+            stream.synchronize().map_err(cuda).and(enqueued)?;
+            self.broken = false;
+            self.seen += chunk.len();
+            self.pos = self.synced_pos();
+        }
+        Ok(())
+    }
+
+    fn enqueue_sync(&self, tokens: &[u32], hiddens: u64) -> Result<(), String> {
+        let (net, io, dim) = (&self.net, &self.net.io, self.net.layers.cfg.dim);
+        // The first token of a sequence has no hidden state before it, hence no row.
+        let paired = if self.seen == 0 { &tokens[1..] } else { tokens };
+        let ids: Vec<u8> = paired.iter().flat_map(|t| t.to_le_bytes()).collect();
+        copy_to_device_sync(io.tokens, &ids).map_err(cuda)?;
+        copy_to_device_sync(io.pos, &(self.pos as i32).to_le_bytes()).map_err(cuda)?;
+        let rows = paired.len();
+        let enqueue = || -> Launch {
+            if rows > 0 {
+                let carried = usize::from(self.seen > 0);
+                net.fuse((0, carried), io.tokens, io.carry)?;
+                let rest = io.tokens + 4 * carried as u64;
+                net.fuse((carried, rows - carried), rest, hiddens)?;
+                net.write_cache(rows)?;
+            }
+            let last = bf16_at(hiddens, (tokens.len() - 1) * dim);
+            copy_device_async(io.carry, last, dim * 2, &net.layers.stream)
+        };
+        enqueue().map_err(cuda)
+    }
+
+    /// Drops the cache rows from `new_pos` on. Dropping rows of the target's sequence, not just
+    /// drafts, also forgets the hidden state that the next pair needs; that row is then made
+    /// from its token alone.
+    pub fn rewind(&mut self, new_pos: usize) -> Result<(), String> {
+        if new_pos > self.pos {
+            return Err(format!(
+                "cannot rewind the MTP cache from {} to {new_pos} rows",
+                self.pos
+            ));
+        }
+        if new_pos < self.synced_pos() {
+            self.forget_carry()?;
+            self.seen = new_pos + 1;
+        }
+        self.pos = new_pos;
+        Ok(())
+    }
+
+    /// Starts a new sequence.
+    pub fn reset(&mut self) -> Result<(), String> {
+        self.broken = true;
+        self.forget_carry()?;
+        (self.seen, self.pos) = (0, 0);
+        if self.shrink {
+            self.planes.release(&self.net.layers.stream)?;
+        }
+        self.broken = false;
+        Ok(())
+    }
+
+    /// Continues a sequence of `tokens` whose cache rows were just written by a restore. A
+    /// checkpoint does not hold the target's last hidden state, so the next row is made from
+    /// its token alone.
+    pub(crate) fn resume(&mut self, tokens: usize) -> Result<(), String> {
+        self.broken = true;
+        self.forget_carry()?;
+        self.seen = tokens;
+        self.pos = self.synced_pos();
+        self.broken = false;
+        Ok(())
+    }
+
+    fn forget_carry(&mut self) -> Result<(), String> {
+        self.ctx.set_current().map_err(cuda)?;
+        self.state.zero(&self.net.layers.stream)?;
+        self.net.layers.stream.synchronize().map_err(cuda)
+    }
+
+    /// Backs the first `rows` cache rows with memory.
+    pub(crate) fn map_rows(&mut self, rows: usize) -> Result<(), String> {
+        if rows > self.max_seq_len {
+            return Err(format!(
+                "MTP cache of {rows} rows exceeds max_seq_len {}",
+                self.max_seq_len
+            ));
+        }
+        self.ctx.set_current().map_err(cuda)?;
+        let l = &self.net.layers;
+        self.planes
+            .ensure(l.cfg.cache_row_bytes(), rows, &l.stream)?;
+        l.stream.synchronize().map_err(cuda)
+    }
+
+    /// Makes the cache readable for `tokens` tokens of the target's sequence. The last row still
+    /// lacks its token, but a checkpoint may keep it for good as part of a full page, so it
+    /// becomes a zero key and value.
+    pub(crate) fn prepare_save(&mut self, tokens: usize) -> Result<(), String> {
+        self.map_rows(tokens)?;
+        let Some(last) = tokens.checked_sub(1) else {
+            return Ok(());
+        };
+        for (plane, bytes) in self
+            .net
+            .layers
+            .cfg
+            .cache_row_bytes()
+            .into_iter()
+            .enumerate()
+        {
+            self.write_plane(plane, (last, 1), &vec![0; bytes])?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn mapped_rows(&self) -> usize {
+        let row_bytes = self.net.layers.cfg.cache_row_bytes();
+        self.planes.mapped_rows(row_bytes, self.max_seq_len)
+    }
+
+    /// Reads rows `(start, count)` of the KV plane (0) or the indexer plane (1).
+    pub(crate) fn read_plane(
+        &self,
+        plane: usize,
+        rows: (usize, usize),
+        dst: &mut [u8],
+    ) -> Result<(), String> {
+        let at = self.rows_at(plane, rows, dst.len())?;
+        self.ctx.set_current().map_err(cuda)?;
+        copy_from_device_on_stream(dst, at, &self.net.layers.stream).map_err(cuda)
+    }
+
+    pub(crate) fn write_plane(
+        &mut self,
+        plane: usize,
+        rows: (usize, usize),
+        src: &[u8],
+    ) -> Result<(), String> {
+        let at = self.rows_at(plane, rows, src.len())?;
+        self.ctx.set_current().map_err(cuda)?;
+        copy_to_device_sync(at, src).map_err(cuda)
+    }
+
+    fn rows_at(&self, plane: usize, rows: (usize, usize), bytes: usize) -> Result<u64, String> {
+        let l = &self.net.layers;
+        let row_bytes = l.cfg.cache_row_bytes();
+        let base = l.caches[0].get(plane).ok_or("invalid MTP cache plane")?;
+        plane_rows_at(*base, row_bytes[plane], rows, bytes, self.mapped_rows())
+    }
+
+    fn check(&self, tokens: &[u32]) -> Result<(), String> {
+        if self.broken {
+            return Err("MTP state is invalid after a failed step; reset first".into());
+        }
+        if tokens.is_empty() {
+            return Err("the MTP drafter needs at least one token".into());
+        }
+        let vocab = self.net.layers.cfg.vocab;
+        match tokens.iter().find(|&&t| t as usize >= vocab) {
+            Some(t) => Err(format!("token {t} is outside the vocabulary of {vocab}")),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for NemoChonkMtpDrafter {
+    fn drop(&mut self) {
+        // The fields free device memory, so finish its users first. Nothing to do on failure.
+        let _ = self.ctx.set_current();
+        let _ = self.net.layers.stream.synchronize();
+    }
+}
+
+/// The kernel reads the head at these rows unchecked, and ties go to the first.
+fn check_shortlist(ids: &[u32], vocab: usize) -> Result<(), String> {
+    if ids.is_empty() || !ids.is_sorted_by(|a, b| a < b) {
+        return Err("a draft shortlist holds ascending, distinct tokens".into());
+    }
+    match ids.last() {
+        Some(&last) if last as usize >= vocab => Err(format!(
+            "shortlist token {last} is outside the vocabulary of {vocab}"
+        )),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model_engine::BareModelEngine;
+    use crate::nemochonk_cuda::tests::{argmax, compare, full_params, realdims_dir};
+    use crate::nemochonk_cuda::NemoChonkCudaOptions;
+    use crate::nemochonk_engine::tests::synth_tokenizer;
+    use crate::nemochonk_engine::{NemoChonkEngine, NemoChonkEngineOptions};
+    use crate::nemochonk_ref::{bf16_round, NemoChonkRefEngine, RefOptions};
+    use serde_json::json;
+
+    #[test]
+    fn nemochonk_accepts_drafts_up_to_the_first_mismatch() {
+        assert_eq!(accepted_drafts(&[5, 6, 7], &[5, 6, 7, 8]), 3);
+        assert_eq!(accepted_drafts(&[5, 9, 7], &[5, 6, 7, 8]), 1);
+        assert_eq!(accepted_drafts(&[9, 6, 7], &[5, 6, 7, 8]), 0);
+        assert_eq!(accepted_drafts(&[], &[5]), 0);
+    }
+
+    /// Whatever is drafted, tokens follow the target's distribution, and a draft is accepted
+    /// with the probability the target gives it.
+    #[test]
+    fn nemochonk_verify_row_samples_the_target_distribution() {
+        let p = [0.5f32, 0.0, 0.2, 0.3];
+        let n = 200_000;
+        for draft in [None, Some(0), Some(1), Some(2), Some(3)] {
+            let mut rng = Rng::from_seed(Some(7));
+            let mut counts = [0u32; 4];
+            for _ in 0..n {
+                counts[verify_row(TargetProbs::Dense(&p), draft, &mut rng) as usize] += 1;
+            }
+            assert_eq!(counts[1], 0, "draft {draft:?}");
+            for (count, want) in counts.iter().zip(p) {
+                let got = *count as f32 / n as f32;
+                // Over five standard deviations.
+                assert!(
+                    (got - want).abs() < 0.006,
+                    "draft {draft:?}: {got} for {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nemochonk_shortlists_are_checked() {
+        assert!(check_shortlist(&[0, 3, 9], 10).is_ok());
+        for bad in [&[][..], &[3, 3], &[4, 3], &[3, 10]] {
+            assert!(check_shortlist(bad, 10).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn nemochonk_mtp_config_overrides_the_attention_only() {
+        let mut params = full_params();
+        assert!(Config::parse_mtp(&params).is_err());
+        params["mtp"] = json!({
+            "n_layers": 1, "depth": 3, "norm_strategy": "megatron", "is_moe": true,
+            "shortcut_moe": true,
+            "dsa": { "topk": 512, "n_heads": 4, "head_dim": 128, "norm_eps": 1e-6,
+                     "fp8_indexer": true, "fp8_kv_cache": false }
+        });
+        let (c, depth) = Config::parse_mtp(&params).unwrap();
+        assert_eq!((c.dim, c.topk, depth), (3072, 512, 3));
+        // BF16 key and value, then the FP8 indexer key with its scale.
+        assert_eq!(c.cache_row_bytes(), [1024, 132]);
+        for (path, value) in [
+            ("/mtp/n_layers", json!(2)),
+            ("/mtp/is_moe", json!(false)),
+            ("/mtp/dsa/fp8_indexer", json!(false)),
+        ] {
+            let mut params = params.clone();
+            *params.pointer_mut(path).unwrap() = value;
+            assert!(Config::parse_mtp(&params).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the synthetic checkpoint"]
+    fn nemochonk_mtp_tensors_match_the_loader_realdims() {
+        let dir = realdims_dir();
+        let paged = NemoChonkMtpDrafter::planned_bytes(&dir, 1024, true).unwrap();
+        let eager = NemoChonkMtpDrafter::planned_bytes(&dir, 1024, false).unwrap();
+        assert_eq!(eager - paged, 1024 * (1024 + 132));
+    }
+
+    // --- GPU ---
+
+    fn bf16_bytes(values: &[f32]) -> Vec<u8> {
+        let bits = |v: &f32| ((bf16_round(*v).to_bits() >> 16) as u16).to_le_bytes();
+        values.iter().flat_map(bits).collect()
+    }
+
+    fn target(use_cuda_graph: bool, use_vmm_kv: bool) -> NemoChonkCudaEngine {
+        let opts = NemoChonkCudaOptions {
+            max_seq_len: 1024,
+            use_cuda_graph,
+            use_vmm_kv,
+            verify_rows: 4,
+            ..Default::default()
+        };
+        NemoChonkCudaEngine::load(&realdims_dir(), opts).unwrap()
+    }
+
+    fn prompt(n: u32, vocab: usize) -> Vec<u32> {
+        (0..n).map(|i| (i * 37 + 11) % vocab as u32).collect()
+    }
+
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_mtp_matches_cpu_ref_and_plain_greedy_realdims() {
+        for (graph, vmm) in [(false, false), (true, true)] {
+            logits_match_the_reference(graph, vmm);
+            rollback_continues_like_plain_decoding(graph, vmm);
+            generation_equals_plain_greedy(graph, vmm);
+        }
+    }
+
+    /// Same tokens and hidden states in, same draft logits out, over a dense (4 tokens) and a
+    /// sparse (40) history.
+    fn logits_match_the_reference(graph: bool, vmm: bool) {
+        let dir = realdims_dir();
+        let mut reference = NemoChonkRefEngine::load(&dir, RefOptions::default()).unwrap();
+        let target = target(graph, vmm);
+        let mut mtp = NemoChonkMtpDrafter::load(&dir, &target).unwrap();
+        for n in [4, 40] {
+            let tokens = prompt(n, target.vocab_size());
+            reference.reset();
+            reference.mtp_reset();
+            let mut hiddens = Vec::new();
+            let mut anchor = 0;
+            for &token in &tokens {
+                anchor = argmax(&reference.decode_step(token).unwrap());
+                hiddens.push(reference.last_hidden().to_vec());
+            }
+            for (&token, hidden) in tokens[1..].iter().zip(&hiddens) {
+                reference.mtp_draft_step(token, hidden).unwrap();
+            }
+
+            let bytes = bf16_bytes(&hiddens.concat());
+            let device = DeviceBuffer::alloc(bytes.len()).unwrap();
+            copy_to_device_sync(device.as_device_ptr(), &bytes).unwrap();
+            let at = |i: usize| bf16_at(device.as_device_ptr(), i * target.dim());
+            mtp.reset().unwrap();
+            // Cut anywhere: a prompt chunk, then one token, then the rest.
+            mtp.prefill_sync(&tokens[..2], at(0)).unwrap();
+            mtp.prefill_sync(&tokens[2..3], at(2)).unwrap();
+            mtp.prefill_sync(&tokens[3..], at(3)).unwrap();
+            assert_eq!(mtp.synced_pos(), tokens.len() - 1);
+
+            let (mut token, mut hidden) = (anchor, hiddens.last().unwrap().clone());
+            for depth in 1..=3 {
+                let synced = mtp.synced_pos();
+                mtp.rewind(synced).unwrap();
+                let drafts = mtp
+                    .draft_chain(anchor, at(tokens.len() - 1), depth, None)
+                    .unwrap();
+                let (want, next) = reference.mtp_draft_step(token, &hidden).unwrap();
+                let label = format!("graph={graph} vmm={vmm} n={n} draft {depth}");
+                let got = mtp.logits().unwrap();
+                let worst = compare(&label, &got, &want);
+                assert!(worst < 0.05, "{label}: max |diff| {worst}");
+                assert_eq!(drafts[depth - 1], argmax(&got), "{label}: device argmax");
+                // The reference's choice too, unless its best two are closer than the error.
+                let (best, chosen) = (argmax(&want), drafts[depth - 1]);
+                let gap = want[best as usize] - want[chosen as usize];
+                assert!(gap <= 2.0 * worst, "{label}: drafted {chosen}, not {best}");
+                (token, hidden) = (drafts[depth - 1], next);
+            }
+
+            // A shortlist of the whole vocabulary drafts the same, and any other stays inside.
+            let last = at(tokens.len() - 1);
+            let all: Vec<u32> = (0..target.vocab_size() as u32).collect();
+            let odd: Vec<u32> = all.iter().copied().filter(|t| t % 2 == 1).collect();
+            let mut draft = |ids: Option<&[u32]>| {
+                let synced = mtp.synced_pos();
+                mtp.rewind(synced).unwrap();
+                let ids = ids.map(|ids| mtp.upload_shortlist(ids).unwrap());
+                mtp.draft_chain(anchor, last, 3, ids.as_ref()).unwrap()
+            };
+            assert_eq!(draft(Some(&all)), draft(None));
+            assert!(draft(Some(&odd)).iter().all(|t| t % 2 == 1));
+        }
+    }
+
+    /// Accepting 0, 1, 2 or 3 drafts leaves exactly the state of decoding those tokens.
+    fn rollback_continues_like_plain_decoding(graph: bool, vmm: bool) {
+        let mut plain = target(graph, vmm);
+        let mut spec = target(graph, vmm);
+        let mut mtp = NemoChonkMtpDrafter::load(&realdims_dir(), &spec).unwrap();
+        let tokens = prompt(20, plain.vocab_size());
+        for accepted in 0..=3 {
+            let label = format!("graph={graph} vmm={vmm} accepted={accepted}");
+            for engine in [&mut plain, &mut spec] {
+                engine.reset_caches().unwrap();
+            }
+            let anchor = plain.prefill_chunk(&tokens, true).unwrap().unwrap();
+            let mut truth = vec![anchor];
+            let mut rows = Vec::new();
+            for i in 0..=accepted {
+                truth.push(plain.decode_step(truth[i]).unwrap());
+                rows.push(plain.logits().to_vec());
+            }
+
+            mtp.reset().unwrap();
+            assert_eq!(spec.prefill_chunk(&tokens, true).unwrap(), Some(anchor));
+            mtp.prefill_sync(&tokens, spec.hiddens_device_ptr())
+                .unwrap();
+            mtp.draft_chain(anchor, spec.last_hidden_device_ptr(), 3, None)
+                .unwrap();
+            // Drafts that the target agrees with `accepted` times.
+            let mut verified = truth[..=accepted].to_vec();
+            while verified.len() < 4 {
+                let wrong = truth.get(verified.len()).copied().unwrap_or(0) + 1;
+                verified.push(wrong % spec.vocab_size() as u32);
+            }
+            let logits = spec.forward_verify_batch(&verified).unwrap();
+            assert!(logits[..=accepted] == rows[..], "{label}: verify logits");
+            let greedy: Vec<u32> = logits.iter().map(|l| argmax(l)).collect();
+            assert_eq!(
+                accepted_drafts(&verified[1..], &greedy),
+                accepted,
+                "{label}"
+            );
+            spec.commit_verified(1 + accepted).unwrap();
+            mtp.prefill_sync(&verified[..=accepted], spec.hiddens_device_ptr())
+                .unwrap();
+            assert_eq!(spec.pos(), plain.pos(), "{label}");
+            assert_eq!(mtp.pos(), spec.pos() - 1, "{label}");
+
+            let mut next = greedy[accepted];
+            for step in 0..6 {
+                let (a, b) = (plain.decode_step(next), spec.decode_step(next));
+                assert!(
+                    plain.logits() == spec.logits(),
+                    "{label}: step {step} logits"
+                );
+                assert_eq!(a, b, "{label}: step {step}");
+                next = a.unwrap();
+            }
+        }
+    }
+
+    fn generation_equals_plain_greedy(graph: bool, vmm: bool) {
+        let engine = |load_mtp| {
+            let opts = NemoChonkEngineOptions {
+                cuda: NemoChonkCudaOptions {
+                    max_seq_len: 1024,
+                    use_cuda_graph: graph,
+                    use_vmm_kv: vmm,
+                    ..Default::default()
+                },
+                load_mtp,
+                draft_depth: load_mtp.then_some(3),
+                ..Default::default()
+            };
+            let dir = realdims_dir();
+            NemoChonkEngine::load_with_tokenizer(&dir, synth_tokenizer(&dir), opts).unwrap()
+        };
+        let (mut plain, mut mtp) = (engine(false), engine(true));
+        for n in [1, 6, 50] {
+            let tokens = prompt(n, plain.vocab_size());
+            let run = |engine: &mut NemoChonkEngine| {
+                engine.reset_caches().unwrap();
+                let mut out = vec![engine.prefill(&tokens).unwrap()];
+                while out.len() < 16 {
+                    out.push(
+                        engine
+                            .greedy_step(out[out.len() - 1], 16 - out.len())
+                            .unwrap(),
+                    );
+                }
+                out
+            };
+            assert_eq!(run(&mut plain), run(&mut mtp), "{n} prompt tokens");
+        }
+        assert_eq!(plain.mtp_stats().rounds, 0);
+        let stats = mtp.mtp_stats();
+        eprintln!("graph={graph} vmm={vmm}: {stats:?}");
+        assert!(stats.rounds > 0 && stats.drafted_tokens >= stats.accepted_tokens);
+    }
+}
