@@ -28,6 +28,7 @@ struct Request {
     chat_template_kwargs: Option<ChatTemplateKwargs>,
     temperature: Option<f32>,
     top_p: Option<f32>,
+    min_p: Option<f32>,
     stop_sequences: Option<Vec<String>>,
     output_config: Option<Value>,
     metadata: Option<serde_json::Map<String, Value>>,
@@ -213,10 +214,14 @@ pub(crate) fn parse_with_effort(
     if [req.temperature, req.top_p].into_iter().flatten().any(|v| !(0.0..=1.0).contains(&v)) {
         return Err("temperature and top_p must be between 0 and 1".into());
     }
+    if req.min_p.is_some_and(|p| !(0.0..=1.0).contains(&p)) {
+        return Err("min_p must be between 0 and 1".into());
+    }
     // Server defaults fill omitted fields only. A server default temperature above
     // Anthropic's 1.0 ceiling is clamped rather than rejected.
     let temperature = req.temperature.or(defaults.temperature.map(|t| t.min(1.0))).unwrap_or(1.0);
     let top_p = req.top_p.or(defaults.top_p).unwrap_or(1.0);
+    let min_p = req.min_p.or(defaults.min_p).unwrap_or(0.0);
     // `top_k` and the penalties are not Messages API fields here: a client that sends
     // them keeps the unsupported-option contract (they stay in `unsupported_options`)
     // and the server default is not applied over the explicit value.
@@ -359,6 +364,7 @@ pub(crate) fn parse_with_effort(
             max_tokens,
             temperature,
             top_p,
+            min_p,
             top_k,
             presence_penalty,
             repetition_penalty,

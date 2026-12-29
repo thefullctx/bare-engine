@@ -137,6 +137,9 @@ fn target_files(dir: &Path, kind: ModelKind, need_spec: bool) -> Result<Vec<Stri
                 files.push("mtp.safetensors".into());
             }
         }
+        ModelKind::NemoChonk => {
+            return Err("NemoChonk engine not yet wired".into());
+        }
     }
     Ok(files)
 }

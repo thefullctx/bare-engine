@@ -1,0 +1,2078 @@
+//! `bare run` / `bench` / `chat` / `serve` for NemoChonk (`params.json` hybrid GDP+DSA).
+//!
+//! Built against [`NemoChonkEngine`]: built-in MTP (`depth=3`) speculative decoding,
+//! Tekken [`DraftShortlist`], L1 prefix reuse, and zero-reprefill `.bssd` v2 checkpoints.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Instant;
+
+use bare_cuda::vmm::VmmSlabStats;
+use bare_model::model_engine::BareModelEngine;
+use bare_model::nemochonk_cuda::NemoChonkCudaOptions;
+use bare_model::prefix_cache::ssd_cache::{
+    format::{CkptId, FormatError, GuaranteeTier},
+    index::{ckpt_filename, IndexError},
+    inspect_v2::inspect_v2_store,
+    v2_store::{StoreError, V2Store, V2StoreConfig},
+    SsdCacheConfig,
+};
+use bare_model::sampling::Rng;
+use bare_model::structured::{Constraints, Schema, StructuredEvent, StructuredSampler, TokenVocabulary};
+use bare_model::{
+    find_stop_suffix, reject_multimodal_inputs, render_nemochonk_prompt_tokens, sampling_defaults,
+    DraftShortlist, NemoChonkChatMessage, NemoChonkChatOptions, NemoChonkConfig, NemoChonkEngine,
+    NemoChonkEngineOptions, NemoChonkMtpStats, NemoChonkReasoningEffort, NemoChonkStreamEvent,
+    NemoChonkStreamParser, NemoChonkToolCall, SamplingParams, TekkenStreamDecoder, TekkenTokenizer,
+};
+use bare_server::checkpoints::{
+    validate_checkpoint_tag, CheckpointError, CheckpointSelectorDto, CheckpointSummaryDto,
+    CheckpointTierDto, RestoreCheckpointRequest, RestoreCheckpointResponse, SaveCheckpointRequest,
+    SaveCheckpointResponse, VerifyCheckpointResponse,
+};
+use bare_server::{
+    serve_http_with_config, GenerateParams, GenerateStats, InferenceBackend, ResponseFormat,
+    SamplingDefaults, ServeConfig, StreamEvent, WireChat,
+};
+use serde_json::Value;
+
+const DEFAULT_MAX_SEQ_LEN: usize = 32_768;
+const DEFAULT_L1_BYTES: usize = 512 * 1024 * 1024;
+/// Tekken draft shortlist for the published 95B vocabulary.
+pub const DEFAULT_NEMOCHONK_SHORTLIST: usize = 65_536;
+/// Vocabularies at or below this size draft from the full LM head.
+pub const NEMOCHONK_SHORTLIST_VOCAB_GATE: usize = 32_768;
+/// Built-in MTP depth on NemoChonk-Nano-95B-A7B.
+pub const NEMOCHONK_MTP_DEPTH: usize = 3;
+const TEXT_ONLY_REJECT: &str =
+    "NemoChonk vision/image inputs are not supported in BARE text-only v1";
+
+/// Shortlist cap for MTP drafts. `None` means the drafter scans the full head.
+pub fn nemochonk_shortlist_cap(
+    vocab_size: usize,
+    shortlist_len: Option<usize>,
+    no_shortlist: bool,
+    full_mtp_head: bool,
+) -> Option<usize> {
+    if no_shortlist || full_mtp_head || vocab_size <= NEMOCHONK_SHORTLIST_VOCAB_GATE {
+        return None;
+    }
+    let cap = shortlist_len.unwrap_or(DEFAULT_NEMOCHONK_SHORTLIST);
+    if cap == 0 || cap >= vocab_size {
+        None
+    } else {
+        Some(cap)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MtpDraftHeadMode {
+    FullBf16,
+    ShortlistBf16(usize),
+    FullQ4,
+}
+
+fn full_mtp_head_from_env() -> bool {
+    std::env::var("BARE_NEMOCHONK_FULL_MTP_HEAD").ok().as_deref() == Some("1")
+}
+
+fn q4_mtp_head_from_env() -> bool {
+    std::env::var("BARE_NEMOCHONK_Q4_MTP_HEAD").ok().as_deref() != Some("0")
+}
+
+pub fn nemochonk_mtp_head_mode(
+    vocab_size: usize,
+    shortlist_len: Option<usize>,
+    no_shortlist: bool,
+    full_mtp_head: bool,
+    q4_mtp_head: bool,
+) -> MtpDraftHeadMode {
+    if no_shortlist || full_mtp_head || vocab_size <= NEMOCHONK_SHORTLIST_VOCAB_GATE {
+        return MtpDraftHeadMode::FullBf16;
+    }
+    if let Some(cap) = shortlist_len {
+        return match nemochonk_shortlist_cap(vocab_size, Some(cap), false, false) {
+            Some(cap) => MtpDraftHeadMode::ShortlistBf16(cap),
+            None => MtpDraftHeadMode::FullBf16,
+        };
+    }
+    if q4_mtp_head {
+        return MtpDraftHeadMode::FullQ4;
+    }
+    match nemochonk_shortlist_cap(vocab_size, None, false, false) {
+        Some(cap) => MtpDraftHeadMode::ShortlistBf16(cap),
+        None => MtpDraftHeadMode::FullBf16,
+    }
+}
+
+fn mtp_stats_delta(before: NemoChonkMtpStats, after: NemoChonkMtpStats) -> NemoChonkMtpStats {
+    NemoChonkMtpStats {
+        drafted_tokens: after.drafted_tokens.saturating_sub(before.drafted_tokens),
+        accepted_tokens: after.accepted_tokens.saturating_sub(before.accepted_tokens),
+        rounds: after.rounds.saturating_sub(before.rounds),
+    }
+}
+
+fn format_mtp_stats(stats: NemoChonkMtpStats) -> String {
+    format!(
+        "drafted {} accepted {} rounds {} mean accepted/round {:.2}",
+        stats.drafted_tokens,
+        stats.accepted_tokens,
+        stats.rounds,
+        stats.mean_accepted_per_round()
+    )
+}
+
+/// Rank the first-step FP32 logits and keep the top `k` `(token_id, logit)` pairs.
+pub fn top_k_logits(logits: &[f32], vocab: usize, k: usize) -> Vec<(u32, f32)> {
+    let n = vocab.min(logits.len());
+    let mut ranked: Vec<(u32, f32)> = logits
+        .iter()
+        .take(n)
+        .enumerate()
+        .map(|(i, &v)| (i as u32, v))
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.cmp(&b.0))
+    });
+    ranked.truncate(k);
+    ranked
+}
+
+fn dump_first_step_logits(logits: &[f32], vocab: usize) -> Result<(), String> {
+    let Some(path) = std::env::var_os("BARE_NEMOCHONK_DUMP_LOGITS") else {
+        return Ok(());
+    };
+    let top = top_k_logits(logits, vocab, 20);
+    let body = serde_json::json!({
+        "top20": top.iter().map(|(id, logit)| serde_json::json!({"id": id, "logit": logit})).collect::<Vec<_>>(),
+    });
+    std::fs::write(&path, serde_json::to_vec_pretty(&body).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("{}: {e}", Path::new(&path).display()))
+}
+
+#[derive(Clone, Debug)]
+pub struct NemoChonkCliOptions {
+    pub max_seq_len: Option<usize>,
+    pub max_mem_gb: Option<f64>,
+    pub use_vmm_kv: bool,
+    pub vmm_shrink: bool,
+    pub fp8_trunk: bool,
+    pub use_mtp: bool,
+    pub prefix_slots: Option<usize>,
+    pub ssd_cache: Option<SsdCacheConfig>,
+    pub reasoning_effort: NemoChonkReasoningEffort,
+    pub system: Option<String>,
+    pub json_schema: Option<String>,
+    pub warmup: usize,
+    pub iters: usize,
+    pub shortlist_len: Option<usize>,
+    pub no_shortlist: bool,
+}
+
+impl Default for NemoChonkCliOptions {
+    fn default() -> Self {
+        Self {
+            max_seq_len: None,
+            max_mem_gb: None,
+            use_vmm_kv: true,
+            vmm_shrink: false,
+            fp8_trunk: false,
+            use_mtp: true,
+            prefix_slots: None,
+            ssd_cache: None,
+            reasoning_effort: NemoChonkReasoningEffort::High,
+            system: None,
+            json_schema: None,
+            warmup: 0,
+            iters: 1,
+            shortlist_len: None,
+            no_shortlist: false,
+        }
+    }
+}
+
+impl NemoChonkCliOptions {
+    pub fn from_vmm_env() -> Self {
+        Self {
+            use_vmm_kv: !bare_cuda::vmm::vmm_disabled_by_env(),
+            vmm_shrink: bare_cuda::vmm::vmm_shrink_enabled_by_env(),
+            ..Self::default()
+        }
+    }
+}
+
+pub struct RunRequest<'a> {
+    pub prompt: &'a str,
+    pub raw: bool,
+    pub max_tokens: usize,
+    pub sampling: &'a SamplingParams,
+}
+
+struct Loaded {
+    engine: NemoChonkEngine,
+    tokenizer: TekkenTokenizer,
+    load_ms: f64,
+    opts: NemoChonkCliOptions,
+}
+
+impl Loaded {
+    fn load(dir: &Path, opts: &NemoChonkCliOptions) -> Result<Self, String> {
+        let t0 = Instant::now();
+        let cfg = NemoChonkConfig::from_dir(dir)?;
+        let tokenizer = TekkenTokenizer::from_dir(dir)?;
+        let max_seq_len = opts
+            .max_seq_len
+            .unwrap_or(DEFAULT_MAX_SEQ_LEN)
+            .min(cfg.max_position_embeddings.max(1));
+        if max_seq_len == 0 {
+            return Err("--max-seq-len must be > 0".into());
+        }
+        let cuda_opts = NemoChonkCudaOptions {
+            max_seq_len,
+            use_vmm_kv: opts.use_vmm_kv,
+            vmm_shrink: opts.vmm_shrink,
+            use_cuda_graph: true,
+            max_mem_gb: opts.max_mem_gb,
+            ..NemoChonkCudaOptions::default()
+        };
+        let mut engine = NemoChonkEngine::load(
+            dir,
+            NemoChonkEngineOptions {
+                cuda: cuda_opts,
+                load_mtp: opts.use_mtp,
+                draft_depth: opts.use_mtp.then_some(NEMOCHONK_MTP_DEPTH),
+                prefix_cache_bytes: l1_bytes(opts.prefix_slots),
+                prefix_store: None,
+            },
+        )?;
+        attach_shortlist(&mut engine, dir, opts)?;
+        Ok(Self {
+            engine,
+            tokenizer,
+            load_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            opts: opts.clone(),
+        })
+    }
+
+    fn reset(&mut self) -> Result<(), String> {
+        self.engine.reset_caches()
+    }
+
+    fn store_prefix(&mut self) -> Result<(), String> {
+        if l1_bytes(self.opts.prefix_slots) == 0 || self.engine.resident_tokens().is_empty() {
+            return Ok(());
+        }
+        self.engine.store_prefix()
+    }
+}
+
+fn l1_bytes(prefix_slots: Option<usize>) -> usize {
+    match prefix_slots {
+        Some(0) => 0,
+        Some(n) => DEFAULT_L1_BYTES.saturating_mul(n.max(1)),
+        None => DEFAULT_L1_BYTES,
+    }
+}
+
+fn attach_shortlist(
+    engine: &mut NemoChonkEngine,
+    dir: &Path,
+    opts: &NemoChonkCliOptions,
+) -> Result<(), String> {
+    if !engine.has_mtp() {
+        return Ok(());
+    }
+    match nemochonk_mtp_head_mode(
+        engine.vocab_size(),
+        opts.shortlist_len,
+        opts.no_shortlist,
+        full_mtp_head_from_env(),
+        q4_mtp_head_from_env(),
+    ) {
+        MtpDraftHeadMode::FullBf16 => {
+            engine.set_shortlist(None)?;
+            engine.set_q4_draft_head(false)?;
+            Ok(())
+        }
+        MtpDraftHeadMode::ShortlistBf16(cap) => {
+            let shortlist = DraftShortlist::for_nemochonk(dir, cap)?;
+            engine.set_shortlist(Some(shortlist.token_ids()))
+        }
+        MtpDraftHeadMode::FullQ4 => engine.set_q4_draft_head(true),
+    }
+}
+
+/// SHA-256 over little-endian generated token ids, hex-encoded.
+pub fn output_hash(ids: &[u32]) -> String {
+    let mut bytes = Vec::with_capacity(ids.len() * 4);
+    for id in ids {
+        bytes.extend_from_slice(&id.to_le_bytes());
+    }
+    hex_encode(&sha256(&bytes))
+}
+
+/// Map `bare chat --reasoning-effort` onto the float `nemochonk_reasoning_effort` expects.
+/// CLI `"high"` parses as `0.9` for Inkling/Qwen4; NemoChonk treats `0.9` as `"max"`.
+pub fn chat_effort(cli_effort: f32, explicit: bool) -> f32 {
+    if !explicit {
+        return 0.7;
+    }
+    if (cli_effort - 0.9).abs() < f32::EPSILON {
+        0.7
+    } else {
+        cli_effort
+    }
+}
+
+pub fn parse_reasoning_effort(value: Option<&str>) -> Result<NemoChonkReasoningEffort, String> {
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(NemoChonkReasoningEffort::High);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "none" | "off" => Ok(NemoChonkReasoningEffort::None),
+        "low" | "minimal" => Ok(NemoChonkReasoningEffort::Low),
+        "high" | "medium" => Ok(NemoChonkReasoningEffort::High),
+        "max" | "xhigh" => Ok(NemoChonkReasoningEffort::Max),
+        other => match other.parse::<f32>() {
+            Ok(v) if v <= 0.0 => Ok(NemoChonkReasoningEffort::None),
+            Ok(v) if v <= 0.35 => Ok(NemoChonkReasoningEffort::Low),
+            Ok(v) if v <= 0.85 => Ok(NemoChonkReasoningEffort::High),
+            Ok(_) => Ok(NemoChonkReasoningEffort::Max),
+            Err(_) => Err(format!(
+                "--reasoning-effort must be none|low|high|max or a number, got {raw:?}"
+            )),
+        },
+    }
+}
+
+pub fn sampling_from_params(params: &GenerateParams) -> SamplingParams {
+    SamplingParams {
+        temperature: params.temperature,
+        top_p: params.top_p,
+        top_k: params.top_k,
+        min_p: params.min_p,
+        presence_penalty: params.presence_penalty,
+        repetition_penalty: params.repetition_penalty,
+        seed: params.seed,
+        stop: params.stop.clone(),
+    }
+}
+
+pub fn apply_serve_sampling_defaults(defaults: &mut SamplingDefaults) {
+    let recommended = sampling_defaults();
+    if defaults.temperature.is_none() {
+        defaults.temperature = Some(recommended.temperature);
+    }
+    if defaults.top_p.is_none() {
+        defaults.top_p = Some(recommended.top_p);
+    }
+    if defaults.min_p.is_none() {
+        defaults.min_p = Some(recommended.min_p);
+    }
+}
+
+fn effort_from_params(params: &GenerateParams) -> NemoChonkReasoningEffort {
+    match params.nemochonk_reasoning_effort() {
+        "none" => NemoChonkReasoningEffort::None,
+        "low" => NemoChonkReasoningEffort::Low,
+        "max" => NemoChonkReasoningEffort::Max,
+        _ => NemoChonkReasoningEffort::High,
+    }
+}
+
+fn content_text(content: &Value) -> Result<String, String> {
+    match content {
+        Value::Null => Ok(String::new()),
+        Value::String(s) => Ok(s.clone()),
+        Value::Array(parts) => {
+            let mut out = String::new();
+            for part in parts {
+                if part_is_image(part) {
+                    return Err(TEXT_ONLY_REJECT.into());
+                }
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    out.push_str(text);
+                } else if let Some(text) = part.as_str() {
+                    out.push_str(text);
+                }
+            }
+            Ok(out)
+        }
+        other => Ok(other.to_string()),
+    }
+}
+
+fn part_is_image(part: &Value) -> bool {
+    let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
+    matches!(
+        kind,
+        "image" | "image_url" | "input_image" | "image_file" | "video" | "input_video"
+    ) || part.get("image_url").is_some()
+        || part.get("image").is_some()
+}
+
+fn reject_message_images(messages: &[Value]) -> Result<(), String> {
+    for message in messages {
+        if let Some(Value::Array(parts)) = message.get("content") {
+            if parts.iter().any(part_is_image) {
+                return Err(TEXT_ONLY_REJECT.into());
+            }
+        }
+        if message.get("image_url").is_some() || message.get("images").is_some() {
+            return Err(TEXT_ONLY_REJECT.into());
+        }
+    }
+    Ok(())
+}
+
+fn parse_tool_arguments(value: &Value) -> Value {
+    match value {
+        Value::String(s) => serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.clone())),
+        other => other.clone(),
+    }
+}
+
+fn assistant_tool_calls(message: &Value) -> Vec<NemoChonkToolCall> {
+    let mut calls = Vec::new();
+    if let Some(items) = message.get("tool_calls").and_then(Value::as_array) {
+        for item in items {
+            let function = item.get("function").unwrap_or(item);
+            let name = function
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let arguments = parse_tool_arguments(function.get("arguments").unwrap_or(&Value::Null));
+            let call_id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            calls.push(NemoChonkToolCall {
+                name,
+                arguments,
+                call_id,
+            });
+        }
+    }
+    if let Some(parts) = message.get("content").and_then(Value::as_array) {
+        for part in parts {
+            if part.get("type").and_then(Value::as_str) == Some("tool_use") {
+                calls.push(NemoChonkToolCall {
+                    name: part
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    arguments: part.get("input").cloned().unwrap_or(Value::Null),
+                    call_id: part.get("id").and_then(Value::as_str).map(str::to_string),
+                });
+            }
+        }
+    }
+    calls
+}
+
+/// Convert OpenAI / Anthropic wire messages into NemoChonk chat turns.
+pub fn chat_messages_from_wire(messages: &[Value]) -> Result<Vec<NemoChonkChatMessage>, String> {
+    reject_message_images(messages)?;
+    let mut out = Vec::new();
+    for message in messages {
+        let role = message
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("user");
+        match role {
+            "system" | "developer" => {
+                out.push(NemoChonkChatMessage::System(content_text(
+                    message.get("content").unwrap_or(&Value::Null),
+                )?));
+            }
+            "user" => {
+                if let Some(parts) = message.get("content").and_then(Value::as_array) {
+                    let mut text = String::new();
+                    for part in parts {
+                        match part.get("type").and_then(Value::as_str) {
+                            Some("tool_result") => {
+                                out.push(NemoChonkChatMessage::Tool {
+                                    content: content_text(part.get("content").unwrap_or(&Value::Null))?,
+                                    call_id: part
+                                        .get("tool_use_id")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string),
+                                });
+                            }
+                            _ => {
+                                if part_is_image(part) {
+                                    return Err(TEXT_ONLY_REJECT.into());
+                                }
+                                if let Some(t) = part.get("text").and_then(Value::as_str) {
+                                    text.push_str(t);
+                                }
+                            }
+                        }
+                    }
+                    if !text.is_empty() || parts.is_empty() {
+                        out.push(NemoChonkChatMessage::User(text));
+                    }
+                } else {
+                    out.push(NemoChonkChatMessage::User(content_text(
+                        message.get("content").unwrap_or(&Value::Null),
+                    )?));
+                }
+            }
+            "assistant" => {
+                let reasoning = message
+                    .get("reasoning")
+                    .or_else(|| message.get("reasoning_content"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let mut content = String::new();
+                if let Some(parts) = message.get("content").and_then(Value::as_array) {
+                    for part in parts {
+                        if part.get("type").and_then(Value::as_str) == Some("thinking")
+                            || part.get("type").and_then(Value::as_str) == Some("reasoning")
+                        {
+                            continue;
+                        }
+                        if part_is_image(part) {
+                            return Err(TEXT_ONLY_REJECT.into());
+                        }
+                        if let Some(t) = part.get("text").and_then(Value::as_str) {
+                            content.push_str(t);
+                        }
+                    }
+                } else {
+                    content = content_text(message.get("content").unwrap_or(&Value::Null))?;
+                }
+                out.push(NemoChonkChatMessage::Assistant {
+                    content,
+                    reasoning,
+                    tool_calls: assistant_tool_calls(message),
+                });
+            }
+            "tool" => {
+                out.push(NemoChonkChatMessage::Tool {
+                    content: content_text(message.get("content").unwrap_or(&Value::Null))?,
+                    call_id: message
+                        .get("tool_call_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                });
+            }
+            other => return Err(format!("unsupported chat role {other:?}")),
+        }
+    }
+    Ok(out)
+}
+
+fn tools_from_params(params: &GenerateParams, wire: Option<&WireChat>) -> Result<Option<Vec<Value>>, String> {
+    if let Some(wire) = wire {
+        return wire
+            .tools_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| e.to_string());
+    }
+    Ok(params.tools.clone())
+}
+
+fn messages_from_params(params: &GenerateParams, wire: Option<&WireChat>) -> Result<Vec<Value>, String> {
+    if let Some(wire) = wire {
+        return serde_json::from_str(&wire.messages_json).map_err(|e| e.to_string());
+    }
+    if !params.messages.is_empty() {
+        return Ok(params.messages.clone());
+    }
+    Ok(vec![serde_json::json!({"role": "user", "content": params.prompt})])
+}
+
+fn schema_value(format: &ResponseFormat) -> Result<Option<Value>, String> {
+    match format {
+        ResponseFormat::Text => Ok(None),
+        ResponseFormat::JsonObject => Ok(Some(serde_json::json!({"type": "object"}))),
+        ResponseFormat::JsonSchema(value) => Ok(Some(value.clone())),
+    }
+}
+
+fn constraints_for(format: &ResponseFormat) -> Result<Option<Constraints>, String> {
+    let Some(value) = schema_value(format)? else {
+        return Ok(None);
+    };
+    match Schema::compile(&value)? {
+        Schema::Constraints(rules) => Ok(Some(*rules)),
+        Schema::Any => Ok(Some(Constraints::default())),
+        Schema::Never => Err("json schema rejects every value".into()),
+    }
+}
+
+pub fn map_stream_event(event: NemoChonkStreamEvent, tool_index: &mut usize) -> StreamEvent {
+    match event {
+        NemoChonkStreamEvent::Reasoning(text) => StreamEvent::Reasoning(text),
+        NemoChonkStreamEvent::Content(text) => StreamEvent::Content(text),
+        NemoChonkStreamEvent::ToolCall { name, arguments } => {
+            let index = *tool_index;
+            *tool_index += 1;
+            StreamEvent::ToolCall {
+                index,
+                id: format!("nemochonk-call-{index}"),
+                name,
+                arguments,
+            }
+        }
+    }
+}
+
+/// Parse comma-separated `u32` token IDs from `BARE_NEMOCHONK_PROMPT_IDS`.
+///
+/// Whitespace around entries is trimmed. Empty input, empty entries,
+/// non-numeric or out-of-range entries, and zero IDs are rejected.
+pub fn parse_prompt_ids(raw: &str) -> Result<Vec<u32>, String> {
+    if raw.trim().is_empty() {
+        return Err("BARE_NEMOCHONK_PROMPT_IDS must not be empty".into());
+    }
+    let mut ids = Vec::new();
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return Err(format!(
+                "BARE_NEMOCHONK_PROMPT_IDS contains an empty entry: {raw:?}"
+            ));
+        }
+        let id: u32 = entry.parse().map_err(|_| {
+            format!("BARE_NEMOCHONK_PROMPT_IDS contains an invalid token id: {entry:?}")
+        })?;
+        if id == 0 {
+            return Err("BARE_NEMOCHONK_PROMPT_IDS must not contain zero token ids".into());
+        }
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+fn prompt_ids_from_env() -> Result<Option<Vec<u32>>, String> {
+    match std::env::var("BARE_NEMOCHONK_PROMPT_IDS") {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(value)) => Err(format!(
+            "BARE_NEMOCHONK_PROMPT_IDS is not valid Unicode: {value:?}"
+        )),
+        Ok(raw) => parse_prompt_ids(&raw).map(Some),
+    }
+}
+
+fn render_run_prompt(
+    tok: &TekkenTokenizer,
+    prompt: &str,
+    raw: bool,
+    opts: &NemoChonkCliOptions,
+) -> Result<Vec<u32>, String> {
+    if raw {
+        return tok.encode(prompt, true);
+    }
+    let mut messages = Vec::new();
+    if let Some(system) = &opts.system {
+        messages.push(NemoChonkChatMessage::System(system.clone()));
+    }
+    messages.push(NemoChonkChatMessage::User(prompt.to_string()));
+    let json_schema = match &opts.json_schema {
+        Some(spec) => Some(load_schema_value(spec)?),
+        None => None,
+    };
+    render_nemochonk_prompt_tokens(
+        tok,
+        &messages,
+        &NemoChonkChatOptions {
+            reasoning_effort: opts.reasoning_effort,
+            json_schema,
+            tools: None,
+            add_generation_prompt: true,
+        },
+    )
+}
+
+fn load_schema_value(spec: &str) -> Result<Value, String> {
+    if spec.trim_start().starts_with('{') {
+        serde_json::from_str(spec).map_err(|e| e.to_string())
+    } else {
+        let bytes = std::fs::read(spec).map_err(|e| format!("{spec}: {e}"))?;
+        serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    }
+}
+
+struct GenResult {
+    token_ids: Vec<u32>,
+    text: String,
+    prefill_ms: f64,
+    decode_ms: f64,
+    decode_tok_s: f64,
+    ttft_ms: f64,
+    mtp: NemoChonkMtpStats,
+}
+
+fn argmax_token(logits: &[f32], vocab: usize) -> u32 {
+    let n = vocab.min(logits.len());
+    let mut best = 0u32;
+    let mut score = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().take(n).enumerate() {
+        if v > score {
+            score = v;
+            best = i as u32;
+        }
+    }
+    best
+}
+
+fn generate(
+    loaded: &mut Loaded,
+    prompt: &[u32],
+    max_new: usize,
+    sampling: &SamplingParams,
+    schema: Option<&Constraints>,
+    allow_thinking: bool,
+    on_token: impl FnMut(u32, &str) -> Result<bool, String>,
+) -> Result<GenResult, String> {
+    let before = loaded.engine.mtp_stats();
+    let dump = std::env::var_os("BARE_NEMOCHONK_DUMP_LOGITS").is_some();
+    let result = if schema.is_none() && !dump {
+        generate_speculative(loaded, prompt, max_new, sampling, on_token)?
+    } else {
+        generate_plain(loaded, prompt, max_new, sampling, schema, allow_thinking, on_token)?
+    };
+    loaded.store_prefix()?;
+    Ok(GenResult {
+        mtp: mtp_stats_delta(before, loaded.engine.mtp_stats()),
+        ..result
+    })
+}
+
+/// Keeps Tekken protocol delimiters visible to [`NemoChonkStreamParser`] and
+/// `print_split_output` while still skipping `</s>` and all other special tokens.
+fn decode_output_token(
+    decoder: &mut TekkenStreamDecoder,
+    tokenizer: &TekkenTokenizer,
+    token: u32,
+) -> Result<String, String> {
+    let keep = tokenizer.is_special_id(token)
+        && matches!(
+            tokenizer.id_to_token(token).ok().as_deref(),
+            Some("[THINK]" | "[/THINK]" | "[TOOL_CALLS]" | "[ARGS]")
+        );
+    decoder.push(tokenizer, token, !keep)
+}
+
+fn generate_speculative(
+    loaded: &mut Loaded,
+    prompt: &[u32],
+    max_new: usize,
+    sampling: &SamplingParams,
+    mut on_token: impl FnMut(u32, &str) -> Result<bool, String>,
+) -> Result<GenResult, String> {
+    let t_pre = Instant::now();
+    let eos = loaded.tokenizer.eos_id()?;
+    let mut decoder = TekkenStreamDecoder::new();
+    let mut text = String::new();
+    let mut stop_tail = String::new();
+    let mut first: Option<Instant> = None;
+    let mut stream_err: Option<String> = None;
+    let tokenizer = &loaded.tokenizer;
+    let out = loaded.engine.generate_speculative(prompt, max_new, sampling, &mut |tokens| {
+        for &token in tokens {
+            first.get_or_insert_with(Instant::now);
+            let piece = match decode_output_token(&mut decoder, tokenizer, token) {
+                Ok(piece) => piece,
+                Err(err) => {
+                    stream_err = Some(err);
+                    return false;
+                }
+            };
+            text.push_str(&piece);
+            match on_token(token, &piece) {
+                Ok(true) => {}
+                Ok(false) => return false,
+                Err(err) => {
+                    stream_err = Some(err);
+                    return false;
+                }
+            }
+            if token == eos {
+                return false;
+            }
+            if !sampling.stop.is_empty() {
+                stop_tail.push_str(&piece);
+                if find_stop_suffix(&stop_tail, &sampling.stop).is_some() {
+                    return false;
+                }
+            }
+        }
+        true
+    })?;
+    if let Some(err) = stream_err {
+        return Err(err);
+    }
+    text.push_str(&decoder.flush());
+    let ttft_ms = first
+        .map(|t| t.duration_since(t_pre).as_secs_f64() * 1000.0)
+        .unwrap_or(out.prefill_ms);
+    Ok(GenResult {
+        token_ids: out.token_ids,
+        text,
+        prefill_ms: out.prefill_ms,
+        decode_ms: out.decode_ms,
+        decode_tok_s: out.decode_tok_s,
+        ttft_ms,
+        mtp: NemoChonkMtpStats::default(),
+    })
+}
+
+fn generate_plain(
+    loaded: &mut Loaded,
+    prompt: &[u32],
+    max_new: usize,
+    sampling: &SamplingParams,
+    schema: Option<&Constraints>,
+    allow_thinking: bool,
+    mut on_token: impl FnMut(u32, &str) -> Result<bool, String>,
+) -> Result<GenResult, String> {
+    let t_pre = Instant::now();
+    let reuse = loaded.engine.prepare_prompt(prompt)?;
+    if reuse >= prompt.len() {
+        return Err("prompt leaves no suffix after prefix reuse".into());
+    }
+    loaded.engine.prefill(&prompt[reuse..])?;
+    let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+    let vocab = loaded.engine.vocab_size();
+    dump_first_step_logits(loaded.engine.logits(), vocab)?;
+    let eos = loaded.tokenizer.eos_id()?;
+    let mut rng = Rng::from_seed(sampling.seed);
+    let mut history = sampling.history(prompt);
+    let vocabulary = if schema.is_some() {
+        Some(TokenVocabulary::from_tekken(&loaded.tokenizer)?)
+    } else {
+        None
+    };
+    let mut structured = match (schema, vocabulary.as_ref()) {
+        (Some(constraints), Some(vocab_table)) => {
+            let mut sampler = StructuredSampler::for_nemochonk(
+                vocab_table,
+                constraints,
+                sampling.clone(),
+                allow_thinking,
+            )?;
+            sampler.set_history(sampling.history(prompt));
+            Some(sampler)
+        }
+        _ => None,
+    };
+    let mut decoder = TekkenStreamDecoder::new();
+    let mut token_ids = Vec::new();
+    let mut text = String::new();
+    let mut stop_tail = String::new();
+    let t_dec = Instant::now();
+    let mut first: Option<Instant> = None;
+    let limit = max_new.min(loaded.engine.max_seq_len().saturating_sub(loaded.engine.pos()));
+    for step in 0..limit {
+        let logits = loaded.engine.logits();
+        let token = if let Some(sampler) = structured.as_mut() {
+            sampler.next(logits, vocab, sampling)?
+        } else if sampling.is_greedy() {
+            argmax_token(logits, vocab)
+        } else {
+            sampling.sample(logits, vocab, &history, &mut rng)
+        };
+        first.get_or_insert_with(Instant::now);
+        token_ids.push(token);
+        history.push(token);
+        let piece = decode_output_token(&mut decoder, &loaded.tokenizer, token)?;
+        text.push_str(&piece);
+        if !on_token(token, &piece)? {
+            break;
+        }
+        if let Some(sampler) = structured.as_mut() {
+            if matches!(sampler.accept(token)?, StructuredEvent::End) {
+                break;
+            }
+        }
+        if token == eos {
+            break;
+        }
+        if !sampling.stop.is_empty() {
+            stop_tail.push_str(&piece);
+            if find_stop_suffix(&stop_tail, &sampling.stop).is_some() {
+                break;
+            }
+        }
+        if step + 1 >= limit {
+            break;
+        }
+        loaded.engine.decode_step(token)?;
+    }
+    text.push_str(&decoder.flush());
+    let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+    let decode_tok_s = if token_ids.len() > 1 && decode_ms > 0.0 {
+        (token_ids.len() - 1) as f64 / (decode_ms / 1000.0)
+    } else {
+        0.0
+    };
+    let ttft_ms = first
+        .map(|t| t.duration_since(t_pre).as_secs_f64() * 1000.0)
+        .unwrap_or(prefill_ms);
+    Ok(GenResult {
+        token_ids,
+        text,
+        prefill_ms,
+        decode_ms,
+        decode_tok_s,
+        ttft_ms,
+        mtp: NemoChonkMtpStats::default(),
+    })
+}
+
+fn print_split_output(text: &str) {
+    let mut rest = text;
+    while let Some(start) = rest.find("[THINK]") {
+        print!("{}", &rest[..start]);
+        rest = &rest[start + "[THINK]".len()..];
+        if let Some(end) = rest.find("[/THINK]") {
+            eprint!("\x1b[2m{}\x1b[0m", &rest[..end]);
+            rest = &rest[end + "[/THINK]".len()..];
+        } else {
+            eprint!("\x1b[2m{rest}\x1b[0m");
+            rest = "";
+            break;
+        }
+    }
+    println!("{rest}");
+}
+
+fn print_vmm(stats: VmmSlabStats) {
+    println!(
+        "VMM KV     : committed {} reserved {} peak {}",
+        crate::vmm_cli::format_bytes_human(stats.committed_bytes as u64),
+        crate::vmm_cli::format_bytes_human(stats.reserved_bytes as u64),
+        crate::vmm_cli::format_bytes_human(stats.peak_committed_bytes as u64),
+    );
+}
+
+pub fn run_nemochonk(dir: &Path, opts: &NemoChonkCliOptions, req: &RunRequest<'_>) -> Result<(), String> {
+    reject_multimodal_inputs(0, 0)?;
+    let mut loaded = Loaded::load(dir, opts)?;
+    let prompt = match prompt_ids_from_env()? {
+        Some(ids) => ids,
+        None => render_run_prompt(&loaded.tokenizer, req.prompt, req.raw, opts)?,
+    };
+    let schema_owned = match &opts.json_schema {
+        Some(spec) => Some(constraints_for(&ResponseFormat::JsonSchema(load_schema_value(spec)?))?),
+        None => None,
+    };
+    let schema = schema_owned.as_ref().and_then(|s| s.as_ref());
+    let result = generate(
+        &mut loaded,
+        &prompt,
+        req.max_tokens,
+        req.sampling,
+        schema,
+        opts.reasoning_effort != NemoChonkReasoningEffort::None && !req.raw,
+        |_, _| Ok(true),
+    )?;
+    print_split_output(&result.text);
+    let prefill_tok_s = prompt.len() as f64 / (result.prefill_ms / 1000.0).max(f64::EPSILON);
+    println!("=== BARE Inference (nemochonk) ===");
+    println!("Cold Load  : {:.1} ms", loaded.load_ms);
+    println!("Prompt Toks: {}", prompt.len());
+    println!(
+        "Prefill    : {:.1} ms ({:.2} tok/s)",
+        result.prefill_ms, prefill_tok_s
+    );
+    println!(
+        "Decode     : {} tokens in {:.1} ms ({:.2} tok/s)",
+        result.token_ids.len(),
+        result.decode_ms,
+        result.decode_tok_s
+    );
+    println!("TTFT       : {:.1} ms", result.ttft_ms);
+    println!("Total toks : {}", prompt.len() + result.token_ids.len());
+    if loaded.engine.has_mtp() {
+        println!("MTP        : {}", format_mtp_stats(result.mtp));
+    }
+    print_vmm(loaded.engine.vmm_stats());
+    println!("Output Hash: {}", output_hash(&result.token_ids));
+    Ok(())
+}
+
+pub fn bench_nemochonk(
+    dir: &Path,
+    opts: &NemoChonkCliOptions,
+    req: &RunRequest<'_>,
+    presentation: crate::bench_cli::Presentation,
+    json_out: Option<&str>,
+) -> Result<String, String> {
+    let mut loaded = Loaded::load(dir, opts)?;
+    let prompt = render_run_prompt(&loaded.tokenizer, req.prompt, req.raw, opts)?;
+    let sampling = SamplingParams::default();
+    for _ in 0..opts.warmup {
+        loaded.reset()?;
+        let _ = generate(
+            &mut loaded,
+            &prompt,
+            req.max_tokens.min(16),
+            &sampling,
+            None,
+            false,
+            |_, _| Ok(true),
+        )?;
+    }
+    let mut samples = Vec::new();
+    let mut hashes = Vec::new();
+    let mut mtp_rounds = 0.0;
+    let mut mtp_accepted = 0.0;
+    let iters = opts.iters.max(1);
+    for _ in 0..iters {
+        loaded.reset()?;
+        let t = Instant::now();
+        let result = generate(
+            &mut loaded,
+            &prompt,
+            req.max_tokens,
+            &sampling,
+            None,
+            false,
+            |_, _| Ok(true),
+        )?;
+        hashes.push(output_hash(&result.token_ids));
+        let prefill_tok_s = prompt.len() as f64 / (result.prefill_ms / 1000.0).max(f64::EPSILON);
+        let accept_rate_pct = if result.mtp.drafted_tokens > 0 {
+            100.0 * result.mtp.accepted_tokens as f64 / result.mtp.drafted_tokens as f64
+        } else {
+            0.0
+        };
+        mtp_rounds += result.mtp.rounds as f64;
+        mtp_accepted += result.mtp.accepted_tokens as f64;
+        samples.push(crate::bench_cli::IterStat {
+            solospec: None,
+            prompt_tokens: prompt.len(),
+            cached_tokens: 0,
+            output_tokens: result.token_ids.len(),
+            decode_tok_s: result.decode_tok_s,
+            ttft_ms: result.ttft_ms,
+            took_ms: t.elapsed().as_secs_f64() * 1000.0,
+            prefill_tok_s,
+            accept_rate_pct,
+            mean_k: result.mtp.mean_accepted_per_round(),
+            decode_gpu_joules: None,
+            decode_gpu_watts: None,
+            gpu_tok_per_j: None,
+            gpu_energy_method: None,
+        });
+    }
+    let hash = if hashes.iter().all(|h| h == &hashes[0]) {
+        hashes[0].clone()
+    } else {
+        "varies".into()
+    };
+    let stats = loaded.engine.vmm_stats();
+    let prefill_tok_s = samples.iter().map(|s| s.prefill_tok_s).sum::<f64>() / iters as f64;
+    let decode_tok_s = samples.iter().map(|s| s.decode_tok_s).sum::<f64>() / iters as f64;
+    let mtp_mean = if mtp_rounds > 0.0 {
+        mtp_accepted / mtp_rounds
+    } else {
+        0.0
+    };
+    let json = serde_json::json!({
+        "model": dir.to_string_lossy(),
+        "spec": loaded.engine.has_mtp(),
+        "fp8_trunk": opts.fp8_trunk,
+        "prompt_tokens": prompt.len(),
+        "completion_tokens": samples.last().map(|s| s.output_tokens).unwrap_or(0),
+        "cold_load_ms": loaded.load_ms,
+        "ttft_ms": samples.iter().map(|s| s.ttft_ms).sum::<f64>() / iters as f64,
+        "prefill_tok_s": prefill_tok_s,
+        "decode_tok_s": decode_tok_s,
+        "mtp_mean_accepted": mtp_mean,
+        "output_hash": hash,
+        "vmm_committed_bytes": stats.committed_bytes,
+        "vmm_reserved_bytes": stats.reserved_bytes,
+        "vmm_peak_committed_bytes": stats.peak_committed_bytes,
+        "warmup": opts.warmup,
+        "iters": iters,
+    });
+    let mut prefix = format!(
+        "Prefill tok/s: {prefill_tok_s:.2}\nDecode tok/s: {decode_tok_s:.2}\n"
+    );
+    if loaded.engine.has_mtp() {
+        prefix.push_str(&format!("MTP mean accepted: {mtp_mean:.2}\n"));
+    }
+    prefix.push_str(&format!(
+        "Output Hash: {hash}\nVMM committed/peak: {} / {}\n",
+        crate::vmm_cli::format_bytes_human(stats.committed_bytes as u64),
+        crate::vmm_cli::format_bytes_human(stats.peak_committed_bytes as u64),
+    ));
+    let mut provenance = crate::bench_cli::Provenance::new(
+        crate::bench_cli::path_label(dir),
+        if opts.fp8_trunk { "MXFP4+FP8" } else { "MXFP4+BF16" }.to_owned(),
+        loaded.engine.has_mtp(),
+        Some(loaded.engine.max_seq_len()),
+    );
+    provenance.linear_drafter = loaded.engine.has_mtp().then_some("MTP-3");
+    let report = crate::bench_cli::LocalReport {
+        model_id: crate::bench_cli::path_label(dir),
+        mode_summary: crate::bench_cli::join_mode("local", &[], opts.warmup, iters),
+        iterations: samples,
+        cold_load_ms: loaded.load_ms,
+        output_hash: Some(hash),
+        provenance,
+        json,
+        presentation,
+    };
+    let report = match json_out {
+        Some(path) => crate::bench_cli::render_local_file(report, path)?,
+        None => crate::bench_cli::render_local(report),
+    };
+    Ok(prefix + &report)
+}
+
+fn checkpoint_error(error: StoreError) -> CheckpointError {
+    use CheckpointError as E;
+    let message = error.to_string();
+    match error {
+        StoreError::Index(IndexError::CheckpointNotFound) => E::NotFound(message),
+        StoreError::Index(IndexError::InvalidTag(tag)) => E::InvalidTag(tag),
+        StoreError::Index(
+            IndexError::StoreLocked
+            | IndexError::NeedsRecovery
+            | IndexError::CommitOutcomeUnknown(_)
+            | IndexError::SegmentInUse(_),
+        )
+        | StoreError::Lock(_) => E::Busy(message),
+        StoreError::Format(FormatError::Incompatible { reason }) => E::Incompatible(reason),
+        StoreError::Io(_) | StoreError::Index(IndexError::Io(_)) | StoreError::Format(FormatError::Io(_)) => {
+            E::Io(message)
+        }
+        StoreError::Source(_) => E::Io(message),
+        StoreError::Index(_) | StoreError::Page(_) | StoreError::Format(_) | StoreError::Invalid(_) => {
+            E::Integrity(message)
+        }
+    }
+}
+
+fn model_tier(tier: CheckpointTierDto) -> GuaranteeTier {
+    match tier {
+        CheckpointTierDto::ContextOnly => GuaranteeTier::ContextOnly,
+        CheckpointTierDto::KvRestore => GuaranteeTier::KvRestore,
+        CheckpointTierDto::BitwiseContinuation => GuaranteeTier::BitwiseContinuation,
+    }
+}
+
+fn wire_tier(tier: GuaranteeTier) -> CheckpointTierDto {
+    match tier {
+        GuaranteeTier::ContextOnly => CheckpointTierDto::ContextOnly,
+        GuaranteeTier::KvRestore => CheckpointTierDto::KvRestore,
+        GuaranteeTier::BitwiseContinuation => CheckpointTierDto::BitwiseContinuation,
+    }
+}
+
+fn selector(sel: &CheckpointSelectorDto) -> Result<bare_model::prefix_cache::ssd_cache::v2_store::V2Selector<'_>, CheckpointError> {
+    match sel {
+        CheckpointSelectorDto::Id(0) => Err(CheckpointError::NotFound("zero checkpoint id".into())),
+        CheckpointSelectorDto::Id(id) => {
+            Ok(bare_model::prefix_cache::ssd_cache::v2_store::V2Selector::Id(CkptId(*id)))
+        }
+        CheckpointSelectorDto::Tag(tag) => {
+            validate_checkpoint_tag(tag)?;
+            Ok(bare_model::prefix_cache::ssd_cache::v2_store::V2Selector::Tag(tag))
+        }
+    }
+}
+
+fn checkpoint_summary(
+    store: &V2Store,
+    dir: &Path,
+    id: CkptId,
+    tag: Option<String>,
+) -> Result<CheckpointSummaryDto, CheckpointError> {
+    let m = store.manifest(id).map_err(checkpoint_error)?;
+    let bytes = dir
+        .join("ckpt")
+        .join(ckpt_filename(id.0))
+        .metadata()
+        .map_err(|e| CheckpointError::Io(e.to_string()))?
+        .len();
+    Ok(CheckpointSummaryDto {
+        id: id.0,
+        parent_id: m.parent_ckpt_id.map(|p| p.0),
+        tag,
+        tier: wire_tier(m.recorded_tier),
+        created_unix_ms: m.created_unix_ms,
+        committed_tokens: m.committed_tokens.len() as u32,
+        stored_bytes: bytes + m.page_refs.len() as u64 * m.compat.stored_page_bytes as u64,
+        pinned: true,
+    })
+}
+
+struct Checkpoints {
+    store: Mutex<V2Store>,
+    dir: PathBuf,
+}
+
+impl Checkpoints {
+    fn open(cfg: &SsdCacheConfig) -> Result<Self, String> {
+        let store = V2Store::open_with_config(V2StoreConfig {
+            dir: cfg.dir.clone(),
+            max_bytes: cfg.max_bytes,
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
+        Ok(Self {
+            store: Mutex::new(store),
+            dir: cfg.dir.clone(),
+        })
+    }
+}
+
+/// HTTP / direct-chat backend for one NemoChonk sequence.
+pub struct NemoChonkBackend {
+    loaded: Loaded,
+    model_id: String,
+    v2: Option<Checkpoints>,
+    pending_checkpoint: bool,
+}
+
+impl NemoChonkBackend {
+    pub fn load(dir: &Path, model_id: String, opts: &NemoChonkCliOptions) -> Result<Self, String> {
+        let loaded = Loaded::load(dir, opts)?;
+        let v2 = match &opts.ssd_cache {
+            Some(ssd) => Some(Checkpoints::open(ssd)?),
+            None => None,
+        };
+        Ok(Self {
+            loaded,
+            model_id,
+            v2,
+            pending_checkpoint: false,
+        })
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.loaded.engine.max_seq_len()
+    }
+
+    fn request_tokens(
+        &self,
+        params: &GenerateParams,
+        wire: Option<&WireChat>,
+    ) -> Result<Vec<u32>, String> {
+        if !params.image_urls.is_empty() {
+            return Err(TEXT_ONLY_REJECT.into());
+        }
+        reject_multimodal_inputs(params.image_urls.len(), 0).map_err(|_| TEXT_ONLY_REJECT.to_string())?;
+        if let Some(ids) = &params.prompt_ids {
+            return Ok(ids.clone());
+        }
+        if params.is_chat {
+            let messages = messages_from_params(params, wire)?;
+            let chat = chat_messages_from_wire(&messages)?;
+            let tools = tools_from_params(params, wire)?;
+            render_nemochonk_prompt_tokens(
+                &self.loaded.tokenizer,
+                &chat,
+                &NemoChonkChatOptions {
+                    reasoning_effort: effort_from_params(params),
+                    json_schema: schema_value(&params.response_format)?,
+                    tools,
+                    add_generation_prompt: true,
+                },
+            )
+        } else {
+            self.loaded.tokenizer.encode(&params.prompt, true)
+        }
+    }
+
+    fn run_wire(
+        &mut self,
+        params: &GenerateParams,
+        wire: Option<&WireChat>,
+        on_event: &mut dyn FnMut(StreamEvent) -> bool,
+    ) -> Result<GenerateStats, String> {
+        let t_request = Instant::now();
+        let prompt = self.request_tokens(params, wire)?;
+        if prompt.is_empty() {
+            return Err("empty NemoChonk prompt".into());
+        }
+        if prompt.len() >= self.loaded.engine.max_seq_len() {
+            return Err(format!(
+                "prompt of {} tokens leaves no room in max_seq_len {}",
+                prompt.len(),
+                self.loaded.engine.max_seq_len()
+            ));
+        }
+        let reuse = self.loaded.engine.prepare_prompt(&prompt)?;
+        let mut stats = GenerateStats {
+            prompt_tokens: prompt.len(),
+            cached_tokens: reuse,
+            finish_reason: "length".into(),
+            prefix_cache_hit: Some(reuse > 0),
+            ..GenerateStats::default()
+        };
+        if !on_event(StreamEvent::Start {
+            prompt_tokens: prompt.len(),
+            cached_tokens: reuse,
+        }) {
+            stats.finish_reason = "cancelled".into();
+            return Ok(stats);
+        }
+        let sampling = sampling_from_params(params);
+        let constraints = constraints_for(&params.response_format)?;
+        let chat = params.is_chat;
+        let allow_thinking = chat && effort_from_params(params) != NemoChonkReasoningEffort::None;
+        let mut parser = NemoChonkStreamParser::new();
+        let mut tool_index = 0usize;
+        let mut reasoning_tokens = 0usize;
+        let mut cancelled = false;
+        let result = generate(
+            &mut self.loaded,
+            &prompt,
+            params.max_tokens,
+            &sampling,
+            constraints.as_ref(),
+            allow_thinking,
+            |token, piece| {
+                if !on_event(StreamEvent::OutputTokens(1)) {
+                    cancelled = true;
+                    return Ok(false);
+                }
+                stats
+                    .ttft_ms
+                    .get_or_insert_with(|| t_request.elapsed().as_secs_f64() * 1000.0);
+                if piece.is_empty() {
+                    return Ok(true);
+                }
+                let events = if chat {
+                    parser.push(piece)
+                } else {
+                    vec![NemoChonkStreamEvent::Content(piece.to_string())]
+                };
+                for event in events {
+                    if matches!(event, NemoChonkStreamEvent::Reasoning(_)) {
+                        reasoning_tokens += 1;
+                        if !on_event(StreamEvent::ReasoningTokens(reasoning_tokens)) {
+                            cancelled = true;
+                            return Ok(false);
+                        }
+                    }
+                    if !on_event(map_stream_event(event, &mut tool_index)) {
+                        cancelled = true;
+                        return Ok(false);
+                    }
+                }
+                let _ = token;
+                Ok(true)
+            },
+        )?;
+        if chat {
+            for event in parser.finish() {
+                let _ = on_event(map_stream_event(event, &mut tool_index));
+            }
+        }
+        stats.completion_tokens = result.token_ids.len();
+        stats.decode_tok_s = Some(result.decode_tok_s);
+        stats.reasoning_tokens = chat.then_some(reasoning_tokens);
+        if result.mtp.rounds > 0 {
+            stats.accept_rate_pct = Some(if result.mtp.drafted_tokens > 0 {
+                100.0 * result.mtp.accepted_tokens as f64 / result.mtp.drafted_tokens as f64
+            } else {
+                0.0
+            });
+            stats.mean_k = Some(result.mtp.drafted_tokens as f64 / result.mtp.rounds as f64);
+            stats.accepted_per_round = Some(result.mtp.mean_accepted_per_round());
+        }
+        if cancelled {
+            stats.finish_reason = "cancelled".into();
+        } else if tool_index > 0 {
+            stats.finish_reason = "tool_calls".into();
+        } else if result.token_ids.len() < params.max_tokens {
+            stats.finish_reason = "stop".into();
+        }
+        self.pending_checkpoint = true;
+        Ok(stats)
+    }
+}
+
+impl InferenceBackend for NemoChonkBackend {
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn default_reasoning_effort() -> Option<f32>
+    where
+        Self: Sized,
+    {
+        Some(0.7)
+    }
+
+    fn max_seq_len(&self) -> Option<usize> {
+        Some(self.loaded.engine.max_seq_len())
+    }
+
+    fn worker_start(&mut self) {
+        let _ = bare_runtime::affinity::pin_current_thread_to_p_cores();
+    }
+
+    fn vmm_stats(&self) -> Option<bare_server::VmmMetricsSnapshot> {
+        let stats = self.loaded.engine.vmm_stats();
+        Some(bare_server::VmmMetricsSnapshot {
+            reserved_virtual_bytes: stats.reserved_bytes as u64,
+            committed_physical_bytes: stats.committed_bytes as u64,
+            peak_committed_bytes: stats.peak_committed_bytes as u64,
+            denied_total: 0,
+        })
+    }
+
+    fn after_turn(&mut self) -> bool {
+        if !std::mem::take(&mut self.pending_checkpoint) {
+            return false;
+        }
+        let _ = self.loaded.store_prefix();
+        let Some(v2) = self.v2.as_mut() else {
+            return false;
+        };
+        if self.loaded.engine.resident_tokens().is_empty() {
+            return false;
+        }
+        let Ok(mut store) = v2.store.lock() else {
+            return false;
+        };
+        self.loaded
+            .engine
+            .save_v2_checkpoint(
+                &mut store,
+                None,
+                None,
+                None,
+                GuaranteeTier::BitwiseContinuation,
+            )
+            .is_ok()
+    }
+
+    fn multimodal_rejection(&self) -> Option<&'static str> {
+        Some(TEXT_ONLY_REJECT)
+    }
+
+    fn uses_ordered_chat(&self) -> bool {
+        true
+    }
+
+    fn count_wire_tokens(
+        &mut self,
+        params: &GenerateParams,
+        wire: Option<&WireChat>,
+    ) -> Result<usize, String> {
+        self.request_tokens(params, wire).map(|ids| ids.len())
+    }
+
+    fn count_tokens(&mut self, params: &GenerateParams) -> Result<usize, String> {
+        self.count_wire_tokens(params, None)
+    }
+
+    fn validate_response_format(format: &ResponseFormat) -> Result<(), String>
+    where
+        Self: Sized,
+    {
+        match format {
+            ResponseFormat::Text | ResponseFormat::JsonObject | ResponseFormat::JsonSchema(_) => Ok(()),
+        }
+    }
+
+    fn generate_wire_stream(
+        &mut self,
+        params: &GenerateParams,
+        wire: Option<&WireChat>,
+        on_event: &mut dyn FnMut(StreamEvent) -> bool,
+    ) -> Result<GenerateStats, String> {
+        self.run_wire(params, wire, on_event)
+    }
+
+    fn generate_stream(
+        &mut self,
+        params: &GenerateParams,
+        on_event: &mut dyn FnMut(StreamEvent) -> bool,
+    ) -> Result<GenerateStats, String> {
+        self.run_wire(params, None, on_event)
+    }
+
+    fn save_checkpoint(
+        &mut self,
+        req: &SaveCheckpointRequest,
+    ) -> Result<SaveCheckpointResponse, CheckpointError> {
+        let Some(v2) = self.v2.as_mut() else {
+            return Err(CheckpointError::Unsupported);
+        };
+        if let Some(tag) = &req.tag {
+            validate_checkpoint_tag(tag)?;
+        }
+        if self.loaded.engine.resident_tokens().is_empty() {
+            return Err(CheckpointError::NotFound("no committed conversation".into()));
+        }
+        let mut store = v2
+            .store
+            .lock()
+            .map_err(|_| CheckpointError::Busy("checkpoint store unavailable".into()))?;
+        let report = self
+            .loaded
+            .engine
+            .save_v2_checkpoint(&mut store, None, req.tag.as_deref(), None, model_tier(req.tier))
+            .map_err(CheckpointError::Io)?;
+        Ok(SaveCheckpointResponse {
+            checkpoint: checkpoint_summary(&store, &v2.dir, report.ckpt_id, req.tag.clone())?,
+            written_bytes: report.bytes_written,
+        })
+    }
+
+    fn restore_checkpoint(
+        &mut self,
+        req: &RestoreCheckpointRequest,
+    ) -> Result<RestoreCheckpointResponse, CheckpointError> {
+        let Some(v2) = self.v2.as_mut() else {
+            return Err(CheckpointError::Unsupported);
+        };
+        let sel = selector(&req.selector)?;
+        let store = v2
+            .store
+            .lock()
+            .map_err(|_| CheckpointError::Busy("checkpoint store unavailable".into()))?;
+        let report = self
+            .loaded
+            .engine
+            .restore_v2_checkpoint(&store, sel, model_tier(req.min_tier))
+            .map_err(CheckpointError::Io)?;
+        Ok(RestoreCheckpointResponse {
+            id: report.ckpt_id.0,
+            tier: wire_tier(report.achieved_tier),
+            restored_tokens: report.restored_tokens as u32,
+            reprefill_tokens: 0,
+        })
+    }
+
+    fn list_checkpoints(&self) -> Result<Vec<CheckpointSummaryDto>, CheckpointError> {
+        let Some(v2) = self.v2.as_ref() else {
+            return Err(CheckpointError::Unsupported);
+        };
+        let store = v2
+            .store
+            .lock()
+            .map_err(|_| CheckpointError::Busy("checkpoint store unavailable".into()))?;
+        let pins = store.list_checkpoints().map_err(checkpoint_error)?;
+        let status = inspect_v2_store(&v2.dir).map_err(CheckpointError::Io)?;
+        pins.into_iter()
+            .map(|pin| {
+                let tag = status
+                    .checkpoints
+                    .iter()
+                    .find(|c| c.ckpt_id == pin.ckpt_id)
+                    .and_then(|c| c.tags.first())
+                    .cloned();
+                checkpoint_summary(&store, &v2.dir, CkptId(pin.ckpt_id), tag)
+            })
+            .collect()
+    }
+
+    fn verify_checkpoint(
+        &self,
+        sel: &CheckpointSelectorDto,
+    ) -> Result<VerifyCheckpointResponse, CheckpointError> {
+        let Some(v2) = self.v2.as_ref() else {
+            return Err(CheckpointError::Unsupported);
+        };
+        let store = v2
+            .store
+            .lock()
+            .map_err(|_| CheckpointError::Busy("checkpoint store unavailable".into()))?;
+        let report = store.verify(selector(sel)?).map_err(checkpoint_error)?;
+        let summary = checkpoint_summary(&store, &v2.dir, report.ckpt_id, None)?;
+        Ok(VerifyCheckpointResponse {
+            id: summary.id,
+            valid: report.mutable_state_ok,
+            pages_checked: report.verified_pages as u32,
+            bytes_checked: summary.stored_bytes,
+            error: None,
+        })
+    }
+
+    fn unpin_checkpoint(&mut self, sel: &CheckpointSelectorDto) -> Result<(), CheckpointError> {
+        let Some(v2) = self.v2.as_mut() else {
+            return Err(CheckpointError::Unsupported);
+        };
+        let mut store = v2
+            .store
+            .lock()
+            .map_err(|_| CheckpointError::Busy("checkpoint store unavailable".into()))?;
+        let id = match selector(sel)? {
+            bare_model::prefix_cache::ssd_cache::v2_store::V2Selector::Id(id) => id,
+            bare_model::prefix_cache::ssd_cache::v2_store::V2Selector::Tag(tag) => store
+                .resolve_tag(tag)
+                .map_err(checkpoint_error)?
+                .ok_or_else(|| CheckpointError::NotFound(tag.into()))?,
+        };
+        store.unpin_checkpoint(id).map_err(checkpoint_error)
+    }
+}
+
+pub fn serve_nemochonk(
+    dir: &Path,
+    model_id: String,
+    opts: &NemoChonkCliOptions,
+    bind_addr: &str,
+    mut config: ServeConfig,
+) -> Result<(), String> {
+    apply_serve_sampling_defaults(&mut config.sampling_defaults);
+    let backend = NemoChonkBackend::load(dir, model_id, opts)?;
+    if config.on_listening.is_none() {
+        println!(
+            "bare serve listening on http://{bind_addr} (nemochonk, max_seq_len={}, auth={})",
+            backend.capacity(),
+            config.api_key.is_some()
+        );
+    }
+    serve_http_with_config(bind_addr, backend, config)
+}
+
+pub fn chat_nemochonk(
+    dir: &Path,
+    model_id: String,
+    opts: &NemoChonkCliOptions,
+) -> Result<(NemoChonkBackend, usize), String> {
+    let backend = NemoChonkBackend::load(dir, model_id, opts)?;
+    let max_seq_len = backend.capacity();
+    Ok((backend, max_seq_len))
+}
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).saturating_mul(8);
+    let mut buf = data.to_vec();
+    buf.push(0x80);
+    while buf.len() % 64 != 56 {
+        buf.push(0);
+    }
+    buf.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in buf.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let mut a = h[0];
+        let mut b = h[1];
+        let mut c = h[2];
+        let mut d = h[3];
+        let mut e = h[4];
+        let mut f = h[5];
+        let mut g = h[6];
+        let mut hh = h[7];
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bare_server::GenerateParams;
+    use serde_json::json;
+
+    #[test]
+    fn openai_messages_tools_and_effort_convert() {
+        let messages = vec![
+            json!({"role": "system", "content": "be brief"}),
+            json!({"role": "user", "content": "weather?"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "reasoning": "need a tool",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": "{\"city\":\"Paris\"}"}
+                }]
+            }),
+            json!({"role": "tool", "tool_call_id": "call_1", "content": "sunny"}),
+        ];
+        let chat = chat_messages_from_wire(&messages).unwrap();
+        assert_eq!(chat[0], NemoChonkChatMessage::System("be brief".into()));
+        assert_eq!(chat[1], NemoChonkChatMessage::User("weather?".into()));
+        match &chat[2] {
+            NemoChonkChatMessage::Assistant {
+                reasoning,
+                tool_calls,
+                ..
+            } => {
+                assert_eq!(reasoning.as_deref(), Some("need a tool"));
+                assert_eq!(tool_calls[0].name, "lookup");
+                assert_eq!(tool_calls[0].arguments["city"], "Paris");
+            }
+            other => panic!("expected assistant, got {other:?}"),
+        }
+        match &chat[3] {
+            NemoChonkChatMessage::Tool { content, call_id } => {
+                assert_eq!(content, "sunny");
+                assert_eq!(call_id.as_deref(), Some("call_1"));
+            }
+            other => panic!("expected tool, got {other:?}"),
+        }
+        let params = GenerateParams {
+            reasoning_effort: 0.9,
+            ..GenerateParams::default()
+        };
+        assert_eq!(params.nemochonk_reasoning_effort(), "max");
+        let params = GenerateParams {
+            reasoning_effort: 0.7,
+            ..GenerateParams::default()
+        };
+        assert_eq!(effort_from_params(&params), NemoChonkReasoningEffort::High);
+        let opts = NemoChonkChatOptions {
+            reasoning_effort: parse_reasoning_effort(Some("high")).unwrap(),
+            tools: Some(vec![json!({"type": "function", "function": {"name": "lookup"}})]),
+            json_schema: Some(json!({"type": "object"})),
+            add_generation_prompt: true,
+        };
+        assert_eq!(opts.reasoning_effort, NemoChonkReasoningEffort::High);
+        assert_eq!(opts.tools.as_ref().unwrap()[0]["function"]["name"], "lookup");
+        assert_eq!(chat_effort(0.0, false), 0.7);
+        assert_eq!(chat_effort(0.9, true), 0.7);
+        assert_eq!(chat_effort(0.99, true), 0.99);
+    }
+
+    #[test]
+    fn rejects_multimodal_image_blocks() {
+        let messages = vec![json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "see"},
+                {"type": "image_url", "image_url": {"url": "https://example.invalid/x.png"}}
+            ]
+        })];
+        let err = chat_messages_from_wire(&messages).unwrap_err();
+        assert!(err.contains("text-only"), "{err}");
+        let params = GenerateParams {
+            image_urls: vec!["file.png".into()],
+            ..GenerateParams::default()
+        };
+        assert!(!params.image_urls.is_empty());
+        assert!(TEXT_ONLY_REJECT.contains("text-only"));
+    }
+
+    #[test]
+    fn output_hash_is_deterministic() {
+        let a = output_hash(&[1, 2, 3, 4]);
+        let b = output_hash(&[1, 2, 3, 4]);
+        let c = output_hash(&[1, 2, 3, 5]);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a.len(), 64);
+        assert_eq!(output_hash(&[]), output_hash(&[]));
+        // SHA-256("") 
+        assert_eq!(
+            output_hash(&[]),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn sampling_conversion_preserves_min_p() {
+        let params = GenerateParams {
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 20,
+            min_p: 0.005,
+            presence_penalty: 0.1,
+            repetition_penalty: 1.05,
+            seed: Some(7),
+            stop: vec!["END".into()],
+            ..GenerateParams::default()
+        };
+        let sampling = sampling_from_params(&params);
+        assert_eq!(sampling.min_p, 0.005);
+        assert_eq!(sampling.temperature, 1.0);
+        assert_eq!(sampling.top_k, 20);
+        assert_eq!(sampling.seed, Some(7));
+        assert_eq!(sampling.stop, vec!["END".to_string()]);
+        assert!(!sampling.is_greedy());
+        let greedy = SamplingParams {
+            temperature: 0.0,
+            min_p: 0.005,
+            ..SamplingParams::default()
+        };
+        assert!(greedy.is_greedy());
+    }
+
+    #[test]
+    fn stream_parser_maps_reasoning_content_and_tools() {
+        let mut parser = NemoChonkStreamParser::new();
+        let mut events = parser.push("[THINK]plan[/THINK]hello");
+        events.extend(parser.push("[TOOL_CALLS]lookup[ARGS]{\"city\":\"Paris\"}"));
+        events.extend(parser.finish());
+        let mut index = 0usize;
+        let mapped: Vec<StreamEvent> = events
+            .into_iter()
+            .map(|event| map_stream_event(event, &mut index))
+            .collect();
+        assert!(mapped.iter().any(|e| matches!(e, StreamEvent::Reasoning(t) if t.contains("plan"))));
+        assert!(mapped.iter().any(|e| matches!(e, StreamEvent::Content(t) if t.contains("hello"))));
+        assert!(mapped.iter().any(|e| matches!(
+            e,
+            StreamEvent::ToolCall { name, arguments, .. }
+                if name == "lookup" && arguments.contains("Paris")
+        )));
+    }
+
+    #[test]
+    fn default_drafter_loads_mtp_unless_disabled() {
+        fn requested(drafter_none: bool, no_mtp: bool) -> bool {
+            !drafter_none && !no_mtp
+        }
+        assert!(requested(false, false));
+        assert!(!requested(true, false));
+        assert!(!requested(false, true));
+        assert!(!requested(true, true));
+        let opts = NemoChonkCliOptions::default();
+        assert!(opts.use_mtp);
+        assert_eq!(NEMOCHONK_MTP_DEPTH, 3);
+        assert!(!opts.no_shortlist);
+        assert_eq!(opts.shortlist_len, None);
+        assert!(crate::nemochonk_mtp(&crate::DrafterChoice::Auto, false).unwrap());
+        assert!(!crate::nemochonk_mtp(
+            &crate::DrafterChoice::Dflash2(Some("none".into())),
+            false
+        )
+        .unwrap());
+        assert!(crate::nemochonk_mtp(
+            &crate::DrafterChoice::Dflash2(Some("mtp".into())),
+            false
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn parse_prompt_ids_accepts_valid_and_whitespace() {
+        assert_eq!(
+            parse_prompt_ids("1,3,19227,4").unwrap(),
+            vec![1, 3, 19227, 4]
+        );
+        assert_eq!(
+            parse_prompt_ids(" 1, 3 , 19227, 4 ").unwrap(),
+            vec![1, 3, 19227, 4]
+        );
+    }
+
+    #[test]
+    fn parse_prompt_ids_rejects_empty_and_malformed() {
+        assert!(parse_prompt_ids("").is_err());
+        assert!(parse_prompt_ids("   ").is_err());
+        assert!(parse_prompt_ids("1,,2").is_err());
+        assert!(parse_prompt_ids("1,abc,3").is_err());
+        assert!(parse_prompt_ids("1,99999999999999999").is_err());
+        assert!(parse_prompt_ids("0").is_err());
+        assert!(parse_prompt_ids("1,0,3").is_err());
+    }
+
+    #[test]
+    fn shortlist_sizing_caps_real_vocab_and_skips_tiny() {
+        assert_eq!(DEFAULT_NEMOCHONK_SHORTLIST, 65_536);
+        assert_eq!(
+            nemochonk_shortlist_cap(131_072, None, false, false),
+            Some(DEFAULT_NEMOCHONK_SHORTLIST)
+        );
+        assert_eq!(
+            nemochonk_shortlist_cap(131_072, Some(8_192), false, false),
+            Some(8_192)
+        );
+        assert_eq!(nemochonk_shortlist_cap(131_072, None, true, false), None);
+        assert_eq!(nemochonk_shortlist_cap(131_072, None, false, true), None);
+        assert_eq!(nemochonk_shortlist_cap(512, None, false, false), None);
+        assert_eq!(
+            nemochonk_shortlist_cap(NEMOCHONK_SHORTLIST_VOCAB_GATE, None, false, false),
+            None
+        );
+        assert_eq!(
+            nemochonk_shortlist_cap(NEMOCHONK_SHORTLIST_VOCAB_GATE + 1, None, false, false),
+            None
+        );
+        assert_eq!(
+            nemochonk_shortlist_cap(DEFAULT_NEMOCHONK_SHORTLIST + 1, None, false, false),
+            Some(DEFAULT_NEMOCHONK_SHORTLIST)
+        );
+        assert_eq!(nemochonk_shortlist_cap(131_072, Some(131_072), false, false), None);
+        assert_eq!(nemochonk_shortlist_cap(131_072, Some(0), false, false), None);
+    }
+
+    #[test]
+    fn mtp_head_mode_prefers_q4_by_default_and_honors_overrides() {
+        assert_eq!(
+            nemochonk_mtp_head_mode(262_144, None, false, false, true),
+            MtpDraftHeadMode::FullQ4
+        );
+        assert_eq!(
+            nemochonk_mtp_head_mode(262_144, None, false, false, false),
+            MtpDraftHeadMode::ShortlistBf16(DEFAULT_NEMOCHONK_SHORTLIST)
+        );
+        assert_eq!(
+            nemochonk_mtp_head_mode(262_144, Some(32_768), false, false, true),
+            MtpDraftHeadMode::ShortlistBf16(32_768)
+        );
+        assert_eq!(
+            nemochonk_mtp_head_mode(262_144, None, true, false, true),
+            MtpDraftHeadMode::FullBf16
+        );
+        assert_eq!(
+            nemochonk_mtp_head_mode(262_144, None, false, true, true),
+            MtpDraftHeadMode::FullBf16
+        );
+        assert_eq!(
+            nemochonk_mtp_head_mode(NEMOCHONK_SHORTLIST_VOCAB_GATE, None, false, false, true),
+            MtpDraftHeadMode::FullBf16
+        );
+    }
+
+    #[test]
+    fn first_step_top20_logits_rank_descending() {
+        let logits = [0.1, 3.5, -1.0, 3.5, 2.0];
+        let top = top_k_logits(&logits, 5, 3);
+        assert_eq!(top, vec![(1, 3.5), (3, 3.5), (4, 2.0)]);
+        let stats = NemoChonkMtpStats {
+            drafted_tokens: 9,
+            accepted_tokens: 6,
+            rounds: 3,
+        };
+        assert_eq!(stats.mean_accepted_per_round(), 2.0);
+        assert!(format_mtp_stats(stats).contains("mean accepted/round 2.00"));
+    }
+
+    #[test]
+    fn decode_output_token_preserves_protocol_delimiters_and_skips_eos() {
+        const B64: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let b64_byte = |b: u8| {
+            let a = (b >> 2) as usize;
+            let c = ((b & 0x03) << 4) as usize;
+            format!("{}{}==", B64[a] as char, B64[c] as char)
+        };
+        let mut vocab: Vec<String> = (0u8..=255)
+            .map(|b| {
+                format!(
+                    r#"{{"rank":{b},"token_bytes":"{}","token_str":null}}"#,
+                    b64_byte(b)
+                )
+            })
+            .collect();
+        vocab.push(r#"{"rank":256,"token_bytes":"aGk=","token_str":"hi"}"#.into());
+        vocab.push(r#"{"rank":257,"token_bytes":"Zm4=","token_str":"fn"}"#.into());
+        vocab.push(r#"{"rank":258,"token_bytes":"e30=","token_str":"{}"}"#.into());
+        let json = format!(
+            r#"{{
+              "config": {{
+                "pattern": {pattern},
+                "num_vocab_tokens": 299,
+                "default_num_special_tokens": 40,
+                "version": "v15"
+              }},
+              "special_tokens": [
+                {{"rank": 0, "token_str": "<unk>", "is_control": true}},
+                {{"rank": 1, "token_str": "<s>", "is_control": true}},
+                {{"rank": 2, "token_str": "</s>", "is_control": true}},
+                {{"rank": 9, "token_str": "[TOOL_CALLS]", "is_control": true}},
+                {{"rank": 32, "token_str": "[ARGS]", "is_control": true}},
+                {{"rank": 34, "token_str": "[THINK]", "is_control": true}},
+                {{"rank": 35, "token_str": "[/THINK]", "is_control": true}}
+              ],
+              "vocab": [{vocab}]
+            }}"#,
+            pattern = serde_json::to_string(bare_model::tekken::TEKKEN_V15_PATTERN).unwrap(),
+            vocab = vocab.join(","),
+        );
+        let tok = TekkenTokenizer::from_json(&json).unwrap();
+        let mut decoder = TekkenStreamDecoder::new();
+        let mut parser = NemoChonkStreamParser::new();
+        let mut events = Vec::new();
+        assert_eq!(decode_output_token(&mut decoder, &tok, 1).unwrap(), "");
+        for id in [34u32, 40 + 256, 35, 9, 40 + 257, 32, 40 + 258] {
+            let piece = decode_output_token(&mut decoder, &tok, id).unwrap();
+            events.extend(parser.push(&piece));
+        }
+        assert_eq!(decode_output_token(&mut decoder, &tok, 2).unwrap(), "");
+        events.extend(parser.finish());
+        assert_eq!(
+            events,
+            vec![
+                NemoChonkStreamEvent::Reasoning("hi".into()),
+                NemoChonkStreamEvent::ToolCall {
+                    name: "fn".into(),
+                    arguments: "{}".into(),
+                },
+            ]
+        );
+    }
+}

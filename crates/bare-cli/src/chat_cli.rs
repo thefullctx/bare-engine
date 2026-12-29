@@ -247,6 +247,9 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             Path::new(model), &engine.drafter_choice, engine.use_spec, options.mtp,
         )?;
         crate::check_model_flags(kind, engine.draft_steps, engine.muse.adapter.as_deref())?;
+        if engine.fp8_trunk && kind != ModelKind::NemoChonk {
+            return Err("--fp8-trunk requires NemoChonk".into());
+        }
         engine.muse.codrafter.check_model(kind)?;
         crate::muse_glimmer_cli::check_codrafter(engine.muse.use_codrafter, kind)?;
         crate::muse_glimmer_cli::check_verify_width(engine.muse.verify_width, kind)?;
@@ -289,6 +292,28 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                     Box::new(qwen_cli::QwenBackend::new(q, prefix, model.to_owned())?),
                     max_seq_len,
                 )
+            }
+            ModelKind::NemoChonk => {
+                options.settings.effort =
+                    crate::nemochonk_cli::chat_effort(options.settings.effort, options.effort_explicit);
+                if engine.fp8_dense {
+                    return Err("--fp8-dense does not apply to NemoChonk; use --fp8-trunk".into());
+                }
+                let use_mtp = crate::nemochonk_mtp(&engine.drafter_choice, engine.use_spec)?;
+                let mut opts = crate::nemochonk_cli::NemoChonkCliOptions::from_vmm_env();
+                opts.max_seq_len = engine.max_seq_len;
+                opts.max_mem_gb = engine
+                    .mem_cfg
+                    .max_mem_bytes
+                    .map(|bytes| bytes as f64 / (1u64 << 30) as f64);
+                opts.fp8_trunk = engine.fp8_trunk;
+                opts.use_mtp = use_mtp;
+                opts.prefix_slots = engine.muse.prefix_slots;
+                opts.ssd_cache = ssd;
+                opts.reasoning_effort = crate::nemochonk_cli::parse_reasoning_effort(None)?;
+                let (backend, max_seq_len) =
+                    crate::nemochonk_cli::chat_nemochonk(&dir, model.to_owned(), &opts)?;
+                (Box::new(backend), max_seq_len)
             }
             ModelKind::Qwen4Moe => {
                 let mut q4_opts = crate::qwen4_cli_opts(
@@ -480,6 +505,7 @@ impl Transport {
                     temperature: settings.temperature,
                     top_p: settings.top_p,
                     top_k: 0,
+                    min_p: 0.0,
                     presence_penalty: 0.0,
                     repetition_penalty: 1.0,
                     seed: None,

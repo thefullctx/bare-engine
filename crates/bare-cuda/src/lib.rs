@@ -11,6 +11,7 @@ pub mod fp8_kernels;
 pub mod kernels;
 pub mod lora_kernels;
 pub mod muse_glimmer_kernels;
+pub mod nemochonk_kernels;
 pub mod qwen4_kernels;
 pub mod qwen_kernels;
 pub mod qwen35_kernels;
@@ -570,6 +571,30 @@ pub fn copy_to_device_sync(dst: u64, src: &[u8]) -> Result<(), CudaError> {
     check(
         unsafe { cuMemcpyHtoD_v2(dst, src.as_ptr() as *const c_void, src.len()) },
         "cuMemcpyHtoD_v2",
+    )
+}
+
+/// Asynchronous host->device copy on `stream`.
+///
+/// Caller must keep `src` alive and unmodified until `stream` completes.
+pub fn copy_to_device_async(
+    dst: u64,
+    src: &[u8],
+    stream: &CudaStream,
+) -> Result<(), CudaError> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    check(
+        unsafe {
+            cuMemcpyHtoDAsync_v2(
+                dst,
+                src.as_ptr() as *const c_void,
+                src.len(),
+                stream.raw(),
+            )
+        },
+        "cuMemcpyHtoDAsync_v2",
     )
 }
 

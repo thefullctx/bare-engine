@@ -1,0 +1,161 @@
+# NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano)
+
+GB10 serving and architecture notes for `NemoChonk-Nano-95B-A7B-Preview`
+(`mistral/Mistral5-NemoChonk-Preview`). Grounded in `params.json`,
+`consolidated.safetensors.index.json`, and `tekken.json` for the checkpoint
+at `/home/spark/NemoChonk-Nano-95B-A7B-Preview`. Detection and inspection
+live in `crates/bare-model/src/nemochonk_config.rs`; this doc is the
+operator-facing summary, not a second source of truth.
+
+## At a glance
+
+| Property | Value |
+|---|---|
+| Total / active params | ~95B total, ~7B active per token (A7B) |
+| Hidden dim / vocab | 3072 / 262144, untied embeddings |
+| Sublayers / blocks | 72 sublayers grouped into 40 decoder blocks |
+| Mixers | 32 Gated DeltaProduct (`M`), 8 DSA sparse-MQA (`*`) |
+| FFNs | 4 dense (`-`), 28 Shortcut-MoE (`E`), 8 mixer-only |
+| Experts | 512 routed, top-10, plus shared experts; routed scale 3.16 |
+| Max position | 1048576, no RoPE anywhere (`nope`) |
+| Expert storage | MXFP4 packed (`PackMxfp4RoutedExperts`), BF16 trunk by default |
+| KV cache | FP8 DSA + FP8 indexer (target), BF16 KV + FP8 indexer (MTP) |
+| KV bytes/token | 6436 (5280 target + 1156 MTP) |
+| Sampling | `temp=1.0, top_p=1.0, min_p=0.005` |
+
+## Architecture
+
+### Hybrid pattern
+
+`hybrid_layer_pattern` (72 chars) is
+`M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-`.
+Each `M` or `*` starts a block; an immediately following `-` or `E` belongs
+to that block, and consecutive mixers have no FFN. The 8 DSA mixers sit at
+sublayers 5, 12, 21, 30, 39, 48, 57, 64; the 4 dense FFNs at 1, 3, 69, 71.
+
+### Wide residual
+
+Three residual streams (`num_residuals = 3`, `max_forget = 0.1`), all
+initialised to the token embedding. Every mixer and FFN reads a
+logit-weighted, RMS-normalised mix of the streams and writes back with a
+per-stream write/retention gate. The final readout uses
+`wide_residual_readout.read_logit` and `norm.weight`; the LM head runs in
+FP32 (`unemb_logits_in_fp32 = true`).
+
+### Gated DeltaProduct (32 layers)
+
+24 QK heads (dim 128), 24 V heads (dim 64), 3 Householder reflections,
+depthwise causal conv1d (kernel 4, SiLU). Recurrent FP32 state
+`S[n_v_heads, v_head_dim, qk_head_dim]`; decay applies only on the first
+Householder step, and the output is read after the last. Output is
+RMSNorm-gated with SiLU, then projected by `wo`.
+
+### DSA sparse-MQA (8 layers)
+
+16 heads, 1 KV head, head dim 256, no RoPE. A lightning indexer
+(4 heads, dim 128, `topk = 2048`) scores cached keys in FP8 and attends
+only the top-2048 causal keys once the context exceeds `topk`. Target KV
+is FP8 E4M3 (528 B/token); the indexer is FP8 (132 B/token).
+
+### Shortcut-MoE (28 layers)
+
+The routed path reads the pre-mixer stream (`shortcut_in`); the shared
+path reads the post-mixer stream (`ffn_in`). Routing is sigmoid scores
+plus `router_biases`, top-10 by score, renormalised and scaled by 3.16.
+Routed experts run through a latent bottleneck (768 -> 4096 -> 768) with
+squared-ReLU activations clamped by `tanh` at scale 16.0.
+
+### MTP drafter
+
+One sequential MTP layer (`depth = 3`, `norm_strategy = "megatron"`),
+sharing the target embeddings and LM head. Single residual stream, DSA
+attention with BF16 KV and FP8 indexer, Shortcut-MoE FFN. It is a
+speculative drafter, not a second model.
+
+By default, the drafter builds a GPU-quantized symmetric group-32 Q4 copy of
+the full 262,144-token LM head (~432 MiB, quantized on the GPU at load time)
+while the target still verifies with untouched BF16 `output.weight` (**100%
+lossless**). Overrides: `--shortlist-len <N>` (BF16 shortlist),
+`BARE_NEMOCHONK_Q4_MTP_HEAD=0` (65,536 BF16 shortlist fallback),
+`BARE_NEMOCHONK_FULL_MTP_HEAD=1` or `--no-shortlist` (full BF16 head), and
+`--drafter none` (plain decode).
+
+### Checkpoint quirks
+
+- For `E` blocks, all FFN-side tensors (`ffn_norm`, `ffn_connection`,
+  `experts.*`, `gate`, `router_biases`, `routed_expert_*`,
+  `shared_experts.*`, `shortcut_moe_*`) live under the mixer sublayer
+  `layers.{m}.*`, not `m+1`. Dense (`-`) FFNs do use `layers.{m+1}.*`.
+- Vision tensors (`vision_encoder.*`, `patch_merger.*`,
+  `pre_mm_projector_norm.*`, `vision_language_adapter.*`) are skipped for
+  text-only serving.
+- `qscale_weight` (F32 pow2, `[out, in/32]`) exists only on DSA
+  projections, dense FFNs, shared experts, and MTP. GDP projections,
+  `gate.weight`, routed experts, and embeddings are plain BF16.
+
+## Inspecting a checkpoint
+
+```sh
+bare inspect /home/spark/NemoChonk-Nano-95B-A7B-Preview
+```
+
+Prints the block/mixer/FFN census, active params, the weight breakdown
+(MXFP4 experts, BF16 trunk, embed+head, MTP, vision skipped), KV
+bytes/token, recommended sampling, and the VMM KV mode. Detection
+requires the hybrid GDP + wide-residual triple in `params.json`.
+
+## Serving on GB10
+
+```sh
+bare serve /home/spark/NemoChonk-Nano-95B-A7B-Preview --drafter mtp --vmm-kv \
+  --default-temperature 1.0 --default-top-p 1.0 --default-min-p 0.005
+```
+
+`--default-min-p` (and its `BARE_DEFAULT_MIN_P` env fallback) sets the
+server-wide `min_p` floor; per-request values still override it. The
+recommended defaults above match the checkpoint's published sampling.
+Bind to `127.0.0.1` unless you have a reason not to.
+
+KV is demand-paged through the VMM slab allocator (see
+`docs/VMM_KV_SLABS.md`); `BARE_DISABLE_VMM=1` is the kill-switch.
+Prefix checkpoints use the `.bssd` v2 format (see `docs/CHECKPOINTS.md`).
+
+## Verifying
+
+```sh
+scripts/verify_nemochonk_gpu.sh --dry-run --allow-live-serve
+scripts/verify_nemochonk_gpu.sh --only synth
+scripts/verify_nemochonk_gpu.sh --only real --model-dir /home/spark/NemoChonk-Nano-95B-A7B-Preview
+```
+
+Targets: `synth` (GB10 CUDA kernel + engine parity `--ignored` tests), `real`
+(inspect + params parse), `mtp` (MTP + lossless speculation `--ignored` GPU
+tests), `vmm` (VMM slab `--ignored` GPU test), `checkpoints` (`.bssd` v2
+bitwise continuation `--ignored` GPU test), `serve`. Execute mode serialises
+behind `flock -x /tmp/bare-gpu.lock` and refuses to run over a live
+`bare serve` unless `--allow-live-serve` is given. `--dry-run` never takes the
+lock.
+
+## Measured GB10 Performance
+
+Measured on `d381` (NVIDIA GB10, `NemoChonk-Nano-95B-A7B-Preview`, BF16 trunk,
+MXFP4 routed experts):
+
+| Metric | Value |
+|---|---|
+| Cold load (56 GiB, windowed `pread` + pinned staging) | `17.2 s` plain / `19.8 s` with MTP (down from `282.6 s`) |
+| Plain decode (`--drafter none`) | `24.4 tok/s` (`664 tok/s` prefill @ 506 ctx, `655 tok/s` @ 4,052 ctx) |
+| MTP-3 Q4 full-262K (`2+2`, 30 → 96 tok, bit-exact) | `45.5 tok/s` (`1.76` accepted/round) |
+| MTP-3 Q4 full-262K (Rust CSV coding, 38 → 256 tok, bit-exact) | `37.4 tok/s` (`1.26` accepted/round) |
+| MTP-3 Q4 full-262K (`bare bench`, 506 → 634 tok, bit-exact) | `61.5 tok/s` (`2.74` accepted/round, `1.57` GPU tok/J) |
+| Unified memory / VMM KV | `62.2 / 121.6 GiB` (`59.4 GiB` free); KV `36 MiB` @ 506 / `56 MiB` @ 4,052 |
+| Exact 4-token PyTorch oracle parity (`[1, 3, 19227, 4]`) | Top-1 `id=34 [THINK]` (`19.1790` vs `19.1738`, `abs_diff = 0.0052`, `19/20` overlap) |
+
+## Invariants
+
+- CPU-only builds/tests: `CUDA_VISIBLE_DEVICES=""` and
+  `unset CARGO_TARGET_DIR`.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings` must
+  stay clean.
+- No new Cargo dependencies; `bare-server` stays CUDA- and
+  `bare-model`-free.

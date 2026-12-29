@@ -53,6 +53,7 @@ mod bench_cli;
 mod chat_cli;
 mod monitor_cli;
 mod muse_glimmer_cli;
+mod nemochonk_cli;
 mod qwen4_cli;
 mod model_cache;
 use xray_tap::Tracer;
@@ -134,6 +135,7 @@ Sampling defaults (only for requests that omit the field; explicit values always
     --default-temperature <0..=2> (default: BARE_DEFAULT_TEMPERATURE)
     --default-top-p <0..=1> (default: BARE_DEFAULT_TOP_P)
     --default-top-k <N|-1> (default: BARE_DEFAULT_TOP_K; 0 or -1 disables)
+    --default-min-p <0..=1> (default: BARE_DEFAULT_MIN_P)
     --default-presence-penalty <-2..=2> (default: BARE_DEFAULT_PRESENCE_PENALTY)
     --default-repetition-penalty <(0,4]> (default: BARE_DEFAULT_REPETITION_PENALTY)
     Unset keeps the built-in defaults. /v1/messages caps the temperature at 1.0.
@@ -597,6 +599,61 @@ fn load_drafter(
     }
 }
 
+pub(crate) fn nemochonk_mtp(choice: &DrafterChoice, _use_spec: bool) -> Result<bool, String> {
+    match choice {
+        DrafterChoice::Dflash2(Some(path)) => {
+            let name = path.to_string_lossy();
+            if name.eq_ignore_ascii_case("mtp") {
+                Ok(true)
+            } else if name.eq_ignore_ascii_case("none") {
+                Ok(false)
+            } else {
+                Err(format!(
+                    "NemoChonk --drafter must be mtp or none, got {name}"
+                ))
+            }
+        }
+        // Load built-in MTP by default; `--drafter none` / `--no-mtp` turn it off.
+        DrafterChoice::Auto => Ok(true),
+        _ => Err("NemoChonk --drafter must be mtp or none".into()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nemochonk_opts(
+    max_seq_len: Option<usize>,
+    mem_cfg: &MemoryGuardConfig,
+    fp8_trunk: bool,
+    use_mtp: bool,
+    prefix_slots: Option<usize>,
+    ssd_cache: Option<SsdCacheConfig>,
+    reasoning_effort: bare_model::NemoChonkReasoningEffort,
+    system: Option<String>,
+    json_schema: Option<String>,
+    warmup: usize,
+    iters: usize,
+    shortlist_len: Option<usize>,
+    no_shortlist: bool,
+) -> nemochonk_cli::NemoChonkCliOptions {
+    let mut opts = nemochonk_cli::NemoChonkCliOptions::from_vmm_env();
+    opts.max_seq_len = max_seq_len;
+    opts.max_mem_gb = mem_cfg
+        .max_mem_bytes
+        .map(|bytes| bytes as f64 / GIB as f64);
+    opts.fp8_trunk = fp8_trunk;
+    opts.use_mtp = use_mtp;
+    opts.prefix_slots = prefix_slots;
+    opts.ssd_cache = ssd_cache;
+    opts.reasoning_effort = reasoning_effort;
+    opts.system = system;
+    opts.json_schema = json_schema;
+    opts.warmup = warmup;
+    opts.iters = iters;
+    opts.shortlist_len = shortlist_len;
+    opts.no_shortlist = no_shortlist;
+    opts
+}
+
 fn qwen4_cli_opts(
     fp8_dense: bool,
     use_spec: bool,
@@ -935,6 +992,9 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
         if context.is_some() {
             return Err("inspect --max-seq-len requires qwen3_5".into());
         }
+        if kind == ModelKind::NemoChonk {
+            return run_inspect_nemochonk(&dir, vmm_mode);
+        }
         if !lora_flags.specs.is_empty() {
             print_lora_inspect(&lora_flags)?;
         }
@@ -1013,6 +1073,72 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
     };
     inspect()?;
     print_vmm_inspect_section(vmm_mode);
+    Ok(())
+}
+
+fn run_inspect_nemochonk(
+    dir: &Path,
+    vmm_mode: vmm_cli::VmmEffectiveMode,
+) -> Result<(), String> {
+    let inspect = bare_model::NemoChonkInspect::from_dir(dir)?;
+    let cfg = &inspect.config;
+    let weights = &inspect.weights;
+    let vmm_label = match vmm_mode {
+        vmm_cli::VmmEffectiveMode::Enabled => "enabled",
+        vmm_cli::VmmEffectiveMode::DisabledByFlag => "disabled (--no-vmm-kv)",
+        vmm_cli::VmmEffectiveMode::DisabledByEnv => "disabled (BARE_DISABLE_VMM)",
+    };
+    println!("=== BARE Model Inspect ===");
+    println!("Model dir     : {}", dir.display());
+    println!(
+        "Architecture  : NemoChonk (Mistral 5 Nano) | dim={} vocab={} max_pos={}",
+        cfg.dim, cfg.vocab_size, cfg.max_position_embeddings
+    );
+    println!(
+        "Layers        : {} sublayers -> {} blocks ({} Gated DeltaProduct mixers, {} DSA mixers, {} dense FFNs, {} Shortcut-MoE, {} mixer-only)",
+        inspect.n_sublayers,
+        inspect.n_blocks,
+        inspect.n_gdp,
+        inspect.n_dsa,
+        inspect.n_dense_ffn,
+        inspect.n_moe,
+        inspect.n_mixer_only,
+    );
+    println!(
+        "Active params : {:.2}B per token ({} experts, top-{} routed, shared experts on)",
+        inspect.active_params_per_token as f64 / 1e9,
+        cfg.moe.num_experts,
+        cfg.moe.num_experts_per_tok,
+    );
+    println!(
+        "Weights       : {:.2} GiB total (text trunk + MXFP4 experts + embed/head + MTP)",
+        inspect.estimate_weights_bytes() as f64 / GIB as f64
+    );
+    println!(
+        "  MXFP4 experts : {:.2} GiB",
+        weights.mxfp4_routed_experts as f64 / GIB as f64
+    );
+    println!(
+        "  BF16 trunk    : {:.2} GiB",
+        weights.text_trunk as f64 / GIB as f64
+    );
+    println!(
+        "  Embed + head  : {:.2} GiB",
+        weights.embed_and_head as f64 / GIB as f64
+    );
+    println!("  MTP           : {:.2} GiB", weights.mtp as f64 / GIB as f64);
+    println!(
+        "  Vision skipped: {:.2} GiB (text-only inspect)",
+        weights.vision_skipped as f64 / GIB as f64
+    );
+    println!(
+        "KV bytes/tok  : {} total (target {} FP8 DSA + indexer, MTP {})",
+        inspect.estimate_kv_bytes_per_token(),
+        inspect.kv_bytes_per_token_target,
+        inspect.kv_bytes_per_token_mtp,
+    );
+    println!("Sampling      : recommended temp=1.0, top_p=1.0, min_p=0.005 (see --default-min-p)");
+    println!("VMM KV        : mode={vmm_label} (device status in VMM section below)");
     Ok(())
 }
 
@@ -1371,11 +1497,14 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let mut prefill_chunk: Option<usize> = None;
     let mut exact_prefill = false;
     let mut fp8_dense = false;
+    let mut fp8_trunk = false;
     let mut exec_mode = ExecMode::default();
     let mut use_spec = false;
     let mut drafter_choice = DrafterChoice::Auto;
+    let mut no_mtp = false;
     let mut sampling = SamplingParams::default();
     let mut reasoning_effort = None;
+    let mut reasoning_raw: Option<String> = None;
     let mut mem_cfg = MemoryGuardConfig::default();
     let mut shortlist = ShortlistFlags::default();
     let mut lora_flags = qwen4_cli::LoraFlags::default();
@@ -1415,6 +1544,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
         }
         match args[i].as_str() {
             "--mtp" | "-mtp" => mtp = parse_mtp_flag(args, &mut i)?,
+            "--no-mtp" => no_mtp = true,
             "--prompt" => {
                 prompt = parse_str_flag(args, &mut i, "--prompt")?;
                 prompt_given = true;
@@ -1438,6 +1568,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             "--prefill-chunk" => prefill_chunk = Some(parse_prefill_chunk_flag(args, &mut i)?),
             "--exact-prefill" => exact_prefill = true,
             "--fp8-dense" => fp8_dense = true,
+            "--fp8-trunk" => fp8_trunk = true,
             "--drafter" => {
                 parse_drafter_flag(args, &mut i, &mut drafter_choice)?;
                 use_spec = true;
@@ -1447,6 +1578,13 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             }
             "--top-p" => sampling.top_p = parse_f32_flag(args, &mut i, "--top-p")?,
             "--top-k" => sampling.top_k = parse_u64_flag(args, &mut i, "--top-k")? as usize,
+            "--min-p" => {
+                let v = parse_f32_flag(args, &mut i, "--min-p")?;
+                if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                    return Err("--min-p must be between 0 and 1".into());
+                }
+                sampling.min_p = v;
+            }
             "--presence-penalty" => {
                 let v = parse_f32_flag(args, &mut i, "--presence-penalty")?;
                 if !v.is_finite() || !(-2.0..=2.0).contains(&v) {
@@ -1466,6 +1604,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             "--reasoning-effort" => {
                 let s = parse_str_flag(args, &mut i, "--reasoning-effort")?;
                 reasoning_effort = Some(parse_reasoning_effort_str(&s)?);
+                reasoning_raw = Some(s);
             }
             "--max-mem-gb" => {
                 let gb = parse_u64_flag(args, &mut i, "--max-mem-gb")?;
@@ -1538,6 +1677,9 @@ fn run_inference(args: &[String]) -> Result<(), String> {
         dump_flags.validate(prompt_given, prompt_file.as_deref())?;
     }
     check_model_flags(kind, draft_steps, adapter.as_deref())?;
+    if fp8_trunk && kind != ModelKind::NemoChonk {
+        return Err("--fp8-trunk requires NemoChonk".into());
+    }
     codrafter.check_model(kind)?;
     muse_glimmer_cli::check_codrafter(use_codrafter, kind)?;
     muse_glimmer_cli::check_verify_width(verify_width, kind)?;
@@ -1685,6 +1827,57 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             &sampling,
             reasoning_effort,
         );
+    }
+    if kind == ModelKind::NemoChonk {
+        if !images.is_empty() {
+            return Err(
+                "NemoChonk vision/image inputs are not supported in BARE text-only v1".into(),
+            );
+        }
+        if save_checkpoint.is_some() || restore_checkpoint.is_some() {
+            return Err("--save-checkpoint and --restore-checkpoint require Muse Glimmer or Qwen4".into());
+        }
+        if fp8_dense {
+            return Err("--fp8-dense does not apply to NemoChonk; use --fp8-trunk".into());
+        }
+        let use_mtp = nemochonk_mtp(&drafter_choice, use_spec)? && !no_mtp;
+        let ssd = if muse_ssd_dir.is_none() && muse_ssd_bytes.is_none() {
+            None
+        } else {
+            let path = muse_ssd_dir
+                .clone()
+                .or_else(ssd_dir_from_env)
+                .ok_or("SSD cache options require --ssd-cache-dir or BARE_SSD_CACHE_DIR")?;
+            Some(SsdCacheConfig::new(
+                path,
+                muse_ssd_bytes.unwrap_or_else(ssd_budget_from_env),
+            ))
+        };
+        let opts = nemochonk_opts(
+            max_seq_len,
+            &mem_cfg,
+            fp8_trunk,
+            use_mtp,
+            muse_prefix_slots,
+            ssd,
+            nemochonk_cli::parse_reasoning_effort(reasoning_raw.as_deref())?,
+            system,
+            json_schema,
+            0,
+            1,
+            shortlist.len,
+            shortlist.disabled,
+        );
+        let req = nemochonk_cli::RunRequest {
+            prompt: &prompt,
+            raw: raw_prompt,
+            max_tokens,
+            sampling: &sampling,
+        };
+        return nemochonk_cli::run_nemochonk(&dir, &opts, &req);
+    }
+    if fp8_trunk {
+        return Err("--fp8-trunk requires NemoChonk".into());
     }
     if save_checkpoint.is_some() || restore_checkpoint.is_some() {
         return Err("--save-checkpoint and --restore-checkpoint require Muse Glimmer or Qwen4".into());
@@ -1959,9 +2152,11 @@ fn is_local_engine_flag(flag: &str) -> bool {
     matches!(
         flag,
         "--fp8-dense"
+            | "--fp8-trunk"
             | "--mode"
             | "--mtp"
             | "-mtp"
+            | "--no-mtp"
             | "--spec"
             | "--drafter"
             | "--exact-prefill"
@@ -2020,9 +2215,11 @@ fn bench_output(args: &[String]) -> Result<String, String> {
     let mut prefill_chunk: Option<usize> = None;
     let mut exact_prefill = false;
     let mut fp8_dense = false;
+    let mut fp8_trunk = false;
     let mut exec_mode = ExecMode::default();
     let mut use_spec = false;
     let mut drafter_choice = DrafterChoice::Auto;
+    let mut no_mtp = false;
     let mut mem_cfg = MemoryGuardConfig::default();
     let mut warmup: usize = 0;
     let mut iters: usize = 1;
@@ -2127,6 +2324,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
             "--nvfp4-kv" => nvfp4_kv = true,
             "--show-thinking" => show_thinking = true,
             "--mtp" | "-mtp" => mtp = parse_mtp_flag(args, &mut i)?,
+            "--no-mtp" => no_mtp = true,
             "--max-seq-len" => {
                 max_seq_len = Some(parse_context_tokens(args, &mut i)?);
             }
@@ -2136,6 +2334,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
             "--prefill-chunk" => prefill_chunk = Some(parse_prefill_chunk_flag(args, &mut i)?),
             "--exact-prefill" => exact_prefill = true,
             "--fp8-dense" => fp8_dense = true,
+            "--fp8-trunk" => fp8_trunk = true,
             "--drafter" => {
                 parse_drafter_flag(args, &mut i, &mut drafter_choice)?;
                 use_spec = true;
@@ -2262,6 +2461,9 @@ fn bench_output(args: &[String]) -> Result<String, String> {
     let model_spec = model_dir.expect("model path is set");
     let (dir, kind) = resolve_decode_model(&model_spec, &drafter_choice, use_spec, mtp)?;
     check_model_flags(kind, draft_steps, adapter.as_deref())?;
+    if fp8_trunk && kind != ModelKind::NemoChonk {
+        return Err("--fp8-trunk requires NemoChonk".into());
+    }
     codrafter.check_model(kind)?;
     muse_glimmer_cli::check_codrafter(use_codrafter, kind)?;
     muse_glimmer_cli::check_verify_width(verify_width, kind)?;
@@ -2363,6 +2565,46 @@ fn bench_output(args: &[String]) -> Result<String, String> {
             prompt
         };
         return qwen_cli::run_bench(&dir, opts, &prompt, tokens, presentation);
+    }
+    if kind == ModelKind::NemoChonk {
+        if fp8_dense {
+            return Err("--fp8-dense does not apply to NemoChonk; use --fp8-trunk".into());
+        }
+        let use_mtp = nemochonk_mtp(&drafter_choice, use_spec)? && !no_mtp;
+        let ssd = ssd_dir.map(|dir| SsdCacheConfig::new(dir, ssd_gb.unwrap_or_else(ssd_budget_from_env)));
+        let effort = if chat {
+            nemochonk_cli::parse_reasoning_effort(reasoning_raw.as_deref())?
+        } else {
+            bare_model::NemoChonkReasoningEffort::None
+        };
+        let opts = nemochonk_opts(
+            max_seq_len,
+            &mem_cfg,
+            fp8_trunk,
+            use_mtp,
+            muse_prefix_slots,
+            ssd,
+            effort,
+            None,
+            json_schema,
+            warmup,
+            iters.max(1),
+            shortlist.len,
+            shortlist.disabled,
+        );
+        let req = nemochonk_cli::RunRequest {
+            prompt: &prompt,
+            raw: !chat,
+            max_tokens: tokens,
+            sampling: &SamplingParams::default(),
+        };
+        return nemochonk_cli::bench_nemochonk(
+            &dir,
+            &opts,
+            &req,
+            presentation,
+            json_out.as_deref(),
+        );
     }
     let t_load = Instant::now();
 
@@ -2614,6 +2856,7 @@ pub(crate) fn sampling_params(params: &GenerateParams) -> SamplingParams {
         temperature: params.temperature,
         top_p: params.top_p,
         top_k: params.top_k,
+        min_p: 0.0,
         presence_penalty: params.presence_penalty,
         repetition_penalty: params.repetition_penalty,
         seed: params.seed,
@@ -4145,10 +4388,12 @@ struct EngineOptions {
     ssd_bytes: Option<u64>,
     exact_prefill: bool,
     fp8_dense: bool,
+    fp8_trunk: bool,
     exec_mode: ExecMode,
     draft_steps: usize,
     use_spec: bool,
     drafter_choice: DrafterChoice,
+    no_mtp: bool,
     mem_cfg: MemoryGuardConfig,
     shortlist_len: Option<usize>,
     no_shortlist: bool,
@@ -4167,10 +4412,12 @@ impl Default for EngineOptions {
             ssd_bytes: None,
             exact_prefill: false,
             fp8_dense: false,
+            fp8_trunk: false,
             exec_mode: ExecMode::Exact,
             draft_steps: DRAFT_STEPS_AUTO,
             use_spec: false,
             drafter_choice: DrafterChoice::Auto,
+            no_mtp: false,
             mem_cfg: MemoryGuardConfig::default(),
             shortlist_len: None,
             no_shortlist: false,
@@ -4217,10 +4464,16 @@ impl EngineOptions {
             "--draft-steps" => self.draft_steps = parse_draft_steps_flag(args, i)?,
             "--exact-prefill" => self.exact_prefill = true,
             "--fp8-dense" => self.fp8_dense = true,
+            "--fp8-trunk" => self.fp8_trunk = true,
             "--mode" => self.exec_mode = parse_mode_flag(args, i)?,
             "--drafter" => {
                 parse_drafter_flag(args, i, &mut self.drafter_choice)?;
                 self.use_spec = true;
+            }
+            "--no-mtp" => {
+                self.no_mtp = true;
+                // `bare chat` reads `drafter_choice` through `nemochonk_mtp`.
+                self.drafter_choice = DrafterChoice::Dflash2(Some("none".into()));
             }
             "--spec" => self.use_spec = true,
             "--ssd-cache-dir" => {
@@ -4578,6 +4831,9 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     engine_options.muse.codrafter.check_model(kind)?;
     muse_glimmer_cli::check_codrafter(engine_options.muse.use_codrafter, kind)?;
     muse_glimmer_cli::check_verify_width(engine_options.muse.verify_width, kind)?;
+    if engine_options.fp8_trunk && kind != ModelKind::NemoChonk {
+        return Err("--fp8-trunk requires NemoChonk".into());
+    }
     let qwen4 = is_qwen4_dir(&dir);
     if !qwen4 {
         if batch_lanes > MAX_LANES {
@@ -4708,6 +4964,40 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             ssd,
         );
     }
+    if kind == ModelKind::NemoChonk {
+        if batch_lanes != 1 {
+            return Err("NemoChonk supports one live sequence".into());
+        }
+        if engine_options.fp8_dense {
+            return Err("--fp8-dense does not apply to NemoChonk; use --fp8-trunk".into());
+        }
+        ui.single_lane(false);
+        let use_mtp =
+            nemochonk_mtp(&engine_options.drafter_choice, engine_options.use_spec)? && !engine_options.no_mtp;
+        let opts = nemochonk_opts(
+            engine_options.max_seq_len,
+            &engine_options.mem_cfg,
+            engine_options.fp8_trunk,
+            use_mtp,
+            prefix_slots,
+            ssd,
+            bare_model::NemoChonkReasoningEffort::High,
+            None,
+            None,
+            0,
+            1,
+            engine_options.shortlist_len,
+            engine_options.no_shortlist,
+        );
+        let model_id = model_spec
+            .to_string_lossy()
+            .trim_end_matches('/')
+            .to_string();
+        return nemochonk_cli::serve_nemochonk(&dir, model_id, &opts, &bind_addr, serve_config);
+    }
+    if engine_options.fp8_trunk {
+        return Err("--fp8-trunk requires NemoChonk".into());
+    }
     ui.inkling(&engine_options, batch_lanes);
     let t_load = Instant::now();
 
@@ -4762,10 +5052,11 @@ fn run_serve(args: &[String]) -> Result<(), String> {
 
 /// `bare serve` sampling-default flags and their environment fallbacks, in
 /// `SamplingDefaults` field order.
-const SAMPLING_DEFAULT_FLAGS: [(&str, &str); 5] = [
+const SAMPLING_DEFAULT_FLAGS: [(&str, &str); 6] = [
     ("--default-temperature", "BARE_DEFAULT_TEMPERATURE"),
     ("--default-top-p", "BARE_DEFAULT_TOP_P"),
     ("--default-top-k", "BARE_DEFAULT_TOP_K"),
+    ("--default-min-p", "BARE_DEFAULT_MIN_P"),
     ("--default-presence-penalty", "BARE_DEFAULT_PRESENCE_PENALTY"),
     ("--default-repetition-penalty", "BARE_DEFAULT_REPETITION_PENALTY"),
 ];
@@ -4779,7 +5070,8 @@ fn sampling_default_is_set(defaults: &SamplingDefaults, slot: usize) -> bool {
         0 => defaults.temperature.is_some(),
         1 => defaults.top_p.is_some(),
         2 => defaults.top_k.is_some(),
-        3 => defaults.presence_penalty.is_some(),
+        3 => defaults.min_p.is_some(),
+        4 => defaults.presence_penalty.is_some(),
         _ => defaults.repetition_penalty.is_some(),
     }
 }
@@ -4811,13 +5103,15 @@ fn set_sampling_default(
                 format!("invalid {source}: expected a non-negative integer or -1, got {raw:?}")
             })?)
         }
-        3 => one.presence_penalty = Some(float()?),
+        3 => one.min_p = Some(float()?),
+        4 => one.presence_penalty = Some(float()?),
         _ => one.repetition_penalty = Some(float()?),
     }
     one.validate().map_err(|e| format!("invalid {source}: {e}"))?;
     defaults.temperature = one.temperature.or(defaults.temperature);
     defaults.top_p = one.top_p.or(defaults.top_p);
     defaults.top_k = one.top_k.or(defaults.top_k);
+    defaults.min_p = one.min_p.or(defaults.min_p);
     defaults.presence_penalty = one.presence_penalty.or(defaults.presence_penalty);
     defaults.repetition_penalty = one.repetition_penalty.or(defaults.repetition_penalty);
     Ok(())
@@ -5743,8 +6037,9 @@ mod inkling_cli_tests {
             "--max-connections-per-ip", "--first-byte-timeout-ms", "--body-grace-ms",
             "--body-min-bytes-per-sec", "--verbose", "--no-color", "--theme",
             "--default-temperature", "--default-top-p", "--default-top-k",
-            "--default-presence-penalty", "--default-repetition-penalty",
+            "--default-min-p", "--default-presence-penalty", "--default-repetition-penalty",
             "BARE_DEFAULT_TEMPERATURE", "BARE_DEFAULT_TOP_P", "BARE_DEFAULT_TOP_K",
+            "BARE_DEFAULT_MIN_P",
             "BARE_DEFAULT_PRESENCE_PENALTY", "BARE_DEFAULT_REPETITION_PENALTY",
             "--vmm-kv", "--no-vmm-kv", "--vmm-shrink", "BARE_DISABLE_VMM=1",
         ] {
@@ -6666,6 +6961,7 @@ mod sampling_default_cli_tests {
                 temperature: Some(0.2),
                 top_p: Some(0.8),
                 top_k: Some(8),
+                min_p: None,
                 presence_penalty: Some(0.0),
                 repetition_penalty: Some(1.0),
             }
@@ -6724,6 +7020,38 @@ mod sampling_default_cli_tests {
         }
     }
 
+#[test]
+    fn default_min_p_parses_into_sampling_defaults() {
+        let flags = cli(&["--default-min-p", "0.005"]).unwrap();
+        assert_eq!(flags.min_p, Some(0.005));
+        assert_eq!(
+            (flags.temperature, flags.top_p, flags.top_k, flags.presence_penalty, flags.repetition_penalty),
+            (None, None, None, None, None)
+        );
+        // Env fallback, then CLI flag wins over env.
+        let resolved = resolve_sampling_defaults(
+            SamplingDefaults::default(),
+            env_of(&[("BARE_DEFAULT_MIN_P", "0.01")]),
+        )
+        .unwrap();
+        assert_eq!(resolved.min_p, Some(0.01));
+        let resolved = resolve_sampling_defaults(flags, env_of(&[("BARE_DEFAULT_MIN_P", "0.01")])).unwrap();
+        assert_eq!(resolved.min_p, Some(0.005));
+        // Bounds: 0 and 1 are valid; outside, NaN, and non-numbers are not.
+        assert_eq!(cli(&["--default-min-p", "0"]).unwrap().min_p, Some(0.0));
+        assert_eq!(cli(&["--default-min-p", "1"]).unwrap().min_p, Some(1.0));
+        for bad in ["1.5", "-0.1", "NaN", "warm"] {
+            let err = cli(&["--default-min-p", bad]).unwrap_err();
+            assert!(err.contains(&format!("--default-min-p {bad}")), "{bad}: {err}");
+        }
+        let err = resolve_sampling_defaults(
+            SamplingDefaults::default(),
+            env_of(&[("BARE_DEFAULT_MIN_P", "1.01")]),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("invalid BARE_DEFAULT_MIN_P=1.01"), "{err}");
+    }
+
     #[test]
     fn serve_rejects_invalid_defaults_before_resolving_the_model() {
         // The model path does not exist: the sampling error must come first.
@@ -6741,7 +7069,8 @@ mod sampling_default_cli_tests {
     fn every_backend_flag_check_accepts_the_sampling_flags() {
         let args: Vec<String> = [
             "model", "--default-temperature", "0.2", "--default-top-p", "0.8", "--default-top-k", "-1",
-            "--default-presence-penalty", "0.0", "--default-repetition-penalty", "1.0",
+            "--default-min-p", "0.005", "--default-presence-penalty", "0.0",
+            "--default-repetition-penalty", "1.0",
         ]
         .iter()
         .map(|s| (*s).to_owned())

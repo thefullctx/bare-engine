@@ -160,6 +160,7 @@ fn main() {
         "qwen4",
         "lora",
         "muse_glimmer",
+        "nemochonk",
     ] {
         compile_kernel(
             &nvcc,

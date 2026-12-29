@@ -85,7 +85,32 @@ impl DraftShortlist {
             ModelKind::Qwen3Moe => Err("Qwen3-MoE draft shortlists are unsupported".into()),
             ModelKind::Qwen35 => Err("Qwen3.5 draft shortlists are unsupported".into()),
             ModelKind::MuseGlimmer => Err("Muse Glimmer draft shortlists are unsupported".into()),
+            ModelKind::NemoChonk => Self::for_nemochonk(dir, cap),
         }
+    }
+
+    /// Tekken ranks are already frequency-ordered: specials occupy `0..num_special`,
+    /// raw bytes follow, then BPE merges from most to least frequent. The prefix
+    /// `0..cap` is therefore a near-optimal shortlist with no external corpus.
+    pub fn for_nemochonk(dir: impl AsRef<Path>, cap: usize) -> Result<Self, String> {
+        let dir = dir.as_ref();
+        let tok = crate::tekken::TekkenTokenizer::from_dir(dir)
+            .map_err(|error| format!("{}: {error}", dir.join("tekken.json").display()))?;
+        Self::nemochonk_prefix(tok.vocab_size(), tok.num_special_tokens() as usize, cap)
+    }
+
+    fn nemochonk_prefix(vocab_size: usize, num_special: usize, cap: usize) -> Result<Self, String> {
+        if vocab_size == 0 {
+            return Err("NemoChonk vocabulary is empty".into());
+        }
+        let required = num_special.saturating_add(256).min(vocab_size);
+        if cap < required {
+            return Err(format!("shortlist cap must be at least {required}"));
+        }
+        let take = cap.min(vocab_size);
+        Ok(Self {
+            token_ids: (0..take as u32).collect(),
+        })
     }
 
     fn select(priorities: &[u8], cap: usize) -> Self {
@@ -767,5 +792,105 @@ mod tests {
             corpus.len(),
             100.0 * covered as f64 / corpus.len() as f64
         );
+    }
+
+    fn synthetic_tekken_json(num_special: usize, vocab_size: usize) -> String {
+        let inner = vocab_size - num_special;
+        assert!(inner >= 256);
+        let mut vocab = Vec::with_capacity(inner);
+        for i in 0..256 {
+            let b64 = BASE64_STANDARD.encode([i as u8]);
+            vocab.push(format!(
+                r#"{{"rank":{i},"token_bytes":"{b64}","token_str":null}}"#
+            ));
+        }
+        for rank in 256..inner {
+            let extra = rank - 256;
+            let bytes = [0xF1, (extra >> 8) as u8, extra as u8];
+            let b64 = BASE64_STANDARD.encode(bytes);
+            vocab.push(format!(
+                r#"{{"rank":{rank},"token_bytes":"{b64}","token_str":null}}"#
+            ));
+        }
+        let specials = [
+            (0, "<unk>"),
+            (1, "<s>"),
+            (2, "</s>"),
+            (9, "[TOOL_CALLS]"),
+            (32, "[ARGS]"),
+            (34, "[THINK]"),
+            (35, "[/THINK]"),
+        ]
+        .into_iter()
+        .filter(|(rank, _)| *rank < num_special)
+        .map(|(rank, token)| {
+            format!(r#"{{"rank":{rank},"token_str":"{token}","is_control":true}}"#)
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+        format!(
+            r#"{{
+              "config": {{
+                "pattern": {pattern},
+                "num_vocab_tokens": {vocab_size},
+                "default_num_special_tokens": {num_special},
+                "version": "v15"
+              }},
+              "special_tokens": [{specials}],
+              "vocab": [{vocab}]
+            }}"#,
+            pattern = serde_json::to_string(crate::tekken::TEKKEN_V15_PATTERN).unwrap(),
+            vocab = vocab.join(","),
+        )
+    }
+
+    fn write_tekken_dir(tag: &str, json: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bare-nemochonk-shortlist-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tekken.json"), json).unwrap();
+        dir
+    }
+
+    #[test]
+    fn nemochonk_shortlist_keeps_protocol_bytes_and_rank_prefix() {
+        use crate::model_engine::ModelKind;
+        use crate::tekken::TekkenTokenizer;
+
+        let json = synthetic_tekken_json(36, 512);
+        let dir = write_tekken_dir("tiny", &json);
+        let tok = TekkenTokenizer::from_dir(&dir).unwrap();
+        assert_eq!(tok.vocab_size(), 512);
+        let shortlist = DraftShortlist::for_model_dir(&dir, ModelKind::NemoChonk, 400).unwrap();
+        let ids = shortlist.token_ids();
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(ids.iter().all(|&id| (id as usize) < tok.vocab_size()));
+        for piece in ["</s>", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"] {
+            let id = tok.encode_special(piece).unwrap();
+            assert!(
+                shortlist.vocab_to_shortlist(id).is_some(),
+                "missing protocol token {piece}"
+            );
+        }
+        for byte in 0..=255u8 {
+            let id = tok.num_special_tokens() + u32::from(byte);
+            assert!(
+                shortlist.vocab_to_shortlist(id).is_some(),
+                "missing byte token {byte}"
+            );
+        }
+        assert_eq!(ids, (0..400).collect::<Vec<_>>());
+        let full = DraftShortlist::for_nemochonk(&dir, 512).unwrap();
+        assert_eq!(full.token_ids(), (0..512).collect::<Vec<_>>());
+        assert!(DraftShortlist::for_nemochonk(&dir, 16)
+            .unwrap_err()
+            .contains("at least"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
