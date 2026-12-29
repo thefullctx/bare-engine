@@ -43,7 +43,7 @@ pub(super) struct Lane {
     logits: Vec<f32>,
     resident: Vec<u32>,
     visual: Vec<VisualRows>,
-    global_kv: UnifiedArena,
+    global_kv: prefill::GlobalKvStorage,
     _arena: UnifiedArena,
     /// Which full pages of the global KV are on disk. No page past `resident` counts as backed.
     page_meta: PageMetaTable,
@@ -54,13 +54,16 @@ pub(super) struct Lane {
 /// The most recently used lane that holds tokens. Takes `(tokens, last_used)` in lane order.
 fn newest_lane(lanes: impl Iterator<Item = (usize, u64)>) -> Option<usize> {
     let held = lanes.enumerate().filter(|(_, (tokens, _))| *tokens > 0);
-    held.max_by_key(|&(i, (_, used))| (used, std::cmp::Reverse(i))).map(|(i, _)| i)
+    held.max_by_key(|&(i, (_, used))| (used, std::cmp::Reverse(i)))
+        .map(|(i, _)| i)
 }
 
 /// The first empty lane, else the least recently used one.
 fn oldest_lane(lanes: impl Iterator<Item = (usize, u64)>) -> usize {
     let used = lanes.map(|(tokens, used)| (tokens > 0).then_some(used));
-    used.enumerate().min_by_key(|&(i, used)| (used, i)).map_or(0, |(i, _)| i)
+    used.enumerate()
+        .min_by_key(|&(i, used)| (used, i))
+        .map_or(0, |(i, _)| i)
 }
 
 fn taps_bytes() -> usize {
@@ -71,7 +74,12 @@ fn taps_bytes() -> usize {
 fn ring_bytes(max_seq_len: usize, drafted: bool) -> usize {
     let local = 2 * (L - L / 4) * aligned(2 * KV * capacity(max_seq_len, 1.));
     let (layers, ring) = Draft::RINGS;
-    local + if drafted { 2 * layers * aligned(ring) } else { 0 }
+    local
+        + if drafted {
+            2 * layers * aligned(ring)
+        } else {
+            0
+        }
 }
 
 fn lane_bytes(max_seq_len: usize, drafted: bool) -> usize {
@@ -96,7 +104,11 @@ impl LanePlan {
     /// Bytes that each lane adds: KV, the copy of its rings from the end of the prompt, and
     /// stored conversations.
     pub fn bytes_per_lane(&self) -> usize {
-        let format = if self.nvfp4_kv { KvFormat::Nvfp4 } else { KvFormat::Bf16 };
+        let format = if self.nvfp4_kv {
+            KvFormat::Nvfp4
+        } else {
+            KvFormat::Bf16
+        };
         let global = prefill::global_kv_bytes(format, capacity(self.max_seq_len, 0.));
         let rings = ring_bytes(self.max_seq_len, self.drafted);
         let stored = self.prefix_slots.saturating_sub(1) * (global + rings);
@@ -115,7 +127,9 @@ impl LanePlan {
     /// Reject more lanes than `budget` bytes hold.
     pub fn check(&self, cfg: &MuseGlimmerConfig, budget: u64) -> Result<(), String> {
         if !(1..=MAX_LANES).contains(&self.lanes) {
-            return Err(format!("--batch-lanes must be 1..={MAX_LANES} for Muse Glimmer"));
+            return Err(format!(
+                "--batch-lanes must be 1..={MAX_LANES} for Muse Glimmer"
+            ));
         }
         let (shared, lane) = (self.shared_bytes(cfg)? as u64, self.bytes_per_lane() as u64);
         let total = shared + lane * self.lanes as u64;
@@ -230,7 +244,9 @@ impl MuseLanes {
         ssd: Option<SsdCacheConfig>,
     ) -> Result<Self, String> {
         if !(1..=MAX_LANES).contains(&lanes) {
-            return Err(format!("Muse Glimmer supports 1..={MAX_LANES} lanes, got {lanes}"));
+            return Err(format!(
+                "Muse Glimmer supports 1..={MAX_LANES} lanes, got {lanes}"
+            ));
         }
         let text = |e: CudaError| e.to_string();
         engine.reset_caches()?;
@@ -239,6 +255,10 @@ impl MuseLanes {
         let drafted = engine.draft.is_some();
         let format = engine.prefill.format();
         let prompt_taps = engine.draft.as_ref().map_or(0, |d| d.taps);
+        let cap = capacity(engine.max_seq_len, 0.);
+        let budget = engine.prefill.global_kv.budget().clone();
+        let cuda_device = bare_cuda::CudaDevice::get(engine.prefill.device_ordinal())
+            .map_err(|e| e.to_string())?;
         let mut parked = Vec::with_capacity(lanes);
         let mut lane_taps = Vec::with_capacity(lanes);
         for i in 0..lanes {
@@ -252,26 +272,45 @@ impl MuseLanes {
                 true => taps_bytes(),
                 false => lane_bytes(engine.max_seq_len, drafted),
             };
-            let global = match first {
-                true => DEFAULT_ARENA_ALIGN,
-                false => prefill::global_kv_bytes(format, capacity(engine.max_seq_len, 0.)),
+            let mut arena = device(bytes)?;
+            let global_kv = match first {
+                true => prefill::GlobalKvStorage::empty(format, cap, budget.clone()),
+                false => prefill::GlobalKvStorage::allocate(
+                    &cuda_device,
+                    format,
+                    cap,
+                    budget.clone(),
+                    Some(&engine.stream),
+                )
+                .map_err(|e| format!("Muse Glimmer lane {}: {e}", i + 1))?,
             };
-            let (mut arena, mut global_kv) = (device(bytes)?, device(global)?);
             let alloc = |arena: &mut UnifiedArena, bytes: usize| {
                 let slice = arena.alloc_aligned(bytes, DEFAULT_ARENA_ALIGN);
                 slice.map(|s| s.device_ptr).map_err(|e| e.to_string())
             };
-            let taps = if drafted { alloc(&mut arena, taps_bytes())? } else { 0 };
+            let taps = if drafted {
+                alloc(&mut arena, taps_bytes())?
+            } else {
+                0
+            };
             let mut kv = vec![[0; 2]; L];
             let mut draft_kv = vec![[0; 2]; if drafted { Draft::RINGS.0 } else { 0 }];
             let (mut step, mut rings) = (0, 0);
             if !first {
+                let global_ptrs = global_kv.plane_ptrs();
+                let mut global_planes = global_ptrs.into_iter();
                 for (planes, l) in kv.iter_mut().zip(&engine.layers) {
-                    let (from, rows) = match l.theta == 0. {
-                        true => (&mut global_kv, format.plane_bytes(l.capacity as usize)),
-                        false => (&mut arena, 2 * KV * l.capacity as usize),
+                    *planes = if l.theta == 0. {
+                        global_planes
+                            .next()
+                            .ok_or("Muse Glimmer global KV is missing a plane")?
+                    } else {
+                        let rows = 2 * KV * l.capacity as usize;
+                        [alloc(&mut arena, rows)?, alloc(&mut arena, rows)?]
                     };
-                    *planes = [alloc(from, rows)?, alloc(from, rows)?];
+                }
+                if global_planes.next().is_some() {
+                    return Err("Muse Glimmer global KV has extra planes".into());
                 }
                 for planes in &mut draft_kv {
                     let ring = Draft::RINGS.1;
@@ -338,8 +377,9 @@ impl MuseLanes {
         let mut ssd = ssd;
         for i in 0..lanes.lanes.len() {
             let (identity, disk) = (identity.clone(), ssd.take());
-            let cache =
-                lanes.enter(i, |e| MusePrefixCache::new(prefix_slots, e, guard, identity, disk))?;
+            let cache = lanes.enter(i, |e| {
+                MusePrefixCache::new(prefix_slots, e, guard, identity, disk)
+            })?;
             lanes.caches.push(cache);
         }
         lanes.caches[0].swap_ssd(&mut lanes.ssd);
@@ -352,14 +392,22 @@ impl MuseLanes {
     }
 
     /// `enter` with a view of the lanes, of which only lane `i` is not in place.
-    fn enter_beside<R>(&mut self, i: usize, f: impl FnOnce(&mut MuseGlimmerEngine, &[Lane]) -> R) -> R {
+    fn enter_beside<R>(
+        &mut self,
+        i: usize,
+        f: impl FnOnce(&mut MuseGlimmerEngine, &[Lane]) -> R,
+    ) -> R {
         let (engine, lanes) = (&mut self.engine, &mut self.lanes);
         let held = lanes[i].resident.len();
         engine.exchange(&mut lanes[i]);
         let result = catch_unwind(AssertUnwindSafe(|| f(engine, lanes)));
         engine.exchange(&mut lanes[i]);
         // Failed work resets the lane. `with_lane` also finds tokens that were replaced.
-        let left = if result.is_ok() { lanes[i].resident.len() } else { 0 };
+        let left = if result.is_ok() {
+            lanes[i].resident.len()
+        } else {
+            0
+        };
         if left < held {
             invalidate_page_meta_from_pos(&mut lanes[i].page_meta, left);
         }
@@ -385,14 +433,23 @@ impl MuseLanes {
         self.lanes[i].taps = self.prompt_taps;
         let mut cache = self.caches.swap_remove(i);
         cache.swap_ssd(&mut self.ssd);
-        let result = catch_unwind(AssertUnwindSafe(|| self.enter(i, |e| f(e, &mut cache))));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            self.enter(i, |e| {
+                e.ensure_global_kv_committed(e.pos())?;
+                f(e, &mut cache)
+            })
+        }));
         cache.swap_ssd(&mut self.ssd);
         self.caches.push(cache);
         let last = self.caches.len() - 1;
         self.caches.swap(i, last);
         let lane = &mut self.lanes[i];
         lane.taps = self.lane_taps[i];
-        let kept = held.iter().zip(&lane.resident).take_while(|(a, b)| a == b).count();
+        let kept = held
+            .iter()
+            .zip(&lane.resident)
+            .take_while(|(a, b)| a == b)
+            .count();
         if kept < held.len() {
             invalidate_page_meta_from_pos(&mut lane.page_meta, kept);
         }
@@ -414,7 +471,12 @@ impl MuseLanes {
         self.touch(i);
         self.lanes[i].taps = self.prompt_taps;
         let mut meta = std::mem::replace(&mut self.lanes[i].page_meta, PageMetaTable::new(0));
-        let result = catch_unwind(AssertUnwindSafe(|| self.enter(i, |e| f(e, &mut meta))));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            self.enter(i, |e| {
+                e.ensure_global_kv_committed(e.pos())?;
+                f(e, &mut meta)
+            })
+        }));
         if result.is_err() {
             meta.reset_all();
         }
@@ -436,7 +498,11 @@ impl MuseLanes {
 
     /// Tokens of `prompt` that lane `i` already holds, live or stored.
     pub fn affinity(&self, i: usize, prompt: &[u32]) -> usize {
-        let live = self.lanes[i].resident.iter().zip(prompt).take_while(|(a, b)| a == b);
+        let live = self.lanes[i]
+            .resident
+            .iter()
+            .zip(prompt)
+            .take_while(|(a, b)| a == b);
         live.count().max(self.caches[i].stored_prefix(prompt))
     }
 
@@ -502,16 +568,39 @@ impl MuseLanes {
         let width = shared_width(self.engine.verify_width(), requests.len());
         let plans: Vec<_> = requests
             .iter()
-            .map(|r| self.enter(r.lane, |e| {
-                let (ids, draft, lookup) = e.plan(r.token, r.cap, width);
-                (ids, draft && e.draft.is_some(), lookup)
-            }))
+            .map(|r| {
+                self.enter(r.lane, |e| {
+                    let (ids, draft, lookup) = e.plan(r.token, r.cap, width);
+                    (ids, draft && e.draft.is_some(), lookup)
+                })
+            })
             .collect();
         let active: Vec<usize> = requests.iter().map(|r| r.lane).collect();
-        let drafting: Vec<usize> =
-            requests.iter().zip(&plans).filter(|(_, p)| p.1).map(|(r, _)| r.lane).collect();
+        let drafting: Vec<usize> = requests
+            .iter()
+            .zip(&plans)
+            .filter(|(_, p)| p.1)
+            .map(|(r, _)| r.lane)
+            .collect();
         let longest = plans.iter().map(|p| p.0.len()).max().unwrap_or(1);
-        let rows = if drafting.is_empty() { chain_width(longest, width) } else { width };
+        let rows = if drafting.is_empty() {
+            chain_width(longest, width)
+        } else {
+            width
+        };
+        for r in requests {
+            self.enter(r.lane, |e| {
+                let needed = e.resident.len().saturating_sub(1).saturating_add(rows);
+                e.ensure_global_kv_committed(needed)
+            })
+            .map_err(MuseGlimmerEngine::vmm_commit_error)?;
+        }
+        if let Some(chunk) = &chunk {
+            self.enter(chunk.lane, |e| {
+                e.ensure_global_kv_committed(e.resident.len() + chunk.tokens.len())
+            })
+            .map_err(MuseGlimmerEngine::vmm_commit_error)?;
+        }
         let (mut settling, mut settled) = (Vec::new(), 0);
         for (r, (ids, ..)) in requests.iter().zip(&plans) {
             let used = self.enter(r.lane, |e| e.begin(e.resident.len() - 1, ids))?;
@@ -547,8 +636,28 @@ impl MuseLanes {
 
     /// Run the tiles of `active` and a prompt chunk of another lane. Not captured, as the
     /// chunk's position, length and images change every time.
-    fn verify_fused(&mut self, active: &[usize], rows: usize, chunk: Chunk) -> Result<(), CudaError> {
-        let Chunk { lane, tokens, predict } = chunk;
+    fn verify_fused(
+        &mut self,
+        active: &[usize],
+        rows: usize,
+        chunk: Chunk,
+    ) -> Result<(), CudaError> {
+        let Chunk {
+            lane,
+            tokens,
+            predict,
+        } = chunk;
+        for &i in active {
+            self.enter(i, |e| {
+                let needed = e.resident.len().saturating_sub(1).saturating_add(rows);
+                e.ensure_global_kv_committed(needed)
+            })
+            .map_err(MuseGlimmerEngine::vmm_commit_error)?;
+        }
+        self.enter(lane, |e| {
+            e.ensure_global_kv_committed(e.resident.len() + tokens.len())
+        })
+        .map_err(MuseGlimmerEngine::vmm_commit_error)?;
         self.lanes[lane].taps = self.prompt_taps;
         let result = self.enter_beside(lane, |e, lanes| {
             let views: Vec<&Lane> = active.iter().map(|&i| &lanes[i]).collect();
@@ -601,7 +710,17 @@ impl LaneEngine for MuseLanes {
         let result = match requests {
             [r] => {
                 self.rounds.solo += 1;
-                self.enter(r.lane, |e| e.verify(r.token, r.cap)).map(|next| vec![next])
+                self.enter(r.lane, |e| {
+                    let needed = e
+                        .resident
+                        .len()
+                        .saturating_sub(1)
+                        .saturating_add(e.verify_width());
+                    e.ensure_global_kv_committed(needed)
+                        .map_err(MuseGlimmerEngine::vmm_commit_error)?;
+                    e.verify(r.token, r.cap)
+                })
+                .map(|next| vec![next])
             }
             _ => {
                 self.rounds.shared += 1;
@@ -617,7 +736,12 @@ impl LaneEngine for MuseLanes {
         }
         result.map_err(|e| e.to_string())
     }
-    fn prompt_room(&mut self, lane: usize, tokens: &[u32], decoding: usize) -> Result<usize, String> {
+    fn prompt_room(
+        &mut self,
+        lane: usize,
+        tokens: &[u32],
+        decoding: usize,
+    ) -> Result<usize, String> {
         self.enter(lane, |e| e.check_prompt(tokens))?;
         Ok(PREFILL - self.tile_rows(decoding))
     }
@@ -634,10 +758,20 @@ impl LaneEngine for MuseLanes {
         self.rounds.fused_prompt += tokens.len();
         self.engine.ctx.set_current().map_err(|e| e.to_string())?;
         // Reads the lane's own features and shares scratch with the round.
-        let result = self.enter(lane, MuseGlimmerEngine::flush_pending_settle).and_then(|()| {
-            let chunk = Chunk { lane, tokens, predict };
-            self.verify_shared(requests, Some(chunk)).map_err(|e| e.to_string())
-        });
+        let result = self
+            .enter(lane, |e| {
+                e.ensure_global_kv_committed(e.pos() + tokens.len())?;
+                e.flush_pending_settle()
+            })
+            .and_then(|()| {
+                let chunk = Chunk {
+                    lane,
+                    tokens,
+                    predict,
+                };
+                self.verify_shared(requests, Some(chunk))
+                    .map_err(|e| e.to_string())
+            });
         if result.is_err() {
             for i in requests.iter().map(|r| r.lane).chain([lane]) {
                 self.enter(i, |e| e.reset_caches())?;
@@ -743,7 +877,17 @@ impl MuseGlimmerEngine {
         for (i, lane) in lanes.iter().enumerate() {
             let [x, norm] = [x, norm].map(|p| row(p, H, i * rows));
             let ids = lane.step + Step::IDS;
-            mg.embed_norm(s, ids, [0; 32], e.w, e.sc, e.g, x, pre(first, norm, 1., 0), one)?;
+            mg.embed_norm(
+                s,
+                ids,
+                [0; 32],
+                e.w,
+                e.sc,
+                e.g,
+                x,
+                pre(first, norm, 1., 0),
+                one,
+            )?;
         }
         for (index, l) in self.layers.iter().enumerate() {
             let p = &l.proj;
@@ -771,7 +915,10 @@ impl MuseGlimmerEngine {
                 Some(l) => (l.norms[0], 1.),
                 None => (self.norm, 0.),
             };
-            let tap = self.draft.as_ref().and(TAPS.iter().position(|&i| i == index));
+            let tap = self
+                .draft
+                .as_ref()
+                .and(TAPS.iter().position(|&i| i == index));
             let Some(tap) = tap else {
                 self.residual_norm(l, Branch::Mlp, x, pre(next, norm, centered, 0), all)?;
                 continue;
@@ -811,7 +958,11 @@ impl MuseGlimmerEngine {
         // The tiles, then the prompt, then leftovers that complete an EXACT block.
         let (one, used, prompt) = (rows as u32, lanes.len() * rows, tokens.len());
         let total = used + prompt;
-        let all = if exact { total.next_multiple_of(32) } else { total } as u32;
+        let all = if exact {
+            total.next_multiple_of(32)
+        } else {
+            total
+        } as u32;
         assert!(used <= VERIFY_B && all as usize <= PREFILL);
         let pre = |w: u64, out: u64, centered: f32, tap: u64| NormOut {
             w,
@@ -823,13 +974,27 @@ impl MuseGlimmerEngine {
         let io_at = |i: usize| {
             [(q, Q), (k, KV), (v, KV), (gate, Q), (attn, Q)].map(|(p, width)| row(p, width, i))
         };
-        let steps = || (0..prompt).step_by(RING_ROWS).map(|i| (i, (prompt - i).min(RING_ROWS) as u32));
+        let steps = || {
+            (0..prompt)
+                .step_by(RING_ROWS)
+                .map(|i| (i, (prompt - i).min(RING_ROWS) as u32))
+        };
         let first = self.layers[0].norms[0];
         let e = &self.embed;
         for (i, lane) in lanes.iter().enumerate() {
             let [x, norm] = [x, norm].map(|p| row(p, H, i * rows));
             let ids = lane.step + Step::IDS;
-            mg.embed_norm(s, ids, [0; 32], e.w, e.sc, e.g, x, pre(first, norm, 1., 0), one)?;
+            mg.embed_norm(
+                s,
+                ids,
+                [0; 32],
+                e.w,
+                e.sc,
+                e.g,
+                x,
+                pre(first, norm, 1., 0),
+                one,
+            )?;
         }
         self.embed_prompt(tokens, pos, row(x, H, used), row(norm, H, used))?;
         let (last, shared) = self.layers.split_last().unwrap();
@@ -857,7 +1022,10 @@ impl MuseGlimmerEngine {
                 self.residual_norm(l, Branch::Mlp, x, pre(next, norm, 1., 0), all)?;
                 continue;
             };
-            let tiles = lanes.iter().enumerate().map(|(i, lane)| (i * rows, lane.taps, rows));
+            let tiles = lanes
+                .iter()
+                .enumerate()
+                .map(|(i, lane)| (i * rows, lane.taps, rows));
             for (at, taps, n) in tiles.chain([(used, d.taps, prompt)]) {
                 let [tmp, x, norm] = [tmp, x, norm].map(|p| row(p, H, at));
                 let out = pre(next, norm, 1., row(taps, H, tap));
@@ -882,7 +1050,13 @@ impl MuseGlimmerEngine {
         // From here on, `x` and `norm` rows past the tiles belong to the prompt. Only
         // projections may cover them, as those write elsewhere.
         if exact && prefill::is_wide(blocks) {
-            self.residual_norm(last, Branch::Attn, x, pre(last.norms[2], norm, 1., 0), tiles)?;
+            self.residual_norm(
+                last,
+                Branch::Attn,
+                x,
+                pre(last.norms[2], norm, 1., 0),
+                tiles,
+            )?;
             self.exact_wide_mlp(last, [norm, quant, ff, up, tmp], blocks)?;
         } else {
             self.residual_norm(last, Branch::Attn, x, self.mlp_input(last), tiles)?;
@@ -923,7 +1097,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!([2, 3, 4, 5, 8].map(|n| shared_width(64, n)), [32, 16, 16, 8, 8]);
+        assert_eq!(
+            [2, 3, 4, 5, 8].map(|n| shared_width(64, n)),
+            [32, 16, 16, 8, 8]
+        );
         // Plain decoding stays on the narrow EXACT kernels.
         assert_eq!((chain_width(1, 16), padded(ExecMode::Exact, 8)), (1, 8));
         assert_eq!(padded(ExecMode::Exact, 48), 64);
@@ -934,7 +1111,10 @@ mod tests {
         let newest = |lanes: &[(usize, u64)]| newest_lane(lanes.iter().copied());
         let oldest = |lanes: &[(usize, u64)]| oldest_lane(lanes.iter().copied());
         assert_eq!((newest(&[]), oldest(&[])), (None, 0));
-        assert_eq!((newest(&[(0, 0), (0, 9)]), oldest(&[(0, 9), (0, 3)])), (None, 0));
+        assert_eq!(
+            (newest(&[(0, 0), (0, 9)]), oldest(&[(0, 9), (0, 3)])),
+            (None, 0)
+        );
         // The lane used last is empty again.
         let lanes = [(10, 4), (20, 7), (0, 9)];
         assert_eq!((newest(&lanes), oldest(&lanes)), (Some(1), 2));
@@ -961,7 +1141,10 @@ mod tests {
         assert!(plan(4, 65536, false, 3).bytes_per_lane() > 2 * p.bytes_per_lane());
         p.check(&cfg, gib(64)).unwrap();
         let error = plan(8, 1 << 20, false, 1).check(&cfg, gib(64)).unwrap_err();
-        assert!(error.contains("--batch-lanes 8 needs") && error.contains("enough for 3 lanes"), "{error}");
+        assert!(
+            error.contains("--batch-lanes 8 needs") && error.contains("enough for 3 lanes"),
+            "{error}"
+        );
         assert!(p.check(&cfg, 1).unwrap_err().contains("enough for 0 lanes"));
         for lanes in [0, MAX_LANES + 1] {
             assert!(plan(lanes, 4096, false, 1).check(&cfg, u64::MAX).is_err());

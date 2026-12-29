@@ -9,9 +9,11 @@ use bare_cuda::muse_glimmer_kernels::{
     Begin, GateUp, KvFormat, MlpLayout, MuseGlimmerKernels, NormOut, Projection, Ring, Segments,
     Step, STEP_ROWS,
 };
-use bare_cuda::{CudaContext, CudaError, CudaGraphExec, CudaStream, DeviceBuffer};
+use bare_cuda::vmm::{vmm_disabled_by_env, VmmSlabStats};
+use bare_cuda::{CudaContext, CudaDevice, CudaError, CudaGraphExec, CudaStream, DeviceBuffer};
 use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
-use bare_runtime::mem_guard::MemoryGuard;
+use bare_runtime::mem_guard::{HostMemInfo, MemoryGuard};
+use bare_runtime::vmm_budget::{plan_vmm_startup, VmmBudgetPolicy, VmmBudgetTracker};
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 
@@ -403,15 +405,55 @@ impl MuseGlimmerEngine {
         let total = bytes
             .checked_add(draft_bytes)
             .ok_or("Muse Glimmer arena overflow")?;
-        guard
-            .compute_budget(total as u64)
-            .map_err(|e| e.to_string())?;
         ctx.set_current().map_err(|e| e.to_string())?;
+        let device = CudaDevice::get(0).map_err(|e| e.to_string())?;
+        let vmm_active =
+            !vmm_disabled_by_env() && device.supports_vmm().map_err(|e| e.to_string())?;
+        let cap = capacity(max_seq_len, 0.);
+        let global_eager = prefill::global_kv_bytes(KvFormat::Bf16, cap);
+        let fixed_resident_bytes = total
+            .checked_sub(global_eager)
+            .ok_or("Muse Glimmer arena overflow")?;
+        if vmm_active {
+            let info = HostMemInfo::read_proc_meminfo().map_err(|e| e.to_string())?;
+            let granule = crate::kv_slab::DEFAULT_VMM_GRANULE_BYTES;
+            let plane = KvFormat::Bf16.plane_bytes(cap);
+            let reserved_plane =
+                crate::kv_slab::align_up_granule(plane, granule).map_err(|e| e.to_string())?;
+            let max_kv_virtual_bytes = (2 * (L / 4))
+                .checked_mul(reserved_plane)
+                .ok_or("Muse Glimmer VMM reservation overflow")?;
+            plan_vmm_startup(
+                guard,
+                &info,
+                fixed_resident_bytes as u64,
+                0,
+                max_kv_virtual_bytes as u64,
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            guard
+                .compute_budget(total as u64)
+                .map_err(|e| e.to_string())?;
+        }
+        let budget = Arc::new(
+            VmmBudgetTracker::new(VmmBudgetPolicy::from_guard_config(
+                guard.config(),
+                fixed_resident_bytes as u64,
+            ))
+            .map_err(|e| e.to_string())?,
+        );
         let st = cfg.open_weights(dir)?;
         let binding = MuseGlimmerBinding::bind(&cfg, &st)?;
         let stream = CudaStream::new().map_err(|e| e.to_string())?;
         let mg = MuseGlimmerKernels::load().map_err(|e| e.to_string())?;
-        let mut prefill = PrefillOptions::allocate(guard, capacity(max_seq_len, 0.))?;
+        let prefill = PrefillOptions::allocate(&device, cap, budget, Some(&stream))?;
+        if vmm_active && prefill.global_kv.mode() != bare_cuda::vmm::VmmBackingMode::Vmm {
+            return Err("Muse Glimmer VMM was requested but the global KV slabs fell back".into());
+        }
+        if prefill.global_kv.reserved_bytes() == 0 {
+            return Err("Muse Glimmer global KV reservation is empty".into());
+        }
         let bytes = bytes - prefill.global_kv_bytes();
         let mut upload = Upload {
             st: &st,
@@ -436,16 +478,17 @@ impl MuseGlimmerEngine {
                 proj.push(upload.matrix(p, input)?);
             }
             let cap = capacity(max_seq_len, theta);
-            let kv_arena = if theta == 0. {
-                &mut prefill.global_kv
+            let (keys, values) = if theta == 0. {
+                (0, 0)
             } else {
-                &mut upload.arena
-            };
-            let mut plane = || {
-                kv_arena
-                    .alloc_aligned(cap * KV * 2, DEFAULT_ARENA_ALIGN)
-                    .map(|s| s.device_ptr)
-                    .map_err(|e| e.to_string())
+                let mut plane = || {
+                    upload
+                        .arena
+                        .alloc_aligned(cap * KV * 2, DEFAULT_ARENA_ALIGN)
+                        .map(|s| s.device_ptr)
+                        .map_err(|e| e.to_string())
+                };
+                (plane()?, plane()?)
             };
             layers.push(Layer {
                 norms,
@@ -453,11 +496,23 @@ impl MuseGlimmerEngine {
                 proj,
                 inputs: names.inputs,
                 mlp_layout: [MlpLayout::Canonical; 2],
-                keys: plane()?,
-                values: plane()?,
+                keys,
+                values,
                 capacity: cap as u32,
                 theta,
             });
+        }
+        let global_ptrs = prefill.global_kv.plane_ptrs();
+        let mut global_planes = global_ptrs.into_iter();
+        for l in layers.iter_mut().filter(|l| l.theta == 0.) {
+            let [keys, values] = global_planes
+                .next()
+                .ok_or("Muse Glimmer global KV is missing a plane")?;
+            l.keys = keys;
+            l.values = values;
+        }
+        if global_planes.next().is_some() {
+            return Err("Muse Glimmer global KV has extra planes".into());
         }
         let mut scratch = [0; 12];
         for (p, n) in scratch.iter_mut().zip(SCRATCH) {
@@ -873,6 +928,8 @@ impl MuseGlimmerEngine {
 
     fn run(&mut self, tokens: &[u32], logits: bool) -> Result<(), CudaError> {
         self.ctx.set_current()?;
+        self.ensure_global_kv_committed(self.resident.len() + tokens.len())
+            .map_err(Self::vmm_commit_error)?;
         self.learn();
         let mut offset = 0;
         while offset < tokens.len() {
@@ -1027,6 +1084,9 @@ impl MuseGlimmerEngine {
         } else {
             graph_width(ids.len())
         };
+        let needed = self.resident.len().saturating_sub(1).saturating_add(rows);
+        self.ensure_global_kv_committed(needed)
+            .map_err(Self::vmm_commit_error)?;
         let settle = self.begin(self.resident.len() - 1, ids)?;
         self.score(settle, draft, rows, lookup)
     }
@@ -1286,6 +1346,7 @@ impl BareModelEngine for MuseGlimmerEngine {
         if cap == 0 || token as usize >= V {
             return Err("invalid Muse Glimmer token or exhausted capacity".into());
         }
+        self.ensure_global_kv_committed(self.pos() + 1)?;
         let result = self.advance(token, cap).and_then(|pred| {
             let row = self.tile.as_ref().map_or(0, Tile::head_row);
             self.read_logits(row).map_err(|e| e.to_string())?;
@@ -1301,6 +1362,7 @@ impl BareModelEngine for MuseGlimmerEngine {
         if cap == 0 || token as usize >= V {
             return Err("invalid Muse Glimmer greedy token or exhausted capacity".into());
         }
+        self.ensure_global_kv_committed(self.pos() + 1)?;
         let result = self.advance(token, cap);
         if result.is_err() {
             self.reset_caches()?;
@@ -1316,7 +1378,9 @@ impl BareModelEngine for MuseGlimmerEngine {
     fn sync_logits(&mut self) -> Result<(), String> {
         let row = self.tile.as_ref().map(Tile::head_row);
         // Without a tile the last call was a prefill, which reads its logits.
-        row.map_or(Ok(()), |row| self.read_logits(row).map_err(|e| e.to_string()))
+        row.map_or(Ok(()), |row| {
+            self.read_logits(row).map_err(|e| e.to_string())
+        })
     }
 }
 
@@ -1374,12 +1438,26 @@ impl KvLayout {
     }
     #[cfg(test)]
     pub(super) fn for_test(keys: u64, values: u64, rows: usize, global: bool, nvfp4: bool) -> Self {
-        let format = if nvfp4 { KvFormat::Nvfp4 } else { KvFormat::Bf16 };
-        Self { keys, values, rows, global, format }
+        let format = if nvfp4 {
+            KvFormat::Nvfp4
+        } else {
+            KvFormat::Bf16
+        };
+        Self {
+            keys,
+            values,
+            rows,
+            global,
+            format,
+        }
     }
 }
 
 impl MuseGlimmerEngine {
+    /// Demand-paged global KV counters for this engine's live slabs.
+    pub fn vmm_stats(&self) -> VmmSlabStats {
+        self.prefill.global_kv.stats()
+    }
     pub fn ctx(&self) -> &CudaContext {
         &self.ctx
     }
