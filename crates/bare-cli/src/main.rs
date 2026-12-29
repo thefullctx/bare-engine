@@ -68,7 +68,6 @@ mod xray_tap;
 mod cache_v2_cli;
 mod checkpoint_http;
 mod chat_checkpoints;
-#[allow(dead_code)]
 #[path = "vmm_cli.rs"]
 mod vmm_cli;
 use workspace_index::CodrafterFlags;
@@ -80,8 +79,10 @@ fn top_level_help() -> String {
         "bare {VERSION} — Blackwell Accelerated Runtime Engine (GB10)\n\n\
 USAGE:\n    bare <COMMAND> [OPTIONS]\n\n\
 COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Benchmark a running server or use bare bench <model> locally\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    service  Run bare serve in the background: start, stop, restart, status, logs\n    monitor  Watch live throughput, unified memory, and recent requests\n    xray     Watch where each token comes from: target, drafter or lookup\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n    theme    Show or set the terminal theme (dark or light), saved between runs\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|solospec[:dir]|path>   Speculative drafter\n    --mode <exact|fast>               EXACT (default): bit-identical output; FAST: same precision, reordered sums\n    --fp8-dense                       FP8 dense projections / LM head\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default: 65536 Qwen4, 131072 Inkling, full 202048 head Muse Glimmer)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=16>             Concurrent requests (default: 2 Muse Glimmer, 1 others; maximum 16 Qwen4, 8 Inkling and Muse Glimmer)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
+VMM KV OPTIONS (serve, run, bench, chat, diag, inspect):\n{}\n\n\
 DIAG OPTIONS:\n    --max-mem-gb <N>      Simulate or cap total unified memory in GiB (e.g. 64)\n    --os-reserve-gb <N>   Override OS safety buffer in GiB (default: 8 for <=72G, 12 otherwise)\n    -h, --help            Print help\n    -V, --version         Print version\n\n\
-THEME:\n    --theme <dark|light>  Theme for chat, monitor, xray, bench and serve (this run only)\n    BARE_THEME            Same, from the environment\n    bare theme <name>     Save a theme for future runs (default: dark)"
+THEME:\n    --theme <dark|light>  Theme for chat, monitor, xray, bench and serve (this run only)\n    BARE_THEME            Same, from the environment\n    bare theme <name>     Save a theme for future runs (default: dark)",
+        vmm_cli::vmm_help_lines().join("\n")
     )
 }
 
@@ -124,6 +125,11 @@ Prefix cache
     --prefix-cache-ram-percent <0..=95> (default 95% of the RAM left after loading,
     minus the OS reserve)
 
+KV memory (CUDA VMM, on by default where supported)
+    --vmm-kv      Use demand-paged VMM KV, overriding BARE_DISABLE_VMM
+    --no-vmm-kv   Allocate KV eagerly with cuMemAlloc instead (or BARE_DISABLE_VMM=1)
+    --vmm-shrink  Request shrink on reset. Accepted, but KV only grows for now.
+
 Sampling defaults (only for requests that omit the field; explicit values always win)
     --default-temperature <0..=2> (default: BARE_DEFAULT_TEMPERATURE)
     --default-top-p <0..=1> (default: BARE_DEFAULT_TOP_P)
@@ -149,13 +155,17 @@ To keep it running after you close the terminal, use bare service.";
 
 const DIAG_HELP: &str = "\
 USAGE
-    bare diag [--max-mem-gb <N>] [--os-reserve-gb <N>]
+    bare diag [--max-mem-gb <N>] [--os-reserve-gb <N>] [--vmm-kv | --no-vmm-kv]
+              [--vmm-shrink]
 
-Checks the GB10 CUDA driver, unified memory and the Anti-Zombie memory budget
-that models load into.
+Checks the GB10 CUDA driver, unified memory, CUDA VMM KV support and the
+Anti-Zombie memory budget that models load into.
 
     --max-mem-gb <N>     Simulate or cap total unified memory in GiB (e.g. 64)
-    --os-reserve-gb <N>  OS safety buffer in GiB (default: 8 for <=72G, 12 otherwise)";
+    --os-reserve-gb <N>  OS safety buffer in GiB (default: 8 for <=72G, 12 otherwise)
+    --vmm-kv             Report VMM KV support even if BARE_DISABLE_VMM is set
+    --no-vmm-kv          Report VMM KV as disabled, like BARE_DISABLE_VMM=1
+    --vmm-shrink         Accepted for parity with bare serve; no effect here";
 
 const CACHE_HELP: &str = "\
 USAGE
@@ -815,8 +825,13 @@ fn resolve_max_seq_len_for_copies(
 
 fn run_diag(args: &[String]) -> Result<(), String> {
     let mut cfg = MemoryGuardConfig::default();
+    let mut vmm = vmm_cli::VmmFlags::default();
     let mut i = 0;
     while i < args.len() {
+        if vmm.parse_flag(&args[i]) {
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
             "--max-mem-gb" => {
                 let gb = parse_u64_flag(args, &mut i, "--max-mem-gb")?;
@@ -835,6 +850,7 @@ fn run_diag(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
+    vmm.apply()?;
     let report = run_system_diag(cfg)?;
     print!("{report}");
     Ok(())
@@ -852,10 +868,14 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
     let mut exec_mode = ExecMode::default();
     let mut fp8_dense = false;
     let mut lora_flags = qwen4_cli::LoraFlags::default();
+    let mut vmm = vmm_cli::VmmFlags::default();
     let mut i = 0;
     while i < args.len() {
         target_flags.observe(&args[i]);
-        if parse_adapter(&mut adapter, args, &mut i)? || lora_flags.parse_flag(args, &mut i)? {
+        if parse_adapter(&mut adapter, args, &mut i)?
+            || lora_flags.parse_flag(args, &mut i)?
+            || vmm.parse_flag(&args[i])
+        {
             i += 1;
             continue;
         }
@@ -872,7 +892,7 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
             "--fp8-dense" => fp8_dense = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare inspect <model_dir> [--max-seq-len <N> (qwen3_5)] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--drafter <dflash2|dflash2_dir> (Muse Glimmer auto-discovers its assistant)] [--draft-steps <auto|1..=7> (Muse Glimmer: 1..=15)] [--mode <exact|fast>] [--fp8-dense] [--max-mem-gb <N>] [--adapter <local-file> (Muse Glimmer projection)] [--lora <[name=]path>] [--default-lora <name>] [--lora-scale <f32>] [--lora-merge]"
+                    "USAGE: bare inspect <model_dir> [--max-seq-len <N> (qwen3_5)] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--drafter <dflash2|dflash2_dir> (Muse Glimmer auto-discovers its assistant)] [--draft-steps <auto|1..=7> (Muse Glimmer: 1..=15)] [--mode <exact|fast>] [--fp8-dense] [--max-mem-gb <N>] [--adapter <local-file> (Muse Glimmer projection)] [--lora <[name=]path>] [--default-lora <name>] [--lora-scale <f32>] [--lora-merge] [--vmm-kv | --no-vmm-kv] [--vmm-shrink]"
                 );
                 return Ok(());
             }
@@ -884,6 +904,7 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
+    vmm.apply()?;
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare inspect <model_dir_or_hf_repo>"))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), true, mtp != 0)?;
     let kind = ModelKind::detect(&dir)?;
@@ -1311,7 +1332,7 @@ fn build_multimodal_prompt(
     Ok((ids, bufs, spans))
 }
 
-const RUN_USAGE: &str = "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--prompt-file <path>] [--image <path_or_url>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7> (Muse Glimmer: 1..=15)] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--top-k <N>] [--presence-penalty <F>] [--repetition-penalty <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--spec | --drafter <dflash2|dspark|solospec[:dir]|path>] [--fp8-dense] [--mode <exact|fast>] [--shortlist-len <N> (default: 65536 Qwen4, 131072 Inkling, full 202048 head Muse Glimmer)] [--no-shortlist] [--prefix-slots <auto|N>] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--save-checkpoint <tag>] [--restore-checkpoint <id:N|tag>] [--nvfp4-kv] [--show-thinking] [--adapter <local-file> (Muse Glimmer projection)] [--workspace-index <path[,path]>] [--codrafter] [--codrafter-calib] [--no-codrafter] [--verify-width <16|32|48|64>] [--dump-dflash-features <dir> [--dump-corpus <jsonl>] [--dump-shard-tokens <N> (default 32768)] [--dump-top-k <K> (default 16; 0 disables logits)]]";
+const RUN_USAGE: &str = "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--prompt-file <path>] [--image <path_or_url>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7> (Muse Glimmer: 1..=15)] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--top-k <N>] [--presence-penalty <F>] [--repetition-penalty <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--spec | --drafter <dflash2|dspark|solospec[:dir]|path>] [--fp8-dense] [--mode <exact|fast>] [--shortlist-len <N> (default: 65536 Qwen4, 131072 Inkling, full 202048 head Muse Glimmer)] [--no-shortlist] [--prefix-slots <auto|N>] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--save-checkpoint <tag>] [--restore-checkpoint <id:N|tag>] [--nvfp4-kv] [--show-thinking] [--adapter <local-file> (Muse Glimmer projection)] [--workspace-index <path[,path]>] [--codrafter] [--codrafter-calib] [--no-codrafter] [--verify-width <16|32|48|64>] [--dump-dflash-features <dir> [--dump-corpus <jsonl>] [--dump-shard-tokens <N> (default 32768)] [--dump-top-k <K> (default 16; 0 disables logits)]] [--vmm-kv | --no-vmm-kv] [--vmm-shrink]";
 
 fn run_inference(args: &[String]) -> Result<(), String> {
     let mut adapter = None;
@@ -1336,6 +1357,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let mut codrafter = CodrafterFlags::default();
     let mut use_codrafter = false;
     let mut verify_width = None;
+    let mut vmm = vmm_cli::VmmFlags::default();
     let mut system: Option<String> = None;
     let mut json_schema: Option<String> = None;
     let mut muse_prefix_slots: Option<usize> = None;
@@ -1360,6 +1382,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             || codrafter.parse_flag(args, &mut i)?
             || muse_glimmer_cli::parse_codrafter(&mut use_codrafter, &args[i])
             || muse_glimmer_cli::parse_verify_width(&mut verify_width, args, &mut i)?
+            || vmm.parse_flag(&args[i])
             || dump_flags.parse_flag(args, &mut i)?
         {
             i += 1;
@@ -1469,6 +1492,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
+    vmm.apply()?;
     if prompt_file.is_some() && prompt_given {
         return Err("--prompt and --prompt-file cannot be combined".into());
     }
@@ -1871,6 +1895,7 @@ USAGE
                [--json-schema <spec>] [--lora [name=]path] [--default-lora <name>]
                [--lora-scale <f32>] [--lora-merge] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>]
                [--max-mem-gb <N>] [--os-reserve-gb <N>] [--json] [--no-color]
+               [--vmm-kv | --no-vmm-kv] [--vmm-shrink]
 
 With no model path, benchmark running HTTP server(s). When --url and
 BARE_CHAT_URL are omitted, discovers all local bare servers on ports
@@ -1935,6 +1960,9 @@ fn is_local_engine_flag(flag: &str) -> bool {
             | "--ssd-cache-dir"
             | "--draft-steps"
             | "--json-schema"
+            | "--vmm-kv"
+            | "--no-vmm-kv"
+            | "--vmm-shrink"
     )
 }
 
@@ -1982,6 +2010,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
     let mut codrafter = CodrafterFlags::default();
     let mut use_codrafter = false;
     let mut verify_width = None;
+    let mut vmm = vmm_cli::VmmFlags::default();
     let mut json_schema: Option<String> = None;
     let mut ssd_dir: Option<PathBuf> = None;
     let mut ssd_gb: Option<u64> = None;
@@ -2009,6 +2038,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
             || codrafter.parse_flag(args, &mut i)?
             || muse_glimmer_cli::parse_codrafter(&mut use_codrafter, &args[i])
             || muse_glimmer_cli::parse_verify_width(&mut verify_width, args, &mut i)?
+            || vmm.parse_flag(&args[i])
         {
             i += 1;
             continue;
@@ -2111,6 +2141,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
         i += 1;
     }
 
+    vmm.apply()?;
     let presentation = bench_cli::Presentation {
         json: emit_json,
         no_color,
@@ -4077,6 +4108,8 @@ struct EngineOptions {
     shortlist_len: Option<usize>,
     no_shortlist: bool,
     lora_flags: qwen4_cli::LoraFlags,
+    /// Collected here; `run_serve` and `run_chat` apply them.
+    vmm: vmm_cli::VmmFlags,
     /// Muse Glimmer flags that have no effect on other architectures.
     muse: muse_glimmer_cli::MuseOptions,
 }
@@ -4097,6 +4130,7 @@ impl Default for EngineOptions {
             shortlist_len: None,
             no_shortlist: false,
             lora_flags: qwen4_cli::LoraFlags::default(),
+            vmm: vmm_cli::VmmFlags::default(),
             muse: muse_glimmer_cli::MuseOptions::default(),
         }
     }
@@ -4123,6 +4157,9 @@ impl EngineOptions {
             return Ok(true);
         }
         if self.lora_flags.parse_flag(args, i)? {
+            return Ok(true);
+        }
+        if self.vmm.parse_flag(&args[*i]) {
             return Ok(true);
         }
         if self.muse.parse_flag(args, i)? {
@@ -4346,6 +4383,17 @@ fn load_inkling_backend(
     Ok((backend, prefix_slots))
 }
 
+/// Applies the VMM flags before `chat_cli` parses its options and loads an engine.
+/// `chat_cli` accepts them through `EngineOptions` and rejects them in HTTP mode.
+fn run_chat(args: &[String]) -> Result<(), String> {
+    let mut vmm = vmm_cli::VmmFlags::default();
+    for arg in args {
+        vmm.parse_flag(arg);
+    }
+    vmm.apply()?;
+    chat_cli::run(args)
+}
+
 fn run_serve(args: &[String]) -> Result<(), String> {
     let mut verbose = false;
     let mut no_color = false;
@@ -4446,6 +4494,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
+    engine_options.vmm.apply()?;
     // Fail fast on invalid sampling defaults, before any model resolution or GPU load.
     serve_config.sampling_defaults = resolve_sampling_defaults(cli_sampling, |var| env::var(var).ok())?;
     engine_options.muse.prefix_slots = prefix_slots;
@@ -5071,7 +5120,7 @@ fn main() -> ExitCode {
         },
         "chat" => {
             let _ = bare_runtime::affinity::pin_current_thread_to_p_cores();
-            match chat_cli::run(&args[1..]) {
+            match run_chat(&args[1..]) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("error: {e}");
@@ -5652,6 +5701,7 @@ mod inkling_cli_tests {
             "--default-presence-penalty", "--default-repetition-penalty",
             "BARE_DEFAULT_TEMPERATURE", "BARE_DEFAULT_TOP_P", "BARE_DEFAULT_TOP_K",
             "BARE_DEFAULT_PRESENCE_PENALTY", "BARE_DEFAULT_REPETITION_PENALTY",
+            "--vmm-kv", "--no-vmm-kv", "--vmm-shrink", "BARE_DISABLE_VMM=1",
         ] {
             assert!(SERVE_HELP.contains(flag), "{flag}");
         }
@@ -5660,6 +5710,43 @@ mod inkling_cli_tests {
         }
         assert!(run_serve(&["--help".to_owned()]).is_ok());
         assert!(run_diag(&["--help".to_owned()]).is_ok());
+    }
+
+    // Only conflicts, `--vmm-shrink` and `--help` run here: anything else would
+    // change BARE_DISABLE_VMM for the tests running in parallel.
+    #[test]
+    fn every_engine_command_parses_vmm_flags_and_rejects_conflicts() {
+        type Command = fn(&[String]) -> Result<(), String>;
+        let commands: [(&str, Command); 6] = [
+            ("serve", run_serve),
+            ("run", run_inference),
+            ("bench", run_bench),
+            ("chat", run_chat),
+            ("diag", run_diag),
+            ("inspect", run_inspect),
+        ];
+        for (name, command) in commands {
+            for flags in [["--vmm-kv", "--no-vmm-kv"], ["--no-vmm-kv", "--vmm-kv"]] {
+                let error = command(&flags.map(String::from)).unwrap_err();
+                assert!(error.contains("--vmm-kv and --no-vmm-kv"), "{name}: {error}");
+            }
+            let result = command(&["--vmm-shrink", "--help"].map(String::from));
+            assert!(result.is_ok(), "{name}: {result:?}");
+        }
+        // Without a model, chat and bench talk to a server that is already configured.
+        let shrink = ["--vmm-shrink".to_owned()];
+        assert!(run_chat(&shrink).unwrap_err().contains("standalone mode"));
+        assert!(run_bench(&shrink).unwrap_err().contains("--vmm-shrink"));
+    }
+
+    #[test]
+    fn help_documents_vmm_flags() {
+        let top = top_level_help();
+        for help in [top.as_str(), DIAG_HELP] {
+            for text in ["--vmm-kv", "--no-vmm-kv", "--vmm-shrink", "BARE_DISABLE_VMM=1"] {
+                assert!(help.contains(text), "{text}");
+            }
+        }
     }
 
     #[test]

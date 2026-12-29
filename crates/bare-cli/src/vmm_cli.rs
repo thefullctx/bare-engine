@@ -1,9 +1,9 @@
 //! Pure-CPU parsing and status formatting for CUDA VMM KV slabs.
 //!
 //! This module intentionally depends only on `std`. It knows nothing about
-//! CUDA, `bare_cuda`, or `bare_model`: callers extract the relevant flags
-//! and environment value, then render the resulting state for `bare diag`
-//! and `bare inspect`.
+//! CUDA, `bare_cuda`, or `bare_model`: each command collects its flags in
+//! [`VmmFlags`] and applies them through `BARE_DISABLE_VMM`, which the engines
+//! read when they allocate KV.
 
 /// Environment variable that disables VMM KV slabs when set to a truthy
 /// value (see [`resolve_vmm_mode`]).
@@ -26,6 +26,8 @@ pub enum VmmCliPreference {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct VmmCliConfig {
     pub preference: VmmCliPreference,
+    /// `--vmm-shrink`. Accepted for forward compatibility: engines currently
+    /// grow KV slabs lazily and do not shrink them on reset.
     pub shrink_on_reset: bool,
 }
 
@@ -127,6 +129,58 @@ pub fn resolve_vmm_mode(cfg: &VmmCliConfig, env_value: Option<&str>) -> VmmEffec
     }
 }
 
+/// Value `BARE_DISABLE_VMM` must take for engines to honour `cfg`, or `None`
+/// to leave the environment untouched.
+fn vmm_env_override(cfg: &VmmCliConfig) -> Option<&'static str> {
+    match cfg.preference {
+        VmmCliPreference::Auto => None,
+        VmmCliPreference::ForceEnable => Some("0"),
+        VmmCliPreference::ForceDisable => Some("1"),
+    }
+}
+
+/// Make `cfg` effective for every engine in this process and return the
+/// resulting mode.
+///
+/// Mutates the process environment, so call it before any engine
+/// initialisation or thread spawn.
+pub fn apply_vmm_cli_config(cfg: &VmmCliConfig) -> VmmEffectiveMode {
+    let env_value = std::env::var(BARE_DISABLE_VMM_ENV).ok();
+    let mode = resolve_vmm_mode(cfg, env_value.as_deref());
+    if let Some(value) = vmm_env_override(cfg) {
+        std::env::set_var(BARE_DISABLE_VMM_ENV, value);
+    }
+    mode
+}
+
+/// VMM flags collected while a command parses its arguments. Conflicts are
+/// reported once, by [`VmmFlags::config`].
+#[derive(Debug, Clone, Default)]
+pub struct VmmFlags {
+    seen: Vec<String>,
+}
+
+impl VmmFlags {
+    /// Record `arg` if it is a VMM flag. Returns whether it was one.
+    pub fn parse_flag(&mut self, arg: &str) -> bool {
+        let known = matches!(arg, "--vmm-kv" | "--no-vmm-kv" | "--vmm-shrink");
+        if known {
+            self.seen.push(arg.to_owned());
+        }
+        known
+    }
+
+    pub fn config(&self) -> Result<VmmCliConfig, String> {
+        let args: Vec<&str> = self.seen.iter().map(String::as_str).collect();
+        parse_vmm_flags(&args)
+    }
+
+    /// Validate, then [`apply_vmm_cli_config`].
+    pub fn apply(&self) -> Result<VmmEffectiveMode, String> {
+        Ok(apply_vmm_cli_config(&self.config()?))
+    }
+}
+
 /// Format a byte count with binary units: `0 B`, `512 B`, `1.5 KiB`,
 /// `2.0 MiB`, `1.00 GiB`.
 pub fn format_bytes_human(bytes: u64) -> String {
@@ -146,6 +200,7 @@ pub fn format_bytes_human(bytes: u64) -> String {
 
 /// Render a single compact `bare diag` line for `view` (no newlines,
 /// at most 100 characters).
+#[allow(dead_code)] // Wave 3: live slab statistics.
 pub fn format_vmm_diag_line(view: &VmmStatusView) -> String {
     match view.mode {
         VmmEffectiveMode::DisabledByFlag => "vmm-kv: disabled (--no-vmm-kv)".to_string(),
@@ -178,6 +233,7 @@ pub fn format_vmm_diag_line(view: &VmmStatusView) -> String {
 
 /// Render a multi-line `bare inspect` summary for `view`. Each returned
 /// line is plain text with no trailing newline.
+#[allow(dead_code)] // Wave 3: live slab statistics.
 pub fn format_vmm_inspect_section(view: &VmmStatusView) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     lines.push("VMM KV".to_string());
@@ -225,10 +281,10 @@ pub fn format_vmm_inspect_section(view: &VmmStatusView) -> Vec<String> {
 /// at most 86 characters long.
 pub fn vmm_help_lines() -> &'static [&'static str] {
     &[
-        "  --vmm-kv            Force-enable CUDA VMM KV slabs",
-        "  --no-vmm-kv         Disable CUDA VMM KV slabs",
-        "  --vmm-shrink        Shrink VMM KV slabs on reset",
-        "  BARE_DISABLE_VMM=1  Disable VMM unless --vmm-kv is given",
+        "    --vmm-kv            Use demand-paged VMM KV, overriding BARE_DISABLE_VMM",
+        "    --no-vmm-kv         Allocate KV eagerly with cuMemAlloc instead",
+        "    --vmm-shrink        Request shrink on reset (accepted; KV only grows for now)",
+        "    BARE_DISABLE_VMM=1  Same as --no-vmm-kv, unless --vmm-kv is given",
     ]
 }
 
@@ -365,6 +421,52 @@ mod tests {
                 VmmEffectiveMode::Enabled,
                 "env value {value:?} should not disable"
             );
+        }
+    }
+
+    #[test]
+    fn collected_flags_ignore_other_args_and_report_conflicts() {
+        let mut flags = VmmFlags::default();
+        assert!(!flags.parse_flag("--port"));
+        assert!(!flags.parse_flag("--vmm-kv=1"));
+        assert_eq!(flags.config().unwrap(), VmmCliConfig::default());
+        assert!(flags.parse_flag("--vmm-shrink"));
+        assert!(flags.parse_flag("--no-vmm-kv"));
+        assert_eq!(
+            flags.config().unwrap(),
+            VmmCliConfig {
+                preference: VmmCliPreference::ForceDisable,
+                shrink_on_reset: true,
+            }
+        );
+        assert!(flags.parse_flag("--vmm-kv"));
+        // The conflict is reported before the environment is touched.
+        let err = flags.apply().unwrap_err();
+        assert!(
+            err.contains("--vmm-kv and --no-vmm-kv"),
+            "unexpected: {err}"
+        );
+    }
+
+    #[test]
+    fn env_override_makes_engines_agree_with_the_flags() {
+        for (preference, expected) in [
+            (VmmCliPreference::Auto, None),
+            (VmmCliPreference::ForceEnable, Some("0")),
+            (VmmCliPreference::ForceDisable, Some("1")),
+        ] {
+            let cfg = VmmCliConfig {
+                preference,
+                shrink_on_reset: false,
+            };
+            let value = vmm_env_override(&cfg);
+            assert_eq!(value, expected);
+            if value.is_some() {
+                assert_eq!(
+                    bare_cuda::vmm::parse_vmm_disabled_env(value),
+                    resolve_vmm_mode(&cfg, Some("1")) != VmmEffectiveMode::Enabled
+                );
+            }
         }
     }
 
