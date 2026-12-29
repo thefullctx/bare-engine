@@ -206,13 +206,15 @@ together, using the commit SHA in the tag (`git-<40-hex>` is 44 bytes, within th
 SHA=$(git rev-parse HEAD)
 python3 scripts/bare_checkpoint.py save "git-$SHA" --tier kv
 
-# 2. If the refactor goes sideways, rewind workspace and model KV together
-git checkout -- . && git checkout "$SHA"   # or reset/switch a dedicated worktree
+# 2. If the refactor goes sideways, rewind workspace (including untracked files) and model KV together
+git checkout -- . && git clean -fd && git checkout "$SHA"   # no -x: keep gitignored caches/.env
 python3 scripts/bare_checkpoint.py restore "git-$SHA"
 ```
 
 Keep uncommitted edits in a temporary commit or dedicated `git worktree` before
 saving so a rewind restores both files and KV state to the exact same point.
+`git clean -fd` removes untracked files created during the attempt without touching
+gitignored build caches or `.env` (preview with `git clean -fdn` first on a shared tree).
 
 ## 4. `bare chat` Slash Commands
 
