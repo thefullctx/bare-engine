@@ -76,6 +76,25 @@ downgrades a failed `kv_restore` to `context_only`, never a
 `bitwise_continuation`. Full format, API, and harness details:
 [docs/CHECKPOINTS.md](../../docs/CHECKPOINTS.md).
 
+### CUDA VMM Demand-Paged KV Slabs
+
+- `crates/bare-cuda/src/vmm.rs`: `VmmSlab` / `VmmSlabGroup` over the driver VMM
+  bindings (`CudaVmmOps`), with a silent eager `cuMemAlloc_v2` fallback
+  (`VmmBackingMode`) for devices without VMM support.
+- `crates/bare-runtime/src/vmm_budget.rs`: `VmmBudgetTracker` accounting, the RAII
+  `VmmCommitGuard` (`confirm` / drop-to-rollback), and `plan_vmm_startup`.
+- `crates/bare-model/src/kv_slab.rs`: per-plane geometry (`KvSlabLayout`,
+  `SlabPlaneSpec`) and the monotonic `KvCommitWatermark`.
+
+Hard invariants: (1) each plane's `cuMemAddressReserve` base pointer is stable for
+the slab's lifetime, so CUDA Graph captures keep valid base pointers across commits;
+(2) every physical commit passes the `VmmBudgetTracker` guard before mapping, and the
+guard's exact charged bytes (`VmmCommitGuard::delta_bytes`) plus the slab `Drop`
+unmap/release keep the budget in step with the driver; (3) reset zeroes only the
+committed prefix of each plane (bytes past the commit have no backing); (4) `.bssd`
+v2 restore pre-commits `full_pages * page_tokens + tail_tokens` before scattering the
+KV payloads. Details: [docs/VMM_KV_SLABS.md](../VMM_KV_SLABS.md).
+
 ## Verification Pointers
 
 CPU-only checks and GB10 GPU checks (serialized behind

@@ -96,14 +96,21 @@ If step 2 fails, the restore aborts with the same tier semantics as
 `docs/CHECKPOINTS.md` (`kv_restore` may downgrade to `context_only` only when
 `allow_context_fallback` is set; `bitwise_continuation` is honoured or refused).
 
-## 6. Engine status (Wave 2)
+## 6. Model coverage (Wave 2 / 2b)
 
-Wave 2 wires demand-paged global KV into the engines that already own independent
-planes:
+Per-plane geometry is planned in `crates/bare-model/src/kv_slab.rs`
+(`KvSlabLayout` constructors); the five served families split as follows:
 
-- **Qwen4**: single-lane QSA planes and `Qwen4PagedKvPool`.
-- **Muse Glimmer**: single-lane and multi-lane BF16 global KV (`2 * 13` planes).
-  Local SWA rings stay in the eager arena.
+| Family | KV slab path | Paging |
+| --- | --- | --- |
+| **Qwen4-MoE** | Single-lane QSA planes (K, V, and indexer `block_keys` per QSA layer, `qwen4_single_lane`) and `Qwen4PagedKvPool` (`qwen4_paged_pool`: one K and one V slab per QSA layer, indexed by ascending physical page) | Demand-paged |
+| **Muse Glimmer** | Single-lane and multi-lane BF16 global KV (`muse_glimmer_global`, `2 * 13` planes); local SWA rings stay in the eager arena | Demand-paged (BF16); `--nvfp4-kv` commits upfront |
+| **Qwen3-MoE** | Contiguous per-layer K/V (`qwen3_moe`) | Wave 2b |
+| **Inkling-2 Loop** | Contiguous heterogeneous per-layer K/V (`inkling2`) and `PagedKvPool` (`crates/bare-model/src/paged_batch.rs`, 64-token pages) | Wave 2b |
+| **Qwen3.5** | Stays eager | Eager |
+
+Qwen3.5 stays eager because its kernels index a single flat KV base pointer with a
+layer stride, so there is no set of independent per-plane reservations to demand-page.
 
 Muse `--nvfp4-kv` commits each global plane **up front**. `KvFormat::slot_parts`
 stores E2M1 nibbles at `[0 .. pos * 128)` and E4M3 scales at
@@ -119,12 +126,35 @@ contiguous prefix, so those planes start at `initial_bytes = 0` and grow with
 
 | Control | Effect |
 | --- | --- |
-| `BARE_DISABLE_VMM=1` | Live kill-switch: forces the eager `cuMemAlloc_v2` path. Truthy values: `1`, `true`, `yes`, `on` (case-insensitive); anything else is falsy. |
+| `--vmm-kv` | Force-enable VMM KV slabs; overrides `BARE_DISABLE_VMM` |
+| `--no-vmm-kv` | Disable VMM KV slabs (eager `cuMemAlloc_v2` path) |
+| `--vmm-shrink` | Shrink VMM KV slabs on reset (accepted on config) |
+| `BARE_DISABLE_VMM=1` | Kill-switch in auto mode: forces the eager `cuMemAlloc_v2` path. Truthy values: `1`, `true`, `yes`, `on` (case-insensitive); anything else is falsy. An explicit `--vmm-kv` overrides it |
 
-Upcoming **Wave 2b** CLI wiring (not live yet): `--vmm-kv`, `--no-vmm-kv`,
-`--vmm-shrink`. Until then `BARE_DISABLE_VMM=1` is the only user-facing control.
+The flags are parsed in `crates/bare-cli/src/vmm_cli.rs`: repeated identical flags are
+idempotent, and `--vmm-kv` together with `--no-vmm-kv` is a conflict error.
+`bare diag` prints one compact capability line, for example
+`vmm-kv: enabled granule=2.0 MiB committed 1.00 GiB / reserved 4.00 GiB`, and
+`bare inspect` renders a `VMM KV` section with mode, status, granularity, reserved VA,
+committed RAM, peak RAM, and a saved percentage.
+
+`GET /metrics` exposes four Prometheus series from `crates/bare-server/src/metrics.rs`:
+
+- `bare_vmm_reserved_virtual_bytes` (gauge): virtual address space reserved for the slabs,
+- `bare_vmm_committed_physical_bytes` (gauge): physical unified memory currently committed,
+- `bare_vmm_peak_committed_bytes` (gauge): peak committed (stays high after a shrink),
+- `bare_vmm_denied_total` (counter): commit requests denied by budget or headroom limits.
+
+**Wave 2b wiring is landing in parallel.** Until the CLI flags above ship,
+`BARE_DISABLE_VMM=1` is the only user-facing control.
 
 ## 8. GB10 RSS measurement (read-only)
+
+`scripts/measure_vmm_rss.sh` reads process and host counters without touching the GPU:
+RSS/VSZ for the live `bare serve` PIDs plus `MemTotal`/`MemAvailable` from
+`/proc/meminfo`. Opt in with `--metrics` to also pull the four `bare_vmm_*` series from
+`GET /metrics`, and `--json` for machine-readable output. It complements
+`scripts/verify_vmm_gpu.sh` (section 9) and ships with the same parallel Wave 2b wiring.
 
 Compare idle and side-by-side `:8080` + `:8082` residency before vs after the
 kill-switch. These commands only read process and host counters:
