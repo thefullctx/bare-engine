@@ -96,7 +96,7 @@ If step 2 fails, the restore aborts with the same tier semantics as
 `docs/CHECKPOINTS.md` (`kv_restore` may downgrade to `context_only` only when
 `allow_context_fallback` is set; `bitwise_continuation` is honoured or refused).
 
-## 6. Model coverage (Wave 2 / 2b)
+## 6. Model coverage
 
 Per-plane geometry is planned in `crates/bare-model/src/kv_slab.rs`
 (`KvSlabLayout` constructors); the five served families split as follows:
@@ -105,8 +105,8 @@ Per-plane geometry is planned in `crates/bare-model/src/kv_slab.rs`
 | --- | --- | --- |
 | **Qwen4-MoE** | Single-lane QSA planes (K, V, and indexer `block_keys` per QSA layer, `qwen4_single_lane`) and `Qwen4PagedKvPool` (`qwen4_paged_pool`: one K and one V slab per QSA layer, indexed by ascending physical page) | Demand-paged |
 | **Muse Glimmer** | Single-lane and multi-lane BF16 global KV (`muse_glimmer_global`, `2 * 13` planes); local SWA rings stay in the eager arena | Demand-paged (BF16); `--nvfp4-kv` commits upfront |
-| **Qwen3-MoE** | Contiguous per-layer K/V (`qwen3_moe`) | Wave 2b |
-| **Inkling-2 Loop** | Contiguous heterogeneous per-layer K/V (`inkling2`) and `PagedKvPool` (`crates/bare-model/src/paged_batch.rs`, 64-token pages) | Wave 2b |
+| **Qwen3-MoE** | Contiguous per-layer K/V (`qwen3_moe`) | Demand-paged |
+| **Inkling-2 Loop** | Contiguous heterogeneous per-layer K/V (`inkling2`) and `PagedKvPool` (`crates/bare-model/src/paged_batch.rs`, 64-token pages) | Demand-paged |
 | **Qwen3.5** | Stays eager | Eager |
 
 Qwen3.5 stays eager because its kernels index a single flat KV base pointer with a
@@ -128,15 +128,17 @@ contiguous prefix, so those planes start at `initial_bytes = 0` and grow with
 | --- | --- |
 | `--vmm-kv` | Force-enable VMM KV slabs; overrides `BARE_DISABLE_VMM` |
 | `--no-vmm-kv` | Disable VMM KV slabs (eager `cuMemAlloc_v2` path) |
-| `--vmm-shrink` | Shrink VMM KV slabs on reset (accepted on config) |
+| `--vmm-shrink` | Shrink VMM KV slabs on reset: releases unused 2 MiB physical granules back to the OS for per-lane / single-lane contiguous VMM slabs (Qwen4 single-lane, Muse BF16 single/multi-lane, Qwen3-MoE, Inkling-2 contiguous). Muse `--nvfp4-kv` split-scale planes and shared multi-lane paged pools stay mapped. `bare_vmm_peak_committed_bytes` stays at peak after a shrink. |
+| `BARE_VMM_SHRINK=1` | Same shrink-on-reset behaviour as `--vmm-shrink`. Truthy values match `BARE_DISABLE_VMM` (`1`, `true`, `yes`, `on`, case-insensitive). |
 | `BARE_DISABLE_VMM=1` | Kill-switch in auto mode: forces the eager `cuMemAlloc_v2` path. Truthy values: `1`, `true`, `yes`, `on` (case-insensitive); anything else is falsy. An explicit `--vmm-kv` overrides it |
 
 The flags are parsed in `crates/bare-cli/src/vmm_cli.rs`: repeated identical flags are
 idempotent, and `--vmm-kv` together with `--no-vmm-kv` is a conflict error.
-`bare diag` prints one compact capability line, for example
-`vmm-kv: enabled granule=2.0 MiB committed 1.00 GiB / reserved 4.00 GiB`, and
-`bare inspect` renders a `VMM KV` section with mode, status, granularity, reserved VA,
-committed RAM, peak RAM, and a saved percentage.
+`bare diag` prints `VMM KV       : supported (2 MiB granule, demand-paged)`.
+`bare inspect` prints the `VMM KV` section (mode, status, granularity,
+reserved/committed/peak) and `GET /metrics` exposes the four `bare_vmm_*` series
+across Qwen4 (single & multi-lane), Muse Glimmer (single & multi-lane),
+Qwen3-MoE, and Inkling-2.
 
 `GET /metrics` exposes four Prometheus series from `crates/bare-server/src/metrics.rs`:
 
@@ -145,16 +147,13 @@ committed RAM, peak RAM, and a saved percentage.
 - `bare_vmm_peak_committed_bytes` (gauge): peak committed (stays high after a shrink),
 - `bare_vmm_denied_total` (counter): commit requests denied by budget or headroom limits.
 
-**Wave 2b wiring is landing in parallel.** Until the CLI flags above ship,
-`BARE_DISABLE_VMM=1` is the only user-facing control.
-
 ## 8. GB10 RSS measurement (read-only)
 
 `scripts/measure_vmm_rss.sh` reads process and host counters without touching the GPU:
 RSS/VSZ for the live `bare serve` PIDs plus `MemTotal`/`MemAvailable` from
 `/proc/meminfo`. Opt in with `--metrics` to also pull the four `bare_vmm_*` series from
 `GET /metrics`, and `--json` for machine-readable output. It complements
-`scripts/verify_vmm_gpu.sh` (section 9) and ships with the same parallel Wave 2b wiring.
+`scripts/verify_vmm_gpu.sh` (section 9).
 
 Compare idle and side-by-side `:8080` + `:8082` residency before vs after the
 kill-switch. These commands only read process and host counters:
@@ -172,6 +171,22 @@ grep -E 'MemTotal|MemAvailable' /proc/meminfo
 Record idle RSS with one server, then both, then the same pair under
 `BARE_DISABLE_VMM=1`. Demand paging should keep short-context RSS well below the
 eager `--max-seq-len` arena.
+
+### Measured GB10 results
+
+Side-by-side `:8080` Qwen4-35B-A3B 262K ctx + `:8082` Muse-Glimmer-1.5-30B-NVFP4
+2-lane 65K ctx, `MemTotal: 121.625 GiB`, empty GPU `MemAvailable: 103.349 GiB`:
+
+| State | MemAvailable | KV committed | DENIED |
+| --- | --- | --- | --- |
+| Eager (`BARE_DISABLE_VMM=1`) | 32.553 GiB | 6.783 GiB (5.156 GiB Qwen4 + 1.627 GiB Muse) | 0 / 0 |
+| VMM Idle (default) | 39.465 GiB (+6.912 GiB saved vs eager) | 0.000 GiB (5.176 GiB + 1.727 GiB VA reserved) | 0 / 0 |
+| VMM After 1 Turn (`max_tokens=16` each) | 38.930 GiB (+6.377 GiB saved vs eager) | 112 MiB / 0.109 GiB (60 MiB Qwen4 + 52 MiB Muse, 98.4% reduction) | 0 / 0 |
+
+`EXACT` greedy Muse parity (`--vmm-kv` vs `--no-vmm-kv`, 128 tokens with
+`--show-thinking`, `temp=0`): bit-identical 671 B
+(SHA256 `fcff1eaa48562a6c0b70d2113158ba9523fd2993b6b5ceaf60152ccd736751a3`),
+`15.56` vs `15.53 tok/s`.
 
 ## 9. Verification
 
