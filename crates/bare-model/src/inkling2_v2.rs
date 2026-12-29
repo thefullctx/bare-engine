@@ -108,11 +108,13 @@ impl Inkling2V2Layout {
                 }
             }
         }
+        let ring_planes = fixed.len() - 1;
         for layer in layers.as_chunks::<6>().0 {
             fixed.extend(layer[2..].iter().map(|&(ptr, _, n)| (ptr, n)));
         }
         Regions {
             magic: *b"IK2M",
+            ring_planes,
             capacity: self.max_seq_len,
             planes,
             fixed,
@@ -121,6 +123,11 @@ impl Inkling2V2Layout {
     }
 }
 impl Target for InklingEngine {
+    fn prepare_restore(&mut self, pos: usize) -> Result<(), String> {
+        self.ctx().set_current().map_err(|e| e.to_string())?;
+        self.ensure_kv(pos)?;
+        InklingEngine::stream(self).synchronize().map_err(|e| e.to_string())
+    }
     fn stream(&self) -> Result<&CudaStream, String> {
         self.ctx().set_current().map_err(|e| e.to_string())?;
         Ok(InklingEngine::stream(self))
@@ -188,6 +195,22 @@ mod tests {
         }
         l.regions(0, &regions, vec![(40960, 8), (43008, 8)])
     }
+    #[test]
+    fn heterogeneous_prefix_and_ring_restore() {
+        use crate::engine::{kv_targets, reset_bytes};
+        let maxima = [1536, 1536, 128, 128, 1536, 1536];
+        assert_eq!(kv_targets(&maxima, 8, 3, 64).unwrap(), [64; 6]);
+        assert_eq!(kv_targets(&maxima, 8, 17, 64).unwrap(), [192, 192, 128, 128, 192, 192]);
+        assert_eq!(kv_targets(&maxima, 8, 192, 1024).unwrap(), maxima);
+        assert_eq!(reset_bytes(0, 128), 0);
+        assert_eq!(reset_bytes(64, 128), 64);
+        assert_eq!(reset_bytes(1024, 128), 128);
+        let short = regions().mutable(8, 3);
+        assert_eq!(short[1], (14336, 24, 128));
+        assert_eq!(short[2], (16384, 24, 128));
+        assert_eq!(regions().mutable(8, 17)[1], (14336, 128, 128));
+    }
+
     #[test]
     fn layout_and_compatibility() {
         let mut l = layout();
