@@ -16,6 +16,7 @@
 #include "nemochonk_gdp.cuh"
 #include "nemochonk_moe.cuh"
 #include "nemochonk_mtp.cuh"
+#include "nemochonk_fp8.cuh"
 
 #define NC_MAX_STREAMS 4
 

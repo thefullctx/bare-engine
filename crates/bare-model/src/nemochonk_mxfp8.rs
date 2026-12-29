@@ -186,6 +186,56 @@ pub fn quantize_activations_mxfp8_dynamic(
     })
 }
 
+/// Quantizes a BF16 `[rows, cols]` weight with dynamic 1×32 upward-pow2 UE8M0 scales.
+///
+/// GDP projections ship without `qscale_weight`; `--fp8-gdp` uses this converter.
+pub fn quantize_bf16_weight_to_mxfp8_dynamic(
+    weight_bf16_bytes: &[u8],
+    rows: usize,
+    cols: usize,
+) -> Result<MxFp8MatrixHost, String> {
+    mxfp8_block_count(cols)?;
+    let elems = checked_elems(rows, cols)?;
+    if weight_bf16_bytes.len() != elems.saturating_mul(2) {
+        return Err(format!(
+            "BF16 weight bytes {} != rows*cols*2 {}",
+            weight_bf16_bytes.len(),
+            elems.saturating_mul(2)
+        ));
+    }
+    let mut x_bf16 = vec![0u16; elems];
+    for (dst, chunk) in x_bf16.iter_mut().zip(weight_bf16_bytes.as_chunks::<2>().0) {
+        *dst = u16::from_le_bytes(*chunk);
+    }
+    quantize_activations_mxfp8_dynamic(&x_bf16, rows, cols)
+}
+
+/// BF16 vs MXFP8 resident bytes of every GDP `proj` and `wo` matrix.
+///
+/// `proj` is the fused `[wq | wk | wv | wo_gate | w_decay | w_beta]` matrix of shape
+/// `[gdp_proj, dim]`; `wo` is `[dim, gdp_out]`. Embeddings, the LM head, routers,
+/// conv1d taps and norms stay in BF16/FP32 and are omitted. Returns
+/// `(bf16_bytes, mxfp8_bytes)` with one UE8M0 byte per 32 MXFP8 columns.
+pub fn estimate_mxfp8_gdp_savings(cfg: &NemoChonkConfig) -> (u64, u64) {
+    let mut bf16 = 0u64;
+    let mut mxfp8 = 0u64;
+    let dim = cfg.dim;
+    let gdp_proj = cfg.gdp_q_dim()
+        + cfg.gdp_k_dim()
+        + cfg.gdp_v_dim()
+        + cfg.gdp_out_dim()
+        + cfg.gdp.n_v_heads
+        + cfg.gdp.n_v_heads.saturating_mul(cfg.gdp.num_householder);
+    let gdp_out = cfg.gdp_out_dim();
+    for block in &cfg.blocks {
+        if block.mixer == NemoChonkMixerKind::Gdp {
+            add_scaled_matrix(gdp_proj, dim, &mut bf16, &mut mxfp8);
+            add_scaled_matrix(dim, gdp_out, &mut bf16, &mut mxfp8);
+        }
+    }
+    (bf16, mxfp8)
+}
+
 /// BF16 vs MXFP8 resident bytes of every trunk matrix that ships `qscale_weight`.
 ///
 /// Returns `(bf16_scaled_bytes, mxfp8_scaled_bytes)`. MXFP8 counts E4M3FN values
@@ -839,6 +889,97 @@ mod tests {
     fn dynamic_activation_rejects_bad_shapes() {
         assert!(quantize_activations_mxfp8_dynamic(&[0; 31], 1, 31).is_err());
         assert!(quantize_activations_mxfp8_dynamic(&[0; 16], 1, 32).is_err());
+    }
+
+    #[test]
+    fn dynamic_weight_quant_roundtrip_zeros_saturation_and_pow2() {
+        let zeros = vec![0u8; 2 * 32 * 2];
+        let z = quantize_bf16_weight_to_mxfp8_dynamic(&zeros, 2, 32).unwrap();
+        assert_eq!(z.scales_ue8m0, vec![0, 0]);
+        assert!(z.data.iter().all(|&b| b == 0));
+        assert!(dequantize_mxfp8_to_bf16(&z).iter().all(|&b| b == 0));
+
+        let mut rng = Lcg(0x51A7);
+        let rows = 4;
+        let cols = 64;
+        let weights: Vec<u16> = (0..rows * cols)
+            .map(|_| {
+                let mut v = rng.bf16_weight();
+                if bf16_to_f32(v).abs() < 0.25 {
+                    v = f32_to_bf16(0.25f32.copysign(bf16_to_f32(v) + 0.25));
+                }
+                v
+            })
+            .collect();
+        let mat = quantize_bf16_weight_to_mxfp8_dynamic(&bf16_bytes(&weights), rows, cols).unwrap();
+        let deq = dequantize_mxfp8_to_bf16(&mat);
+        for (i, (&w, &d)) in weights.iter().zip(&deq).enumerate() {
+            let orig = bf16_to_f32(w);
+            let got = bf16_to_f32(d);
+            let rel = (got - orig).abs() / orig.abs();
+            assert!(rel < 0.07, "index {i}: orig={orig} deq={got} rel={rel}");
+        }
+
+        let mut sat = vec![0u16; 32];
+        sat[0] = f32_to_bf16(1024.0);
+        sat[1] = f32_to_bf16(-1024.0);
+        sat[2] = f32_to_bf16(448.0);
+        sat[3] = f32_to_bf16(-448.0);
+        let c = quantize_bf16_weight_to_mxfp8_dynamic(&bf16_bytes(&sat), 1, 32).unwrap();
+        let scale = ue8m0_to_f32(c.scales_ue8m0[0]);
+        assert!((e4m3fn_to_f32(c.data[0]) * scale - 1024.0).abs() / 1024.0 < 0.07);
+        assert!((e4m3fn_to_f32(c.data[1]) * scale + 1024.0).abs() / 1024.0 < 0.07);
+        let deq_sat = dequantize_mxfp8_to_bf16(&c);
+        assert!((bf16_to_f32(deq_sat[2]) - 448.0).abs() / 448.0 < 0.07);
+        assert!((bf16_to_f32(deq_sat[3]) + 448.0).abs() / 448.0 < 0.07);
+
+        // Exact power-of-two block: amax = 448, scale = 1, E4M3-representable values survive.
+        let mut pow2 = vec![0u16; 32];
+        pow2[0] = f32_to_bf16(448.0);
+        pow2[1] = f32_to_bf16(-224.0);
+        pow2[2] = f32_to_bf16(112.0);
+        pow2[3] = f32_to_bf16(1.0);
+        let p = quantize_bf16_weight_to_mxfp8_dynamic(&bf16_bytes(&pow2), 1, 32).unwrap();
+        assert_eq!(p.scales_ue8m0[0], 127);
+        assert_eq!(dequantize_mxfp8_to_bf16(&p), pow2);
+
+        let acts: Vec<u16> = sat.clone();
+        let from_act = quantize_activations_mxfp8_dynamic(&acts, 1, 32).unwrap();
+        assert_eq!(c.data, from_act.data);
+        assert_eq!(c.scales_ue8m0, from_act.scales_ue8m0);
+    }
+
+    #[test]
+    fn dynamic_weight_quant_rejects_bad_shapes() {
+        let w = vec![0u8; 2 * 32 * 2];
+        assert!(quantize_bf16_weight_to_mxfp8_dynamic(&w, 2, 31).is_err());
+        assert!(quantize_bf16_weight_to_mxfp8_dynamic(&w[..10], 2, 32).is_err());
+        assert!(quantize_bf16_weight_to_mxfp8_dynamic(&w, 2, 64).is_err());
+        assert!(quantize_bf16_weight_to_mxfp8_dynamic(&[], 0, 32).is_ok());
+    }
+
+    #[test]
+    fn published_gdp_savings_match_proj_and_wo_bytes() {
+        let dir = Path::new("/tmp/nemochonk-meta");
+        if !dir.join("params.json").is_file() {
+            return;
+        }
+        let cfg = NemoChonkConfig::from_dir(dir).unwrap();
+        let (bf16, mxfp8) = estimate_mxfp8_gdp_savings(&cfg);
+        let dim = 3072u64;
+        let gdp_proj = 24 * 128 + 24 * 3 * 128 + 24 * 3 * 64 + 24 * 64 + 24 + 24 * 3;
+        let gdp_out = 24 * 64;
+        let elems = 32 * (gdp_proj * dim + dim * gdp_out);
+        assert_eq!(gdp_proj, 18528);
+        assert_eq!(bf16, elems * 2);
+        assert_eq!(mxfp8, elems + elems / 32);
+        assert_eq!(bf16, 3_944_742_912);
+        assert_eq!(mxfp8, 2_034_008_064);
+        let bf16_gib = bf16 as f64 / (1u64 << 30) as f64;
+        let mxfp8_gib = mxfp8 as f64 / (1u64 << 30) as f64;
+        assert!((bf16_gib - 3.67).abs() < 0.02, "BF16 GiB {bf16_gib}");
+        assert!((mxfp8_gib - 1.89).abs() < 0.02, "MXFP8 GiB {mxfp8_gib}");
+        assert!(mxfp8 < bf16);
     }
 
     #[test]
