@@ -1,7 +1,9 @@
 //! NemoChonk / Mistral v15 chat, reasoning, and tool protocol.
 
-use serde_json::{Map, Value};
+use serde::Deserialize;
+use serde_json::Value;
 
+use crate::qwen4_protocol::ChatValue;
 use crate::sampling::SamplingParams;
 use crate::tekken::TekkenTokenizer;
 
@@ -31,7 +33,8 @@ impl NemoChonkReasoningEffort {
 pub struct NemoChonkChatOptions {
     pub reasoning_effort: NemoChonkReasoningEffort,
     pub json_schema: Option<Value>,
-    pub tools: Option<Vec<Value>>,
+    /// In the key order of the request, which decides the token ids.
+    pub tools: Option<Vec<ChatValue>>,
     pub add_generation_prompt: bool,
 }
 
@@ -63,11 +66,49 @@ pub enum NemoChonkChatMessage {
 }
 
 /// Assistant tool call (`[TOOL_CALLS]name[ARGS]{json}`). v13+ omits the call id.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct NemoChonkToolCall {
     pub name: String,
-    pub arguments: Value,
+    /// In the key order of the request, so that a call the model made renders to its own tokens.
+    pub arguments: ChatValue,
     pub call_id: Option<String>,
+}
+
+/// Equal calls render the same, so the order of the argument keys counts.
+impl PartialEq for NemoChonkToolCall {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.call_id == other.call_id
+            && dumps_python(&self.arguments) == dumps_python(&other.arguments)
+    }
+}
+
+/// `value` with its object keys in the order it has them, which for a [`Value`] is sorted.
+/// Parse JSON text as a [`ChatValue`] directly to keep the order of the text.
+pub fn chat_value(value: &Value) -> Result<ChatValue, String> {
+    ChatValue::deserialize(value).map_err(|e| e.to_string())
+}
+
+/// The member `key` of an object.
+pub fn chat_field<'a>(value: &'a ChatValue, key: &str) -> Option<&'a ChatValue> {
+    match value {
+        ChatValue::Object(fields) => fields.iter().find(|(name, _)| name == key).map(|(_, v)| v),
+        _ => None,
+    }
+}
+
+pub fn chat_str(value: &ChatValue) -> Option<&str> {
+    match value {
+        ChatValue::String(text) => Some(text),
+        _ => None,
+    }
+}
+
+pub fn chat_list(value: &ChatValue) -> Option<&[ChatValue]> {
+    match value {
+        ChatValue::Array(items) => Some(items),
+        _ => None,
+    }
 }
 
 /// Recommended NemoChonk sampling defaults.
@@ -119,11 +160,11 @@ pub fn render_nemochonk_prompt_tokens(
                 if Some(i) == first_user {
                     if let Some(tools) = opts.tools.as_ref().filter(|t| !t.is_empty()) {
                         ids.push(begin_tools);
-                        ids.extend(tok.encode(&dumps_python(&Value::Array(tools.clone())), false)?);
+                        ids.extend(tok.encode(&dumps_list(tools), false)?);
                         ids.push(end_tools);
                     }
                     ids.push(begin_settings);
-                    ids.extend(tok.encode(&model_settings_json(opts), false)?);
+                    ids.extend(tok.encode(&model_settings_json(opts)?, false)?);
                     ids.push(end_settings);
                 }
                 ids.push(begin_inst);
@@ -162,49 +203,39 @@ pub fn render_nemochonk_prompt_tokens(
     Ok(ids)
 }
 
-fn model_settings_json(opts: &NemoChonkChatOptions) -> String {
-    let mut obj = Map::new();
-    if let Some(schema) = &opts.json_schema {
-        obj.insert("json_schema".into(), schema.clone());
-    }
-    obj.insert(
-        "reasoning_effort".into(),
-        Value::String(opts.reasoning_effort.as_str().into()),
-    );
+fn model_settings_json(opts: &NemoChonkChatOptions) -> Result<String, String> {
     // Top-level keys sorted: json_schema before reasoning_effort.
-    let mut ordered = Map::new();
-    if let Some(schema) = obj.get("json_schema") {
-        ordered.insert("json_schema".into(), schema.clone());
+    let mut fields = Vec::new();
+    if let Some(schema) = &opts.json_schema {
+        fields.push(("json_schema".to_owned(), chat_value(schema)?));
     }
-    ordered.insert(
-        "reasoning_effort".into(),
-        obj.get("reasoning_effort").cloned().unwrap(),
-    );
-    dumps_python(&Value::Object(ordered))
+    let effort = ChatValue::String(opts.reasoning_effort.as_str().into());
+    fields.push(("reasoning_effort".to_owned(), effort));
+    Ok(dumps_python(&ChatValue::Object(fields)))
+}
+
+fn quoted(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())
+}
+
+fn dumps_list(items: &[ChatValue]) -> String {
+    let inner: Vec<String> = items.iter().map(dumps_python).collect();
+    format!("[{}]", inner.join(", "))
 }
 
 /// Python `json.dumps(..., ensure_ascii=False)` spacing, preserving object key order.
-pub fn dumps_python(value: &Value) -> String {
+pub fn dumps_python(value: &ChatValue) -> String {
     match value {
-        Value::Null => "null".into(),
-        Value::Bool(true) => "true".into(),
-        Value::Bool(false) => "false".into(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into()),
-        Value::Array(items) => {
-            let inner: Vec<String> = items.iter().map(dumps_python).collect();
-            format!("[{}]", inner.join(", "))
-        }
-        Value::Object(map) => {
-            let inner: Vec<String> = map
+        ChatValue::Null => "null".into(),
+        ChatValue::Bool(true) => "true".into(),
+        ChatValue::Bool(false) => "false".into(),
+        ChatValue::Number(n) => n.to_string(),
+        ChatValue::String(s) => quoted(s),
+        ChatValue::Array(items) => dumps_list(items),
+        ChatValue::Object(fields) => {
+            let inner: Vec<String> = fields
                 .iter()
-                .map(|(k, v)| {
-                    format!(
-                        "{}: {}",
-                        serde_json::to_string(k).unwrap_or_else(|_| "\"\"".into()),
-                        dumps_python(v)
-                    )
-                })
+                .map(|(k, v)| format!("{}: {}", quoted(k), dumps_python(v)))
                 .collect();
             format!("{{{}}}", inner.join(", "))
         }
@@ -216,190 +247,121 @@ pub fn dumps_python(value: &Value) -> String {
 pub enum NemoChonkStreamEvent {
     Reasoning(String),
     Content(String),
-    ToolCall {
-        name: String,
-        arguments: String,
-    },
+    ToolCall { name: String, arguments: String },
 }
 
+/// The special tokens that structure an answer. Only the token itself counts: its spelling in
+/// ordinary text is text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NemoChonkControl {
+    Think,
+    EndThink,
+    ToolCalls,
+    Args,
+}
+
+impl NemoChonkControl {
+    /// The control token that `id` is, if any.
+    pub fn from_token(tok: &TekkenTokenizer, id: u32) -> Option<Self> {
+        if !tok.is_special_id(id) {
+            return None;
+        }
+        let name = tok.id_to_token(id).ok()?;
+        [Self::Think, Self::EndThink, Self::ToolCalls, Self::Args]
+            .into_iter()
+            .find(|control| control.as_str() == name)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Think => "[THINK]",
+            Self::EndThink => "[/THINK]",
+            Self::ToolCalls => "[TOOL_CALLS]",
+            Self::Args => "[ARGS]",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum ParseState {
+    #[default]
     Content,
     Reasoning,
     ToolName,
     ToolArgs,
 }
 
-/// Streaming splitter for `[THINK]`, content, and `[TOOL_CALLS]name[ARGS]{...}`.
-#[derive(Debug)]
+/// Streaming splitter for `[THINK]`, content, and `[TOOL_CALLS]name[ARGS]{...}`. Text goes to
+/// [`Self::push`], and the control tokens between it to [`Self::control`].
+#[derive(Debug, Default)]
 pub struct NemoChonkStreamParser {
     state: ParseState,
-    hold: String,
     tool_name: String,
     tool_args: String,
 }
 
-impl Default for NemoChonkStreamParser {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl NemoChonkStreamParser {
     pub fn new() -> Self {
-        Self {
-            state: ParseState::Content,
-            hold: String::new(),
-            tool_name: String::new(),
-            tool_args: String::new(),
-        }
+        Self::default()
     }
 
-    /// Feed a decoded text chunk and return completed events.
-    pub fn push(&mut self, chunk: &str) -> Vec<NemoChonkStreamEvent> {
-        self.hold.push_str(chunk);
-        self.drain(false)
+    /// Whether the text that comes next is reasoning.
+    pub fn in_reasoning(&self) -> bool {
+        self.state == ParseState::Reasoning
     }
 
-    /// Flush remaining buffered text at end of stream.
-    pub fn finish(&mut self) -> Vec<NemoChonkStreamEvent> {
-        self.drain(true)
-    }
-
-    fn drain(&mut self, finish: bool) -> Vec<NemoChonkStreamEvent> {
-        let mut events = Vec::new();
-        loop {
-            match self.state {
-                ParseState::Content => {
-                    if let Some(idx) = find_delim(&self.hold, "[THINK]") {
-                        let before = self.hold[..idx].to_string();
-                        if !before.is_empty() {
-                            events.push(NemoChonkStreamEvent::Content(before));
-                        }
-                        self.hold.drain(..idx + "[THINK]".len());
-                        self.state = ParseState::Reasoning;
-                        continue;
-                    }
-                    if let Some(idx) = find_delim(&self.hold, "[TOOL_CALLS]") {
-                        let before = self.hold[..idx].to_string();
-                        if !before.is_empty() {
-                            events.push(NemoChonkStreamEvent::Content(before));
-                        }
-                        self.hold.drain(..idx + "[TOOL_CALLS]".len());
-                        self.state = ParseState::ToolName;
-                        self.tool_name.clear();
-                        continue;
-                    }
-                    let keep = if finish {
-                        0
-                    } else {
-                        partial_suffix(&self.hold, &["[THINK]", "[TOOL_CALLS]"])
-                    };
-                    let emit_len = self.hold.len() - keep;
-                    if emit_len > 0 {
-                        events.push(NemoChonkStreamEvent::Content(
-                            self.hold[..emit_len].to_string(),
-                        ));
-                        self.hold.drain(..emit_len);
-                    }
-                    break;
-                }
-                ParseState::Reasoning => {
-                    if let Some(idx) = find_delim(&self.hold, "[/THINK]") {
-                        let think = self.hold[..idx].to_string();
-                        if !think.is_empty() {
-                            events.push(NemoChonkStreamEvent::Reasoning(think));
-                        }
-                        self.hold.drain(..idx + "[/THINK]".len());
-                        self.state = ParseState::Content;
-                        continue;
-                    }
-                    let keep = if finish {
-                        0
-                    } else {
-                        partial_suffix(&self.hold, &["[/THINK]"])
-                    };
-                    let emit_len = self.hold.len() - keep;
-                    if emit_len > 0 {
-                        events.push(NemoChonkStreamEvent::Reasoning(
-                            self.hold[..emit_len].to_string(),
-                        ));
-                        self.hold.drain(..emit_len);
-                    }
-                    break;
-                }
-                ParseState::ToolName => {
-                    if let Some(idx) = find_delim(&self.hold, "[ARGS]") {
-                        self.tool_name.push_str(&self.hold[..idx]);
-                        self.hold.drain(..idx + "[ARGS]".len());
-                        self.state = ParseState::ToolArgs;
-                        self.tool_args.clear();
-                        continue;
-                    }
-                    let keep = if finish {
-                        0
-                    } else {
-                        partial_suffix(&self.hold, &["[ARGS]"])
-                    };
-                    let emit_len = self.hold.len() - keep;
-                    if emit_len > 0 {
-                        self.tool_name.push_str(&self.hold[..emit_len]);
-                        self.hold.drain(..emit_len);
-                    }
-                    if finish && !self.tool_name.is_empty() {
-                        events.push(NemoChonkStreamEvent::ToolCall {
-                            name: std::mem::take(&mut self.tool_name),
-                            arguments: String::new(),
-                        });
-                        self.state = ParseState::Content;
-                    }
-                    break;
-                }
-                ParseState::ToolArgs => {
-                    self.tool_args.push_str(&self.hold);
-                    self.hold.clear();
-                    if let Some(end) = json_object_end(&self.tool_args) {
-                        let args = self.tool_args[..end].to_string();
-                        let rest = self.tool_args[end..].to_string();
-                        events.push(NemoChonkStreamEvent::ToolCall {
-                            name: std::mem::take(&mut self.tool_name),
-                            arguments: args,
-                        });
-                        self.tool_args.clear();
-                        self.hold = rest;
-                        self.state = ParseState::Content;
-                        continue;
-                    }
-                    if finish {
-                        events.push(NemoChonkStreamEvent::ToolCall {
-                            name: std::mem::take(&mut self.tool_name),
-                            arguments: std::mem::take(&mut self.tool_args),
-                        });
-                        self.state = ParseState::Content;
-                    }
-                    break;
-                }
+    /// Takes a control token. One that has no meaning where it stands is dropped, and so is a
+    /// tool call that a new one cuts off.
+    pub fn control(&mut self, control: NemoChonkControl) {
+        use NemoChonkControl::{Args, EndThink, Think, ToolCalls};
+        self.state = match (self.state, control) {
+            (ParseState::Content, Think) => ParseState::Reasoning,
+            (ParseState::Reasoning, EndThink) => ParseState::Content,
+            (ParseState::Content | ParseState::ToolName | ParseState::ToolArgs, ToolCalls) => {
+                self.tool_name.clear();
+                ParseState::ToolName
             }
-        }
-        events
+            (ParseState::ToolName, Args) => {
+                self.tool_args.clear();
+                ParseState::ToolArgs
+            }
+            (state, _) => state,
+        };
     }
-}
 
-fn find_delim(hay: &str, delim: &str) -> Option<usize> {
-    hay.find(delim)
-}
-
-fn partial_suffix(hay: &str, delims: &[&str]) -> usize {
-    let mut keep = 0usize;
-    for delim in delims {
-        let max = delim.len().min(hay.len());
-        for n in 1..=max {
-            if hay.ends_with(&delim[..n]) {
-                keep = keep.max(n);
+    /// Feeds decoded text and returns completed events.
+    pub fn push(&mut self, text: &str) -> Vec<NemoChonkStreamEvent> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        match self.state {
+            ParseState::Content => vec![NemoChonkStreamEvent::Content(text.into())],
+            ParseState::Reasoning => vec![NemoChonkStreamEvent::Reasoning(text.into())],
+            ParseState::ToolName => {
+                self.tool_name.push_str(text);
+                Vec::new()
+            }
+            ParseState::ToolArgs => {
+                self.tool_args.push_str(text);
+                let Some(end) = json_object_end(&self.tool_args) else {
+                    return Vec::new();
+                };
+                let rest = self.tool_args.split_off(end);
+                self.state = ParseState::Content;
+                let mut events = vec![NemoChonkStreamEvent::ToolCall {
+                    name: std::mem::take(&mut self.tool_name),
+                    arguments: std::mem::take(&mut self.tool_args),
+                }];
+                events.extend(self.push(&rest));
+                events
             }
         }
     }
-    keep
+
+    /// Ends the stream. A tool call without its whole JSON object was cut off and is no call.
+    pub fn finish(&mut self) {
+        *self = Self::default();
+    }
 }
 
 fn json_object_end(s: &str) -> Option<usize> {
@@ -457,15 +419,52 @@ mod tests {
         assert_eq!(p.min_p, 0.005);
     }
 
+    fn chat(json: &str) -> ChatValue {
+        serde_json::from_str(json).unwrap()
+    }
+
     #[test]
     fn dumps_python_uses_spaces_and_keeps_key_order() {
-        let v: Value = serde_json::from_str(r#"{"b":1,"a":{"z":true}}"#).unwrap();
-        // serde_json::Value maps are sorted, so this checks spacing.
-        assert_eq!(dumps_python(&v), r#"{"a": {"z": true}, "b": 1}"#);
-        assert_eq!(
-            dumps_python(&serde_json::json!({"reasoning_effort": "high"})),
-            r#"{"reasoning_effort": "high"}"#
-        );
+        let v = chat(r#"{"b":1,"a":{"z":true}}"#);
+        assert_eq!(dumps_python(&v), r#"{"b": 1, "a": {"z": true}}"#);
+        let effort = chat_value(&serde_json::json!({"reasoning_effort": "high"})).unwrap();
+        assert_eq!(dumps_python(&effort), r#"{"reasoning_effort": "high"}"#);
+        let all = r#"[null, false, -3, 1.5, "é\n", [], {}]"#;
+        assert_eq!(dumps_python(&chat(all)), all);
+    }
+
+    /// A tool call goes back into the prompt as the tokens the model made it of.
+    #[test]
+    fn tools_and_calls_render_in_wire_order() {
+        let Some(tok) = tok() else {
+            return;
+        };
+        let arguments = r#"{"path": "a.rs", "content": "x", "append": true}"#;
+        let tool = r#"{"type": "function", "function": {"name": "write", "description": "d"}}"#;
+        let opts = NemoChonkChatOptions {
+            tools: Some(vec![chat(tool)]),
+            ..NemoChonkChatOptions::default()
+        };
+        let call = NemoChonkToolCall {
+            name: "write".into(),
+            arguments: chat(arguments),
+            call_id: None,
+        };
+        let messages = [
+            NemoChonkChatMessage::User("Hi".into()),
+            NemoChonkChatMessage::Assistant {
+                content: String::new(),
+                reasoning: None,
+                tool_calls: vec![call],
+            },
+        ];
+        let ids = render_nemochonk_prompt_tokens(&tok, &messages, &opts).unwrap();
+        let contains = |text: String| {
+            let want = tok.encode(&text, false).unwrap();
+            ids.windows(want.len()).any(|w| w == want)
+        };
+        assert!(contains(arguments.into()));
+        assert!(contains(format!("[{tool}]")));
     }
 
     #[test]
@@ -500,14 +499,11 @@ mod tests {
         let opts = NemoChonkChatOptions {
             reasoning_effort: NemoChonkReasoningEffort::High,
             json_schema: Some(serde_json::json!({"type": "object"})),
-            tools: Some(vec![serde_json::json!({
-                "type": "function",
-                "function": {
-                    "name": "search",
-                    "description": "d",
-                    "parameters": {"type": "object"}
-                }
-            })]),
+            tools: Some(vec![chat(
+                r#"{"type": "function", "function": {
+                    "name": "search", "description": "d", "parameters": {"type": "object"}
+                }}"#,
+            )]),
             add_generation_prompt: true,
         };
         let ids = render_nemochonk_prompt_tokens(
@@ -528,13 +524,8 @@ mod tests {
         assert_eq!(ids[tools_at], 5);
         let settings_at = ids.iter().position(|&id| id == 36).unwrap();
         assert!(tools_at < settings_at);
-        let settings = dumps_python(&serde_json::json!({
-            "json_schema": {"type": "object"},
-            "reasoning_effort": "high"
-        }));
-        // dumps_python on a BTree map sorts keys, matching the required order.
-        assert!(settings.starts_with(r#"{"json_schema":"#));
-        let settings_ids = tok.encode(&settings, false).unwrap();
+        let settings = r#"{"json_schema": {"type": "object"}, "reasoning_effort": "high"}"#;
+        let settings_ids = tok.encode(settings, false).unwrap();
         assert_eq!(
             &ids[settings_at + 1..settings_at + 1 + settings_ids.len()],
             settings_ids.as_slice()
@@ -556,7 +547,7 @@ mod tests {
                     reasoning: Some("plan".into()),
                     tool_calls: vec![NemoChonkToolCall {
                         name: "search".into(),
-                        arguments: serde_json::json!({"q": "x"}),
+                        arguments: chat(r#"{"q": "x"}"#),
                         call_id: None,
                     }],
                 },
@@ -580,39 +571,91 @@ mod tests {
         assert_eq!(ids[think + 2], 35);
     }
 
+    /// Text, or a control token.
+    enum Piece {
+        Text(&'static str),
+        Token(NemoChonkControl),
+    }
+
+    fn parse(pieces: &[Piece]) -> Vec<NemoChonkStreamEvent> {
+        let mut parser = NemoChonkStreamParser::new();
+        let mut events = Vec::new();
+        for piece in pieces {
+            match piece {
+                Piece::Text(text) => events.extend(parser.push(text)),
+                Piece::Token(control) => parser.control(*control),
+            }
+        }
+        parser.finish();
+        events
+    }
+
+    use NemoChonkControl::{Args, EndThink, Think, ToolCalls};
+    use Piece::{Text, Token};
+
+    fn content(text: &str) -> NemoChonkStreamEvent {
+        NemoChonkStreamEvent::Content(text.into())
+    }
+
+    fn call(name: &str, arguments: &str) -> NemoChonkStreamEvent {
+        NemoChonkStreamEvent::ToolCall {
+            name: name.into(),
+            arguments: arguments.into(),
+        }
+    }
+
     #[test]
     fn stream_parser_splits_think_content_and_tools() {
-        let mut p = NemoChonkStreamParser::new();
-        let mut events = Vec::new();
-        for chunk in ["[TH", "INK]plan[/TH", "INK]hello[TOOL_", "CALLS]search[ARGS]{\"q\":", " \"x\"}done"] {
-            events.extend(p.push(chunk));
+        let events = parse(&[
+            Token(Think), Text("plan"), Token(EndThink), Text("hello"),
+            Token(ToolCalls), Text("sea"), Text("rch"), Token(Args), Text("{\"q\":"), Text(" \"x\"}done"),
+            Token(ToolCalls), Text("next"), Token(Args), Text("{}"),
+        ]);
+        let want = [
+            NemoChonkStreamEvent::Reasoning("plan".into()),
+            content("hello"),
+            call("search", r#"{"q": "x"}"#),
+            content("done"),
+            call("next", "{}"),
+        ];
+        assert_eq!(events, want);
+    }
+
+    #[test]
+    fn stream_parser_takes_spelled_out_delimiters_as_text() {
+        let prose = "Tekken writes [TOOL_CALLS]name[ARGS]{} and [THINK]a[/THINK].";
+        assert_eq!(parse(&[Text(prose)]), [content(prose)]);
+        let events = parse(&[Token(Think), Text("not [/THINK] yet"), Token(EndThink), Text("ok")]);
+        let thought = NemoChonkStreamEvent::Reasoning("not [/THINK] yet".into());
+        assert_eq!(events, [thought, content("ok")]);
+    }
+
+    #[test]
+    fn stream_parser_drops_a_tool_call_that_was_cut_off() {
+        assert_eq!(parse(&[Text("a"), Token(ToolCalls), Text("sea")]), [content("a")]);
+        for args in ["", "{", "{\"q\": \"}\"", "{\"q\": {}", "7"] {
+            let pieces = [Token(ToolCalls), Text("search"), Token(Args), Text(args)];
+            assert_eq!(parse(&pieces), [], "{args}");
         }
-        events.extend(p.finish());
-        let reasoning: String = events
-            .iter()
-            .filter_map(|e| match e {
-                NemoChonkStreamEvent::Reasoning(s) => Some(s.as_str()),
-                _ => None,
-            })
-            .collect();
-        let content: String = events
-            .iter()
-            .filter_map(|e| match e {
-                NemoChonkStreamEvent::Content(s) => Some(s.as_str()),
-                _ => None,
-            })
-            .collect();
-        let tools: Vec<_> = events
-            .iter()
-            .filter_map(|e| match e {
-                NemoChonkStreamEvent::ToolCall { name, arguments } => {
-                    Some((name.as_str(), arguments.as_str()))
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(reasoning, "plan");
-        assert_eq!(content, "hellodone");
-        assert_eq!(tools, vec![("search", r#"{"q": "x"}"#)]);
+        // The ones before it stay.
+        let events = parse(&[
+            Token(ToolCalls), Text("a"), Token(Args), Text("{}"),
+            Token(ToolCalls), Text("b"), Token(Args), Text("{"),
+        ]);
+        assert_eq!(events, [call("a", "{}")]);
+    }
+
+    #[test]
+    fn controls_come_from_special_token_ids_only() {
+        let Some(tok) = tok() else {
+            return;
+        };
+        for (id, control) in [(34, Think), (35, EndThink), (9, ToolCalls), (32, Args)] {
+            assert_eq!(NemoChonkControl::from_token(&tok, id), Some(control));
+        }
+        assert_eq!(NemoChonkControl::from_token(&tok, 2), None);
+        for id in tok.encode("[TOOL_CALLS]", false).unwrap() {
+            assert_eq!(NemoChonkControl::from_token(&tok, id), None);
+        }
     }
 }

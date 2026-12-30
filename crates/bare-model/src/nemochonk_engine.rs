@@ -23,8 +23,9 @@
 //! checkpoints do not hold them; DFlash-2 then rests, and the MTP drafter or plain decoding takes
 //! over, until its window has filled again or the state is reset.
 //!
-//! The recurrent state at the end of the last prompt stays on the host. A prompt that extends the
-//! last one but not the answer, as when the client strips the reasoning, continues from there.
+//! The recurrent state at the end of the last prompt stays on the host, and so does the context of
+//! DFlash-2 there. A prompt that extends the last one but not the answer, as when the client strips
+//! the reasoning, continues from there with all drafters ready.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -34,7 +35,9 @@ use std::time::Instant;
 use bare_cuda::vmm::{vmm_disabled_by_env, VmmSlabStats};
 use bare_cuda::fp8_kernels::Fp8DenseKernels;
 use bare_cuda::kernels::InklingKernels;
-use bare_cuda::{CudaContext, CudaStream, DeviceBuffer};
+use bare_cuda::{
+    copy_from_device_on_stream, copy_to_device_sync, CudaContext, CudaStream, DeviceBuffer,
+};
 use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig};
 
 use crate::codrafter::WorkspaceSuffixIndex;
@@ -45,7 +48,7 @@ use crate::model_engine::{
 };
 use crate::nemochonk_batch_sched::LaneSpecStep;
 use crate::nemochonk_cache::{
-    checkpoint_fingerprint, longest_first, NemoChonkPrefixCache, NemoChonkPrefixSource,
+    checkpoint_fingerprint, longest_first, NemoChonkDflash2Ring, NemoChonkPrefixCache, NemoChonkPrefixSource,
     NemoChonkPromptBoundary, NemoChonkSnapshot, PromptBoundaryDevice,
 };
 use crate::nemochonk_codrafter::{
@@ -389,6 +392,11 @@ impl SyncedContext {
         self.0.end = start + count;
     }
 
+    /// Whether there is context right up to `pos`.
+    fn ends_at(&self, pos: usize) -> bool {
+        !self.0.is_empty() && self.0.end == pos
+    }
+
     /// Whether a draft at `pos` finds every row it attends, of at most `window`.
     fn covers(&self, pos: usize, window: usize) -> bool {
         pos > 0 && self.0.end == pos && self.0.start <= pos.saturating_sub(window)
@@ -437,6 +445,42 @@ impl DflashDrafter {
 
     fn ready(&self, pos: usize) -> bool {
         self.context.covers(pos, self.engine.ctx_ring_len())
+    }
+
+    /// Copies the context of the `pos` tokens that `target` holds to the host. `None` if it does
+    /// not end there. `reuse` is an older copy whose memory may be taken.
+    fn snapshot(
+        &self,
+        target: &NemoChonkCudaEngine,
+        pos: usize,
+        reuse: Option<NemoChonkDflash2Ring>,
+    ) -> Result<Option<NemoChonkDflash2Ring>, String> {
+        if !self.context.ends_at(pos) {
+            return Ok(None);
+        }
+        target.ctx().set_current().map_err(|e| e.to_string())?;
+        let regions = self.engine.ssd_ctx_regions(target.max_seq_len(), pos);
+        let read = |dst: &mut [u8], src| {
+            copy_from_device_on_stream(dst, src, target.stream()).map_err(|e| e.to_string())
+        };
+        NemoChonkDflash2Ring::capture(self.context.0.clone(), &regions, reuse, read).map(Some)
+    }
+
+    /// Returns to `ring`, a [`Self::snapshot`] at `pos`. If this fails, there is no context.
+    fn restore(
+        &mut self,
+        target: &NemoChonkCudaEngine,
+        pos: usize,
+        ring: &NemoChonkDflash2Ring,
+    ) -> Result<(), String> {
+        self.context = SyncedContext::default();
+        target.ctx().set_current().map_err(|e| e.to_string())?;
+        // Nothing may still read or write the ring.
+        target.stream().synchronize().map_err(|e| e.to_string())?;
+        let regions = self.engine.ssd_ctx_regions(target.max_seq_len(), pos);
+        let write = |dst, src: &[u8]| copy_to_device_sync(dst, src).map_err(|e| e.to_string());
+        self.context = SyncedContext(ring.restore(&regions, write)?);
+        Ok(())
     }
 
     /// `anchor`, at the target's position, and up to `most` drafts, with their distributions if
@@ -572,6 +616,11 @@ impl EngineLane {
 
     pub(crate) fn vmm_stats(&self) -> VmmSlabStats {
         self.target.vmm_stats()
+    }
+
+    /// Whether the lane can go on without a reset.
+    pub(crate) fn is_valid(&self) -> bool {
+        !self.broken
     }
 
     /// Refuses steps until the lane is reset.
@@ -823,6 +872,11 @@ impl NemoChonkEngine {
         self.target.check(tokens).map(|_| ())
     }
 
+    /// Whether the current sequence can go on without a reset.
+    pub(crate) fn is_valid(&self) -> bool {
+        !self.broken
+    }
+
     /// Refuses steps until the current sequence is reset.
     pub(crate) fn invalidate(&mut self) {
         self.broken = true;
@@ -923,6 +977,11 @@ impl NemoChonkEngine {
             Some(drafter) => add_stats(target, drafter.vmm_stats()),
             None => target,
         }
+    }
+
+    /// Cache growth that the memory budget denied so far.
+    pub fn vmm_denied_total(&self) -> u64 {
+        self.target.vmm_denied_total()
     }
 
     /// Identifies the state layout that snapshots and checkpoints of this engine have.
@@ -1176,6 +1235,28 @@ impl NemoChonkEngine {
         })
     }
 
+    /// Runs all of `tokens` but the last pass, in passes of up to [`PREFILL_ROWS`], and predicts
+    /// nothing. `on_pass` gets the length of each and may return `false` to stop after it. Returns
+    /// how many tokens ran, which the engine then holds.
+    ///
+    /// [`Self::generate_speculative`] of the whole prompt continues from there, and cuts it into
+    /// the same passes as without this call.
+    pub fn prefill_ahead(
+        &mut self,
+        tokens: &[u32],
+        on_pass: &mut dyn FnMut(usize) -> bool,
+    ) -> Result<usize, String> {
+        let mut done = 0;
+        while tokens.len() - done > PREFILL_ROWS {
+            self.prefill_tokens(&tokens[done..done + PREFILL_ROWS], false)?;
+            done += PREFILL_ROWS;
+            if !on_pass(PREFILL_ROWS) {
+                break;
+            }
+        }
+        Ok(done)
+    }
+
     // ------------------------------------------------------------------- generation
 
     /// Makes the longest available prefix of `prompt` resident and returns its length: the current
@@ -1407,11 +1488,20 @@ impl NemoChonkEngine {
 
     /// Remembers the current state as the end of a prompt, for
     /// [`Self::rewind_to_prompt_boundary`]. Call it after the prefill and before decoding;
-    /// [`BareModelEngine::prefill`] does so itself. Copies the recurrent state alone.
+    /// [`BareModelEngine::prefill`] does so itself. Copies the recurrent state, and the context of
+    /// DFlash-2 if it follows the sequence.
     pub fn capture_prompt_boundary(&mut self) -> Result<(), String> {
-        self.boundary = None;
+        let old = self.boundary.take().and_then(|b| b.dflash2);
         self.settle_for_reading()?;
-        let boundary = NemoChonkPromptBoundary::capture(&self.target, &self.prefix)?;
+        let mut boundary = NemoChonkPromptBoundary::capture(&self.target, &self.prefix)?;
+        if let Some(dflash2) = &self.dflash2 {
+            let ring = dflash2.snapshot(&self.target, self.prefix.len(), old);
+            // Without it, DFlash-2 only has to see its window again after a rewind.
+            boundary.dflash2 = ring.unwrap_or_else(|e| {
+                eprintln!("NemoChonk: no DFlash-2 context at the prompt boundary: {e}");
+                None
+            });
+        }
         // The host copy must be complete before a step changes the state.
         let settled = self.target.stream().synchronize();
         settled.map_err(|e| e.to_string())?;
@@ -1425,8 +1515,8 @@ impl NemoChonkEngine {
     }
 
     /// Drops everything after the last prompt if `prompt` strictly extends that one, and returns
-    /// its length. `None`, with nothing changed, if it does not. Copies the recurrent state
-    /// back, but no attention rows. If this fails, the engine is reset.
+    /// its length. `None`, with nothing changed, if it does not. Copies the recurrent state and the
+    /// context of DFlash-2 back, but no attention rows. If this fails, the engine is reset.
     pub fn rewind_to_prompt_boundary(&mut self, prompt: &[u32]) -> Result<Option<usize>, String> {
         if self.broken {
             return Ok(None);
@@ -1444,6 +1534,9 @@ impl NemoChonkEngine {
             if let Some(drafter) = &mut self.drafter {
                 // Its rows pair each token with the one before, so there is one less.
                 drafter.rewind(tokens - 1)?;
+            }
+            if let (Some(dflash2), Some(ring)) = (&mut self.dflash2, &boundary.dflash2) {
+                dflash2.restore(&self.target, tokens, ring)?;
             }
             Ok(tokens)
         });
@@ -2165,6 +2258,9 @@ pub(crate) mod tests {
         // Neither does a gap.
         context.extend(400, 10);
         assert!(!context.covers(410, window));
+        // What there is can be kept for a rewind, but only right where it ends.
+        assert!(context.ends_at(410) && !context.ends_at(409));
+        assert!(!SyncedContext::default().ends_at(0));
     }
 
     /// Whatever drafts are sampled from, the outcome follows the target.
@@ -2801,6 +2897,56 @@ pub(crate) mod tests {
                 assert!(!engine.dflash2.as_ref().unwrap().ready(engine.pos()));
                 engine.greedy_step(5, 4).unwrap();
             }
+        }
+    }
+
+    /// After an answer longer than the DFlash-2 window, a rewind brings back the very context rows
+    /// of the prompt, so DFlash-2 drafts at once, and what an engine drafts that never answered.
+    #[test]
+    #[ignore = "requires GB10 GPU and the published NemoChonk and DFlash-2 checkpoints"]
+    fn nemochonk_boundary_rewind_restores_the_dflash2_ring() {
+        let path = |name: &str| PathBuf::from(std::env::var_os(name).expect(name));
+        let opts = NemoChonkEngineOptions {
+            cuda: NemoChonkCudaOptions {
+                max_seq_len: 16384,
+                ..Default::default()
+            },
+            load_mtp: false,
+            dflash2_dir: Some(path("BARE_DFLASH2_DIR")),
+            ..Default::default()
+        };
+        let mut engine = NemoChonkEngine::load(&path("NEMOCHONK_DIR"), opts).unwrap();
+        let window = engine.dflash2.as_ref().unwrap().engine.ctx_ring_len();
+        assert!(2 * window + 400 < engine.max_seq_len(), "window of {window}");
+        let ring = |e: &NemoChonkEngine| {
+            let dflash2 = e.dflash2.as_ref().unwrap();
+            dflash2.snapshot(&e.target, e.pos(), None).unwrap().unwrap()
+        };
+        let more = [11, 12, 13];
+        for n in [20, window + 300] {
+            let first = prompt(n as u32);
+            let next = [&first[..], &more].concat();
+            let run = |engine: &mut NemoChonkEngine| {
+                let token = engine.prefill(&more).unwrap();
+                let before = engine.dflash2_stats().rounds;
+                let out = continuation(engine, token);
+                assert!(engine.dflash2_stats().rounds > before, "DFlash-2 rests");
+                out
+            };
+            engine.reset_caches().unwrap();
+            engine.prefill(&first).unwrap();
+            let at_prompt = ring(&engine);
+            let want = run(&mut engine);
+
+            engine.reset_caches().unwrap();
+            let mut token = engine.prefill(&first).unwrap();
+            for _ in 0..window + 50 {
+                token = engine.decode_step(token).unwrap();
+            }
+            assert_eq!(engine.rewind_to_prompt_boundary(&next).unwrap(), Some(n));
+            assert!(engine.dflash2.as_ref().unwrap().ready(n));
+            assert!(ring(&engine) == at_prompt, "{n} prompt tokens");
+            assert!(run(&mut engine) == want, "{n} prompt tokens");
         }
     }
 

@@ -5,11 +5,13 @@
 //! `fp8_trunk`, `fp8_gdp`, `fast_indexer` and MTP so a mode change cannot reuse foreign state.
 //!
 //! A [`NemoChonkPromptBoundary`] is what it takes to return a live sequence to the end of its last
-//! prompt. Attention rows are append-only, so the recurrent state alone is enough. Clients that
-//! leave the reasoning out of the next prompt continue from there.
+//! prompt. Attention rows are append-only, so the recurrent state is enough for the model. DFlash-2
+//! keeps its context in a ring that decoding overwrites, so a [`NemoChonkDflash2Ring`] goes along if
+//! it is loaded. Clients that leave the reasoning out of the next prompt continue from there.
 
 use std::cmp::Reverse;
 use std::collections::VecDeque;
+use std::ops::Range;
 
 use sha2::{Digest, Sha256};
 
@@ -160,11 +162,57 @@ impl NemoChonkSnapshot {
     }
 }
 
+/// Host copy of the context ring of DFlash-2.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NemoChonkDflash2Ring {
+    /// Positions of the sequence that the ring had context for.
+    context: Range<usize>,
+    planes: Vec<Vec<u8>>,
+}
+
+impl NemoChonkDflash2Ring {
+    /// Reads `regions`, the address and size of each plane, with `read`. Takes the memory of
+    /// `reuse`, an older copy that is not needed any more.
+    pub fn capture(
+        context: Range<usize>,
+        regions: &[(u64, usize)],
+        reuse: Option<Self>,
+        mut read: impl FnMut(&mut [u8], u64) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        let mut planes = reuse.map_or_else(Vec::new, |ring| ring.planes);
+        planes.resize_with(regions.len(), Vec::new);
+        for (plane, &(ptr, bytes)) in planes.iter_mut().zip(regions) {
+            plane.resize(bytes, 0);
+            read(plane, ptr)?;
+        }
+        Ok(Self { context, planes })
+    }
+
+    /// Writes the planes back with `write` and returns the positions they have context for.
+    /// `regions` must be those of [`Self::capture`].
+    pub fn restore(
+        &self,
+        regions: &[(u64, usize)],
+        mut write: impl FnMut(u64, &[u8]) -> Result<(), String>,
+    ) -> Result<Range<usize>, String> {
+        let sizes = regions.iter().map(|&(_, bytes)| bytes);
+        if !sizes.eq(self.planes.iter().map(Vec::len)) {
+            return Err("the DFlash-2 ring has another shape than its snapshot".into());
+        }
+        for (plane, &(ptr, _)) in self.planes.iter().zip(regions) {
+            write(ptr, plane)?;
+        }
+        Ok(self.context.clone())
+    }
+}
+
 /// The end of the last prompt of a live sequence, before decoding moved the recurrent state on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NemoChonkPromptBoundary {
     pub tokens: Vec<u32>,
     pub gdp: NemoChonkGdpSnapshot,
+    /// The context of DFlash-2 at the boundary, if it followed the sequence.
+    pub dflash2: Option<NemoChonkDflash2Ring>,
 }
 
 impl NemoChonkPromptBoundary {
@@ -176,6 +224,7 @@ impl NemoChonkPromptBoundary {
         Ok(Self {
             tokens: tokens.to_vec(),
             gdp: device.snapshot_gdp()?,
+            dflash2: None,
         })
     }
 
@@ -898,11 +947,54 @@ mod tests {
         assert!(NemoChonkPromptBoundary::capture(&live, &[]).is_err());
     }
 
+    /// A ring of `RING` one-byte rows per plane, in which position `p` has slot `p % RING`.
+    #[test]
+    fn nemochonk_dflash2_ring_returns_to_the_boundary_after_it_wrapped() {
+        const RING: usize = 8;
+        for prompt in [3, 8, 21] {
+            let regions = [(0u64, prompt.min(RING)), (100, prompt.min(RING))];
+            let mut memory = vec![0u8; 100 + RING];
+            let fill = |memory: &mut Vec<u8>, positions: Range<usize>| {
+                for p in positions {
+                    memory[p % RING] = p as u8 + 1;
+                    memory[100 + p % RING] = p as u8 + 101;
+                }
+            };
+            fill(&mut memory, 0..prompt);
+            let want = memory.clone();
+            // The memory of an older copy, of whatever size, leaves nothing behind.
+            let old = NemoChonkDflash2Ring {
+                context: 0..1,
+                planes: vec![vec![9; 20]],
+            };
+            let ring = NemoChonkDflash2Ring::capture(0..prompt, &regions, Some(old), |dst, src| {
+                let src = src as usize;
+                dst.copy_from_slice(&memory[src..src + dst.len()]);
+                Ok(())
+            })
+            .unwrap();
+
+            fill(&mut memory, prompt..prompt + 30);
+            assert_ne!(memory, want);
+            let context = ring.restore(&regions, |dst, src| {
+                memory[dst as usize..][..src.len()].copy_from_slice(src);
+                Ok(())
+            });
+            assert_eq!(context, Ok(0..prompt));
+            for p in prompt.saturating_sub(RING)..prompt {
+                let slots = [p % RING, 100 + p % RING];
+                assert_eq!(slots.map(|s| memory[s]), slots.map(|s| want[s]), "{p}");
+            }
+            assert!(ring.restore(&regions[..1], |_, _| Ok(())).is_err());
+        }
+    }
+
     #[test]
     fn nemochonk_boundary_continues_only_prompts_that_extend_it() {
         let boundary = NemoChonkPromptBoundary {
             tokens: vec![1, 2, 3],
             gdp: NemoChonkGdpSnapshot::zeroed(&layout()),
+            dflash2: None,
         };
         // The answer was a thought, 7 and 8, then 9. The next prompt has the 9 only.
         let resident = [1, 2, 3, 7, 8, 9];

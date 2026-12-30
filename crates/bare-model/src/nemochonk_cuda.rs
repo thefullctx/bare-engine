@@ -3114,6 +3114,13 @@ impl NemoChonkCudaEngine {
         self.planes.stats()
     }
 
+    /// Cache growth that the memory budget denied, for all lanes and the drafter together, which
+    /// share it. Zero without demand paging.
+    pub fn vmm_denied_total(&self) -> u64 {
+        let tracker = self.tracker.as_ref();
+        tracker.map_or(0, |tracker| tracker.snapshot().denied_count)
+    }
+
     /// Checks a request before anything changes, and backs the cache rows it will write.
     pub(crate) fn begin(&mut self, tokens: &[u32]) -> Result<(), String> {
         let end = self.check(tokens)?;

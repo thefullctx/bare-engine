@@ -10,11 +10,16 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bare_cuda::vmm::VmmSlabStats;
 use bare_model::model_engine::BareModelEngine;
-use bare_model::nemochonk_batch::{NemoChonkMultiLaneEngine, NemoChonkMultiLaneOptions};
+use bare_model::nemochonk_batch::{
+    NemoChonkBatchError, NemoChonkMultiLaneEngine, NemoChonkMultiLaneOptions,
+};
 use bare_model::nemochonk_batch_sched::LaneSpecStep;
 use bare_model::nemochonk_cache::NemoChonkPrefixSource;
 use bare_model::exec_mode::{ExecMode, NEMOCHONK_FAST_OPS};
-use bare_model::nemochonk_cuda::NemoChonkCudaOptions;
+use bare_model::nemochonk_cuda::{NemoChonkCudaOptions, EXACT_VERIFY_ROWS};
+use bare_model::nemochonk_protocol::{
+    chat_field, chat_list, chat_str, chat_value, NemoChonkControl,
+};
 use bare_model::prefix_cache::ssd_cache::{
     format::{CkptId, FormatError, GuaranteeTier},
     index::{ckpt_filename, IndexError},
@@ -22,10 +27,11 @@ use bare_model::prefix_cache::ssd_cache::{
     v2_store::{StoreError, V2Store, V2StoreConfig},
     SsdCacheConfig,
 };
+use bare_model::qwen4_protocol::ChatValue;
 use bare_model::sampling::Rng;
 use bare_model::structured::{Constraints, Schema, StructuredEvent, StructuredSampler, TokenVocabulary};
 use bare_model::{
-    find_stop_suffix, reject_multimodal_inputs, render_nemochonk_prompt_tokens, sampling_defaults,
+    dumps_python, reject_multimodal_inputs, render_nemochonk_prompt_tokens, sampling_defaults,
     DraftShortlist, NemoChonkChatMessage, NemoChonkChatOptions, NemoChonkCoDrafterConfig,
     NemoChonkCoDrafterStats, NemoChonkConfig, NemoChonkEngine,
     NemoChonkEngineOptions, NemoChonkMtpStats, NemoChonkReasoningEffort, NemoChonkStreamEvent,
@@ -37,10 +43,12 @@ use bare_server::checkpoints::{
     SaveCheckpointResponse, VerifyCheckpointResponse,
 };
 use bare_server::{
-    serve_http_with_config, GenerateParams, GenerateStats, InferenceBackend, ResponseFormat,
+    serve_http_with_config, GenerateParams, GenerateStats, InferenceBackend, RequestValidator, ResponseFormat,
     SamplingDefaults, ServeConfig, StreamEvent, WireChat,
 };
 use serde_json::Value;
+
+use crate::qwen35_cli::StopText;
 
 #[path = "nemochonk_multilane.rs"]
 pub(crate) mod multilane;
@@ -368,6 +376,19 @@ fn parse_codrafter_adaptive(raw: &str) -> Result<bool, String> {
     }
 }
 
+/// EXACT promises the bits of plain decoding, which longer rounds than [`EXACT_VERIFY_ROWS`] do not
+/// keep. `steps` leaves out the anchor, and `None` is the engine's default, which is exact.
+fn check_exact_drafts(mode: ExecMode, steps: Option<usize>) -> Result<(), String> {
+    const MOST: usize = EXACT_VERIFY_ROWS - 1;
+    match steps {
+        Some(steps) if mode == ExecMode::Exact && steps > MOST => Err(format!(
+            "NemoChonk --drafter dflash2 with {steps} draft steps is not bit-exact; \
+             use --mode fast, or at most {MOST} (--draft-steps or {DFLASH2_STEPS_ENV})"
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// `--codrafter` starts from serving defaults, then optional env overrides.
 fn nemochonk_codrafter_config(
     enabled: bool,
@@ -507,6 +528,7 @@ impl NemoChonkModes {
 static CHAT_MODES: OnceLock<NemoChonkModes> = OnceLock::new();
 
 pub fn set_chat_modes(modes: NemoChonkModes) -> Result<(), String> {
+    check_exact_drafts(modes.exec_mode, modes.dflash2_steps)?;
     CHAT_MODES
         .set(modes)
         .map_err(|_| "NemoChonk chat modes are already set".into())
@@ -595,6 +617,7 @@ impl NemoChonkCliOptions {
         max_seq_len: usize,
         env: impl Fn(&str) -> Option<String>,
     ) -> Result<NemoChonkEngineOptions, String> {
+        check_exact_drafts(self.exec_mode, self.dflash2_steps)?;
         Ok(NemoChonkEngineOptions {
             cuda: NemoChonkCudaOptions {
                 max_seq_len,
@@ -631,6 +654,19 @@ struct Loaded {
     tokenizer: TekkenTokenizer,
     load_ms: f64,
     opts: NemoChonkCliOptions,
+    /// For structured output. Made for the first request that needs it.
+    vocabulary: Option<TokenVocabulary>,
+}
+
+/// The vocabulary in `slot`, which `build` fills if it is empty.
+fn cached_vocabulary(
+    slot: &mut Option<TokenVocabulary>,
+    build: impl FnOnce() -> Result<TokenVocabulary, String>,
+) -> Result<&TokenVocabulary, String> {
+    if slot.is_none() {
+        *slot = Some(build()?);
+    }
+    slot.as_ref().ok_or_else(|| "no token vocabulary".into())
 }
 
 impl Loaded {
@@ -663,6 +699,7 @@ impl Loaded {
             tokenizer,
             load_ms: t0.elapsed().as_secs_f64() * 1000.0,
             opts: opts.clone(),
+            vocabulary: None,
         })
     }
 
@@ -800,170 +837,126 @@ pub(crate) fn effort_from_params(params: &GenerateParams) -> NemoChonkReasoningE
     }
 }
 
-fn content_text(content: &Value) -> Result<String, String> {
+fn field_str<'a>(value: &'a ChatValue, key: &str) -> Option<&'a str> {
+    chat_field(value, key).and_then(chat_str)
+}
+
+fn field_text(value: &ChatValue, key: &str) -> Result<String, String> {
+    chat_field(value, key).map_or_else(|| Ok(String::new()), content_text)
+}
+
+fn content_text(content: &ChatValue) -> Result<String, String> {
     match content {
-        Value::Null => Ok(String::new()),
-        Value::String(s) => Ok(s.clone()),
-        Value::Array(parts) => {
+        ChatValue::Null => Ok(String::new()),
+        ChatValue::String(s) => Ok(s.clone()),
+        ChatValue::Array(parts) => {
             let mut out = String::new();
             for part in parts {
                 if part_is_image(part) {
                     return Err(TEXT_ONLY_REJECT.into());
                 }
-                if let Some(text) = part.get("text").and_then(Value::as_str) {
-                    out.push_str(text);
-                } else if let Some(text) = part.as_str() {
+                if let Some(text) = field_str(part, "text").or_else(|| chat_str(part)) {
                     out.push_str(text);
                 }
             }
             Ok(out)
         }
-        other => Ok(other.to_string()),
+        other => Ok(dumps_python(other)),
     }
 }
 
-fn part_is_image(part: &Value) -> bool {
-    let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
+fn part_is_image(part: &ChatValue) -> bool {
     matches!(
-        kind,
+        field_str(part, "type").unwrap_or(""),
         "image" | "image_url" | "input_image" | "image_file" | "video" | "input_video"
-    ) || part.get("image_url").is_some()
-        || part.get("image").is_some()
+    ) || chat_field(part, "image_url").is_some()
+        || chat_field(part, "image").is_some()
 }
 
-fn reject_message_images(messages: &[Value]) -> Result<(), String> {
+fn reject_message_images(messages: &[ChatValue]) -> Result<(), String> {
     for message in messages {
-        if let Some(Value::Array(parts)) = message.get("content") {
-            if parts.iter().any(part_is_image) {
-                return Err(TEXT_ONLY_REJECT.into());
-            }
-        }
-        if message.get("image_url").is_some() || message.get("images").is_some() {
+        let parts = chat_field(message, "content").and_then(chat_list);
+        if parts.is_some_and(|parts| parts.iter().any(part_is_image))
+            || chat_field(message, "image_url").is_some()
+            || chat_field(message, "images").is_some()
+        {
             return Err(TEXT_ONLY_REJECT.into());
         }
     }
     Ok(())
 }
 
-fn parse_tool_arguments(value: &Value) -> Value {
-    match value {
-        Value::String(s) => serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.clone())),
-        other => other.clone(),
-    }
+/// OpenAI clients send the arguments as JSON text, whose key order is the model's own.
+fn parse_tool_arguments(value: &ChatValue) -> ChatValue {
+    let parsed = chat_str(value).and_then(|text| serde_json::from_str(text).ok());
+    parsed.unwrap_or_else(|| value.clone())
 }
 
-fn assistant_tool_calls(message: &Value) -> Vec<NemoChonkToolCall> {
+fn assistant_tool_calls(message: &ChatValue) -> Vec<NemoChonkToolCall> {
     let mut calls = Vec::new();
-    if let Some(items) = message.get("tool_calls").and_then(Value::as_array) {
-        for item in items {
-            let function = item.get("function").unwrap_or(item);
-            let name = function
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let arguments = parse_tool_arguments(function.get("arguments").unwrap_or(&Value::Null));
-            let call_id = item
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            calls.push(NemoChonkToolCall {
-                name,
-                arguments,
-                call_id,
-            });
-        }
+    let mut add = |call: &ChatValue, function: &ChatValue, arguments: Option<ChatValue>| {
+        calls.push(NemoChonkToolCall {
+            name: field_str(function, "name").unwrap_or("").to_string(),
+            arguments: arguments.unwrap_or(ChatValue::Null),
+            call_id: field_str(call, "id").map(str::to_string),
+        });
+    };
+    for item in chat_field(message, "tool_calls").and_then(chat_list).unwrap_or_default() {
+        let function = chat_field(item, "function").unwrap_or(item);
+        let arguments = chat_field(function, "arguments").map(parse_tool_arguments);
+        add(item, function, arguments);
     }
-    if let Some(parts) = message.get("content").and_then(Value::as_array) {
-        for part in parts {
-            if part.get("type").and_then(Value::as_str) == Some("tool_use") {
-                calls.push(NemoChonkToolCall {
-                    name: part
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    arguments: part.get("input").cloned().unwrap_or(Value::Null),
-                    call_id: part.get("id").and_then(Value::as_str).map(str::to_string),
-                });
-            }
+    for part in chat_field(message, "content").and_then(chat_list).unwrap_or_default() {
+        if field_str(part, "type") == Some("tool_use") {
+            add(part, part, chat_field(part, "input").cloned());
         }
     }
     calls
 }
 
 /// Convert OpenAI / Anthropic wire messages into NemoChonk chat turns.
-pub fn chat_messages_from_wire(messages: &[Value]) -> Result<Vec<NemoChonkChatMessage>, String> {
+pub fn chat_messages_from_wire(messages: &[ChatValue]) -> Result<Vec<NemoChonkChatMessage>, String> {
     reject_message_images(messages)?;
     let mut out = Vec::new();
     for message in messages {
-        let role = message
-            .get("role")
-            .and_then(Value::as_str)
-            .unwrap_or("user");
-        match role {
+        let parts = chat_field(message, "content").and_then(chat_list);
+        match field_str(message, "role").unwrap_or("user") {
             "system" | "developer" => {
-                out.push(NemoChonkChatMessage::System(content_text(
-                    message.get("content").unwrap_or(&Value::Null),
-                )?));
+                out.push(NemoChonkChatMessage::System(field_text(message, "content")?));
             }
             "user" => {
-                if let Some(parts) = message.get("content").and_then(Value::as_array) {
-                    let mut text = String::new();
-                    for part in parts {
-                        match part.get("type").and_then(Value::as_str) {
-                            Some("tool_result") => {
-                                out.push(NemoChonkChatMessage::Tool {
-                                    content: content_text(part.get("content").unwrap_or(&Value::Null))?,
-                                    call_id: part
-                                        .get("tool_use_id")
-                                        .and_then(Value::as_str)
-                                        .map(str::to_string),
-                                });
-                            }
-                            _ => {
-                                if part_is_image(part) {
-                                    return Err(TEXT_ONLY_REJECT.into());
-                                }
-                                if let Some(t) = part.get("text").and_then(Value::as_str) {
-                                    text.push_str(t);
-                                }
-                            }
-                        }
+                let Some(parts) = parts else {
+                    out.push(NemoChonkChatMessage::User(field_text(message, "content")?));
+                    continue;
+                };
+                let mut text = String::new();
+                for part in parts {
+                    if field_str(part, "type") == Some("tool_result") {
+                        out.push(NemoChonkChatMessage::Tool {
+                            content: field_text(part, "content")?,
+                            call_id: field_str(part, "tool_use_id").map(str::to_string),
+                        });
+                    } else if let Some(t) = field_str(part, "text") {
+                        text.push_str(t);
                     }
-                    if !text.is_empty() || parts.is_empty() {
-                        out.push(NemoChonkChatMessage::User(text));
-                    }
-                } else {
-                    out.push(NemoChonkChatMessage::User(content_text(
-                        message.get("content").unwrap_or(&Value::Null),
-                    )?));
+                }
+                if !text.is_empty() || parts.is_empty() {
+                    out.push(NemoChonkChatMessage::User(text));
                 }
             }
             "assistant" => {
-                let reasoning = message
-                    .get("reasoning")
-                    .or_else(|| message.get("reasoning_content"))
-                    .and_then(Value::as_str)
+                let reasoning = chat_field(message, "reasoning")
+                    .or_else(|| chat_field(message, "reasoning_content"))
+                    .and_then(chat_str)
                     .map(str::to_string);
-                let mut content = String::new();
-                if let Some(parts) = message.get("content").and_then(Value::as_array) {
-                    for part in parts {
-                        if part.get("type").and_then(Value::as_str) == Some("thinking")
-                            || part.get("type").and_then(Value::as_str) == Some("reasoning")
-                        {
-                            continue;
-                        }
-                        if part_is_image(part) {
-                            return Err(TEXT_ONLY_REJECT.into());
-                        }
-                        if let Some(t) = part.get("text").and_then(Value::as_str) {
-                            content.push_str(t);
-                        }
-                    }
-                } else {
-                    content = content_text(message.get("content").unwrap_or(&Value::Null))?;
-                }
+                let content = match parts {
+                    Some(parts) => parts
+                        .iter()
+                        .filter(|p| !matches!(field_str(p, "type"), Some("thinking" | "reasoning")))
+                        .filter_map(|p| field_str(p, "text"))
+                        .collect(),
+                    None => field_text(message, "content")?,
+                };
                 out.push(NemoChonkChatMessage::Assistant {
                     content,
                     reasoning,
@@ -972,11 +965,8 @@ pub fn chat_messages_from_wire(messages: &[Value]) -> Result<Vec<NemoChonkChatMe
             }
             "tool" => {
                 out.push(NemoChonkChatMessage::Tool {
-                    content: content_text(message.get("content").unwrap_or(&Value::Null))?,
-                    call_id: message
-                        .get("tool_call_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
+                    content: field_text(message, "content")?,
+                    call_id: field_str(message, "tool_call_id").map(str::to_string),
                 });
             }
             other => return Err(format!("unsupported chat role {other:?}")),
@@ -985,26 +975,98 @@ pub fn chat_messages_from_wire(messages: &[Value]) -> Result<Vec<NemoChonkChatMe
     Ok(out)
 }
 
-fn tools_from_params(params: &GenerateParams, wire: Option<&WireChat>) -> Result<Option<Vec<Value>>, String> {
-    if let Some(wire) = wire {
-        return wire
-            .tools_json
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(|e| e.to_string());
-    }
-    Ok(params.tools.clone())
+/// Which tools a request lets the model call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolChoice<'a> {
+    Auto,
+    None,
+    Named(&'a str),
 }
 
-fn messages_from_params(params: &GenerateParams, wire: Option<&WireChat>) -> Result<Vec<Value>, String> {
+impl<'a> ToolChoice<'a> {
+    fn parse(choice: Option<&'a Value>) -> Result<Self, String> {
+        let choice = match choice {
+            None | Some(Value::Null) => return Ok(Self::Auto),
+            Some(choice) => choice,
+        };
+        let kind = choice.as_str().or_else(|| choice["type"].as_str());
+        match kind {
+            Some("auto") => Ok(Self::Auto),
+            Some("none") => Ok(Self::None),
+            Some("required" | "any") => Err(
+                "NemoChonk cannot force a tool call: use tool_choice \"auto\", \"none\" or a named tool"
+                    .into(),
+            ),
+            Some("function" | "tool") if choice.is_object() => choice["function"]["name"]
+                .as_str()
+                .or_else(|| choice["name"].as_str())
+                .map(Self::Named)
+                .ok_or_else(|| "tool_choice names no tool".into()),
+            _ => Err(format!("unsupported tool_choice {choice}")),
+        }
+    }
+
+    /// The tools that the prompt shows.
+    fn select(self, tools: Option<Vec<ChatValue>>) -> Result<Option<Vec<ChatValue>>, String> {
+        let name = match self {
+            Self::Auto => return Ok(tools),
+            Self::None => return Ok(None),
+            Self::Named(name) => name,
+        };
+        let is_named = |tool: &ChatValue| {
+            let function = chat_field(tool, "function").unwrap_or(tool);
+            field_str(function, "name") == Some(name)
+        };
+        let tool = tools.into_iter().flatten().find(is_named);
+        let tool = tool.ok_or_else(|| format!("tool_choice names undeclared tool {name:?}"))?;
+        Ok(Some(vec![tool]))
+    }
+}
+
+/// Refuses, before a request is queued and with status 400, what the backends would refuse later.
+pub(crate) fn request_validator() -> RequestValidator {
+    Arc::new(|params| {
+        if params.prompt_ids.is_some() {
+            return Err("token-ID completion prompts are unavailable on this backend".into());
+        }
+        if params.is_chat {
+            tools_from_params(params, None)?;
+        }
+        Ok(())
+    })
+}
+
+fn chat_values(values: &[Value]) -> Result<Vec<ChatValue>, String> {
+    values.iter().map(chat_value).collect()
+}
+
+/// The tools for the prompt, after `tool_choice`.
+fn tools_from_params(
+    params: &GenerateParams,
+    wire: Option<&WireChat>,
+) -> Result<Option<Vec<ChatValue>>, String> {
+    let choice = ToolChoice::parse(params.tool_choice.as_ref())?;
+    let tools = match wire {
+        Some(wire) => {
+            let tools = wire.tools_json.as_deref().map(serde_json::from_str).transpose();
+            tools.map_err(|e| e.to_string())?
+        }
+        None => params.tools.as_deref().map(chat_values).transpose()?,
+    };
+    choice.select(tools)
+}
+
+fn messages_from_params(
+    params: &GenerateParams,
+    wire: Option<&WireChat>,
+) -> Result<Vec<ChatValue>, String> {
     if let Some(wire) = wire {
         return serde_json::from_str(&wire.messages_json).map_err(|e| e.to_string());
     }
     if !params.messages.is_empty() {
-        return Ok(params.messages.clone());
+        return chat_values(&params.messages);
     }
-    Ok(vec![serde_json::json!({"role": "user", "content": params.prompt})])
+    chat_values(&[serde_json::json!({"role": "user", "content": params.prompt})])
 }
 
 fn schema_value(format: &ResponseFormat) -> Result<Option<Value>, String> {
@@ -1091,6 +1153,176 @@ pub(crate) fn map_stream_event(event: NemoChonkStreamEvent, tool_index: &mut usi
     }
 }
 
+/// What one generated token adds to the answer: text, then the control token if it is one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OutputPiece {
+    pub text: String,
+    pub control: Option<NemoChonkControl>,
+}
+
+impl OutputPiece {
+    fn push_to(&self, out: &mut String) {
+        out.push_str(&self.text);
+        out.push_str(self.control.map_or("", NemoChonkControl::as_str));
+    }
+}
+
+/// How an answer goes on after a token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutputFlow {
+    Continue,
+    /// A stop string is complete.
+    Stopped,
+    /// The client is gone.
+    Cancelled,
+}
+
+/// Turns the pieces of one answer into events: splits reasoning, content and tool calls, and ends
+/// the content before a stop string. Reasoning and tool calls may contain one.
+pub(crate) struct OutputStream {
+    chat: bool,
+    /// Tool calls are dropped if the request rules them out.
+    tools: bool,
+    parser: NemoChonkStreamParser,
+    stop: Vec<String>,
+    /// Content that may be the start of a stop string.
+    held: StopText,
+    stop_sequence: Option<String>,
+    cancelled: bool,
+    tool_calls: usize,
+    reasoning_tokens: usize,
+}
+
+type Emit<'a> = &'a mut dyn FnMut(StreamEvent) -> bool;
+
+impl OutputStream {
+    pub(crate) fn new(params: &GenerateParams) -> Self {
+        let choice = ToolChoice::parse(params.tool_choice.as_ref());
+        Self {
+            chat: params.is_chat,
+            tools: choice != Ok(ToolChoice::None),
+            parser: NemoChonkStreamParser::new(),
+            stop: params.stop.clone(),
+            held: StopText::default(),
+            stop_sequence: None,
+            cancelled: false,
+            tool_calls: 0,
+            reasoning_tokens: 0,
+        }
+    }
+
+    /// Generated tokens of the reasoning, `[THINK]` and `[/THINK]` included. `None` if the answer
+    /// is not a chat turn.
+    pub(crate) fn reasoning_tokens(&self) -> Option<usize> {
+        self.chat.then_some(self.reasoning_tokens)
+    }
+
+    pub(crate) fn has_reasoning(&self) -> bool {
+        self.reasoning_tokens > 0
+    }
+
+    pub(crate) fn stop_sequence(&self) -> Option<String> {
+        self.stop_sequence.clone()
+    }
+
+    /// Why the answer ended. `eos` tells whether its last token is `</s>`.
+    pub(crate) fn finish_reason(&self, eos: bool) -> &'static str {
+        if self.cancelled {
+            "cancelled"
+        } else if self.tool_calls > 0 {
+            "tool_calls"
+        } else if eos || self.stop_sequence.is_some() {
+            "stop"
+        } else {
+            "length"
+        }
+    }
+
+    fn flow(&self) -> OutputFlow {
+        if self.cancelled {
+            OutputFlow::Cancelled
+        } else if self.stop_sequence.is_some() {
+            OutputFlow::Stopped
+        } else {
+            OutputFlow::Continue
+        }
+    }
+
+    fn send(&mut self, event: StreamEvent, emit: Emit<'_>) {
+        self.cancelled = self.cancelled || !emit(event);
+    }
+
+    fn content(&mut self, text: String, emit: Emit<'_>) {
+        let (ready, stop) = self.held.push(text, &self.stop);
+        self.stop_sequence = stop.map(str::to_owned);
+        if !ready.is_empty() {
+            self.send(StreamEvent::Content(ready), emit);
+        }
+    }
+
+    /// Sends what was held back, since no stop string comes of it.
+    fn release_held(&mut self, emit: Emit<'_>) {
+        let held = std::mem::take(&mut self.held.0);
+        if !held.is_empty() {
+            self.send(StreamEvent::Content(held), emit);
+        }
+    }
+
+    fn text(&mut self, text: String, emit: Emit<'_>) {
+        if !self.chat {
+            return self.content(text, emit);
+        }
+        for event in self.parser.push(&text) {
+            if self.flow() != OutputFlow::Continue {
+                return;
+            }
+            match event {
+                NemoChonkStreamEvent::Content(text) => self.content(text, emit),
+                NemoChonkStreamEvent::ToolCall { .. } if !self.tools => {}
+                event => {
+                    let event = map_stream_event(event, &mut self.tool_calls);
+                    self.send(event, emit);
+                }
+            }
+        }
+    }
+
+    /// Takes the piece of one token.
+    pub(crate) fn push(&mut self, piece: OutputPiece, emit: Emit<'_>) -> OutputFlow {
+        if self.flow() != OutputFlow::Continue {
+            return self.flow();
+        }
+        if !self.chat {
+            let mut text = String::new();
+            piece.push_to(&mut text);
+            self.text(text, emit);
+            return self.flow();
+        }
+        let opens = piece.control == Some(NemoChonkControl::Think);
+        if self.parser.in_reasoning() || opens {
+            self.reasoning_tokens += 1;
+            self.send(StreamEvent::ReasoningTokens(self.reasoning_tokens), emit);
+        }
+        self.text(piece.text, emit);
+        if let Some(control) = piece.control.filter(|_| self.flow() == OutputFlow::Continue) {
+            self.release_held(emit);
+            self.parser.control(control);
+        }
+        self.flow()
+    }
+
+    /// Ends the answer after `tail`, the last text of the decoder.
+    pub(crate) fn finish(&mut self, tail: String, emit: Emit<'_>) {
+        if self.flow() == OutputFlow::Continue {
+            self.text(tail, emit);
+        }
+        if self.flow() == OutputFlow::Continue {
+            self.release_held(emit);
+        }
+        self.parser.finish();
+    }
+}
+
 /// Parse comma-separated `u32` token IDs from `BARE_NEMOCHONK_PROMPT_IDS`.
 ///
 /// Whitespace around entries is trimmed. Empty input, empty entries,
@@ -1169,7 +1401,10 @@ fn load_schema_value(spec: &str) -> Result<Value, String> {
 
 struct GenResult {
     token_ids: Vec<u32>,
+    /// With control tokens spelled out, and with `tail`.
     text: String,
+    /// What the decoder still held at the end. `on_token` did not get it.
+    tail: String,
     prefill_ms: f64,
     decode_ms: f64,
     decode_tok_s: f64,
@@ -1190,6 +1425,8 @@ fn argmax_token(logits: &[f32], vocab: usize) -> u32 {
     best
 }
 
+/// Generates until `</s>`, `max_new` tokens, the end of the context, or until `on_token` returns
+/// `false`. Stop strings are up to `on_token`.
 fn generate(
     loaded: &mut Loaded,
     prompt: &[u32],
@@ -1197,7 +1434,7 @@ fn generate(
     sampling: &SamplingParams,
     schema: Option<&Constraints>,
     allow_thinking: bool,
-    on_token: impl FnMut(u32, &str) -> Result<bool, String>,
+    on_token: impl FnMut(OutputPiece) -> Result<bool, String>,
 ) -> Result<GenResult, String> {
     let before = SpecStats::read(&loaded.engine);
     let dump = std::env::var_os("BARE_NEMOCHONK_DUMP_LOGITS").is_some();
@@ -1212,19 +1449,19 @@ fn generate(
     })
 }
 
-/// Keeps Tekken protocol delimiters visible to [`NemoChonkStreamParser`] and
-/// `print_split_output` while still skipping `</s>` and all other special tokens.
-fn decode_output_token(
+/// The text and the control token that `token` stands for. Other special tokens give nothing.
+pub(crate) fn decode_output_token(
     decoder: &mut TekkenStreamDecoder,
     tokenizer: &TekkenTokenizer,
     token: u32,
-) -> Result<String, String> {
-    let keep = tokenizer.is_special_id(token)
-        && matches!(
-            tokenizer.id_to_token(token).ok().as_deref(),
-            Some("[THINK]" | "[/THINK]" | "[TOOL_CALLS]" | "[ARGS]")
-        );
-    decoder.push(tokenizer, token, !keep)
+) -> Result<OutputPiece, String> {
+    let control = NemoChonkControl::from_token(tokenizer, token);
+    let text = match control {
+        // Half a character before it stays half.
+        Some(_) => decoder.flush(),
+        None => decoder.push(tokenizer, token, true)?,
+    };
+    Ok(OutputPiece { text, control })
 }
 
 fn generate_speculative(
@@ -1232,13 +1469,12 @@ fn generate_speculative(
     prompt: &[u32],
     max_new: usize,
     sampling: &SamplingParams,
-    mut on_token: impl FnMut(u32, &str) -> Result<bool, String>,
+    mut on_token: impl FnMut(OutputPiece) -> Result<bool, String>,
 ) -> Result<GenResult, String> {
     let t_pre = Instant::now();
     let eos = loaded.tokenizer.eos_id()?;
     let mut decoder = TekkenStreamDecoder::new();
     let mut text = String::new();
-    let mut stop_tail = String::new();
     let mut first: Option<Instant> = None;
     let mut stream_err: Option<String> = None;
     let tokenizer = &loaded.tokenizer;
@@ -1252,8 +1488,8 @@ fn generate_speculative(
                     return false;
                 }
             };
-            text.push_str(&piece);
-            match on_token(token, &piece) {
+            piece.push_to(&mut text);
+            match on_token(piece) {
                 Ok(true) => {}
                 Ok(false) => return false,
                 Err(err) => {
@@ -1264,25 +1500,21 @@ fn generate_speculative(
             if token == eos {
                 return false;
             }
-            if !sampling.stop.is_empty() {
-                stop_tail.push_str(&piece);
-                if find_stop_suffix(&stop_tail, &sampling.stop).is_some() {
-                    return false;
-                }
-            }
         }
         true
     })?;
     if let Some(err) = stream_err {
         return Err(err);
     }
-    text.push_str(&decoder.flush());
+    let tail = decoder.flush();
+    text.push_str(&tail);
     let ttft_ms = first
         .map(|t| t.duration_since(t_pre).as_secs_f64() * 1000.0)
         .unwrap_or(out.prefill_ms);
     Ok(GenResult {
         token_ids: out.token_ids,
         text,
+        tail,
         prefill_ms: out.prefill_ms,
         decode_ms: out.decode_ms,
         decode_tok_s: out.decode_tok_s,
@@ -1298,7 +1530,7 @@ fn generate_plain(
     sampling: &SamplingParams,
     schema: Option<&Constraints>,
     allow_thinking: bool,
-    mut on_token: impl FnMut(u32, &str) -> Result<bool, String>,
+    mut on_token: impl FnMut(OutputPiece) -> Result<bool, String>,
 ) -> Result<GenResult, String> {
     let t_pre = Instant::now();
     let reuse = loaded.engine.prepare_prompt(prompt)?;
@@ -1312,15 +1544,12 @@ fn generate_plain(
     let eos = loaded.tokenizer.eos_id()?;
     let mut rng = Rng::from_seed(sampling.seed);
     let mut history = sampling.history(prompt);
-    let vocabulary = if schema.is_some() {
-        Some(TokenVocabulary::from_tekken(&loaded.tokenizer)?)
-    } else {
-        None
-    };
-    let mut structured = match (schema, vocabulary.as_ref()) {
-        (Some(constraints), Some(vocab_table)) => {
+    let tokenizer = &loaded.tokenizer;
+    let mut structured = match schema {
+        Some(constraints) => {
+            let build = || TokenVocabulary::from_tekken(tokenizer);
             let mut sampler = StructuredSampler::for_nemochonk(
-                vocab_table,
+                cached_vocabulary(&mut loaded.vocabulary, build)?,
                 constraints,
                 sampling.clone(),
                 allow_thinking,
@@ -1328,12 +1557,11 @@ fn generate_plain(
             sampler.set_history(sampling.history(prompt));
             Some(sampler)
         }
-        _ => None,
+        None => None,
     };
     let mut decoder = TekkenStreamDecoder::new();
     let mut token_ids = Vec::new();
     let mut text = String::new();
-    let mut stop_tail = String::new();
     let t_dec = Instant::now();
     let mut first: Option<Instant> = None;
     let limit = max_new.min(loaded.engine.max_seq_len().saturating_sub(loaded.engine.pos()));
@@ -1349,9 +1577,9 @@ fn generate_plain(
         first.get_or_insert_with(Instant::now);
         token_ids.push(token);
         history.push(token);
-        let piece = decode_output_token(&mut decoder, &loaded.tokenizer, token)?;
-        text.push_str(&piece);
-        if !on_token(token, &piece)? {
+        let piece = decode_output_token(&mut decoder, tokenizer, token)?;
+        piece.push_to(&mut text);
+        if !on_token(piece)? {
             break;
         }
         if let Some(sampler) = structured.as_mut() {
@@ -1362,18 +1590,13 @@ fn generate_plain(
         if token == eos {
             break;
         }
-        if !sampling.stop.is_empty() {
-            stop_tail.push_str(&piece);
-            if find_stop_suffix(&stop_tail, &sampling.stop).is_some() {
-                break;
-            }
-        }
         if step + 1 >= limit {
             break;
         }
         loaded.engine.decode_step(token)?;
     }
-    text.push_str(&decoder.flush());
+    let tail = decoder.flush();
+    text.push_str(&tail);
     let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
     let decode_tok_s = if token_ids.len() > 1 && decode_ms > 0.0 {
         (token_ids.len() - 1) as f64 / (decode_ms / 1000.0)
@@ -1386,6 +1609,7 @@ fn generate_plain(
     Ok(GenResult {
         token_ids,
         text,
+        tail,
         prefill_ms,
         decode_ms,
         decode_tok_s,
@@ -1439,7 +1663,7 @@ pub fn run_nemochonk(dir: &Path, opts: &NemoChonkCliOptions, req: &RunRequest<'_
         req.sampling,
         schema,
         opts.reasoning_effort != NemoChonkReasoningEffort::None && !req.raw,
-        |_, _| Ok(true),
+        |_| Ok(true),
     )?;
     print_split_output(&result.text);
     let prefill_tok_s = prompt.len() as f64 / (result.prefill_ms / 1000.0).max(f64::EPSILON);
@@ -1501,7 +1725,7 @@ pub fn bench_nemochonk(
             &sampling,
             None,
             false,
-            |_, _| Ok(true),
+            |_| Ok(true),
         )?;
     }
     let mut samples = Vec::new();
@@ -1518,7 +1742,7 @@ pub fn bench_nemochonk(
             &sampling,
             None,
             false,
-            |_, _| Ok(true),
+            |_| Ok(true),
         )?;
         hashes.push(output_hash(&result.token_ids));
         let prefill_tok_s = prompt.len() as f64 / (result.prefill_ms / 1000.0).max(f64::EPSILON);
@@ -1790,6 +2014,13 @@ impl NemoChonkBackend {
                 self.loaded.engine.max_seq_len()
             ));
         }
+        // Refuse the request before it changes anything.
+        let constraints = constraints_for(&params.response_format)?;
+        if constraints.is_some() {
+            let tokenizer = &self.loaded.tokenizer;
+            let build = || TokenVocabulary::from_tekken(tokenizer);
+            cached_vocabulary(&mut self.loaded.vocabulary, build)?;
+        }
         // For callers that do not call `after_turn`.
         let ssd_spilled = self.after_turn();
         let restores = self.ssd_restores();
@@ -1811,13 +2042,21 @@ impl NemoChonkBackend {
             return Ok(stats);
         }
         let sampling = sampling_from_params(params);
-        let constraints = constraints_for(&params.response_format)?;
-        let chat = params.is_chat;
-        let allow_thinking = chat && effort_from_params(params) != NemoChonkReasoningEffort::None;
-        let mut parser = NemoChonkStreamParser::new();
-        let mut tool_index = 0usize;
-        let mut reasoning_tokens = 0usize;
-        let mut cancelled = false;
+        let effort = effort_from_params(params);
+        let allow_thinking = params.is_chat && effort != NemoChonkReasoningEffort::None;
+        // A client that leaves during a long prompt is noticed after each pass.
+        let mut connected = true;
+        let ran = self.loaded.engine.prefill_ahead(&prompt[reuse..], &mut |tokens| {
+            connected = on_event(StreamEvent::PrefillTokens(tokens));
+            connected
+        })?;
+        if !connected {
+            // What ran stays for the next request.
+            stats.finish_reason = "cancelled".into();
+            return Ok(stats);
+        }
+        let mut last_pass = Some(prompt.len() - reuse - ran);
+        let mut output = OutputStream::new(params);
         let result = generate(
             &mut self.loaded,
             &prompt,
@@ -1825,61 +2064,35 @@ impl NemoChonkBackend {
             &sampling,
             constraints.as_ref(),
             allow_thinking,
-            |token, piece| {
+            |piece| {
+                if let Some(tokens) = last_pass.take() {
+                    on_event(StreamEvent::PrefillTokens(tokens));
+                }
                 if !on_event(StreamEvent::OutputTokens(1)) {
-                    cancelled = true;
+                    output.cancelled = true;
                     return Ok(false);
                 }
                 stats
                     .ttft_ms
                     .get_or_insert_with(|| t_request.elapsed().as_secs_f64() * 1000.0);
-                if piece.is_empty() {
-                    return Ok(true);
-                }
-                let events = if chat {
-                    parser.push(piece)
-                } else {
-                    vec![NemoChonkStreamEvent::Content(piece.to_string())]
-                };
-                for event in events {
-                    if matches!(event, NemoChonkStreamEvent::Reasoning(_)) {
-                        reasoning_tokens += 1;
-                        if !on_event(StreamEvent::ReasoningTokens(reasoning_tokens)) {
-                            cancelled = true;
-                            return Ok(false);
-                        }
-                    }
-                    if !on_event(map_stream_event(event, &mut tool_index)) {
-                        cancelled = true;
-                        return Ok(false);
-                    }
-                }
-                let _ = token;
-                Ok(true)
+                Ok(output.push(piece, on_event) == OutputFlow::Continue)
             },
         )?;
-        if chat {
-            for event in parser.finish() {
-                let _ = on_event(map_stream_event(event, &mut tool_index));
-            }
-        }
+        output.finish(result.tail, on_event);
         stats.completion_tokens = result.token_ids.len();
         stats.decode_tok_s = Some(result.decode_tok_s);
-        stats.reasoning_tokens = chat.then_some(reasoning_tokens);
+        stats.reasoning_tokens = output.reasoning_tokens();
+        stats.stop_sequence = output.stop_sequence();
         let drafts = result.spec.total();
         if drafts.rounds > 0 {
             stats.accept_rate_pct = Some(accept_rate_pct(drafts));
             stats.mean_k = Some(drafts.drafted_tokens as f64 / drafts.rounds as f64);
             stats.accepted_per_round = Some(drafts.mean_accepted_per_round());
         }
-        if cancelled {
-            stats.finish_reason = "cancelled".into();
-        } else if tool_index > 0 {
-            stats.finish_reason = "tool_calls".into();
-        } else if result.token_ids.len() < params.max_tokens {
-            stats.finish_reason = "stop".into();
-        }
-        self.unsaved_turn = Some(reasoning_tokens > 0);
+        let eos = self.loaded.tokenizer.eos_id()?;
+        let ended = result.token_ids.last() == Some(&eos);
+        stats.finish_reason = output.finish_reason(ended).into();
+        self.unsaved_turn = Some(output.has_reasoning());
         Ok(stats)
     }
 }
@@ -1910,7 +2123,7 @@ impl InferenceBackend for NemoChonkBackend {
             reserved_virtual_bytes: stats.reserved_bytes as u64,
             committed_physical_bytes: stats.committed_bytes as u64,
             peak_committed_bytes: stats.peak_committed_bytes as u64,
-            denied_total: 0,
+            denied_total: self.loaded.engine.vmm_denied_total(),
         })
     }
 
@@ -1926,6 +2139,10 @@ impl InferenceBackend for NemoChonkBackend {
                 eprintln!("NemoChonk: cannot save the turn: {e}");
                 false
             })
+    }
+
+    fn request_validator(&self) -> RequestValidator {
+        request_validator()
     }
 
     fn multimodal_rejection(&self) -> Option<&'static str> {
@@ -2114,6 +2331,14 @@ impl multilane::NemoChonkLaneRuntime for NemoChonkMultiLaneEngine {
         NemoChonkMultiLaneEngine::vmm_stats(self)
     }
 
+    fn vmm_denied_total(&self) -> u64 {
+        NemoChonkMultiLaneEngine::vmm_denied_total(self)
+    }
+
+    fn lane_is_valid(&self, lane: usize) -> bool {
+        NemoChonkMultiLaneEngine::lane_is_valid(self, lane)
+    }
+
     fn reset_lane(&mut self, lane: usize) -> Result<(), String> {
         NemoChonkMultiLaneEngine::reset_lane(self, lane)
     }
@@ -2175,7 +2400,7 @@ impl multilane::NemoChonkLaneRuntime for NemoChonkMultiLaneEngine {
         &mut self,
         lanes: &[usize],
         tokens: &[u32],
-    ) -> Result<Vec<Vec<f32>>, String> {
+    ) -> Result<Vec<Vec<f32>>, NemoChonkBatchError> {
         NemoChonkMultiLaneEngine::decode_lanes_batch(self, lanes, tokens)
     }
 
@@ -2356,7 +2581,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use bare_server::GenerateParams;
     use serde_json::json;
@@ -2378,7 +2603,7 @@ mod tests {
             }),
             json!({"role": "tool", "tool_call_id": "call_1", "content": "sunny"}),
         ];
-        let chat = chat_messages_from_wire(&messages).unwrap();
+        let chat = chat_messages_from_wire(&chat_values(&messages).unwrap()).unwrap();
         assert_eq!(chat[0], NemoChonkChatMessage::System("be brief".into()));
         assert_eq!(chat[1], NemoChonkChatMessage::User("weather?".into()));
         match &chat[2] {
@@ -2389,7 +2614,7 @@ mod tests {
             } => {
                 assert_eq!(reasoning.as_deref(), Some("need a tool"));
                 assert_eq!(tool_calls[0].name, "lookup");
-                assert_eq!(tool_calls[0].arguments["city"], "Paris");
+                assert_eq!(field_str(&tool_calls[0].arguments, "city"), Some("Paris"));
             }
             other => panic!("expected assistant, got {other:?}"),
         }
@@ -2412,12 +2637,12 @@ mod tests {
         assert_eq!(effort_from_params(&params), NemoChonkReasoningEffort::High);
         let opts = NemoChonkChatOptions {
             reasoning_effort: parse_reasoning_effort(Some("high")).unwrap(),
-            tools: Some(vec![json!({"type": "function", "function": {"name": "lookup"}})]),
+            tools: Some(tools(&["lookup"])),
             json_schema: Some(json!({"type": "object"})),
             add_generation_prompt: true,
         };
         assert_eq!(opts.reasoning_effort, NemoChonkReasoningEffort::High);
-        assert_eq!(opts.tools.as_ref().unwrap()[0]["function"]["name"], "lookup");
+        assert_eq!(names(&opts.tools), ["lookup"]);
         assert_eq!(chat_effort(0.0, false), 0.7);
         assert_eq!(chat_effort(0.9, true), 0.7);
         assert_eq!(chat_effort(0.99, true), 0.99);
@@ -2432,7 +2657,7 @@ mod tests {
                 {"type": "image_url", "image_url": {"url": "https://example.invalid/x.png"}}
             ]
         })];
-        let err = chat_messages_from_wire(&messages).unwrap_err();
+        let err = chat_messages_from_wire(&chat_values(&messages).unwrap()).unwrap_err();
         assert!(err.contains("text-only"), "{err}");
         let params = GenerateParams {
             image_urls: vec!["file.png".into()],
@@ -2489,9 +2714,14 @@ mod tests {
     #[test]
     fn stream_parser_maps_reasoning_content_and_tools() {
         let mut parser = NemoChonkStreamParser::new();
-        let mut events = parser.push("[THINK]plan[/THINK]hello");
-        events.extend(parser.push("[TOOL_CALLS]lookup[ARGS]{\"city\":\"Paris\"}"));
-        events.extend(parser.finish());
+        parser.control(NemoChonkControl::Think);
+        let mut events = parser.push("plan");
+        parser.control(NemoChonkControl::EndThink);
+        events.extend(parser.push("hello"));
+        parser.control(NemoChonkControl::ToolCalls);
+        events.extend(parser.push("lookup"));
+        parser.control(NemoChonkControl::Args);
+        events.extend(parser.push("{\"city\":\"Paris\"}"));
         let mut index = 0usize;
         let mapped: Vec<StreamEvent> = events
             .into_iter()
@@ -2651,6 +2881,7 @@ mod tests {
         for (steps, env, block) in [
             (None, None, None),
             (Some(7), None, Some(8)),
+            (Some(8), None, Some(9)),
             (Some(15), None, Some(16)),
             (None, Some("7"), Some(8)),
             (None, Some("15"), Some(16)),
@@ -2659,8 +2890,17 @@ mod tests {
             (Some(7), Some("15"), Some(8)),
         ] {
             let env: Vec<_> = env.map(|value| (DFLASH2_STEPS_ENV, value)).into_iter().collect();
-            let modes = resolve(&none, choice.clone(), steps, &env).unwrap();
+            let mut modes = resolve(&none, choice.clone(), steps, &env).unwrap();
             let mut opts = NemoChonkCliOptions::default();
+            // EXACT allows no more than what verifies bit for bit, wherever the number is from.
+            opts.set_modes(modes.clone());
+            let exact = opts.engine_options(64);
+            assert_eq!(exact.is_ok(), block.is_none_or(|b| b <= 8), "{steps:?} {env:?}");
+            if let Err(error) = exact {
+                assert!(error.contains("--mode fast"), "{error}");
+                assert!(set_chat_modes(modes.clone()).is_err());
+            }
+            modes.exec_mode = ExecMode::Fast;
             opts.set_modes(modes);
             let engine = opts.engine_options(64).unwrap();
             assert_eq!(engine.dflash2_active_block_size, block, "{steps:?} {env:?}");
@@ -3051,8 +3291,8 @@ mod tests {
         assert!(format_mtp_stats(stats).contains("mean accepted/round 2.00"));
     }
 
-    #[test]
-    fn decode_output_token_preserves_protocol_delimiters_and_skips_eos() {
+    /// Every byte `b` as token `40 + b`, then `hi`, `fn` and `{}`, and the control tokens.
+    pub(crate) fn tiny_tokenizer() -> TekkenTokenizer {
         const B64: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let b64_byte = |b: u8| {
@@ -3093,17 +3333,29 @@ mod tests {
             pattern = serde_json::to_string(bare_model::tekken::TEKKEN_V15_PATTERN).unwrap(),
             vocab = vocab.join(","),
         );
-        let tok = TekkenTokenizer::from_json(&json).unwrap();
+        TekkenTokenizer::from_json(&json).unwrap()
+    }
+
+    #[test]
+    fn decode_output_token_tells_controls_from_text_and_skips_eos() {
+        let tok = tiny_tokenizer();
         let mut decoder = TekkenStreamDecoder::new();
         let mut parser = NemoChonkStreamParser::new();
         let mut events = Vec::new();
-        assert_eq!(decode_output_token(&mut decoder, &tok, 1).unwrap(), "");
+        let mut decode = |id| decode_output_token(&mut decoder, &tok, id).unwrap();
+        assert_eq!(decode(1), OutputPiece::default());
         for id in [34u32, 40 + 256, 35, 9, 40 + 257, 32, 40 + 258] {
-            let piece = decode_output_token(&mut decoder, &tok, id).unwrap();
-            events.extend(parser.push(&piece));
+            let piece = decode(id);
+            assert_eq!(piece.control.is_some(), id < 40);
+            events.extend(parser.push(&piece.text));
+            if let Some(control) = piece.control {
+                parser.control(control);
+            }
         }
-        assert_eq!(decode_output_token(&mut decoder, &tok, 2).unwrap(), "");
-        events.extend(parser.finish());
+        assert_eq!(decode(2), OutputPiece::default());
+        // The same letters as ordinary tokens are text.
+        let spelled: String = "[THINK]".bytes().map(|b| decode(40 + u32::from(b)).text).collect();
+        assert_eq!(spelled, "[THINK]");
         assert_eq!(
             events,
             vec![
@@ -3114,5 +3366,216 @@ mod tests {
                 },
             ]
         );
+    }
+
+    fn tools(names: &[&str]) -> Vec<ChatValue> {
+        let tool = |name| json!({"type": "function", "function": {"name": name}});
+        chat_values(&names.iter().map(tool).collect::<Vec<_>>()).unwrap()
+    }
+
+    fn names(tools: &Option<Vec<ChatValue>>) -> Vec<&str> {
+        let name = |tool| field_str(chat_field(tool, "function").unwrap(), "name").unwrap();
+        tools.iter().flatten().map(name).collect()
+    }
+
+    fn chat_params(tool_choice: Value) -> GenerateParams {
+        let tool = |name| json!({"type": "function", "function": {"name": name}});
+        GenerateParams {
+            is_chat: true,
+            tools: Some(vec![tool("read"), tool("write")]),
+            tool_choice: Some(tool_choice),
+            ..GenerateParams::default()
+        }
+    }
+
+    #[test]
+    fn tool_choice_selects_the_tools_of_the_prompt() {
+        let named = |name| json!({"type": "function", "function": {"name": name}});
+        for (choice, want) in [
+            (json!(null), Ok(vec!["read", "write"])),
+            (json!("auto"), Ok(vec!["read", "write"])),
+            (json!({"type": "auto"}), Ok(vec!["read", "write"])),
+            (json!("none"), Ok(vec![])),
+            (json!({"type": "none"}), Ok(vec![])),
+            (named("write"), Ok(vec!["write"])),
+            (json!({"type": "tool", "name": "write"}), Ok(vec!["write"])),
+            (named("other"), Err("undeclared tool \"other\"")),
+            (json!({"type": "function"}), Err("names no tool")),
+            (json!("required"), Err("cannot force")),
+            (json!({"type": "required"}), Err("cannot force")),
+            (json!({"type": "any"}), Err("cannot force")),
+            (json!("maybe"), Err("unsupported")),
+            (json!(7), Err("unsupported")),
+        ] {
+            let mut params = chat_params(choice.clone());
+            let wire = WireChat {
+                messages_json: "[]".into(),
+                tools_json: Some(serde_json::to_string(&params.tools).unwrap()),
+            };
+            for wire in [None, Some(&wire)] {
+                match (tools_from_params(&params, wire), &want) {
+                    (Ok(tools), Ok(want)) => assert_eq!(names(&tools), *want, "{choice}"),
+                    (Err(error), Err(want)) => assert!(error.contains(want), "{error}"),
+                    (got, _) => panic!("{choice}: {got:?}"),
+                }
+            }
+            // The server answers 400 to what this refuses.
+            assert_eq!(request_validator()(&mut params).is_ok(), want.is_ok(), "{choice}");
+        }
+    }
+
+    #[test]
+    fn wire_tools_and_calls_keep_their_key_order() {
+        let arguments = r#"{"path": "a", "content": {"z": 1, "b": 2}}"#;
+        let quoted = serde_json::to_string(arguments).unwrap();
+        let wire = WireChat {
+            messages_json: format!(
+                r#"[{{"role":"assistant","content":null,"tool_calls":[{{"id":"1","type":"function",
+                "function":{{"name":"write","arguments":{quoted}}}}}]}},
+                {{"role":"assistant","content":[{{"type":"tool_use","name":"write","input":{arguments}}}]}}]"#
+            ),
+            tools_json: Some(r#"[{"type": "function", "function": {"name": "w", "a": 1}}]"#.into()),
+        };
+        let params = GenerateParams::default();
+        let chat = chat_messages_from_wire(&messages_from_params(&params, Some(&wire)).unwrap());
+        for message in chat.unwrap() {
+            let NemoChonkChatMessage::Assistant { tool_calls, .. } = message else {
+                panic!("expected assistant");
+            };
+            assert_eq!(dumps_python(&tool_calls[0].arguments), arguments);
+        }
+        let tools = tools_from_params(&params, Some(&wire)).unwrap().unwrap();
+        assert_eq!(format!("[{}]", dumps_python(&tools[0])), wire.tools_json.unwrap());
+    }
+
+    enum Part {
+        Text(&'static str),
+        Token(NemoChonkControl),
+    }
+    use NemoChonkControl::{Args, EndThink, Think, ToolCalls};
+    use Part::{Text, Token};
+
+    /// Feeds one token per part, then ends the answer unless it ended before.
+    fn answer(params: &GenerateParams, parts: &[Part], tail: &str) -> (OutputStream, Vec<StreamEvent>) {
+        let mut output = OutputStream::new(params);
+        let mut events = Vec::new();
+        let mut emit = |event| {
+            events.push(event);
+            true
+        };
+        for part in parts {
+            let piece = match part {
+                Text(text) => OutputPiece { text: (*text).into(), control: None },
+                Token(control) => OutputPiece { text: String::new(), control: Some(*control) },
+            };
+            if output.push(piece, &mut emit) != OutputFlow::Continue {
+                break;
+            }
+        }
+        output.finish(tail.into(), &mut emit);
+        (output, events)
+    }
+
+    fn content(events: &[StreamEvent]) -> String {
+        let text = |event: &StreamEvent| match event {
+            StreamEvent::Content(text) => Some(text.clone()),
+            _ => None,
+        };
+        events.iter().filter_map(text).collect()
+    }
+
+    fn with_stop(is_chat: bool, stop: &str) -> GenerateParams {
+        GenerateParams { is_chat, stop: vec!["unused".into(), stop.into()], ..Default::default() }
+    }
+
+    #[test]
+    fn stop_strings_end_the_content_and_never_leak() {
+        for is_chat in [false, true] {
+            let params = with_stop(is_chat, "STOP");
+            // Across tokens, and in the middle of one.
+            for parts in [&[Text("ab"), Text("S"), Text("TO"), Text("P")][..], &[Text("abSTOPcd")]] {
+                let (output, events) = answer(&params, parts, "never");
+                assert_eq!(content(&events), "ab");
+                assert_eq!(output.stop_sequence().as_deref(), Some("STOP"));
+                assert_eq!(output.finish_reason(false), "stop");
+            }
+            // The start of one is held back, but not lost.
+            let (output, events) = answer(&params, &[Text("abST")], "");
+            assert_eq!(content(&events), "abST");
+            assert_eq!(events.len(), 2);
+            assert_eq!((output.stop_sequence(), output.finish_reason(false)), (None, "length"));
+            // The last bytes of the decoder count too.
+            let (output, events) = answer(&params, &[Text("abSTO")], "P");
+            assert_eq!((content(&events).as_str(), output.finish_reason(false)), ("ab", "stop"));
+        }
+    }
+
+    #[test]
+    fn stop_strings_apply_to_visible_content_only() {
+        let call = [
+            Token(Think), Text("STOP"), Token(EndThink), Text("ST"), Token(ToolCalls),
+            Text("f"), Token(Args), Text("{\"a\": \"STOP\"}"),
+        ];
+        let (output, events) = answer(&with_stop(true, "STOP"), &call, "");
+        assert_eq!(content(&events), "ST");
+        let reasoning = |e: &StreamEvent| matches!(e, StreamEvent::Reasoning(t) if t == "STOP");
+        assert!(events.iter().any(reasoning));
+        // What was held comes before the call.
+        assert!(matches!(events.last(), Some(StreamEvent::ToolCall { .. })));
+        assert_eq!((output.stop_sequence(), output.finish_reason(true)), (None, "tool_calls"));
+    }
+
+    #[test]
+    fn finish_reason_needs_a_whole_call_an_eos_or_a_stop() {
+        let auto = chat_params(json!("auto"));
+        let cut = [Token(ToolCalls), Text("read"), Token(Args), Text("{\"path\":")];
+        let (output, events) = answer(&auto, &cut, "");
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(output.finish_reason(false), "length");
+        assert_eq!(output.finish_reason(true), "stop");
+
+        // With tools ruled out, a call is neither a call nor text.
+        let whole = [Text("a"), Token(ToolCalls), Text("read"), Token(Args), Text("{}")];
+        let (output, events) = answer(&chat_params(json!("none")), &whole, "");
+        assert_eq!((content(&events).as_str(), events.len()), ("a", 1));
+        assert_eq!(output.finish_reason(true), "stop");
+        assert_eq!(answer(&auto, &whole, "").0.finish_reason(true), "tool_calls");
+    }
+
+    #[test]
+    fn reasoning_tokens_count_ids_not_pieces() {
+        let params = GenerateParams { is_chat: true, ..Default::default() };
+        // The second token of the thought completes no text.
+        let parts = [Token(Think), Text("a"), Text(""), Text("b"), Token(EndThink), Text("c")];
+        let (output, events) = answer(&params, &parts, "");
+        assert_eq!(output.reasoning_tokens(), Some(5));
+        let counts: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ReasoningTokens(n) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(counts, [1, 2, 3, 4, 5]);
+        assert_eq!(answer(&with_stop(false, "x"), &parts, "").0.reasoning_tokens(), None);
+    }
+
+    #[test]
+    fn a_lost_client_cancels_the_answer() {
+        let mut output = OutputStream::new(&GenerateParams::default());
+        let piece = OutputPiece { text: "a".into(), control: None };
+        assert_eq!(output.push(piece, &mut |_| false), OutputFlow::Cancelled);
+        output.finish("b".into(), &mut |_| panic!("no one listens"));
+        assert_eq!(output.finish_reason(true), "cancelled");
+    }
+
+    #[test]
+    fn structured_vocabulary_is_built_once_and_errors_surface() {
+        let mut slot = None;
+        assert!(cached_vocabulary(&mut slot, || Err("broken".into())).is_err());
+        assert!(slot.is_none());
+        let tok = tiny_tokenizer();
+        assert!(cached_vocabulary(&mut slot, || TokenVocabulary::from_tekken(&tok)).is_ok());
+        assert!(cached_vocabulary(&mut slot, || panic!("built twice")).is_ok());
     }
 }

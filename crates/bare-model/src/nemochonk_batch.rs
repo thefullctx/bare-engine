@@ -54,6 +54,46 @@ pub struct NemoChonkMultiLaneOptions {
     pub num_lanes: usize,
 }
 
+/// Why a batched decode did not happen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NemoChonkBatchError {
+    /// The lane that alone is to blame. Nothing ran, so the others can go on without it.
+    pub lane: Option<usize>,
+    pub message: String,
+}
+
+impl NemoChonkBatchError {
+    fn of_lane(lane: usize, error: String) -> Self {
+        Self {
+            lane: Some(lane),
+            message: format!("NemoChonk lane {lane}: {error}"),
+        }
+    }
+}
+
+impl std::fmt::Display for NemoChonkBatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for NemoChonkBatchError {}
+
+impl From<String> for NemoChonkBatchError {
+    fn from(message: String) -> Self {
+        Self {
+            lane: None,
+            message,
+        }
+    }
+}
+
+impl From<NemoChonkBatchError> for String {
+    fn from(error: NemoChonkBatchError) -> Self {
+        error.message
+    }
+}
+
 fn check_num_lanes(num_lanes: usize) -> Result<(), String> {
     if (1..=MAX_LANES).contains(&num_lanes) {
         Ok(())
@@ -276,6 +316,11 @@ impl NemoChonkMultiLaneEngine {
         parked.fold(engine, add_stats)
     }
 
+    /// Cache growth that the memory budget, which all lanes share, denied so far.
+    pub fn vmm_denied_total(&self) -> u64 {
+        self.engine.vmm_denied_total()
+    }
+
     pub fn tokenizer(&self) -> &TekkenTokenizer {
         self.engine.tokenizer()
     }
@@ -340,6 +385,15 @@ impl NemoChonkMultiLaneEngine {
             Some(Some(parked)) => parked.resident_tokens(),
             Some(None) => self.engine.resident_tokens(),
             None => &[],
+        }
+    }
+
+    /// Whether `lane` can go on, or be reused, without a reset.
+    pub fn lane_is_valid(&self, lane: usize) -> bool {
+        match self.parked.get(lane) {
+            Some(Some(parked)) => parked.is_valid(),
+            Some(None) => self.engine.is_valid(),
+            None => false,
         }
     }
 
@@ -569,18 +623,21 @@ impl NemoChonkMultiLaneEngine {
     /// Feeds `tokens[i]` to `lanes[i]`, in one pass over the weights, and returns the logits
     /// after each. They equal those of decoding each lane alone bit for bit. Lanes must ascend.
     ///
-    /// A request that is refused, or for which cache memory runs out, changes no lane. If the
-    /// pass itself fails, all of `lanes` need a reset.
+    /// A request that is refused, or for which cache memory runs out, changes no lane, and the
+    /// error names the lane if it is only one's fault. If the pass itself fails, all of `lanes`
+    /// need a reset.
     ///
     /// The drafters stop following their owner if it is decoded together with other lanes.
     pub fn decode_lanes_batch(
         &mut self,
         lanes: &[usize],
         tokens: &[u32],
-    ) -> Result<Vec<Vec<f32>>, String> {
+    ) -> Result<Vec<Vec<f32>>, NemoChonkBatchError> {
         check_batch(lanes, tokens.len(), self.num_lanes())?;
         for (&lane, token) in lanes.iter().zip(tokens) {
-            self.activate_for(lane, std::slice::from_ref(token))?;
+            self.activate(lane)?;
+            let checked = self.engine.check(std::slice::from_ref(token));
+            checked.map_err(|e| NemoChonkBatchError::of_lane(lane, e))?;
         }
         // Backing the cache rows can fail, but advances nothing.
         let mut positions = Vec::with_capacity(lanes.len());
@@ -588,7 +645,8 @@ impl NemoChonkMultiLaneEngine {
             self.activate(lane)?;
             positions.push(self.engine.pos());
             let target = self.engine.target_mut();
-            target.begin(std::slice::from_ref(token))?;
+            let begun = target.begin(std::slice::from_ref(token));
+            begun.map_err(|e| NemoChonkBatchError::of_lane(lane, e))?;
         }
         let drafters = self.has_mtp() || self.has_dflash2();
         let detached = (self.drafter_owner, self.detached_owner);
@@ -800,6 +858,14 @@ mod tests {
         ] {
             assert!(check_batch(lanes, tokens, num_lanes).is_err(), "{lanes:?}");
         }
+    }
+
+    #[test]
+    fn nemochonk_batch_errors_name_the_lane_at_fault() {
+        let error = NemoChonkBatchError::of_lane(2, "no memory".into());
+        assert_eq!(error.lane, Some(2));
+        assert_eq!(String::from(error), "NemoChonk lane 2: no memory");
+        assert_eq!(NemoChonkBatchError::from("lost".to_string()).lane, None);
     }
 
     #[test]

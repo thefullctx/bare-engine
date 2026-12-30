@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bare_cuda::vmm::VmmSlabStats;
+use bare_model::nemochonk_batch::NemoChonkBatchError;
 use bare_model::nemochonk_batch_sched::{
     BatchPolicy, BatchStep, LaneId, LaneSpecStep, LaneState, NemoChonkBatchScheduler,
 };
@@ -24,17 +25,18 @@ use bare_model::nemochonk_cuda::PREFILL_ROWS;
 use bare_model::sampling::{Rng, SamplingParams, TokenHistory};
 use bare_model::structured::{Constraints, StructuredEvent, StructuredSampler, TokenVocabulary};
 use bare_model::{
-    find_stop_suffix, NemoChonkMtpStats, NemoChonkMultiLaneEngine, NemoChonkReasoningEffort,
-    NemoChonkStreamEvent, NemoChonkStreamParser, TekkenStreamDecoder, TekkenTokenizer,
+    NemoChonkMtpStats, NemoChonkMultiLaneEngine, NemoChonkReasoningEffort, TekkenStreamDecoder,
+    TekkenTokenizer,
 };
 use bare_server::{
-    BatchInferenceBackend, BatchRequest, GenerateParams, GenerateStats, ResponseFormat,
-    StreamEvent, WireChat,
+    BatchInferenceBackend, BatchRequest, GenerateParams, GenerateStats, RequestValidator,
+    ResponseFormat, StreamEvent, WireChat,
 };
 
 use super::{
-    accept_rate_pct, constraints_for, effort_from_params, map_stream_event, render_request_tokens,
-    sampling_from_params, TEXT_ONLY_REJECT,
+    accept_rate_pct, constraints_for, decode_output_token, effort_from_params,
+    render_request_tokens, request_validator, sampling_from_params, OutputFlow, OutputPiece,
+    OutputStream, TEXT_ONLY_REJECT,
 };
 
 const IDLE_POLL: Duration = Duration::from_millis(2);
@@ -75,6 +77,10 @@ pub trait NemoChonkLaneRuntime: NemoChonkDrafterState + Send {
     fn vocab_size(&self) -> usize;
     fn eos_token_id(&self) -> u32;
     fn vmm_stats(&self) -> VmmSlabStats;
+    /// Cache growth that the memory budget denied so far.
+    fn vmm_denied_total(&self) -> u64;
+    /// Whether `lane` can be reused without a reset.
+    fn lane_is_valid(&self, lane: usize) -> bool;
     fn reset_lane(&mut self, lane: usize) -> Result<(), String>;
     fn release_drafters(&mut self) {}
     fn lane_resident_tokens(&self, lane: usize) -> &[u32];
@@ -96,11 +102,12 @@ pub trait NemoChonkLaneRuntime: NemoChonkDrafterState + Send {
         predict: bool,
     ) -> Result<(), String>;
     fn lane_logits(&self, lane: usize) -> &[f32];
+    /// An error that names a lane leaves all of them as they were.
     fn decode_lanes_batch(
         &mut self,
         lanes: &[usize],
         tokens: &[u32],
-    ) -> Result<Vec<Vec<f32>>, String>;
+    ) -> Result<Vec<Vec<f32>>, NemoChonkBatchError>;
     fn single_lane_spec_step(
         &mut self,
         lane: usize,
@@ -120,24 +127,28 @@ pub trait NemoChonkCodec: Send + Sync {
         wire: Option<&WireChat>,
     ) -> Result<Vec<u32>, String>;
     fn decoder(&self) -> Box<dyn NemoChonkDecoder>;
-    fn vocabulary(&self) -> Option<Arc<TokenVocabulary>>;
+    /// What structured output needs. A request for it fails if there is none.
+    fn vocabulary(&self) -> Result<Arc<TokenVocabulary>, String>;
 }
 
 /// Incremental detokenizer for one completion.
 pub trait NemoChonkDecoder: Send {
-    fn push(&mut self, token: u32) -> Result<String, String>;
+    fn push(&mut self, token: u32) -> Result<OutputPiece, String>;
     fn flush(&mut self) -> String;
 }
 
 /// Production codec over Tekken, using the same prompt renderer as single-lane serve.
 pub struct TekkenNemoChonkCodec {
     tokenizer: Arc<TekkenTokenizer>,
-    vocabulary: Option<Arc<TokenVocabulary>>,
+    vocabulary: Result<Arc<TokenVocabulary>, String>,
 }
 
 impl TekkenNemoChonkCodec {
     pub fn new(tokenizer: TekkenTokenizer) -> Self {
-        let vocabulary = TokenVocabulary::from_tekken(&tokenizer).ok().map(Arc::new);
+        let vocabulary = TokenVocabulary::from_tekken(&tokenizer).map(Arc::new);
+        if let Err(e) = &vocabulary {
+            eprintln!("NemoChonk: no structured output: {e}");
+        }
         Self {
             tokenizer: Arc::new(tokenizer),
             vocabulary,
@@ -161,7 +172,7 @@ impl NemoChonkCodec for TekkenNemoChonkCodec {
         })
     }
 
-    fn vocabulary(&self) -> Option<Arc<TokenVocabulary>> {
+    fn vocabulary(&self) -> Result<Arc<TokenVocabulary>, String> {
         self.vocabulary.clone()
     }
 }
@@ -172,13 +183,8 @@ struct TekkenCodecDecoder {
 }
 
 impl NemoChonkDecoder for TekkenCodecDecoder {
-    fn push(&mut self, token: u32) -> Result<String, String> {
-        let keep = self.tokenizer.is_special_id(token)
-            && matches!(
-                self.tokenizer.id_to_token(token).ok().as_deref(),
-                Some("[THINK]" | "[/THINK]" | "[TOOL_CALLS]" | "[ARGS]")
-            );
-        self.inner.push(&self.tokenizer, token, !keep)
+    fn push(&mut self, token: u32) -> Result<OutputPiece, String> {
+        decode_output_token(&mut self.inner, &self.tokenizer, token)
     }
 
     fn flush(&mut self) -> String {
@@ -440,16 +446,20 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         let room = self.runtime.max_seq_len().saturating_sub(prompt.len());
         let max_tokens = params.max_tokens.min(room);
         let sampling = sampling_from_params(&params);
-        let constraints = constraints_for(&params.response_format)?;
-        let chat = params.is_chat;
-        let allow_thinking = chat && effort_from_params(&params) != NemoChonkReasoningEffort::None;
+        let effort = effort_from_params(&params);
+        let allow_thinking = params.is_chat && effort != NemoChonkReasoningEffort::None;
+        let sampler = constraints_for(&params.response_format)?
+            .map(|constraints| {
+                let vocabulary = self.codec.vocabulary()?;
+                LaneSampler::new(vocabulary, constraints, &sampling, &prompt, allow_thinking)
+            })
+            .transpose()?;
         Ok(PreparedChoice {
             max_tokens,
             prompt,
             sampling,
-            constraints,
-            chat,
-            allow_thinking,
+            sampler,
+            output: OutputStream::new(&params),
         })
     }
 
@@ -549,18 +559,12 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
             max_tokens: prepared.max_tokens,
             prompt: prepared.prompt,
             sampling: prepared.sampling,
-            constraints: prepared.constraints,
-            vocabulary: self.codec.vocabulary(),
-            allow_thinking: prepared.allow_thinking,
+            sampler: prepared.sampler,
             history,
             rng,
             decoder: self.codec.decoder(),
-            parser: NemoChonkStreamParser::new(),
-            chat: prepared.chat,
-            tool_index: 0,
-            reasoning_tokens: 0,
+            output: prepared.output,
             generated: Vec::new(),
-            stop_tail: String::new(),
             pending_token: None,
             prefill_done: cached,
             cached_tokens: cached,
@@ -570,7 +574,6 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
             drafted: 0,
             accepted: 0,
             rounds: 0,
-            finish_reason: "length".into(),
         };
 
         if prefix_len == work.prompt.len() {
@@ -854,7 +857,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         };
         let pending_token = work.pending_token.unwrap_or(0);
         let remaining = work.max_tokens.saturating_sub(work.generated.len());
-        let use_spec = work.constraints.is_none() && remaining > 1 && work.sampling.stop.is_empty();
+        let use_spec = work.sampler.is_none() && remaining > 1 && work.sampling.stop.is_empty();
         if use_spec {
             match self.runtime.single_lane_spec_step(
                 lane.0,
@@ -925,7 +928,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
                 };
                 self.apply_sampled_logits(scheduler, queued, active, lane, work, &lane_logits);
             }
-            Err(err) => self.fail_owned(scheduler, queued, lane, work, err),
+            Err(err) => self.fail_owned(scheduler, queued, lane, work, err.message),
         }
     }
 
@@ -948,35 +951,32 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
             live.push(lane);
         }
         live.sort();
-        if live.is_empty() {
-            return;
-        }
-        if live.len() == 1 {
-            self.run_single_lane_decode(scheduler, active, queued, live[0]);
-            return;
-        }
-        let lane_indices: Vec<usize> = live.iter().map(|lane| lane.0).collect();
-        let input_tokens: Vec<u32> = live
-            .iter()
-            .map(|lane| {
-                active[lane.0]
-                    .as_ref()
-                    .and_then(|work| work.pending_token)
-                    .unwrap_or(0)
-            })
-            .collect();
-        let logits = match self
-            .runtime
-            .decode_lanes_batch(&lane_indices, &input_tokens)
-        {
-            Ok(logits) => logits,
-            Err(err) => {
-                for lane in live {
-                    if let Some(work) = active[lane.0].take() {
-                        self.fail_owned(scheduler, queued, lane, work, err.clone());
-                    }
+        // Again without each lane that alone keeps the batch from running.
+        let logits = loop {
+            match live[..] {
+                [] => return,
+                [lane] => return self.run_single_lane_decode(scheduler, active, queued, lane),
+                _ => {}
+            }
+            let lane_indices: Vec<usize> = live.iter().map(|lane| lane.0).collect();
+            let pending = |lane: &LaneId| active[lane.0].as_ref().and_then(|w| w.pending_token);
+            let input_tokens: Vec<u32> = live.iter().map(|l| pending(l).unwrap_or(0)).collect();
+            let decoded = self
+                .runtime
+                .decode_lanes_batch(&lane_indices, &input_tokens);
+            let err = match decoded {
+                Ok(logits) => break logits,
+                Err(err) => err,
+            };
+            let at_fault = live.iter().position(|lane| Some(lane.0) == err.lane);
+            let failed = match at_fault {
+                Some(at) => vec![live.remove(at)],
+                None => std::mem::take(&mut live),
+            };
+            for lane in failed {
+                if let Some(work) = active[lane.0].take() {
+                    self.fail_owned(scheduler, queued, lane, work, err.message.clone());
                 }
-                return;
             }
         };
         for (offset, lane) in live.into_iter().enumerate() {
@@ -1059,77 +1059,22 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
             return Ok(SampleOutcome::Cancelled);
         }
         let piece = work.decoder.push(token)?;
-        if !piece.is_empty() {
-            work.stop_tail.push_str(&piece);
-            let events = if work.chat {
-                work.parser.push(&piece)
-            } else {
-                vec![NemoChonkStreamEvent::Content(piece)]
-            };
-            for event in events {
-                if matches!(event, NemoChonkStreamEvent::Reasoning(_)) {
-                    work.reasoning_tokens += 1;
-                    if !work.job.event(
-                        work.choice,
-                        StreamEvent::ReasoningTokens(work.reasoning_tokens),
-                    ) {
-                        return Ok(SampleOutcome::Cancelled);
-                    }
-                }
-                if !work
-                    .job
-                    .event(work.choice, map_stream_event(event, &mut work.tool_index))
-                {
-                    return Ok(SampleOutcome::Cancelled);
-                }
-            }
+        let mut emit = |event| work.job.event(work.choice, event);
+        let flow = work.output.push(piece, &mut emit);
+        if flow == OutputFlow::Cancelled {
+            return Ok(SampleOutcome::Cancelled);
         }
-        if work.constraints.is_some() && structured_ended(work, token)? {
-            work.finish_reason = "stop".into();
-            self.flush_work(work);
-            return Ok(SampleOutcome::Finished);
+        let mut finished = flow == OutputFlow::Stopped
+            || token == self.runtime.eos_token_id()
+            || work.generated.len() >= work.max_tokens;
+        if let Some(sampler) = &mut work.sampler {
+            finished |= sampler.accept(token)?;
         }
-        if token == self.runtime.eos_token_id() {
-            work.finish_reason = "stop".into();
-            self.flush_work(work);
-            return Ok(SampleOutcome::Finished);
-        }
-        if !work.sampling.stop.is_empty()
-            && find_stop_suffix(&work.stop_tail, &work.sampling.stop).is_some()
-        {
-            work.finish_reason = "stop".into();
-            self.flush_work(work);
-            return Ok(SampleOutcome::Finished);
-        }
-        if work.generated.len() >= work.max_tokens {
-            work.finish_reason = "length".into();
-            self.flush_work(work);
+        if finished {
+            work.output.finish(work.decoder.flush(), &mut emit);
             return Ok(SampleOutcome::Finished);
         }
         Ok(SampleOutcome::Continue(token))
-    }
-
-    fn flush_work<J: BatchJob>(&self, work: &mut LaneWork<J>) {
-        let tail = work.decoder.flush();
-        if !tail.is_empty() {
-            let events = if work.chat {
-                work.parser.push(&tail)
-            } else {
-                vec![NemoChonkStreamEvent::Content(tail)]
-            };
-            for event in events {
-                let _ = work
-                    .job
-                    .event(work.choice, map_stream_event(event, &mut work.tool_index));
-            }
-        }
-        if work.chat {
-            for event in work.parser.finish() {
-                let _ = work
-                    .job
-                    .event(work.choice, map_stream_event(event, &mut work.tool_index));
-            }
-        }
     }
 
     fn complete_lane<J: BatchJob>(
@@ -1137,16 +1082,16 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         scheduler: &mut NemoChonkBatchScheduler,
         queued: &mut Vec<PendingJob<J>>,
         lane: LaneId,
-        mut work: LaneWork<J>,
+        work: LaneWork<J>,
     ) {
-        if work.tool_index > 0 {
-            work.finish_reason = "tool_calls".into();
-        }
-        work.job.finish(work.choice, Ok(finish_stats(&work)));
+        let eos = self.runtime.eos_token_id();
+        work.job.finish(work.choice, Ok(finish_stats(&work, eos)));
         let _ = scheduler.release_lane(lane);
         // The client has its answer. Its next prompt may leave the reasoning out, and then
         // continues this prompt only.
-        let saved = self.runtime.persist_lane(lane.0, work.reasoning_tokens > 0);
+        let saved = self
+            .runtime
+            .persist_lane(lane.0, work.output.has_reasoning());
         work.job.record_post_turn_spill(saved.unwrap_or_else(|e| {
             eprintln!("NemoChonk lane {}: cannot save the turn: {e}", lane.0);
             false
@@ -1161,11 +1106,14 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         lane: LaneId,
         work: LaneWork<J>,
     ) {
-        let mut stats = finish_stats(&work);
+        let mut stats = finish_stats(&work, self.runtime.eos_token_id());
         stats.finish_reason = "cancelled".into();
         work.job.finish(work.choice, Ok(stats));
         finish_remaining_choices(&work.job, work.choice);
-        let _ = self.runtime.reset_lane(lane.0);
+        // What the lane has of the sequence can serve the next request.
+        if !self.runtime.lane_is_valid(lane.0) {
+            let _ = self.runtime.reset_lane(lane.0);
+        }
         let _ = scheduler.cancel(lane);
         let _ = scheduler.release_lane(lane);
     }
@@ -1218,6 +1166,10 @@ impl<R: NemoChonkLaneRuntime> BatchInferenceBackend for NemoChonkMultiLaneBacken
         true
     }
 
+    fn request_validator(&self) -> RequestValidator {
+        request_validator()
+    }
+
     fn multimodal_rejection(&self) -> Option<&'static str> {
         Some(TEXT_ONLY_REJECT)
     }
@@ -1228,7 +1180,7 @@ impl<R: NemoChonkLaneRuntime> BatchInferenceBackend for NemoChonkMultiLaneBacken
             reserved_virtual_bytes: stats.reserved_bytes as u64,
             committed_physical_bytes: stats.committed_bytes as u64,
             peak_committed_bytes: stats.peak_committed_bytes as u64,
-            denied_total: 0,
+            denied_total: self.runtime.vmm_denied_total(),
         })
     }
 
@@ -1329,9 +1281,59 @@ struct PreparedChoice {
     max_tokens: usize,
     prompt: Vec<u32>,
     sampling: SamplingParams,
-    constraints: Option<Constraints>,
-    chat: bool,
-    allow_thinking: bool,
+    sampler: Option<LaneSampler>,
+    output: OutputStream,
+}
+
+/// The grammar, penalties and random numbers of one structured answer, with what they refer to.
+struct LaneSampler {
+    /// Borrows from the two fields below, which must outlive it.
+    sampler: StructuredSampler<'static>,
+    _constraints: Arc<Constraints>,
+    _vocabulary: Arc<TokenVocabulary>,
+}
+
+impl LaneSampler {
+    fn new(
+        vocabulary: Arc<TokenVocabulary>,
+        constraints: Constraints,
+        sampling: &SamplingParams,
+        prompt: &[u32],
+        allow_thinking: bool,
+    ) -> Result<Self, String> {
+        let constraints = Arc::new(constraints);
+        // SAFETY: Both references point into heap allocations that the `Arc`s in this struct keep
+        // alive and in place, and nothing mutates what they share. `sampler` is dropped first, and
+        // it never leaves this struct, nor does anything with its lifetime.
+        let (vocabulary_ref, constraints_ref): (&'static _, &'static _) =
+            unsafe { (&*Arc::as_ptr(&vocabulary), &*Arc::as_ptr(&constraints)) };
+        let mut sampler = StructuredSampler::for_nemochonk(
+            vocabulary_ref,
+            constraints_ref,
+            sampling.clone(),
+            allow_thinking,
+        )?;
+        sampler.set_history(sampling.history(prompt));
+        Ok(Self {
+            sampler,
+            _constraints: constraints,
+            _vocabulary: vocabulary,
+        })
+    }
+
+    fn next(
+        &mut self,
+        logits: &[f32],
+        vocab: usize,
+        sampling: &SamplingParams,
+    ) -> Result<u32, String> {
+        self.sampler.next(logits, vocab, sampling)
+    }
+
+    /// Takes the chosen token and returns whether it ends the answer.
+    fn accept(&mut self, token: u32) -> Result<bool, String> {
+        Ok(matches!(self.sampler.accept(token)?, StructuredEvent::End))
+    }
 }
 
 struct LaneWork<J> {
@@ -1340,18 +1342,13 @@ struct LaneWork<J> {
     max_tokens: usize,
     prompt: Vec<u32>,
     sampling: SamplingParams,
-    constraints: Option<Constraints>,
-    vocabulary: Option<Arc<TokenVocabulary>>,
-    allow_thinking: bool,
+    /// For structured output. Lives as long as the answer, so that its random numbers go on.
+    sampler: Option<LaneSampler>,
     history: TokenHistory,
     rng: Rng,
     decoder: Box<dyn NemoChonkDecoder>,
-    parser: NemoChonkStreamParser,
-    chat: bool,
-    tool_index: usize,
-    reasoning_tokens: usize,
+    output: OutputStream,
     generated: Vec<u32>,
-    stop_tail: String,
     pending_token: Option<u32>,
     prefill_done: usize,
     cached_tokens: usize,
@@ -1361,7 +1358,6 @@ struct LaneWork<J> {
     drafted: u64,
     accepted: u64,
     rounds: u64,
-    finish_reason: String,
 }
 
 enum SampleOutcome {
@@ -1388,19 +1384,7 @@ fn argmax_token(logits: &[f32], vocab: usize) -> u32 {
 }
 
 fn sample_next<J>(work: &mut LaneWork<J>, logits: &[f32], vocab: usize) -> Result<u32, String> {
-    if let (Some(constraints), Some(vocabulary)) =
-        (work.constraints.as_ref(), work.vocabulary.as_ref())
-    {
-        let mut sampler = StructuredSampler::for_nemochonk(
-            vocabulary,
-            constraints,
-            work.sampling.clone(),
-            work.allow_thinking,
-        )?;
-        sampler.set_history(work.sampling.history(&work.prompt));
-        for &token in &work.generated {
-            let _ = sampler.accept(token)?;
-        }
+    if let Some(sampler) = &mut work.sampler {
         sampler.next(logits, vocab, &work.sampling)
     } else if work.sampling.is_greedy() {
         Ok(argmax_token(logits, vocab))
@@ -1411,27 +1395,8 @@ fn sample_next<J>(work: &mut LaneWork<J>, logits: &[f32], vocab: usize) -> Resul
     }
 }
 
-fn structured_ended<J>(work: &mut LaneWork<J>, token: u32) -> Result<bool, String> {
-    let (Some(constraints), Some(vocabulary)) =
-        (work.constraints.as_ref(), work.vocabulary.as_ref())
-    else {
-        return Ok(false);
-    };
-    let mut sampler = StructuredSampler::for_nemochonk(
-        vocabulary,
-        constraints,
-        work.sampling.clone(),
-        work.allow_thinking,
-    )?;
-    sampler.set_history(work.sampling.history(&work.prompt));
-    let last = work.generated.len().saturating_sub(1);
-    for &prev in &work.generated[..last] {
-        let _ = sampler.accept(prev)?;
-    }
-    Ok(matches!(sampler.accept(token)?, StructuredEvent::End))
-}
-
-fn finish_stats<J>(work: &LaneWork<J>) -> GenerateStats {
+fn finish_stats<J>(work: &LaneWork<J>, eos: u32) -> GenerateStats {
+    let ended = work.generated.last() == Some(&eos);
     let drafts = NemoChonkMtpStats {
         drafted_tokens: work.drafted,
         accepted_tokens: work.accepted,
@@ -1441,11 +1406,12 @@ fn finish_stats<J>(work: &LaneWork<J>) -> GenerateStats {
         prompt_tokens: work.prompt.len(),
         cached_tokens: work.cached_tokens,
         completion_tokens: work.generated.len(),
-        finish_reason: work.finish_reason.clone(),
+        finish_reason: work.output.finish_reason(ended).into(),
+        stop_sequence: work.output.stop_sequence(),
         ttft_ms: work.ttft_ms,
         prefix_cache_hit: Some(work.cached_tokens > 0),
         ssd_restored: work.ssd_restored,
-        reasoning_tokens: work.chat.then_some(work.reasoning_tokens),
+        reasoning_tokens: work.output.reasoning_tokens(),
         ..GenerateStats::default()
     };
     if work.generated.len() > 1 {
@@ -1502,8 +1468,10 @@ fn fail_unstarted<J: BatchJob>(job: &J, err: String) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::tiny_tokenizer;
     use super::*;
     use bare_model::nemochonk_cache::NemoChonkL2Hit;
+    use bare_model::nemochonk_protocol::NemoChonkControl;
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
@@ -1532,6 +1500,10 @@ mod tests {
         logits: Vec<Vec<f32>>,
         log: Vec<Call>,
         fail_prefill_lane: Option<usize>,
+        /// Has no memory left for another token of this lane.
+        full_lane: Option<usize>,
+        /// Lanes whose state a failed step left behind.
+        broken: Vec<bool>,
         emit: Vec<u32>,
         stats: VmmSlabStats,
         spec_push_history: bool,
@@ -1564,6 +1536,8 @@ mod tests {
                 logits: vec![peak_logits(vocab, 10); lanes],
                 log: Vec::new(),
                 fail_prefill_lane: None,
+                full_lane: None,
+                broken: vec![false; lanes],
                 emit: vec![10; lanes],
                 stats: VmmSlabStats {
                     reserved_bytes: 4096,
@@ -1667,8 +1641,15 @@ mod tests {
         fn vmm_stats(&self) -> VmmSlabStats {
             self.stats
         }
+        fn vmm_denied_total(&self) -> u64 {
+            3
+        }
+        fn lane_is_valid(&self, lane: usize) -> bool {
+            !self.broken[lane]
+        }
         fn reset_lane(&mut self, lane: usize) -> Result<(), String> {
             self.log.push(Call::Reset(lane));
+            self.broken[lane] = false;
             self.drafters_lose(lane);
             self.resident[lane].clear();
             self.boundary[lane] = None;
@@ -1792,7 +1773,13 @@ mod tests {
             &mut self,
             lanes: &[usize],
             tokens: &[u32],
-        ) -> Result<Vec<Vec<f32>>, String> {
+        ) -> Result<Vec<Vec<f32>>, NemoChonkBatchError> {
+            if let Some(lane) = self.full_lane.filter(|lane| lanes.contains(lane)) {
+                return Err(NemoChonkBatchError {
+                    lane: Some(lane),
+                    message: "no memory".into(),
+                });
+            }
             self.log.push(Call::Decode {
                 lanes: lanes.to_vec(),
             });
@@ -1870,8 +1857,8 @@ mod tests {
         fn decoder(&self) -> Box<dyn NemoChonkDecoder> {
             Box::new(TinyDecoder)
         }
-        fn vocabulary(&self) -> Option<Arc<TokenVocabulary>> {
-            None
+        fn vocabulary(&self) -> Result<Arc<TokenVocabulary>, String> {
+            Err("no vocabulary".into())
         }
     }
 
@@ -1881,15 +1868,16 @@ mod tests {
     const END_THINK: u32 = 31;
 
     impl NemoChonkDecoder for TinyDecoder {
-        fn push(&mut self, token: u32) -> Result<String, String> {
-            match token {
-                0 | 1 => return Ok(String::new()),
-                THINK => return Ok("[THINK]".into()),
-                END_THINK => return Ok("[/THINK]".into()),
-                _ => {}
-            }
+        fn push(&mut self, token: u32) -> Result<OutputPiece, String> {
+            let control = match token {
+                0 | 1 => return Ok(OutputPiece::default()),
+                THINK => Some(NemoChonkControl::Think),
+                END_THINK => Some(NemoChonkControl::EndThink),
+                _ => None,
+            };
             let ch = char::from_u32(96 + (token % 26)).unwrap_or('?');
-            Ok(ch.to_string())
+            let text = control.map_or_else(|| ch.to_string(), |_| String::new());
+            Ok(OutputPiece { text, control })
         }
         fn flush(&mut self) -> String {
             String::new()
@@ -2274,6 +2262,8 @@ mod tests {
         drive(&mut backend, vec![a, b]);
         assert_eq!(pa.stats().completion_tokens, 1);
         assert_eq!(pa.stats().finish_reason, "stop");
+        assert_eq!(pa.stats().stop_sequence.as_deref(), Some("j"));
+        assert_eq!(pa.text(), "");
         assert_eq!(pb.stats().completion_tokens, 4);
         assert_eq!(pb.text(), "kkkk");
     }
@@ -2305,12 +2295,140 @@ mod tests {
     }
 
     #[test]
+    fn nemochonk_multilane_stop_string_across_tokens_is_cut_out() {
+        // `j`, then `kl`.
+        for (stop, text, reason) in [("kl", "j", "stop"), ("lx", "jkl", "length")] {
+            let mut backend = backend(1);
+            backend.runtime_mut().script[0] = [10, 11, 12].into();
+            let mut job = TestJob::generate(vec![4, 5], 3);
+            job.params.stop = vec![stop.into()];
+            drive(&mut backend, vec![job.clone()]);
+            assert_eq!(job.text(), text);
+            assert_eq!(job.stats().finish_reason, reason);
+            let matched = (reason == "stop").then_some(stop);
+            assert_eq!(job.stats().stop_sequence.as_deref(), matched);
+        }
+    }
+
+    #[test]
+    fn nemochonk_multilane_eos_as_the_last_allowed_token_is_a_stop() {
+        for (last, reason) in [(1, "stop"), (12, "length")] {
+            for spec in [true, false] {
+                let mut backend = backend(1);
+                backend.runtime_mut().script[0] = [10, 11, last].into();
+                let mut job = TestJob::generate(vec![4, 5], 3);
+                if !spec {
+                    job.params.stop = vec!["unused".into()];
+                }
+                drive(&mut backend, vec![job.clone()]);
+                assert_eq!(job.stats().completion_tokens, 3);
+                assert_eq!(job.stats().finish_reason, reason, "spec={spec}");
+            }
+        }
+    }
+
+    #[test]
+    fn nemochonk_multilane_full_lane_fails_alone() {
+        for lanes in [2, 3] {
+            let mut backend = backend(lanes);
+            backend.runtime_mut().full_lane = Some(0);
+            let jobs: Vec<_> = (0..lanes as u32)
+                .map(|i| TestJob::generate(vec![4 + i, 5], 16))
+                .collect();
+            drive(&mut backend, jobs.clone());
+            let failed = jobs[0].result.lock().unwrap().clone().unwrap();
+            assert_eq!(failed.unwrap_err(), "no memory");
+            for job in &jobs[1..] {
+                assert_eq!(job.stats().completion_tokens, 16);
+                assert_eq!(job.text(), "j".repeat(16));
+            }
+        }
+    }
+
+    #[test]
+    fn nemochonk_multilane_cancelled_turn_leaves_its_prefix() {
+        for broken in [false, true] {
+            let mut backend = backend(1);
+            let mut job = TestJob::generate(vec![4, 5, 6], 16);
+            job.cancel_after_outputs = 3;
+            backend.runtime_mut().broken[0] = broken;
+            // An empty lane is reset at the start, which this seed avoids.
+            backend.runtime_mut().seed_resident(0, vec![4, 5]);
+            drive(&mut backend, vec![job.clone()]);
+            assert_eq!(job.stats().finish_reason, "cancelled");
+            let runtime = backend.runtime();
+            assert_eq!(runtime.log.contains(&Call::Reset(0)), broken);
+            let held = runtime.resident[0].clone();
+            assert_eq!(held.is_empty(), broken);
+            if !broken {
+                assert!(held.starts_with(&[4, 5, 6, 10]));
+                let next = TestJob::generate([&held[..], &[9]].concat(), 2);
+                drive(&mut backend, vec![next.clone()]);
+                assert_eq!(next.stats().cached_tokens, held.len());
+            }
+        }
+    }
+
+    #[test]
+    fn nemochonk_multilane_structured_output_needs_the_vocabulary() {
+        let mut backend = backend(1);
+        let mut job = TestJob::generate(vec![4, 5], 4);
+        job.params.response_format = ResponseFormat::JsonObject;
+        drive(&mut backend, vec![job.clone()]);
+        let failed = job.result.lock().unwrap().clone().unwrap();
+        assert_eq!(failed.unwrap_err(), "no vocabulary");
+        assert!(backend.runtime().log.is_empty());
+    }
+
+    /// A sampler that lives as long as the answer draws from all of its random numbers.
+    #[test]
+    fn nemochonk_multilane_structured_sampler_continues_across_tokens() {
+        let tokenizer = tiny_tokenizer();
+        let vocab = tokenizer.vocab_size();
+        let table = Arc::new(TokenVocabulary::from_tekken(&tokenizer).unwrap());
+        let format = ResponseFormat::JsonSchema(serde_json::json!({"type": "string"}));
+        let rules = || constraints_for(&format).unwrap().unwrap();
+        let sampling = SamplingParams {
+            temperature: 1.0,
+            seed: Some(7),
+            repetition_penalty: 1.1,
+            ..SamplingParams::default()
+        };
+        // Letters only, so that the string goes on.
+        let mut logits = vec![f32::NEG_INFINITY; vocab];
+        logits[40 + usize::from(b'"')] = -30.0;
+        logits[40 + usize::from(b'a')..40 + usize::from(b'z')].fill(1.0);
+
+        let constraints = rules();
+        let mut want =
+            StructuredSampler::for_nemochonk(&table, &constraints, sampling.clone(), false)
+                .unwrap();
+        want.set_history(sampling.history(&[4, 5]));
+        let new = LaneSampler::new(Arc::clone(&table), rules(), &sampling, &[4, 5], false);
+        // It may move.
+        let mut lanes = vec![new.unwrap()];
+        lanes.reserve(64);
+        let mut tokens = Vec::new();
+        for _ in 0..24 {
+            let token = lanes[0].next(&logits, vocab, &sampling).unwrap();
+            assert_eq!(token, want.next(&logits, vocab, &sampling).unwrap());
+            assert!(!lanes[0].accept(token).unwrap());
+            want.accept(token).unwrap();
+            tokens.push(token);
+        }
+        // The first number of the seed for each would repeat one choice.
+        tokens.dedup();
+        assert!(tokens.len() > 12, "{tokens:?}");
+    }
+
+    #[test]
     fn nemochonk_multilane_vmm_stats_and_response_format() {
         let backend = backend(2);
         let snap = BatchInferenceBackend::vmm_stats(&backend).expect("vmm");
         assert_eq!(snap.reserved_virtual_bytes, 4096);
         assert_eq!(snap.committed_physical_bytes, 1024);
         assert_eq!(snap.peak_committed_bytes, 2048);
+        assert_eq!(snap.denied_total, 3);
         assert!(
             NemoChonkMultiLaneBackend::<MockRuntime>::validate_response_format(
                 &ResponseFormat::Text
