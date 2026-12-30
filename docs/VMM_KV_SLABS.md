@@ -154,6 +154,11 @@ Qwen3-MoE, and Inkling-2.
 - `bare_vmm_peak_committed_bytes` (gauge): peak committed (stays high after a shrink),
 - `bare_vmm_denied_total` (counter): commit requests denied by budget or headroom limits.
 
+All VMM engines (Qwen4, Muse Glimmer, Qwen3-MoE, Inkling-2, NemoChonk)
+report real budget denials from their `VmmBudgetTracker` via
+`bare_vmm_denied_total`, and `--api-key` / `BARE_API_KEY` works with
+`scripts/measure_vmm_rss.sh`.
+
 ## 8. GB10 RSS measurement (read-only)
 
 `scripts/measure_vmm_rss.sh` reads process and host counters without touching the GPU:

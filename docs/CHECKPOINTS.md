@@ -136,6 +136,10 @@ Every `POST` body must start with `{`; otherwise the reply is `400 Bad Request` 
 { "unpinned": true }
 ```
 
+`POST /v1/bare/checkpoints/unpin` on a live server now immediately runs
+unreachable segment GC to reclaim SSD space, so unpinned segments do not hold
+`--ssd-cache-gb` quota until restart.
+
 ### Tag validation
 
 `validate_checkpoint_tag` accepts 1 to 47 UTF-8 bytes that are safe as a file-name

@@ -140,7 +140,8 @@ bare serve mistralai/NemoChonk-Nano-95B-A7B-Preview \
 with plain decoding. `K=15` (`16` verify rows) uses tensor-core verification,
 which boosts repetitive/copy-heavy workloads to **`191.03 tok/s` (`14.88/15`
 accepted)** while reading more routed experts per round when acceptance is low
-(`~2.8` on free-form Rust coding, where `K=4..5` or MTP-3 wins).
+(`~2.8` on free-form Rust coding, where `K=4..5` or MTP-3 wins). `--draft-steps > 7`
+requires `--mode fast` (above `EXACT_VERIFY_ROWS`).
 
 `--codrafter` adds the suffix co-drafter on top of DFlash-2 or MTP.
 
@@ -435,7 +436,8 @@ claude --model mistralai/NemoChonk-Nano-95B-A7B-Preview
 
 OpenAI-compatible tools (OpenCode, Aider, Hermes): `base_url = http://127.0.0.1:8080/v1`
 with model `mistralai/NemoChonk-Nano-95B-A7B-Preview`. Chat uses Tekken v15
-control tokens `[THINK]`, `[TOOL_CALLS]`, and `[ARGS]`.
+control tokens `[THINK]`, `[TOOL_CALLS]`, and `[ARGS]`. HTTP
+`reasoning_effort: "high"` maps to High while `"xhigh"` / `"max"` map to Max.
 
 ---
 

@@ -35,6 +35,7 @@ bare serve nvidia/Qwen3-30B-A3B-NVFP4 --fp8-dense --host 0.0.0.0 --port 8080
 
 - **ChatML & Reasoning:** Streams `<think>...</think>` into `reasoning_content` (OpenAI) or `thinking` blocks (Anthropic `/v1/messages`). Pass `"reasoning_effort": "none"` (or Anthropic `thinking: {"type": "disabled"}`) to skip thinking completely.
 - **Structured Outputs:** Supports OpenAI `response_format` (`json_object` and strict `json_schema`).
+- **Text-only, no tools:** Qwen3-MoE is text-only and rejects `tools` / non-`none` `tool_choice` with HTTP 400.
 - **64 GB Coexistence:** Add `--max-mem-gb 64` to cap unified memory usage when running alongside another service on the same DGX Spark.
 
 ```bash
