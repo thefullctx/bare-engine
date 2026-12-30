@@ -392,6 +392,8 @@ local `bare serve` instances on ports `8080–8089` and benchmarks them sequenti
 
 Parameters vary by backend. **Qwen3.5 supports tool calling and prefix reuse, but still rejects structured output**. It runs multiple sampled choices (`n > 1`, positive temperature, non-streaming) serially and resets the sequence before each choice. Its chat template accepts `none`, `low`, `medium`, `high`, and `xhigh` effort levels (or their numeric equivalents), rather than arbitrary numeric efforts.
 
+Request options that BARE does not implement return `400 Bad Request` and are named in the error, instead of being ignored. This includes `top_k` on `/v1/messages`. Options set to `null`, OpenAI options set to their default, and client metadata such as `metadata`, `user`, `store`, `service_tier`, `cache_control`, `context_management` and `inference_geo` are still accepted on the APIs that define them.
+
 | Parameter | Endpoints | Description |
 | :--- | :--- | :--- |
 | `model` | All generation routes | Base model ID, `<adapter>`, `<base_id>:<adapter>`, or `"base"` / `<base_id>:base` (switches LoRA per request in `< 3 µs` with HTTP `404` on unknown adapters) |
@@ -404,11 +406,11 @@ Parameters vary by backend. **Qwen3.5 supports tool calling and prefix reuse, bu
 | `temperature`, `top_p`, `seed` | All generation routes | Greedy (`temperature: 0`) or exact sampled decoding |
 | `n` (`1..=8`) | `/v1/chat/completions`, `/v1/completions` | Multiple non-streaming sampled completions; parallelism and prompt reuse depend on the backend |
 | `stop` / `stop_sequences` | All generation routes | Custom string stop sequences |
-| `reasoning_effort` | `/v1/chat/completions`, `/v1/responses` (also as `reasoning.effort`) | Default `0.9`. `"none"` (`0.0`, skips thinking completely), `"minimal"` (`0.1`), `"low"` (`0.2`), `"medium"` (`0.7`), `"high"` (`0.9`), `"xhigh"`/`"max"` (`0.99`), or a number `0.0..=0.99`. String numbers like `"0.5"` are accepted alongside JSON numbers. NemoChonk: `"high"` maps to High and `"xhigh"`/`"max"` map to Max |
+| `reasoning_effort` | `/v1/chat/completions`, `/v1/responses` (also as `reasoning.effort`) | Default `0.9`. `"none"` (`0.0`, skips thinking completely), `"minimal"` (`0.1`), `"low"` (`0.2`), `"medium"` (`0.7`), `"high"` (`0.9`), `"xhigh"`/`"max"` (`0.99`), or a number `0.0..=0.99`. String numbers like `"0.5"` are accepted alongside JSON numbers. NemoChonk: `"high"` and `0.9` map to High; `"xhigh"`/`"max"` and numbers above `0.92` map to Max |
 | `thinking` | `/v1/messages`, `/v1/messages/count_tokens` | `disabled`, `adaptive`, or `enabled` with a positive `budget_tokens`. On Qwen3.5, enabled budgets select a template effort: low through 2,048, medium through 8,192, then high. Adaptive selects medium. These tiers do not impose a separate reasoning-token limit. |
 | `response_format` | `/v1/chat/completions` | `{"type": "text"}`, `{"type": "json_object"}`, or strict `{"type": "json_schema", ...}` |
 | `text.format` | `/v1/responses` | Same formats, with `name`, `schema` and `strict` directly under `text.format`. Cannot be combined with stop sequences or active tools |
-| `tools`, `tool_choice` | `/v1/chat/completions`, `/v1/responses`, `/v1/messages` | Function/tool definitions (`auto`, `none`, `required` / Anthropic `any`, or specific tool). `/v1/responses` takes flat function tools; hosted tools such as `web_search_preview` return `400`. Qwen3-MoE rejects `tools` / non-`none` `tool_choice` |
+| `tools`, `tool_choice` | `/v1/chat/completions`, `/v1/responses`, `/v1/messages` | Function/tool definitions (`auto`, `none`, `required` / Anthropic `any`, or specific tool). `/v1/responses` takes flat function tools; hosted tools such as `web_search_preview` return `400`. Qwen3-MoE rejects `tools` / non-`none` `tool_choice`. NemoChonk cannot force a call: `required` / `any` return `400` |
 | `refusal_guard` | `/v1/chat/completions`, `/v1/responses`, `/v1/messages` | Default `true` (3× nudge / 8× stop on repeated identical tool-permission denials); `false` disables |
 
 ---

@@ -769,7 +769,8 @@ pub fn output_hash(ids: &[u32]) -> String {
 }
 
 /// Map `bare chat --reasoning-effort` onto the float `nemochonk_reasoning_effort` expects.
-/// CLI `"high"` parses as `0.9` for Inkling/Qwen4; NemoChonk treats `0.9` as `"max"`.
+/// Without an explicit flag, and for `"high"` (which parses as `0.9`), this is NemoChonk's own
+/// default of `0.7`. Both values select `"high"`.
 pub fn chat_effort(cli_effort: f32, explicit: bool) -> f32 {
     if !explicit {
         return 0.7;
@@ -793,7 +794,8 @@ pub fn parse_reasoning_effort(value: Option<&str>) -> Result<NemoChonkReasoningE
         other => match other.parse::<f32>() {
             Ok(v) if v <= 0.0 => Ok(NemoChonkReasoningEffort::None),
             Ok(v) if v <= 0.35 => Ok(NemoChonkReasoningEffort::Low),
-            Ok(v) if v <= 0.85 => Ok(NemoChonkReasoningEffort::High),
+            // Same cutoff as `GenerateParams::nemochonk_reasoning_effort`: `"high"` is 0.9.
+            Ok(v) if v <= 0.92 => Ok(NemoChonkReasoningEffort::High),
             Ok(_) => Ok(NemoChonkReasoningEffort::Max),
             Err(_) => Err(format!(
                 "--reasoning-effort must be none|low|high|max or a number, got {raw:?}"
@@ -2641,6 +2643,11 @@ pub(crate) mod tests {
             reasoning_effort: 0.9,
             ..GenerateParams::default()
         };
+        assert_eq!(params.nemochonk_reasoning_effort(), "high");
+        let params = GenerateParams {
+            reasoning_effort: 0.95,
+            ..GenerateParams::default()
+        };
         assert_eq!(params.nemochonk_reasoning_effort(), "max");
         let params = GenerateParams {
             reasoning_effort: 0.7,
@@ -2658,6 +2665,25 @@ pub(crate) mod tests {
         assert_eq!(chat_effort(0.0, false), 0.7);
         assert_eq!(chat_effort(0.9, true), 0.7);
         assert_eq!(chat_effort(0.99, true), 0.99);
+    }
+
+    #[test]
+    fn numeric_effort_matches_the_http_levels() {
+        for (raw, want) in [
+            ("0", NemoChonkReasoningEffort::None),
+            ("0.2", NemoChonkReasoningEffort::Low),
+            ("0.7", NemoChonkReasoningEffort::High),
+            ("0.9", NemoChonkReasoningEffort::High),
+            ("0.95", NemoChonkReasoningEffort::Max),
+            ("1.0", NemoChonkReasoningEffort::Max),
+        ] {
+            assert_eq!(parse_reasoning_effort(Some(raw)).unwrap(), want, "{raw}");
+            let params = GenerateParams {
+                reasoning_effort: raw.parse().unwrap(),
+                ..GenerateParams::default()
+            };
+            assert_eq!(effort_from_params(&params), want, "{raw}");
+        }
     }
 
     #[test]
