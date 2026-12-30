@@ -2345,6 +2345,14 @@ pub(crate) mod tests {
         out.unwrap().token_ids
     }
 
+    /// Each test prompt extends the shorter ones. Continuing from one of those cuts the first
+    /// prefill where that of a repeated prompt is not cut, which rounds differently.
+    fn forget_last_prompt<const N: usize>(engines: [&mut NemoChonkEngine; N]) {
+        for engine in engines {
+            engine.reset_caches().unwrap();
+        }
+    }
+
     /// Greedy, and sampled where only one token is possible, with drafts of every kind: the
     /// drafter's own, and single-token shortlists that the target does choose now and then.
     #[test]
@@ -2364,6 +2372,7 @@ pub(crate) mod tests {
         };
         for n in [1, 7, 60, 530] {
             let prompt = prompt(n);
+            forget_last_prompt([&mut plain, &mut mtp]);
             let want = generate(&mut plain, &prompt, &greedy);
             let want_penalized = generate(&mut plain, &prompt, &penalized);
             let mut shortlists = vec![None];
@@ -2417,6 +2426,7 @@ pub(crate) mod tests {
             for n in [1, 7, 60, 530, 1000] {
                 let prompt = prompt(n);
                 engine.set_workspace_suffix_index(None);
+                forget_last_prompt([&mut plain, &mut engine]);
                 let want = generate(&mut plain, &prompt, &greedy);
                 assert_eq!(generate(&mut engine, &prompt, &greedy), want, "{n}");
                 // An index of the answer itself, which makes drafts that are accepted.
@@ -2444,14 +2454,16 @@ pub(crate) mod tests {
         assert!(!plain.has_q4_draft_head());
         let greedy = SamplingParams::default();
         let prompts = [1, 7, 60, 530].map(prompt);
-        let want = prompts
-            .each_ref()
-            .map(|prompt| generate(&mut plain, prompt, &greedy));
+        let want = prompts.each_ref().map(|prompt| {
+            forget_last_prompt([&mut plain]);
+            generate(&mut plain, prompt, &greedy)
+        });
         for use_cuda_graph in [false, true] {
             let mut mtp = load_with(true, 0, use_cuda_graph);
             let mut q4_rounds = 0;
             for (prompt, want) in prompts.iter().zip(&want) {
                 let label = format!("graph={use_cuda_graph}, {} prompt tokens", prompt.len());
+                forget_last_prompt([&mut mtp]);
                 mtp.set_q4_draft_head(true).unwrap();
                 assert!(mtp.has_q4_draft_head() && mtp.shortlist.is_none());
                 let before = mtp.mtp_stats().rounds;
@@ -2689,6 +2701,10 @@ pub(crate) mod tests {
                 let token = cold.prefill(&more).unwrap();
                 let want = continuation(&mut cold, token);
 
+                // A store of its own: a checkpoint of a shorter prompt would cut the prefill of this
+                // one where the cold engine does not, which rounds differently.
+                let dir = dir.join(format!("{with_mtp}-{n}"));
+                std::fs::create_dir_all(&dir).unwrap();
                 let store = V2Store::open(&dir).unwrap();
                 let opts = |bytes, store| NemoChonkEngineOptions {
                     cuda: NemoChonkCudaOptions {
@@ -2707,6 +2723,8 @@ pub(crate) mod tests {
                 let mut warm = load(64 << 20, Some(store));
                 let answer = generate(&mut warm, &first, &SamplingParams::default());
                 assert!(answer.len() > 1 && warm.pos() > first.len(), "{label}");
+                let stats = warm.prefix_cache().unwrap().stats();
+                assert_eq!((stats.l1_restores, stats.l2_restores), (0, 0), "{label}");
                 assert_eq!(warm.prompt_boundary_tokens(), Some(&first[..]));
                 assert!(warm.persist_prefix(true).unwrap(), "{label}");
 
