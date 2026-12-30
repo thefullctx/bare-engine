@@ -48,7 +48,7 @@ use crate::model_engine::{
 };
 use crate::nemochonk_batch_sched::LaneSpecStep;
 use crate::nemochonk_cache::{
-    checkpoint_fingerprint, longest_first, NemoChonkDflash2Ring, NemoChonkPrefixCache, NemoChonkPrefixSource,
+    checkpoint_fingerprint, longest_first, stored_pages, NemoChonkDflash2Ring, NemoChonkPrefixCache, NemoChonkPrefixSource,
     NemoChonkPromptBoundary, NemoChonkSnapshot, PromptBoundaryDevice,
 };
 use crate::nemochonk_codrafter::{
@@ -585,6 +585,16 @@ fn emitted_by(round: Round) -> (Vec<u32>, usize) {
     }
     let accepted = next.len().min(round.tokens.len() - 1);
     (next, accepted)
+}
+
+/// What [`NemoChonkEngine::persist_prefix_async`] did.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Persisted {
+    /// Whether the store wrote something, or does so now.
+    pub(crate) spilled: bool,
+    /// The prompt boundary is still to be spilled. It waits until the pages of the turn, which has
+    /// its own, count as stored, so that they are not written twice.
+    pub(crate) boundary_due: bool,
 }
 
 /// The sequence of a [`NemoChonkEngine`] while the engine works on another one.
@@ -1627,13 +1637,25 @@ impl NemoChonkEngine {
     /// the store and the host snapshots, as far as there are any. Returns whether the store wrote
     /// something. A tier that fails is reported and leaves out nothing else.
     pub fn persist_prefix(&mut self, boundary: bool) -> Result<bool, String> {
+        self.persist(boundary, true).map(|saved| saved.spilled)
+    }
+
+    /// [`Self::persist_prefix`] that leaves the writing to the store's thread. No other spill may
+    /// be pending. If one is afterwards, [`Self::drain_spill`] has to see the end of it, and
+    /// `boundary_due` tells to call [`Self::spill_boundary_async`] then.
+    pub(crate) fn persist_prefix_async(&mut self, boundary: bool) -> Result<Persisted, String> {
+        self.persist(boundary, false)
+    }
+
+    fn persist(&mut self, boundary: bool, wait: bool) -> Result<Persisted, String> {
+        let mut saved = Persisted::default();
         if self.cache.is_none() {
-            return Ok(false);
+            return Ok(saved);
         }
         self.settle_for_reading()?;
         let failed = |what: &str, e: String| eprintln!("NemoChonk: {what} failed: {e}");
         // The store comes first, so that the snapshots know which pages it has.
-        let mut spilled = self.spill_prefix().unwrap_or_else(|e| {
+        saved.spilled = self.spill_prefix(wait).unwrap_or_else(|e| {
             failed("SSD spill", e);
             false
         });
@@ -1642,24 +1664,65 @@ impl NemoChonkEngine {
         let shorter = |b: &mut NemoChonkPromptBoundary| b.tokens.len() < self.prefix.len();
         if let Some(b) = self.boundary.take_if(|b| boundary && shorter(b)) {
             // After the whole turn, whose spill has the pages of the prompt.
-            spilled |= self.spill_boundary(&b).unwrap_or_else(|e| {
-                failed("SSD spill of the prompt", e);
-                false
-            });
+            saved.boundary_due = saved.spilled && !wait;
+            if !saved.boundary_due {
+                saved.spilled |= self.spill_boundary(&b, wait).unwrap_or_else(|e| {
+                    failed("SSD spill of the prompt", e);
+                    false
+                });
+            }
             self.store_boundary(&b)
                 .unwrap_or_else(|e| failed("prefix snapshot of the prompt", e));
             self.boundary = Some(b);
         }
-        Ok(spilled)
+        Ok(saved)
     }
 
-    fn spill_prefix(&mut self) -> Result<bool, String> {
-        self.with_adapter(None, |adapter, cache| {
-            cache.map_or(Ok(false), |cache| cache.spill_l2(adapter))
-        })
+    fn spill_prefix(&mut self, wait: bool) -> Result<bool, String> {
+        self.with_adapter(None, |adapter, cache| spill(cache, adapter, wait))
     }
 
-    fn spill_boundary(&mut self, boundary: &NemoChonkPromptBoundary) -> Result<bool, String> {
+    /// Starts to write the state at the prompt boundary to the store, and returns whether there
+    /// is something to write. No other spill may be pending.
+    pub(crate) fn spill_boundary_async(&mut self) -> Result<bool, String> {
+        self.settle_for_reading()?;
+        let Some(boundary) = self.boundary.take() else {
+            return Ok(false);
+        };
+        let spilled = self.spill_boundary(&boundary, false);
+        self.boundary = Some(boundary);
+        spilled
+    }
+
+    /// Whether a spill has not been seen to end.
+    pub(crate) fn spill_pending(&self) -> bool {
+        let cache = self.cache.as_ref();
+        cache.is_some_and(NemoChonkPrefixCache::spill_pending)
+    }
+
+    /// Looks for the end of the pending spill, or waits for it, and returns whether there is none
+    /// any more. `parked` is the lane that was spilled, unless that is the current sequence.
+    pub(crate) fn drain_spill(
+        &mut self,
+        parked: Option<&mut EngineLane>,
+        wait: bool,
+    ) -> Result<bool, String> {
+        let Some(cache) = &mut self.cache else {
+            return Ok(true);
+        };
+        let pages = parked.map_or(&mut self.pages, |lane| &mut lane.pages);
+        if wait {
+            cache.finish_spill(pages).map(|()| true)
+        } else {
+            cache.poll_spill(pages)
+        }
+    }
+
+    fn spill_boundary(
+        &mut self,
+        boundary: &NemoChonkPromptBoundary,
+        wait: bool,
+    ) -> Result<bool, String> {
         let identity = self.compat_identity();
         let config = self.target.config().clone();
         let pages = std::mem::replace(&mut self.pages, page_table(self.layout.max_seq_len));
@@ -1667,13 +1730,13 @@ impl NemoChonkEngine {
         let device = PromptBoundaryDevice::new(device, boundary)?;
         let tokens = boundary.tokens.clone();
         let mut adapter = NemoChonkHybridAdapter::new(device, &config, &identity, tokens, pages)?;
-        let result = cache.map_or(Ok(false), |cache| cache.spill_l2(&mut adapter));
+        let result = spill(cache, &mut adapter, wait);
         self.pages = adapter.into_page_meta();
         result
     }
 
     fn store_boundary(&mut self, boundary: &NemoChonkPromptBoundary) -> Result<(), String> {
-        let pages = self.stored_pages(boundary.tokens.len());
+        let pages = stored_pages(&self.pages, boundary.tokens.len());
         let (device, cache, _) = self.device();
         let Some(cache) = cache.filter(|c| c.has_room(device.layout, boundary.tokens.len())) else {
             return Ok(());
@@ -1684,22 +1747,11 @@ impl NemoChonkEngine {
         cache.put_with_pages(snapshot, pages)
     }
 
-    /// Where the store has each full page of the first `tokens` tokens.
-    fn stored_pages(&self, tokens: usize) -> Vec<PageBackingState> {
-        let backing = |slot| {
-            let id = self.pages.current_id(slot as u32)?;
-            self.pages.backing(id)
-        };
-        (0..tokens / NEMOCHONK_PAGE_TOKENS)
-            .map(|slot| backing(slot).unwrap_or(PageBackingState::Unbacked))
-            .collect()
-    }
-
     /// Keeps a host snapshot of the current state for later prompts that extend it, unless it is
     /// larger than all the memory for them.
     pub fn store_prefix(&mut self) -> Result<(), String> {
         self.settle_for_reading()?;
-        let pages = self.stored_pages(self.prefix.len());
+        let pages = stored_pages(&self.pages, self.prefix.len());
         let (mut device, cache, prefix) = self.device();
         let cache = cache.ok_or("the NemoChonk prefix cache is off")?;
         if !cache.has_room(device.layout, prefix.len()) {
@@ -1900,6 +1952,20 @@ impl NemoChonkEngine {
             }
             Err(e) => Err(self.reset_after(e)),
         }
+    }
+}
+
+/// Saves the state of `adapter` to the store of `cache`, if there is one, and with `wait` sees it
+/// written. Returns whether there is something to write.
+fn spill<D: NemoChonkStateDevice>(
+    cache: Option<&mut NemoChonkPrefixCache>,
+    adapter: &mut NemoChonkHybridAdapter<D>,
+    wait: bool,
+) -> Result<bool, String> {
+    match cache {
+        Some(cache) if wait => cache.spill_l2(adapter),
+        Some(cache) => cache.spill_l2_async(adapter),
+        None => Ok(false),
     }
 }
 

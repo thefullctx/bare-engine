@@ -16,10 +16,10 @@ use std::ops::Range;
 use sha2::{Digest, Sha256};
 
 use crate::nemochonk_config::NemoChonkConfig;
-use crate::nemochonk_kv::{NemoChonkGdpSnapshot, NemoChonkKvLayout};
+use crate::nemochonk_kv::{NemoChonkGdpSnapshot, NemoChonkKvLayout, NEMOCHONK_PAGE_TOKENS};
 use crate::nemochonk_v2::{HybridPageSource, NemoChonkHybridAdapter, NemoChonkStateDevice};
-use crate::prefix_cache::ssd_cache::format::{BareCompatSpec, CkptId, GuaranteeTier};
-use crate::prefix_cache::ssd_cache::page_state::PageBackingState;
+use crate::prefix_cache::ssd_cache::format::{BareCompatSpec, CkptId, GuaranteeTier, SamplerWire};
+use crate::prefix_cache::ssd_cache::page_state::{PageBackingState, PageMetaTable, ScopedPageId};
 use crate::prefix_cache::ssd_cache::v2_store::{
     V2RestoreReport, V2SaveReport, V2Selector, V2Store,
 };
@@ -362,6 +362,95 @@ struct L1Entry {
     pages: Vec<PageBackingState>,
 }
 
+/// A spill that the store's writer has not reported back yet.
+struct PendingSpill {
+    compat: BareCompatSpec,
+    tokens: Vec<u32>,
+}
+
+/// The page table of a sequence, for the store to mark what it wrote. The sequence itself need not
+/// be at hand: nothing can be read from here, nor restored to it.
+struct PageMarks<'a> {
+    compat: BareCompatSpec,
+    pages: &'a mut PageMetaTable,
+}
+
+const ONLY_MARKS: &str = "only the page table of the NemoChonk sequence is here";
+
+impl HybridPageSource for PageMarks<'_> {
+    fn compat_spec(&self) -> BareCompatSpec {
+        self.compat.clone()
+    }
+
+    fn committed_tokens(&self) -> &[u32] {
+        &[]
+    }
+
+    fn full_page_count(&self) -> usize {
+        0
+    }
+
+    fn tail_kv_tokens(&self) -> u16 {
+        0
+    }
+
+    fn scoped_page_id(&self, _: usize) -> Result<ScopedPageId, String> {
+        Err(ONLY_MARKS.into())
+    }
+
+    fn page_meta_table(&self) -> &PageMetaTable {
+        self.pages
+    }
+
+    fn page_meta_table_mut(&mut self) -> &mut PageMetaTable {
+        self.pages
+    }
+
+    fn gather_full_page(&self, _: usize, _: ScopedPageId, _: &mut [u8]) -> Result<(), String> {
+        Err(ONLY_MARKS.into())
+    }
+
+    fn mutable_state_bytes(&self) -> usize {
+        0
+    }
+
+    fn gather_mutable_state(&self, _: &mut [u8]) -> Result<(), String> {
+        Err(ONLY_MARKS.into())
+    }
+
+    fn begin_restore(
+        &mut self,
+        _: &[u32],
+        _: usize,
+        _: u16,
+        _: Option<&SamplerWire>,
+    ) -> Result<Vec<ScopedPageId>, String> {
+        Err(ONLY_MARKS.into())
+    }
+
+    fn scatter_full_page(&mut self, _: usize, _: ScopedPageId, _: &[u8]) -> Result<(), String> {
+        Err(ONLY_MARKS.into())
+    }
+
+    fn scatter_mutable_state(&mut self, _: &[u8]) -> Result<(), String> {
+        Err(ONLY_MARKS.into())
+    }
+
+    fn finish_restore(&mut self) -> Result<(), String> {
+        Err(ONLY_MARKS.into())
+    }
+
+    fn abort_and_invalidate(&mut self) {}
+}
+
+/// Where the store has each full page of the first `tokens` tokens, by the table of the sequence.
+pub(crate) fn stored_pages(pages: &PageMetaTable, tokens: usize) -> Vec<PageBackingState> {
+    let backing = |slot| pages.backing(pages.current_id(slot as u32)?);
+    (0..tokens / NEMOCHONK_PAGE_TOKENS)
+        .map(|slot| backing(slot).unwrap_or(PageBackingState::Unbacked))
+        .collect()
+}
+
 /// L1 LRU prefix slots plus an optional `.bssd` v2 store.
 pub struct NemoChonkPrefixCache {
     entries: VecDeque<L1Entry>,
@@ -369,6 +458,8 @@ pub struct NemoChonkPrefixCache {
     used_bytes: usize,
     fingerprint: [u8; 32],
     l2: Option<V2Store>,
+    /// At most one, since only the table of its own sequence may be given to the store.
+    pending: Option<PendingSpill>,
     stats: NemoChonkCacheStats,
 }
 
@@ -384,6 +475,7 @@ impl NemoChonkPrefixCache {
             used_bytes: 0,
             fingerprint,
             l2,
+            pending: None,
             stats: NemoChonkCacheStats::default(),
         })
     }
@@ -606,6 +698,24 @@ impl NemoChonkPrefixCache {
         &mut self,
         adapter: &mut NemoChonkHybridAdapter<D>,
     ) -> Result<bool, String> {
+        if !self.spill_l2_async(adapter)? {
+            return Ok(false);
+        }
+        self.finish_spill(adapter.page_meta_table_mut())?;
+        Ok(true)
+    }
+
+    /// [`Self::spill_l2`] that copies the state to the host, leaves the writing to the store's
+    /// thread, and returns whether there is something to write. Until [`Self::poll_spill`] or
+    /// [`Self::finish_spill`] saw the end of it, the prefix cannot be found, the pages do not count
+    /// as stored, and no other spill can start.
+    pub fn spill_l2_async<D: NemoChonkStateDevice>(
+        &mut self,
+        adapter: &NemoChonkHybridAdapter<D>,
+    ) -> Result<bool, String> {
+        if self.pending.is_some() {
+            return Err("another NemoChonk L2 spill is not finished".into());
+        }
         let compat = adapter.compat_spec();
         if compat.model_fingerprint != self.fingerprint[..16] {
             return Err("NemoChonk L2 spill fingerprint mismatch".into());
@@ -626,12 +736,64 @@ impl NemoChonkPrefixCache {
         {
             return Ok(false);
         }
-        // The store marks the written pages in the table it is given, so it has to be this one.
-        store
-            .finish_lru_spills(adapter)
-            .map_err(|e| e.to_string())?;
-        self.stats.l2_saves += 1;
+        let tokens = tokens.to_vec();
+        self.pending = Some(PendingSpill { compat, tokens });
         Ok(true)
+    }
+
+    /// Whether a spill has not been seen to end.
+    pub fn spill_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Whether no spill is pending any more, without waiting for it. `pages` has to be the table
+    /// of the sequence that was spilled, as the store marks the written pages there.
+    ///
+    /// Looks through the files of the store, so do not call it all the time.
+    pub fn poll_spill(&mut self, pages: &mut PageMetaTable) -> Result<bool, String> {
+        self.drain_spill(pages, false)
+    }
+
+    /// [`Self::poll_spill`] that waits for the end. Then no spill is pending, even if it failed.
+    pub fn finish_spill(&mut self, pages: &mut PageMetaTable) -> Result<(), String> {
+        self.drain_spill(pages, true).map(|_| ())
+    }
+
+    fn drain_spill(&mut self, pages: &mut PageMetaTable, wait: bool) -> Result<bool, String> {
+        let (Some(pending), Some(store)) = (self.pending.take(), self.l2.as_mut()) else {
+            return Ok(true);
+        };
+        let mut marks = PageMarks {
+            compat: pending.compat.clone(),
+            pages,
+        };
+        let drained = if wait {
+            store.finish_lru_spills(&mut marks)
+        } else {
+            store.poll_lru_spills(&mut marks)
+        };
+        match drained {
+            Ok(0) if !wait => {
+                self.pending = Some(pending);
+                Ok(false)
+            }
+            Ok(_) => {
+                self.stats.l2_saves += 1;
+                // A snapshot taken meanwhile does not know yet where its pages are.
+                let same = |e: &&mut L1Entry| e.snapshot.tokens == pending.tokens;
+                if let Some(entry) = self.entries.iter_mut().find(same) {
+                    entry.pages = stored_pages(pages, pending.tokens.len());
+                }
+                Ok(true)
+            }
+            Err(e) => {
+                // The error need not be of the spill, which may still go on.
+                if !wait && store.stats().pending_spill_bytes > 0 {
+                    self.pending = Some(pending);
+                }
+                Err(e.to_string())
+            }
+        }
     }
 
     pub fn l2(&self) -> Option<&V2Store> {
@@ -649,7 +811,7 @@ pub fn snapshot_bytes_for(layout: &NemoChonkKvLayout, tokens: usize) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::nemochonk_kv::{tiny_nemochonk_json, NemoChonkKvLayout, NEMOCHONK_PAGE_TOKENS};
     use crate::nemochonk_v2::{
@@ -666,7 +828,7 @@ mod tests {
         NemoChonkKvLayout::from_config(&cfg(), 256, true).unwrap()
     }
 
-    fn device(fp: [u8; 32], tokens: usize, seed: u8) -> CpuNemoChonkDevice {
+    pub(crate) fn device(fp: [u8; 32], tokens: usize, seed: u8) -> CpuNemoChonkDevice {
         let mut device = CpuNemoChonkDevice::new(layout(), fp, true);
         if tokens > 0 {
             device.fill_prefix(tokens, seed);
@@ -865,10 +1027,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    struct TempStore(std::path::PathBuf);
+    pub(crate) struct TempStore(pub(crate) std::path::PathBuf);
 
     impl TempStore {
-        fn new(name: &str) -> Self {
+        pub(crate) fn new(name: &str) -> Self {
             let pid = std::process::id();
             let dir = std::env::temp_dir().join(format!("bare-nemochonk-{name}-{pid}"));
             let _ = std::fs::remove_dir_all(&dir);
@@ -876,7 +1038,7 @@ mod tests {
             Self(dir)
         }
 
-        fn open(&self) -> V2Store {
+        pub(crate) fn open(&self) -> V2Store {
             V2Store::open(&self.0).unwrap()
         }
     }
@@ -887,11 +1049,11 @@ mod tests {
         }
     }
 
-    fn pages() -> PageMetaTable {
+    pub(crate) fn pages() -> PageMetaTable {
         PageMetaTable::new(layout().max_seq_len.div_ceil(NEMOCHONK_PAGE_TOKENS))
     }
 
-    fn adapter<D: NemoChonkStateDevice>(
+    pub(crate) fn adapter<D: NemoChonkStateDevice>(
         device: D,
         tokens: &[u32],
         pages: PageMetaTable,
@@ -902,7 +1064,7 @@ mod tests {
 
     /// Moves `device` from `from` to `to` tokens as decoding does: new rows, and another
     /// recurrent state.
-    fn decode(device: &mut CpuNemoChonkDevice, from: usize, to: usize) {
+    pub(crate) fn decode(device: &mut CpuNemoChonkDevice, from: usize, to: usize) {
         device.commit_through(to).unwrap();
         for (plane, row) in layout().plane_row_bytes().into_iter().enumerate() {
             let rows = vec![0xd0 + plane as u8; (to - from) * row];
@@ -916,7 +1078,7 @@ mod tests {
         device.log.clear();
     }
 
-    fn fp() -> [u8; 32] {
+    pub(crate) fn fp() -> [u8; 32] {
         checkpoint_fingerprint(&cfg(), false, false, false, true)
     }
 
@@ -1152,5 +1314,42 @@ mod tests {
         cache.restore(0, &mut target).unwrap();
         assert_eq!(target.snapshot_gdp(), device(fp(), 8, 2).snapshot_gdp());
         assert_eq!(cache.used_bytes(), bytes);
+    }
+
+    #[test]
+    fn nemochonk_async_spill_counts_once_its_end_was_seen() {
+        let dir = TempStore::new("async-spill");
+        let tokens: Vec<u32> = (1..=200).collect();
+        let longer = [&tokens[..], &[7]].concat();
+        let mut cache = NemoChonkPrefixCache::new(1 << 24, fp(), Some(dir.open())).unwrap();
+        let mut turn = adapter(device(fp(), 200, 5), &tokens, pages());
+        let compat = turn.compat_spec();
+        assert!(!cache.spill_pending());
+        assert!(cache.spill_l2_async(&turn).unwrap());
+
+        // However fast the disk is, nothing shows before somebody looks.
+        assert!(cache.spill_pending());
+        assert_eq!(cache.best_l2_match(&longer, &compat), None);
+        assert_eq!(cache.stats().l2_saves, 0);
+        let unknown = stored_pages(turn.page_meta_table(), 200);
+        assert_eq!(unknown.len(), 200 / NEMOCHONK_PAGE_TOKENS);
+        assert!(unknown.iter().all(|p| *p == PageBackingState::Unbacked));
+        let other = adapter(device(fp(), 100, 1), &[9; 100], pages());
+        assert!(cache.spill_l2_async(&other).is_err(), "one at a time");
+        let snapshot = NemoChonkSnapshot::capture(turn.device(), &tokens, fp()).unwrap();
+        cache.put_with_pages(snapshot, unknown).unwrap();
+
+        while !cache.poll_spill(turn.page_meta_table_mut()).unwrap() {
+            assert!(cache.spill_pending());
+            std::thread::yield_now();
+        }
+        assert!(!cache.spill_pending());
+        assert_eq!(cache.best_l2_match(&longer, &compat).unwrap().tokens, 200);
+        assert_eq!(cache.stats().l2_saves, 1);
+        let known = stored_pages(turn.page_meta_table(), 200);
+        assert!(known.iter().all(|p| *p != PageBackingState::Unbacked));
+        assert_eq!(cache.pages(0), known, "the snapshot in RAM learns it too");
+        assert!(!cache.spill_l2_async(&turn).unwrap(), "it is there already");
+        assert!(!cache.spill_pending());
     }
 }

@@ -2367,7 +2367,7 @@ impl multilane::NemoChonkLaneRuntime for NemoChonkMultiLaneEngine {
         NemoChonkMultiLaneEngine::rewind_lane_to_prompt_boundary(self, lane, prompt)
     }
 
-    fn stored_prefixes(&self, prompt: &[u32]) -> Vec<(usize, NemoChonkPrefixSource)> {
+    fn stored_prefixes(&mut self, prompt: &[u32]) -> Vec<(usize, NemoChonkPrefixSource)> {
         NemoChonkMultiLaneEngine::stored_prefixes(self, prompt)
     }
 
@@ -2381,6 +2381,18 @@ impl multilane::NemoChonkLaneRuntime for NemoChonkMultiLaneEngine {
 
     fn persist_lane(&mut self, lane: usize, boundary: bool) -> Result<bool, String> {
         NemoChonkMultiLaneEngine::persist_lane(self, lane, boundary)
+    }
+
+    fn persist_lane_async(&mut self, lane: usize, boundary: bool) -> Result<bool, String> {
+        NemoChonkMultiLaneEngine::persist_lane_async(self, lane, boundary)
+    }
+
+    fn poll_pending_spills(&mut self) {
+        NemoChonkMultiLaneEngine::poll_pending_spills(self);
+    }
+
+    fn flush_pending_spills(&mut self) {
+        NemoChonkMultiLaneEngine::flush_pending_spills(self);
     }
 
     fn prefill_lane_chunk(

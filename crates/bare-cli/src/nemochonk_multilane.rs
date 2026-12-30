@@ -91,10 +91,14 @@ pub trait NemoChonkLaneRuntime: NemoChonkDrafterState + Send {
         lane: usize,
         prompt: &[u32],
     ) -> Result<Option<usize>, String>;
-    fn stored_prefixes(&self, prompt: &[u32]) -> Vec<(usize, NemoChonkPrefixSource)>;
+    fn stored_prefixes(&mut self, prompt: &[u32]) -> Vec<(usize, NemoChonkPrefixSource)>;
     fn restore_lane(&mut self, lane: usize, source: NemoChonkPrefixSource)
         -> Result<usize, String>;
     fn persist_lane(&mut self, lane: usize, boundary: bool) -> Result<bool, String>;
+    /// Like `persist_lane`, but does not wait for the disk.
+    fn persist_lane_async(&mut self, lane: usize, boundary: bool) -> Result<bool, String>;
+    fn poll_pending_spills(&mut self);
+    fn flush_pending_spills(&mut self);
     fn prefill_lane_chunk(
         &mut self,
         lane: usize,
@@ -295,6 +299,11 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         }
 
         loop {
+            if active.iter().any(Option::is_some) {
+                self.runtime.poll_pending_spills();
+            } else {
+                self.runtime.flush_pending_spills();
+            }
             loop {
                 self.admit_pending(&mut pending, &mut active, &mut scheduler, &mut request_seq);
                 let occupied = active.iter().filter(|slot| slot.is_some()).count();
@@ -356,6 +365,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
                 }
             }
         }
+        self.runtime.flush_pending_spills();
     }
 
     fn ingest_job<J: BatchJob>(
@@ -1088,10 +1098,13 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         work.job.finish(work.choice, Ok(finish_stats(&work, eos)));
         let _ = scheduler.release_lane(lane);
         // The client has its answer. Its next prompt may leave the reasoning out, and then
-        // continues this prompt only.
-        let saved = self
-            .runtime
-            .persist_lane(lane.0, work.output.has_reasoning());
+        // continues this prompt only. Other lanes do not wait until all is on disk.
+        let boundary = work.output.has_reasoning();
+        let saved = if scheduler.active_lanes() > 0 {
+            self.runtime.persist_lane_async(lane.0, boundary)
+        } else {
+            self.runtime.persist_lane(lane.0, boundary)
+        };
         work.job.record_post_turn_spill(saved.unwrap_or_else(|e| {
             eprintln!("NemoChonk lane {}: cannot save the turn: {e}", lane.0);
             false
@@ -1480,12 +1493,23 @@ mod tests {
     enum Call {
         Reset(usize),
         ReleaseDrafters,
-        Prefill { tokens: Vec<u32> },
-        Decode { lanes: Vec<usize> },
-        Spec { lane: usize },
+        Prefill {
+            tokens: Vec<u32>,
+        },
+        Decode {
+            lanes: Vec<usize>,
+        },
+        Spec {
+            lane: usize,
+        },
         Rewind(usize),
         Restore(usize, NemoChonkPrefixSource),
         Persist(usize, bool),
+        PersistAsync(usize, bool),
+        /// A poll that found the spill of this lane written.
+        Spilled(usize),
+        /// Waited for the spill of this lane.
+        Flush(usize),
     }
 
     /// Token sequences that outlive the runtime, as on an SSD.
@@ -1511,6 +1535,10 @@ mod tests {
         boundary: Vec<Option<Vec<u32>>>,
         l1: Option<Vec<Vec<u32>>>,
         ssd: Option<Ssd>,
+        /// The lane and sequences that are on their way to the SSD.
+        spilling: Option<(usize, Vec<Vec<u32>>)>,
+        /// How many polls the SSD needs for them.
+        spill_polls: usize,
         fail_restore: bool,
         /// Fails restores before they touch the lane.
         refuse_restore: bool,
@@ -1550,6 +1578,8 @@ mod tests {
                 boundary: vec![None; lanes],
                 l1: None,
                 ssd: None,
+                spilling: None,
+                spill_polls: 0,
                 fail_restore: false,
                 refuse_restore: false,
                 gpu_drafter: false,
@@ -1589,6 +1619,14 @@ mod tests {
                 ssd.push(tokens.to_vec());
             }
             new
+        }
+
+        fn end_spill(&mut self) -> Option<usize> {
+            let (lane, saved) = self.spilling.take()?;
+            for tokens in saved {
+                self.save(lane, &tokens);
+            }
+            Some(lane)
         }
 
         fn seed_resident(&mut self, lane: usize, tokens: Vec<u32>) {
@@ -1678,7 +1716,8 @@ mod tests {
             self.resident[lane] = boundary;
             Ok(Some(self.resident[lane].len()))
         }
-        fn stored_prefixes(&self, prompt: &[u32]) -> Vec<(usize, NemoChonkPrefixSource)> {
+        fn stored_prefixes(&mut self, prompt: &[u32]) -> Vec<(usize, NemoChonkPrefixSource)> {
+            self.flush_pending_spills();
             let best = |held: &[Vec<u32>]| {
                 let fits = held
                     .iter()
@@ -1730,12 +1769,33 @@ mod tests {
             Ok(self.resident[lane].len())
         }
         fn persist_lane(&mut self, lane: usize, boundary: bool) -> Result<bool, String> {
+            self.flush_pending_spills();
             self.log.push(Call::Persist(lane, boundary));
             let mut spilled = self.save(lane, &self.resident[lane].clone());
             if let Some(tokens) = self.boundary[lane].clone().filter(|_| boundary) {
                 spilled |= self.save(lane, &tokens);
             }
             Ok(spilled)
+        }
+        fn persist_lane_async(&mut self, lane: usize, boundary: bool) -> Result<bool, String> {
+            self.flush_pending_spills();
+            self.log.push(Call::PersistAsync(lane, boundary));
+            let mut saved = vec![self.resident[lane].clone()];
+            saved.extend(self.boundary[lane].clone().filter(|_| boundary));
+            self.spilling = self.ssd.is_some().then_some((lane, saved));
+            Ok(self.spilling.is_some())
+        }
+        fn poll_pending_spills(&mut self) {
+            if self.spilling.is_some() && self.spill_polls > 0 {
+                self.spill_polls -= 1;
+            } else if let Some(lane) = self.end_spill() {
+                self.log.push(Call::Spilled(lane));
+            }
+        }
+        fn flush_pending_spills(&mut self) {
+            if let Some(lane) = self.end_spill() {
+                self.log.push(Call::Flush(lane));
+            }
         }
         fn release_drafters(&mut self) {
             self.log.push(Call::ReleaseDrafters);
@@ -3122,5 +3182,119 @@ mod tests {
         assert_eq!(restores(backend.runtime()), [0]);
         assert_eq!(prefilled(backend.runtime()), next_prompt(&first));
         assert_eq!(backend.runtime().drafter_owner(), Some(0));
+    }
+
+    /// Where `call` is in the log, once.
+    fn at(runtime: &MockRuntime, call: Call) -> usize {
+        let log = &runtime.log;
+        let found: Vec<usize> = (0..log.len()).filter(|&i| log[i] == call).collect();
+        assert_eq!(found.len(), 1, "{call:?} in {log:?}");
+        found[0]
+    }
+
+    /// A short answer in lane 0 and a long one in lane 1, on an SSD that needs `polls` polls.
+    fn short_beside_long(polls: usize) -> (NemoChonkMultiLaneBackend<MockRuntime>, [TestJob; 2]) {
+        let mut backend = cached_backend(2, false, &Ssd::default());
+        backend.runtime_mut().spill_polls = polls;
+        let jobs = [
+            TestJob::generate(vec![20, 21], 3),
+            TestJob::generate(vec![24, 25], 24),
+        ];
+        (backend, jobs)
+    }
+
+    #[test]
+    fn nemochonk_multilane_other_lanes_decode_while_a_turn_is_spilled() {
+        let (mut backend, jobs) = short_beside_long(3);
+        drive(&mut backend, jobs.to_vec());
+        let runtime = backend.runtime();
+        let started = at(runtime, Call::PersistAsync(0, false));
+        let spilled = at(runtime, Call::Spilled(0));
+        let steps = &runtime.log[started + 1..spilled];
+        assert_eq!(steps.len(), 3, "one after each poll: {:?}", runtime.log);
+        assert!(steps.contains(&Call::Spec { lane: 1 }));
+        // The last turn has nobody to wait for it.
+        assert!(spilled < at(runtime, Call::Persist(1, false)));
+        assert!(!runtime.log.iter().any(|c| matches!(c, Call::Flush(_))));
+        for job in &jobs {
+            assert_eq!(*job.spilled.lock().unwrap(), Some(true));
+        }
+        assert_eq!(jobs[1].text().len(), 24);
+        let ssd = runtime.ssd.as_ref().unwrap().lock().unwrap();
+        assert_eq!(*ssd, runtime.resident);
+    }
+
+    #[test]
+    fn nemochonk_multilane_idle_lanes_leave_no_spill_behind() {
+        // The other lane finishes, or is cancelled, before the SSD is ready.
+        let (mut backend, jobs) = short_beside_long(usize::MAX);
+        drive(&mut backend, jobs.to_vec());
+        let runtime = backend.runtime();
+        assert!(at(runtime, Call::Flush(0)) < at(runtime, Call::Persist(1, false)));
+        assert_eq!(runtime.ssd.as_ref().unwrap().lock().unwrap().len(), 2);
+
+        let (mut backend, mut jobs) = short_beside_long(usize::MAX);
+        jobs[1].cancel_after_outputs = 8;
+        drive(&mut backend, jobs.to_vec());
+        let runtime = backend.runtime();
+        assert!(at(runtime, Call::PersistAsync(0, false)) < at(runtime, Call::Flush(0)));
+        assert_eq!(runtime.spilling, None);
+        let ssd = runtime.ssd.as_ref().unwrap().lock().unwrap();
+        assert_eq!(*ssd, [runtime.resident[0].clone()]);
+    }
+
+    /// A request that joins while a turn is on its way to the SSD finds it there.
+    #[test]
+    fn nemochonk_multilane_spill_ends_before_prefixes_are_looked_up() {
+        let mut backend = cached_backend(3, false, &Ssd::default());
+        backend.runtime_mut().spill_polls = usize::MAX;
+        backend.runtime_mut().script[0] = [THINK, 12, END_THINK, 18, 1].into();
+        let mut turn = TestJob::generate(FIRST.to_vec(), 32);
+        turn.params.is_chat = true;
+        let busy = TestJob::generate(vec![24, 25], 40);
+        let joined = TestJob::generate(STRIPPED.to_vec(), 2);
+        let mut queued = Some(joined.clone());
+        let mut next = |backend: &NemoChonkMultiLaneBackend<MockRuntime>, _| {
+            let spilling = backend.runtime().spilling.is_some();
+            queued.take_if(|_| spilling)
+        };
+        backend.drive(vec![turn, busy.clone()], &mut next);
+        let runtime = backend.runtime();
+        let started = at(runtime, Call::PersistAsync(0, true));
+        let flushed = runtime
+            .log
+            .iter()
+            .position(|c| *c == Call::Flush(0))
+            .unwrap();
+        let reused = |c: &Call| matches!(c, Call::Rewind(0) | Call::Restore(..));
+        let reused = runtime.log.iter().position(reused).unwrap();
+        assert!(started < flushed && flushed < reused, "{:?}", runtime.log);
+        assert_eq!(joined.stats().cached_tokens, FIRST.len());
+        assert_eq!(busy.text().len(), 40);
+    }
+
+    /// The sampler of a lane refers to nothing that moves with the lane or goes before it.
+    #[test]
+    fn nemochonk_multilane_sampler_survives_moves_and_the_codec() {
+        let tokenizer = tiny_tokenizer();
+        let vocab = tokenizer.vocab_size();
+        let vocabulary = Arc::new(TokenVocabulary::from_tekken(&tokenizer).unwrap());
+        let constraints = constraints_for(&ResponseFormat::JsonObject)
+            .unwrap()
+            .unwrap();
+        let sampling = SamplingParams::default();
+        let held = Arc::downgrade(&vocabulary);
+        let sampler = LaneSampler::new(vocabulary, constraints, &sampling, &[4], false).unwrap();
+        let rules = Arc::downgrade(&sampler._constraints);
+        // To the heap, and from there to other places.
+        let mut lanes: Vec<Option<LaneSampler>> = vec![None, Some(*Box::new(sampler))];
+        lanes.reserve(64);
+        lanes.swap(0, 1);
+        let mut sampler = lanes[0].take().unwrap();
+        let token = sampler.next(&vec![0.0; vocab], vocab, &sampling).unwrap();
+        assert!(!sampler.accept(token).unwrap());
+        assert_eq!((held.strong_count(), rules.strong_count()), (1, 1));
+        drop(sampler);
+        assert_eq!((held.strong_count(), rules.strong_count()), (0, 0));
     }
 }
