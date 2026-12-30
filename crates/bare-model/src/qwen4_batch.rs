@@ -174,6 +174,11 @@ impl BudgetedKvSlabs {
         Ok(this)
     }
 
+    /// Commits denied by the budget these slabs are charged to.
+    pub(crate) fn denied_total(&self) -> u64 {
+        crate::kv_slab::vmm_denied_count(Some(self.charge.tracker.as_ref()))
+    }
+
     /// Commits `needed[i]` bytes of slab `i`, for every slab or for none. New memory is
     /// zeroed on `stream`, so other users must wait for it.
     pub(crate) fn ensure_each(
@@ -507,6 +512,11 @@ impl Qwen4PagedKvPool {
     /// Reserved and committed bytes of the K and V slabs.
     pub fn vmm_stats(&self) -> VmmSlabStats {
         self.kv_slabs.stats()
+    }
+
+    /// Denied VMM commits for the K and V slabs.
+    pub fn vmm_denied_total(&self) -> u64 {
+        self.kv_slabs.denied_total()
     }
 
     pub fn backing_mode(&self) -> VmmBackingMode {
@@ -1182,6 +1192,9 @@ pub trait Qwen4ServingLane: BareModelEngine + Send {
     fn vmm_stats(&self) -> Option<VmmSlabStats> {
         None
     }
+    fn vmm_denied_total(&self) -> u64 {
+        0
+    }
 }
 
 pub struct ServingDraft {
@@ -1610,6 +1623,17 @@ impl Qwen4ServingBackend {
         self.lanes
             .iter()
             .find_map(|l| l.try_lock().ok()?.lane.vmm_stats())
+    }
+
+    /// Denied VMM commits of the pool that [`Self::vmm_stats`] reports.
+    pub fn vmm_denied_total(&self) -> u64 {
+        self.lanes
+            .iter()
+            .find_map(|l| {
+                let slot = l.try_lock().ok()?;
+                slot.lane.vmm_stats().map(|_| slot.lane.vmm_denied_total())
+            })
+            .unwrap_or(0)
     }
 
     pub fn count_tokens(&self, request: &Qwen4ServeRequest<'_>) -> Result<usize, String> {
@@ -3223,6 +3247,10 @@ impl<E: Qwen4PagedEngine> Qwen4ServingLane for Qwen4PagedLane<E> {
 
     fn vmm_stats(&self) -> Option<VmmSlabStats> {
         self.pool.lock().ok().map(|p| p.vmm_stats())
+    }
+
+    fn vmm_denied_total(&self) -> u64 {
+        self.pool.lock().map_or(0, |p| p.vmm_denied_total())
     }
 }
 
@@ -5059,6 +5087,7 @@ mod tests {
     }
 
     struct VmmStatsLane {
+        denied: u64,
         stats: VmmSlabStats,
         logits: Vec<f32>,
     }
@@ -5103,6 +5132,9 @@ mod tests {
         fn vmm_stats(&self) -> Option<VmmSlabStats> {
             Some(self.stats)
         }
+        fn vmm_denied_total(&self) -> u64 {
+            self.denied
+        }
     }
 
     #[test]
@@ -5124,10 +5156,12 @@ mod tests {
         let backend = Qwen4ServingBackend::from_factory(&dir.0, 2, None, |index| {
             Ok(Box::new(VmmStatsLane {
                 stats: if index == 0 { lane0 } else { lane1 },
+                denied: if index == 0 { 3 } else { 9 },
                 logits: vec![f32::NEG_INFINITY; 248_320],
             }))
         })
         .unwrap();
         assert_eq!(backend.vmm_stats(), Some(lane0));
+        assert_eq!(backend.vmm_denied_total(), 3);
     }
 }

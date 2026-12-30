@@ -3543,6 +3543,10 @@ impl Qwen4Backend for CudaQwen4Backend {
         self.kv.as_ref().map(|kv| kv.borrow().slabs.stats())
     }
 
+    fn vmm_denied_total(&self) -> u64 {
+        CudaQwen4Backend::vmm_denied_total(self)
+    }
+
     fn restored(&mut self, pos: usize) -> Result<(), String> {
         if pos > self.max_seq_len {
             return Err("restored Qwen4 position exceeds max_seq_len".into());

@@ -200,6 +200,10 @@ pub trait Qwen4Backend: Send {
     fn vmm_stats(&self) -> Option<bare_cuda::vmm::VmmSlabStats> {
         None
     }
+    /// Commits denied by the budget of those slabs.
+    fn vmm_denied_total(&self) -> u64 {
+        0
+    }
     /// The state behind [`Self::state_view`] was overwritten with a sequence of `pos` tokens.
     fn restored(&mut self, _pos: usize) -> Result<(), String> {
         Err("Qwen4 backend cannot restore device state".into())
@@ -740,6 +744,11 @@ impl Qwen4Engine {
     /// See [`Qwen4Backend::vmm_stats`].
     pub fn vmm_stats(&self) -> Option<bare_cuda::vmm::VmmSlabStats> {
         self.backend.vmm_stats()
+    }
+
+    /// See [`Qwen4Backend::vmm_denied_total`].
+    pub fn vmm_denied_total(&self) -> u64 {
+        self.backend.vmm_denied_total()
     }
 
     /// Adopts a state written through [`Self::state_view`] (L1 snapshot or `.bssd` L2)
@@ -3345,6 +3354,9 @@ impl crate::qwen4_batch::Qwen4ServingLane for CudaPagedQwen4Lane {
     }
     fn vmm_stats(&self) -> Option<bare_cuda::vmm::VmmSlabStats> {
         self.lane().vmm_stats()
+    }
+    fn vmm_denied_total(&self) -> u64 {
+        self.lane().vmm_denied_total()
     }
 }
 

@@ -3808,7 +3808,7 @@ impl InferenceBackend for BareBackend {
             reserved_virtual_bytes: s.reserved_bytes as u64,
             committed_physical_bytes: s.committed_bytes as u64,
             peak_committed_bytes: s.peak_committed_bytes as u64,
-            denied_total: 0,
+            denied_total: self.engine.vmm_denied_total(),
         })
     }
 
@@ -4339,6 +4339,11 @@ struct QwenServingBackend {
 }
 
 impl InferenceBackend for QwenServingBackend {
+    /// Qwen3-MoE has no tool-call parser.
+    fn supports_tools() -> bool {
+        false
+    }
+
     fn after_turn(&mut self) -> bool {
         self.q.after_turn()
     }
@@ -4386,7 +4391,7 @@ impl InferenceBackend for QwenServingBackend {
             reserved_virtual_bytes: s.reserved_bytes as u64,
             committed_physical_bytes: s.committed_bytes as u64,
             peak_committed_bytes: s.peak_committed_bytes as u64,
-            denied_total: 0,
+            denied_total: self.q.engine.vmm_denied_total(),
         })
     }
 

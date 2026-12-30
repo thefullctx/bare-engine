@@ -2842,7 +2842,9 @@ impl InferenceBackend for Qwen4ServeBackend {
 
     fn vmm_stats(&self) -> Option<bare_server::VmmMetricsSnapshot> {
         let rt = self.rt.lock().unwrap_or_else(|e| e.into_inner());
-        rt.engine.vmm_stats().map(|stats| vmm_metrics_snapshot(stats, 0))
+        rt.engine
+            .vmm_stats()
+            .map(|stats| vmm_metrics_snapshot(stats, rt.engine.vmm_denied_total()))
     }
 
     fn after_turn(&mut self) -> bool {
@@ -3224,7 +3226,9 @@ impl BatchInferenceBackend for Qwen4MultiLaneServeBackend {
     }
 
     fn vmm_stats(&self) -> Option<bare_server::VmmMetricsSnapshot> {
-        self.inner.vmm_stats().map(|stats| vmm_metrics_snapshot(stats, 0))
+        self.inner
+            .vmm_stats()
+            .map(|stats| vmm_metrics_snapshot(stats, self.inner.vmm_denied_total()))
     }
 
     fn run_batch(&mut self, jobs: Vec<BatchRequest>) {

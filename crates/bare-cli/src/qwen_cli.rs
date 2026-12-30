@@ -1186,6 +1186,11 @@ impl LoadedQwen {
 }
 
 impl InferenceBackend for QwenBackend {
+    /// Qwen3-MoE has no tool-call parser.
+    fn supports_tools() -> bool {
+        false
+    }
+
     fn after_turn(&mut self) -> bool {
         self.q.after_turn()
     }
@@ -1233,7 +1238,7 @@ impl InferenceBackend for QwenBackend {
             reserved_virtual_bytes: s.reserved_bytes as u64,
             committed_physical_bytes: s.committed_bytes as u64,
             peak_committed_bytes: s.peak_committed_bytes as u64,
-            denied_total: 0,
+            denied_total: self.q.engine.vmm_denied_total(),
         })
     }
 
@@ -2023,6 +2028,9 @@ mod tests {
 
     #[test]
     fn qwen3_rejects_tools_and_non_none_tool_choice() {
+        assert!(!<QwenBackend as InferenceBackend>::supports_tools());
+        assert!(!<crate::QwenServingBackend as InferenceBackend>::supports_tools());
+
         let mut params = GenerateParams::default();
         assert!(reject_qwen3_tools(&params).is_ok());
         params.tool_choice = Some(serde_json::json!("none"));
