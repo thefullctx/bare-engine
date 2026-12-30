@@ -5,7 +5,7 @@ use std::net::{IpAddr, TcpListener, TcpStream};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -35,6 +35,8 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 pub const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 32;
 const MAX_REJECTION_DRAINS: usize = 64;
+/// Pause after a failed `accept`.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 /// Longest accepted request line (method, target, version).
 pub const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024;
 /// Most header lines accepted in one request.
@@ -504,7 +506,8 @@ impl GenerateParams {
             "none"
         } else if self.reasoning_effort <= 0.35 {
             "low"
-        } else if self.reasoning_effort <= 0.85 {
+        } else if self.reasoning_effort <= 0.92 {
+            // Includes the named level "high", which is 0.9.
             "high"
         } else {
             "max"
@@ -863,6 +866,9 @@ pub trait InferenceBackend {
     /// completion SSE finish/usage frames. Existing backends retain their wire format.
     fn strict_text_api() -> bool where Self: Sized { false }
 
+    /// Whether this backend can call tools. Requests with tools get a 400 otherwise.
+    fn supports_tools() -> bool where Self: Sized { true }
+
     /// A template-specific default, used only when the caller omits thinking settings.
     fn default_reasoning_effort() -> Option<f32> where Self: Sized { None }
 
@@ -1137,10 +1143,50 @@ impl Streaming {
     }
 }
 
-fn unsupported_options(mut extra: ExtraOptions) -> Vec<String> {
-    // The listener has a single served model.
-    extra.remove("model");
-    extra.into_keys().collect()
+/// OpenAI fields that change nothing about a stateless, local generation.
+const IGNORED_OPTIONS: [&str; 8] = [
+    "model", // the caller has already read it
+    "metadata",
+    "prompt_cache_key",
+    "prompt_cache_retention",
+    "safety_identifier",
+    "service_tier",
+    "store",
+    "user",
+];
+
+/// The names of the options that ask for something this server does not do. Clients also send
+/// options that they do not use, set to `null` or to the default.
+fn unsupported_options(extra: ExtraOptions) -> Vec<String> {
+    let is_default = |key: &str, value: &Value| match key {
+        "frequency_penalty" | "top_logprobs" => value.as_f64() == Some(0.0),
+        "logprobs" | "echo" => *value == false,
+        "parallel_tool_calls" => *value == true,
+        "best_of" => *value == 1,
+        "logit_bias" => value.as_object().is_some_and(serde_json::Map::is_empty),
+        "modalities" => *value == json!(["text"]),
+        _ => false,
+    };
+    extra
+        .into_iter()
+        .filter(|(key, value)| {
+            !value.is_null() && !IGNORED_OPTIONS.contains(&key.as_str()) && !is_default(key, value)
+        })
+        .map(|(key, _)| key)
+        .collect()
+}
+
+/// Rejects what the backend would otherwise silently leave out.
+fn reject_unsupported<B: BatchInferenceBackend>(params: &GenerateParams) -> Result<(), String> {
+    if !params.unsupported_options.is_empty() {
+        return Err(format!("unsupported request options: {}", params.unsupported_options.join(", ")));
+    }
+    let has_tools = params.tools.as_ref().is_some_and(|tools| !tools.is_empty());
+    let chooses = params.tool_choice.as_ref().is_some_and(|choice| !choice.is_null() && choice != "none");
+    if !B::supports_tools() && (has_tools || chooses) {
+        return Err("this model does not support tools; remove tools and tool_choice".into());
+    }
+    Ok(())
 }
 
 fn enabled_by_default() -> bool {
@@ -1319,7 +1365,7 @@ fn parse_chat_request_with_defaults<B: BatchInferenceBackend>(
         B::validate_response_format(&parsed.response_format)
             .map_err(|e| format!("invalid response_format: {e}"))?;
     }
-    let (_, prompt, image_urls) = extract_chat_multimodal(&parsed.messages).unwrap_or_default();
+    let (_, prompt, image_urls) = extract_chat_multimodal(&parsed.messages)?;
     let streaming = Streaming::openai(parsed.stream, &mut parsed.extra);
     Ok((
         GenerateParams {
@@ -1487,22 +1533,29 @@ fn parse_effort(val: Option<&Value>) -> Result<f32, String> {
             "medium" => Ok(0.7),
             "high" => Ok(0.9),
             "xhigh" | "max" => Ok(0.99),
-            other => Err(format!("unknown reasoning_effort: {other}")),
+            other => match other.parse() {
+                Ok(num) => numeric_effort(num),
+                Err(_) => Err(format!("unknown reasoning_effort: {other}")),
+            },
         };
     }
     if let Some(num) = v.as_f64() {
-        if !(0.0..=0.99).contains(&num) {
-            return Err(format!("reasoning_effort must be in [0.0, 0.99], got {num}"));
-        }
-        let effort = num as f32;
-        // Keep a positive request enabled even if the legacy f32 would underflow.
-        return Ok(if num > 0.0 && effort == 0.0 {
-            f32::from_bits(1)
-        } else {
-            effort
-        });
+        return numeric_effort(num);
     }
     Err(format!("invalid reasoning_effort: {v}"))
+}
+
+fn numeric_effort(num: f64) -> Result<f32, String> {
+    if !(0.0..=0.99).contains(&num) {
+        return Err(format!("reasoning_effort must be in [0.0, 0.99], got {num}"));
+    }
+    let effort = num as f32;
+    // Keep a positive request enabled even if the legacy f32 would underflow.
+    Ok(if num > 0.0 && effort == 0.0 {
+        f32::from_bits(1)
+    } else {
+        effort
+    })
 }
 
 fn extract_content_parts(val: &Value, images: &mut Vec<String>) -> String {
@@ -2036,6 +2089,10 @@ fn write_cors_preflight(stream: &mut TcpStream) {
     let _ = stream.flush();
 }
 
+fn unix_seconds() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs())
+}
+
 pub fn format_sse_data(payload: &str) -> String {
     format!("data: {payload}\n\n")
 }
@@ -2229,7 +2286,24 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
     let peers = Arc::new(Mutex::new(HashMap::new()));
     let drains = Arc::new(AtomicUsize::new(0));
     let cors = response_header_block(&config);
-    for stream in connections.into_iter().flatten() {
+    let mut accept_errors = 0u64;
+    for stream in connections {
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(error) => {
+                // Errors such as EMFILE last until a connection closes. Do not spin meanwhile,
+                // and do not fill the log.
+                if accept_errors.is_multiple_of(200) {
+                    eprintln!("bare-server: cannot accept a connection: {error}");
+                }
+                accept_errors += 1;
+                std::thread::sleep(ACCEPT_BACKOFF);
+                continue;
+            }
+        };
+        accept_errors = 0;
+        // Tokens are small writes. Do not let them wait for an acknowledgement.
+        let _ = stream.set_nodelay(true);
         let Some(slot) = ConnectionSlot::acquire(&active, config.max_connections) else {
             reject_connection(stream, &drains, &cors, "connection limit reached");
             continue;
@@ -2626,6 +2700,7 @@ fn handle_connection<B: BatchInferenceBackend>(
     let streamed: bool;
 
     let Some(slot) = queue.try_reserve() else {
+        set_keep_alive(false); // returning closes the connection
         // Admission now precedes parsing, so no BatchRequest exists to record the rejection.
         if !matches!(route, PostRoute::Messages { count_only: true }) {
             metrics.monitor.request(1, Arc::default()).reject();
@@ -2642,11 +2717,13 @@ fn handle_connection<B: BatchInferenceBackend>(
             let (mut parsed, max_tokens, sampling) = match parse_completion_request(&body, &config.sampling_defaults) {
                 Ok(v) => v,
                 Err(e) => {
+                    set_keep_alive(false);
                     write_openai_error(&mut stream, "400 Bad Request", "invalid_request_error", &e);
                     return;
                 }
             };
             if let Err(e) = validate_choices(parsed.n, parsed.stream, sampling.temperature) {
+                set_keep_alive(false);
                 write_openai_error(&mut stream, "400 Bad Request", "invalid_request_error", &e);
                 return;
             }
@@ -2657,14 +2734,18 @@ fn handle_connection<B: BatchInferenceBackend>(
             let stop = match parse_stop_sequences(parsed.stop, B::strict_text_api()) {
                 Ok(stop) => stop,
                 Err(e) => {
+                    set_keep_alive(false);
                     write_openai_error(&mut stream, "400 Bad Request", "invalid_request_error", &e);
                     return;
                 }
             };
+            // Legacy backends have always ignored the chat-only name on this route.
+            let alias = parsed.extra.remove("max_completion_tokens");
             let max_tokens = if B::strict_text_api() {
-                match completion_budget(parsed.max_tokens.as_ref(), parsed.extra.remove("max_completion_tokens").as_ref()) {
+                match completion_budget(parsed.max_tokens.as_ref(), alias.as_ref()) {
                 Ok(n) => n,
                 Err(e) => {
+                    set_keep_alive(false);
                     write_openai_error(&mut stream, "400 Bad Request", "invalid_request_error", &e);
                     return;
                 }
@@ -2729,6 +2810,7 @@ fn handle_connection<B: BatchInferenceBackend>(
             let (params, streaming, wire) = match parsed {
                 Ok(v) => v,
                 Err(e) => {
+                    set_keep_alive(false);
                     write_json_response(
                         &mut stream,
                         "400 Bad Request",
@@ -2814,6 +2896,7 @@ fn handle_connection<B: BatchInferenceBackend>(
                 }) {
                 Ok(parsed) => parsed,
                 Err(error) => {
+                    set_keep_alive(false);
                     write_json_response(
                         &mut stream, "400 Bad Request",
                         &anthropic::error("invalid_request_error", &error).to_string(),
@@ -2893,6 +2976,7 @@ fn preflight_model(
     match catalog.resolve(params.requested_model.as_deref()) {
         Ok(model) => Some(model),
         Err(e) => {
+            set_keep_alive(false); // the caller closes the connection
             write_model_not_found(stream, protocol, &e);
             None
         }
@@ -2921,15 +3005,16 @@ fn deliver<B: BatchInferenceBackend>(
     } else {
         refusal_guard::Action::Continue
     };
-    // Strict text templates require leading system messages and may cache
-    // prompt IDs during validation. Ordered backends append to the wire below.
-    let prepend = B::strict_text_api() && wire.is_none();
+    // Strict text templates only take leading system messages and may cache prompt IDs
+    // during validation, so the reminder joins the last turn before that. Others get
+    // a system message at the end, and ordered backends also append it to the wire below.
+    let inline = B::strict_text_api() && wire.is_none();
     if let refusal_guard::Action::Nudge(reminder) = &guard {
-        if prepend {
-            params.messages.insert(0, json!({"role":"system","content":reminder}));
+        if inline {
+            refusal_guard::insert_reminder(&mut params.messages, reminder);
         }
     }
-    if let Err(message) = validate(&mut params) {
+    if let Err(message) = reject_unsupported::<B>(&params).and_then(|()| validate(&mut params)) {
         if protocol.openai_errors() {
             write_openai_error(stream, "400 Bad Request", "invalid_request_error", &message);
         } else {
@@ -2941,7 +3026,7 @@ fn deliver<B: BatchInferenceBackend>(
         refusal_guard::Action::Continue => None,
         refusal_guard::Action::Nudge(reminder) => {
             metrics.record_refusal_guard(false);
-            if !prepend {
+            if !inline {
                 let message = json!({"role":"system","content":reminder});
                 if let Some(wire) = &mut wire {
                     wire.append_message(&message);
@@ -3032,6 +3117,7 @@ fn handle_generation(
     static NEXT_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let ordinal = NEXT_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let id = format!("{}-{ordinal}", if is_chat { "bare-chat" } else { "bare-cmpl" });
+    let created = unix_seconds();
     if streaming.enabled {
         let hdr = format!(
             "HTTP/1.1 200 OK\r\n{}Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
@@ -3042,6 +3128,8 @@ fn handle_generation(
         }
         let mut aborted = false;
         let mut has_tools = false;
+        // Only the first delta names the role.
+        let mut role_sent = false;
         // Live reasoning count, attached to the next chat delta so a client sees
         // the final count no later than the first content after the thinking block.
         let mut reasoning_tokens: Option<usize> = None;
@@ -3080,9 +3168,13 @@ fn handle_generation(
                 if let Some(count) = reasoning_tokens.take() {
                     delta["reasoning_tokens"] = json!(count);
                 }
+                if !std::mem::replace(&mut role_sent, true) {
+                    delta["role"] = json!("assistant");
+                }
                 json!({
                     "id": id,
                     "object": "chat.completion.chunk",
+                    "created": created,
                     "model": model.get(),
                     "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
                 })
@@ -3100,6 +3192,7 @@ fn handle_generation(
                 json!({
                     "id": id,
                     "object": "text_completion",
+                    "created": created,
                     "model": model.get(),
                     "choices": [{"index": 0, "text": txt, "finish_reason": null}]
                 })
@@ -3125,12 +3218,13 @@ fn handle_generation(
                         json!({"error": {"message": e, "type": "server_error"}})
                     }
                     .to_string();
-                    let _ = stream.write_all(format_sse_data(&payload).as_bytes());
-                    let _ = stream.write_all(format_sse_data("[DONE]").as_bytes());
+                    let end = format_sse_data(&payload) + &format_sse_data("[DONE]");
+                    let _ = stream.write_all(end.as_bytes());
                     let _ = stream.flush();
                     return;
                 }
             };
+            let mut end = String::new();
             if is_chat || completion_summary || streaming.include_usage.is_some() {
                 let finish = if has_tools {
                     "tool_calls"
@@ -3148,23 +3242,23 @@ fn handle_generation(
                 add_reasoning_tokens(&mut usage, stats.reasoning_tokens);
                 add_generation_metrics(&mut usage, &stats, energy.as_ref());
                 let (object, choice) = if is_chat {
-                    ("chat.completion.chunk", json!({"index":0,"delta":{},"finish_reason":finish}))
+                    ("chat.completion.chunk", json!({"index":0,"delta":if role_sent { json!({}) } else { json!({"role":"assistant"}) },"finish_reason":finish}))
                 } else {
                     ("text_completion", json!({"index":0,"text":"","finish_reason":finish}))
                 };
-                let mut end_payload = json!({"id":id,"object":object,"model":model.get(),"choices":[choice]});
+                let mut end_payload = json!({"id":id,"object":object,"created":created,"model":model.get(),"choices":[choice]});
                 if streaming.include_usage == Some(true) {
                     end_payload["usage"] = Value::Null;
-                    let _ = stream.write_all(format_sse_data(&end_payload.to_string()).as_bytes());
+                    end.push_str(&format_sse_data(&end_payload.to_string()));
                     end_payload["choices"] = json!([]);
                 }
                 if streaming.include_usage != Some(false) {
                     end_payload["usage"] = usage;
                 }
-                let _ = stream.write_all(format_sse_data(&end_payload.to_string()).as_bytes());
+                end.push_str(&format_sse_data(&end_payload.to_string()));
             }
-            let done = format_sse_data("[DONE]");
-            let _ = stream.write_all(done.as_bytes());
+            end.push_str(&format_sse_data("[DONE]"));
+            let _ = stream.write_all(end.as_bytes());
             let _ = stream.flush();
         }
     } else {
@@ -3264,7 +3358,7 @@ fn handle_generation(
             usage["solospec"] = json!(counts);
         }
         let body = json!({"id":id,"object":if is_chat { "chat.completion" } else { "text_completion" },
-            "model":model.get(),"choices":output,"usage":usage});
+            "created":created,"model":model.get(),"choices":output,"usage":usage});
         timing.set_header();
         write_json_response(stream, "200 OK", &body.to_string());
     }
@@ -3468,9 +3562,10 @@ mod tests {
                     &RequestPolicy::from_backend(&StructuredFixture { fail: false }),
                 );
             });
-            let scheduler::Work::Generate(_slot, job) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            let scheduler::Work::Generate(queued) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
                 panic!("expected generation");
             };
+            let job = queued.take().unwrap();
             let retain_prompt = job.params.retain_prompt;
             drop(job);
             handler.join().unwrap();
@@ -3573,6 +3668,183 @@ mod tests {
         }
     }
 
+    /// Counts the requests that reach it, and cannot call tools.
+    struct Toolless(Arc<AtomicUsize>);
+
+    impl InferenceBackend for Toolless {
+        fn supports_tools() -> bool { false }
+        fn model_id(&self) -> &str { "toolless" }
+        fn count_tokens(&mut self, params: &GenerateParams) -> Result<usize, String> {
+            Echo.count_tokens(params)
+        }
+        fn generate_stream(&mut self, params: &GenerateParams, event: &mut dyn FnMut(StreamEvent) -> bool) -> Result<GenerateStats, String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Echo.generate_stream(params, event)
+        }
+    }
+
+    #[test]
+    fn unsupported_options_are_http_400_and_harmless_ones_pass() {
+        let user = json!([{"role":"user","content":"hi"}]);
+        let chat = |extra: Value| {
+            let mut body = json!({"messages":user});
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            ("/v1/chat/completions", body)
+        };
+        let anthropic = |extra: Value| {
+            let mut body = json!({"model":"echo","max_tokens":4,"messages":user});
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            ("/v1/messages", body)
+        };
+        for ((path, body), option) in [
+            (chat(json!({"frequency_penalty":0.5})), "frequency_penalty"),
+            (chat(json!({"logprobs":true})), "logprobs"),
+            (chat(json!({"parallel_tool_calls":false})), "parallel_tool_calls"),
+            (chat(json!({"stream":true,"logit_bias":{"5":1}})), "logit_bias"),
+            (("/v1/completions", json!({"prompt":"hi","suffix":"x"})), "suffix"),
+            (("/v1/responses", json!({"input":"hi","top_logprobs":3})), "top_logprobs"),
+            (anthropic(json!({"top_k":5})), "top_k"),
+            (anthropic(json!({"stream":true,"mcp_servers":[{}]})), "mcp_servers"),
+        ] {
+            let reply = wire_response(path, body, Echo);
+            assert!(reply.starts_with("HTTP/1.1 400") && reply.contains(option), "{reply}");
+            assert!(reply.contains("invalid_request_error"), "{reply}");
+        }
+        for (path, body) in [
+            chat(json!({"model":null,"user":"u","metadata":{"a":"b"},"store":false,"service_tier":"auto",
+                "frequency_penalty":0,"logprobs":false,"top_logprobs":null,"logit_bias":{},"parallel_tool_calls":true})),
+            ("/v1/completions", json!({"prompt":"hi","best_of":1,"echo":false,"suffix":null,"user":"u"})),
+            anthropic(json!({"service_tier":"auto","context_management":{"edits":[]},"mcp_servers":null})),
+        ] {
+            let reply = wire_response(path, body, Echo);
+            assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        }
+    }
+
+    #[test]
+    fn backends_without_tools_reject_them() {
+        let tool = json!({"type":"function","function":{"name":"f","parameters":{"type":"object"}}});
+        let user = json!([{"role":"user","content":"hi"}]);
+        let ran = Arc::new(AtomicUsize::new(0));
+        for (path, body, ok) in [
+            ("/v1/chat/completions", json!({"messages":user,"tools":[tool]}), false),
+            ("/v1/chat/completions", json!({"messages":user,"tool_choice":"required"}), false),
+            ("/v1/chat/completions", json!({"messages":user,"tools":[],"tool_choice":"none"}), true),
+            ("/v1/chat/completions", json!({"messages":user,"tools":null,"tool_choice":null}), true),
+            ("/v1/responses", json!({"input":"hi","tools":[{"type":"function","name":"f","parameters":{"type":"object"}}]}), false),
+            ("/v1/messages", json!({"model":"toolless","max_tokens":4,"messages":user,
+                "tools":[{"name":"f","input_schema":{"type":"object"}}]}), false),
+        ] {
+            let before = ran.load(Ordering::Relaxed);
+            let reply = wire_response(path, body.clone(), Toolless(ran.clone()));
+            assert_eq!(reply.starts_with("HTTP/1.1 200"), ok, "{reply}");
+            assert_eq!(reply.starts_with("HTTP/1.1 400") && reply.contains("does not support tools"), !ok, "{reply}");
+            assert_eq!(ran.load(Ordering::Relaxed) - before, usize::from(ok), "{body}");
+        }
+        let reply = wire_response("/v1/chat/completions", json!({"messages":user,"tools":[tool]}), Echo);
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    }
+
+    #[test]
+    fn chat_needs_a_user_or_tool_message() {
+        for messages in [
+            json!([{"role":"system","content":"Be brief."}]),
+            json!([{"role":"assistant","content":"The planet is"}]),
+        ] {
+            let reply = wire_response("/v1/chat/completions", json!({"messages":messages}), Echo);
+            assert!(reply.starts_with("HTTP/1.1 400") && reply.contains("no user message"), "{reply}");
+        }
+    }
+
+    #[test]
+    fn openai_replies_have_a_creation_time_and_streams_name_the_role_once() {
+        let before = unix_seconds();
+        let created = |v: &Value| {
+            let created = v["created"].as_u64().expect("created");
+            assert!((before..=unix_seconds()).contains(&created), "{v}");
+            created
+        };
+        let user = json!([{"role":"user","content":"hi"}]);
+        let paths = [
+            ("/v1/chat/completions", json!({"messages":user})),
+            ("/v1/completions", json!({"prompt":"hi"})),
+        ];
+        for (path, mut body) in paths {
+            let reply = wire_response(path, body.clone(), Echo);
+            created(&serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap());
+            body["stream"] = json!(true);
+            body["stream_options"] = json!({"include_usage":true});
+            let chunks = sse_chunks(&wire_response(path, body, Echo));
+            assert_eq!(chunks.len(), 3);
+            assert!(chunks.iter().all(|chunk| created(chunk) == created(&chunks[0])));
+            if path == "/v1/chat/completions" {
+                assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
+                assert_eq!(chunks[1]["choices"][0]["delta"], json!({}));
+            }
+        }
+        // A reply without any text still names it.
+        struct Silent;
+        impl InferenceBackend for Silent {
+            fn model_id(&self) -> &str { "silent" }
+            fn generate_stream(&mut self, _: &GenerateParams, _: &mut dyn FnMut(StreamEvent) -> bool) -> Result<GenerateStats, String> {
+                Ok(GenerateStats::default())
+            }
+        }
+        let chunks = sse_chunks(&wire_response("/v1/chat/completions", json!({"messages":user,"stream":true}), Silent));
+        assert_eq!(chunks[0]["choices"][0]["delta"], json!({"role":"assistant"}));
+    }
+
+    #[test]
+    fn early_errors_announce_that_the_connection_closes() {
+        let user = json!([{"role":"user","content":"hi"}]);
+        // The server keeps a connection only if it says so.
+        let check = |path: &str, body: Value, slots: usize, status: &str| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let (socket, _) = listener.accept().unwrap();
+            let body = body.to_string();
+            write!(client, "POST {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            let (queue, _rx) = RequestQueue::new(slots);
+            // Several models, so that unknown names are errors.
+            handle_connection::<super::test_support::LoraFixture>(
+                socket, &queue, &Arc::new(ServerMetrics::new()), &ServeConfig::default(),
+                &RequestPolicy::from_backend(&super::test_support::lora().0),
+            );
+            let (head, reply) = super::test_support::read_one_response(&mut client);
+            assert!(head.starts_with(&format!("HTTP/1.1 {status} ")), "{path} {body}: {head}");
+            assert!(head.contains("Connection: close\r\n"), "{path} {body}: {head}{reply}");
+            assert_eq!(client.read(&mut [0]).unwrap(), 0);
+        };
+        for path in ["/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages"] {
+            check(path, json!({}), 0, "429");
+            check(path, json!({}), 1, "400");
+        }
+        for body in [json!({"prompt":"hi","n":9}), json!({"prompt":"hi","temperature":9})] {
+            check("/v1/completions", body, 1, "400");
+        }
+        check("/v1/chat/completions", json!({"messages":user,"model":"ghost"}), 1, "404");
+        check("/v1/completions", json!({"prompt":"hi","model":"ghost"}), 1, "404");
+        check("/v1/responses", json!({"input":"hi","model":"ghost"}), 1, "404");
+        check("/v1/messages", json!({"model":"ghost","max_tokens":1,"messages":user}), 1, "404");
+    }
+
+    #[test]
+    fn accept_errors_back_off_and_accepted_sockets_send_at_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let shared = socket.try_clone().unwrap();
+        client.write_all(b"GET /health HTTP/1.1\r\nConnection: close\r\n\r\n").unwrap();
+        let started = Instant::now();
+        let failure = || Err(std::io::Error::from_raw_os_error(24));
+        serve_connections([failure(), failure(), Ok(socket)], Echo, ServeConfig::default()).unwrap();
+        assert!(started.elapsed() >= 2 * ACCEPT_BACKOFF);
+        assert!(shared.nodelay().unwrap());
+        assert!(super::test_support::read_one_response(&mut client).0.starts_with("HTTP/1.1 200"));
+    }
+
     #[test]
     fn strict_refusal_reminder_precedes_prompt_encoding() {
         struct CachedPrompt;
@@ -3581,7 +3853,10 @@ mod tests {
             fn model_id(&self) -> &str { "cached" }
             fn request_validator(&self) -> RequestValidator {
                 Arc::new(|params| {
-                    params.prompt = params.messages[0]["content"].as_str().unwrap().into();
+                    // The start of the prompt stays as it was, for the prefix cache.
+                    assert_eq!(params.messages.len(), 7);
+                    assert_eq!(params.messages[0], json!({"role":"user","content":"check"}));
+                    params.prompt = params.messages[6]["content"].as_str().unwrap().into();
                     Ok(())
                 })
             }
@@ -3922,7 +4197,7 @@ mod tests {
         let chunks = sse_chunks(&reasoning_http_response(ReasoningFixture::Prefilled, true));
         let deltas: Vec<&Value> = chunks.iter().map(|c| &c["choices"][0]["delta"]).collect();
         // Standard fields are untouched; the running count rides alongside them.
-        assert_eq!(deltas[0], &json!({"reasoning_content":"let","reasoning_tokens":1}));
+        assert_eq!(deltas[0], &json!({"role":"assistant","reasoning_content":"let","reasoning_tokens":1}));
         assert_eq!(deltas[1], &json!({"reasoning_content":" me think","reasoning_tokens":2}));
         // The closing tag's count arrives with the first content, before usage.
         assert_eq!(deltas[2], &json!({"content":"Hi","reasoning_tokens":3}));
@@ -4738,7 +5013,7 @@ pub(crate) mod test_support {
 
     /// Reads exactly one HTTP response using `Content-Length`, so it never waits
     /// for EOF and can be called repeatedly on a persistent connection.
-    fn read_one_response(stream: &mut TcpStream) -> (String, String) {
+    pub(crate) fn read_one_response(stream: &mut TcpStream) -> (String, String) {
         let mut head = Vec::new();
         let mut byte = [0u8; 1];
         while !head.ends_with(b"\r\n\r\n") {
@@ -5150,10 +5425,13 @@ pub(crate) mod test_support {
         });
         let mut client = TcpStream::connect(addr).unwrap();
         client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let body = json!({"messages":[{"role":"user","content":"ping"}],"input":"ping"}).to_string();
-        let (first, second) = body.split_at(10);
         // Both requests and a third are pipelined, so a framing error would desynchronize them.
-        for path in ["/v1/chat/completions", "/v1/responses"] {
+        for (path, body) in [
+            ("/v1/chat/completions", json!({"messages":[{"role":"user","content":"ping"}]})),
+            ("/v1/responses", json!({"input":"ping"})),
+        ] {
+            let body = body.to_string();
+            let (first, second) = body.split_at(10);
             write!(
                 client,
                 "POST {path} HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{first}\r\n{:X};x=1\r\n{second}\r\n0\r\nX-T: 1\r\n\r\n",
@@ -5812,5 +6090,28 @@ mod sampling_defaults_tests {
         assert_eq!(p.nemochonk_reasoning_effort(), "high");
         p.reasoning_effort = 1.0;
         assert_eq!(p.nemochonk_reasoning_effort(), "max");
+        for (level, mapped) in [
+            ("none", "none"), ("off", "none"), ("minimal", "low"), ("low", "low"), ("medium", "high"),
+            ("high", "high"), ("xhigh", "max"), ("max", "max"),
+        ] {
+            p.reasoning_effort = parse_effort(Some(&json!(level))).unwrap();
+            assert_eq!(p.nemochonk_reasoning_effort(), mapped, "{level}");
+        }
+    }
+
+    #[test]
+    fn efforts_can_be_numeric_strings() {
+        let parse = |effort: Value| parse_effort(Some(&effort));
+        for number in [0.0, 0.35, 0.7, 0.99, 1e-300] {
+            assert_eq!(parse(json!(number.to_string())), parse(json!(number)), "{number}");
+        }
+        assert_eq!(parse(json!(" 0.5 ")), Ok(0.5));
+        assert!(parse(json!("1e-300")).unwrap() > 0.0);
+        for bad in ["1", "0.990000001", "-0.1", "nan", "inf"] {
+            assert!(parse(json!(bad)).unwrap_err().contains("must be in [0.0, 0.99]"), "{bad}");
+        }
+        for bad in ["", "hgih", "0.5x"] {
+            assert!(parse(json!(bad)).unwrap_err().contains("unknown reasoning_effort"), "{bad}");
+        }
     }
 }

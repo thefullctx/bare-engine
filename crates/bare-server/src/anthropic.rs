@@ -2,7 +2,6 @@
 
 use std::io::Write;
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -11,6 +10,11 @@ use crate::{
     ChatTemplateKwargs, GenerateParams, GenerateStats, ResponseFormat, StreamEvent, WireChat,
     WireJson,
 };
+
+/// Fields that change nothing about a local generation. Claude Code and the SDKs send them.
+/// Context management only ever shortens the prompt, so keeping all of it is correct.
+const IGNORED_OPTIONS: [&str; 4] =
+    ["service_tier", "cache_control", "context_management", "inference_geo"];
 
 #[derive(Deserialize)]
 struct Request {
@@ -356,7 +360,12 @@ pub(crate) fn parse_with_effort(
             requested_model: Some(req.model),
             prompt,
             prompt_ids: None,
-            unsupported_options: req.extra.into_keys().collect(),
+            unsupported_options: req
+                .extra
+                .into_iter()
+                .filter(|(key, value)| !value.is_null() && !IGNORED_OPTIONS.contains(&key.as_str()))
+                .map(|(key, _)| key)
+                .collect(),
             messages,
             tools,
             tool_choice,
@@ -444,7 +453,9 @@ pub(crate) fn error(kind: &str, message: &str) -> Value {
 }
 
 fn send_event(stream: &mut TcpStream, name: &str, value: Value) -> bool {
-    write!(stream, "event: {name}\ndata: {value}\n\n")
+    // One write per event, or each piece could leave in a packet of its own.
+    stream
+        .write_all(format!("event: {name}\ndata: {value}\n\n").as_bytes())
         .and_then(|_| stream.flush())
         .is_ok()
 }
@@ -485,55 +496,67 @@ enum Kind {
     Tool,
 }
 
+/// The `input` of a tool call. Models write no arguments at all for tools without parameters.
+fn tool_input(name: &str, arguments: &str) -> Result<Value, String> {
+    if arguments.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    match serde_json::from_str(arguments) {
+        Ok(input @ Value::Object(_)) => Ok(input),
+        Ok(_) => Err(format!("the model called tool {name:?} with arguments that are not a JSON object")),
+        Err(e) => Err(format!("the model called tool {name:?} with malformed JSON arguments: {e}")),
+    }
+}
+
 struct Block {
     kind: Kind,
     text: String,
+    /// Tool calls only.
+    input: Value,
     id: String,
     name: String,
 }
 
 impl Block {
-    fn from_event(event: StreamEvent, message_id: &str, thinking: bool) -> Option<Self> {
+    /// `Err` for a tool call without usable arguments.
+    fn from_event(
+        event: StreamEvent,
+        message_id: &str,
+        thinking: bool,
+    ) -> Result<Option<Self>, String> {
+        let mut input = Value::Null;
         let (kind, text, id, name) = match event {
             StreamEvent::Start { .. }
             | StreamEvent::OutputTokens(_)
             | StreamEvent::PrefillTokens(_)
             | StreamEvent::XrayDraft { .. }
             | StreamEvent::XrayRound { .. }
-            | StreamEvent::ReasoningTokens(_) => return None,
+            | StreamEvent::ReasoningTokens(_) => return Ok(None),
             StreamEvent::Reasoning(text) if thinking => {
                 (Kind::Thinking, text, String::new(), String::new())
             }
-            StreamEvent::Reasoning(_) => return None,
+            StreamEvent::Reasoning(_) => return Ok(None),
             StreamEvent::Content(text) => (Kind::Text, text, String::new(), String::new()),
             StreamEvent::ToolCall {
                 id,
                 name,
                 arguments,
                 ..
-            } => (
-                Kind::Tool,
-                arguments,
-                format!("toolu_{message_id}_{id}"),
-                name,
-            ),
+            } => {
+                input = tool_input(&name, &arguments)?;
+                (Kind::Tool, String::new(), format!("toolu_{message_id}_{id}"), name)
+            }
         };
         if text.is_empty() && kind != Kind::Tool {
-            return None;
+            return Ok(None);
         }
-        Some(Self {
+        Ok(Some(Self {
             kind,
             text,
+            input,
             id,
             name,
-        })
-    }
-
-    fn input(&self) -> Value {
-        serde_json::from_str::<Value>(&self.text)
-            .ok()
-            .filter(Value::is_object)
-            .unwrap_or_else(|| json!({}))
+        }))
     }
 
     fn content(&self, complete: bool) -> Value {
@@ -543,7 +566,7 @@ impl Block {
             }
             Kind::Text => json!({"type":"text","text":if complete { &self.text } else { "" }}),
             Kind::Tool => {
-                json!({"type":"tool_use","id":self.id,"name":self.name,"input":if complete { self.input() } else { json!({}) }})
+                json!({"type":"tool_use","id":self.id,"name":self.name,"input":if complete { self.input.clone() } else { json!({}) }})
             }
         }
     }
@@ -553,7 +576,7 @@ impl Block {
             Kind::Thinking => json!({"type":"thinking_delta","thinking":self.text}),
             Kind::Text => json!({"type":"text_delta","text":self.text}),
             Kind::Tool => {
-                json!({"type":"input_json_delta","partial_json":self.input().to_string()})
+                json!({"type":"input_json_delta","partial_json":self.input.to_string()})
             }
         }
     }
@@ -575,13 +598,21 @@ pub(crate) fn generate(
     events: crate::scheduler::ResponseEvents<'_>,
     timing: &crate::RequestTiming,
 ) {
-    static NEXT_MESSAGE: AtomicU64 = AtomicU64::new(1);
-    let id = format!("msg_{:016x}", NEXT_MESSAGE.fetch_add(1, Ordering::Relaxed));
+    let id = format!("msg_{}", crate::responses::next_id());
+    // A tool call that no client could run. It fails the reply, unless the token limit cut it
+    // off: then the reply ends without it, and `stop_reason: "max_tokens"` says why.
+    let mut bad_call: Option<String> = None;
+    let bad_call_error =
+        |stats: &GenerateStats, bad_call: Option<String>| bad_call.filter(|_| stats.finish_reason != "length");
     if !streaming {
         let mut blocks: Vec<Block> = Vec::new();
         let mut tools = false;
         match events.choice(stream, |_, ev| {
-            if let Some(block) = Block::from_event(ev, &id, thinking) {
+            let block = Block::from_event(ev, &id, thinking).unwrap_or_else(|e| {
+                bad_call.get_or_insert(e);
+                None
+            });
+            if let Some(block) = block {
                 tools |= block.kind == Kind::Tool;
                 if let Some(last) = blocks
                     .last_mut()
@@ -593,8 +624,12 @@ pub(crate) fn generate(
                 }
             }
             true
+        })
+        .and_then(|(stats, _energy)| match bad_call_error(&stats, bad_call) {
+            Some(e) => Err(e),
+            None => Ok(stats),
         }) {
-            Ok((stats, _energy)) => {
+            Ok(stats) => {
                 timing.set_header();
                 let mut final_usage = usage(
                     stats.prompt_tokens,
@@ -656,7 +691,14 @@ pub(crate) fn generate(
                 started = true;
                 return start(stream, prompt_tokens, cached_tokens);
             }
-            let Some(block) = Block::from_event(ev, &id, thinking) else { return true };
+            let block = match Block::from_event(ev, &id, thinking) {
+                Ok(Some(block)) => block,
+                Ok(None) => return true,
+                Err(e) => {
+                    bad_call.get_or_insert(e);
+                    return true;
+                }
+            };
             if !started {
                 started = true;
                 if !start(stream, 0, 0) { return false; }
@@ -691,6 +733,10 @@ pub(crate) fn generate(
             return;
         }
     };
+    if let Some(e) = bad_call_error(&stats, bad_call) {
+        send_event(stream, "error", error("api_error", &e));
+        return;
+    }
     if !started && !start(stream, stats.prompt_tokens, stats.cached_tokens) {
         return;
     }
@@ -1040,6 +1086,80 @@ mod tests {
         // The fixture echoes a trailing system turn, so it reached the backend.
         assert!(sse.contains("Reminder."));
         assert!(sse.contains("event: message_stop"));
+    }
+
+    /// Calls a tool with these arguments and finish reason.
+    struct Caller(&'static str, &'static str);
+
+    impl InferenceBackend for Caller {
+        fn model_id(&self) -> &str {
+            "caller"
+        }
+        fn generate_stream(
+            &mut self,
+            _: &GenerateParams,
+            event: &mut dyn FnMut(StreamEvent) -> bool,
+        ) -> Result<GenerateStats, String> {
+            event(StreamEvent::Content("Looking.".into()));
+            event(StreamEvent::ToolCall {
+                index: 0,
+                id: "call_0".into(),
+                name: "lookup".into(),
+                arguments: self.0.into(),
+            });
+            Ok(GenerateStats { finish_reason: self.1.into(), ..Default::default() })
+        }
+    }
+
+    fn call(arguments: &'static str, finish: &'static str, stream: bool) -> (String, String) {
+        let body = json!({"model":"caller","max_tokens":8,"stream":stream,
+            "messages":[{"role":"user","content":"hi"}]});
+        let backend = Caller(arguments, finish);
+        crate::test_support::exchange(backend, "POST", "/v1/messages", &body.to_string())
+    }
+
+    #[test]
+    fn malformed_tool_arguments_never_become_an_empty_call() {
+        for arguments in [r#"{"city":"Os"#, "[1]", "null", "city=Oslo"] {
+            let (status, body) = call(arguments, "tool_calls", false);
+            assert_eq!(status, "HTTP/1.1 500 Internal Server Error", "{body}");
+            let body: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["error"]["type"], "api_error");
+            assert!(body["error"]["message"].as_str().unwrap().contains("\"lookup\""), "{body}");
+            let (_, sse) = call(arguments, "tool_calls", true);
+            assert!(sse.contains("event: error") && sse.contains("Looking."), "{sse}");
+            assert!(!sse.contains("tool_use") && !sse.contains("message_stop"), "{sse}");
+
+            // The token limit cut the call off: what came before it is still a valid reply.
+            let (status, body) = call(arguments, "length", false);
+            assert_eq!(status, "HTTP/1.1 200 OK", "{body}");
+            let body: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["content"], json!([{"type":"text","text":"Looking."}]));
+            assert_eq!(body["stop_reason"], "max_tokens");
+            let (_, sse) = call(arguments, "length", true);
+            assert!(sse.contains(r#""stop_reason":"max_tokens""#) && sse.contains("message_stop"), "{sse}");
+            assert!(!sse.contains("tool_use"), "{sse}");
+        }
+        for (arguments, input) in [("", json!({})), ("{}", json!({})), (r#"{"city":"Oslo"}"#, json!({"city":"Oslo"}))] {
+            let (_, body) = call(arguments, "tool_calls", false);
+            let body: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!((&body["content"][1]["input"], &body["stop_reason"]), (&input, &json!("tool_use")));
+            assert!(call(arguments, "tool_calls", true).1.contains("tool_use"));
+        }
+    }
+
+    #[test]
+    fn message_and_tool_ids_are_unique() {
+        let ids = || {
+            let (_, body) = call("{}", "tool_calls", false);
+            let body: Value = serde_json::from_str(&body).unwrap();
+            let id = body["id"].as_str().unwrap().to_owned();
+            // The start time makes IDs differ across restarts.
+            assert!(id.starts_with("msg_") && !id.starts_with("msg_00000000"), "{id}");
+            (id, body["content"][1]["id"].as_str().unwrap().to_owned())
+        };
+        let (a, b) = (ids(), ids());
+        assert!(a.0 != b.0 && a.1 != b.1, "{a:?} {b:?}");
     }
 
     #[test]

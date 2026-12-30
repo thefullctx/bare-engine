@@ -567,9 +567,9 @@ impl Item {
     }
 }
 
-/// Process-unique hex for response and item IDs. Clients replay `call_id`s from many
+/// Process-unique hex for response, message and item IDs. Clients replay `call_id`s from many
 /// responses in one history, so they must not repeat, not even across a restart.
-fn next_id() -> String {
+pub(crate) fn next_id() -> String {
     static STARTED: OnceLock<u64> = OnceLock::new();
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let started = STARTED.get_or_init(|| {
