@@ -1,11 +1,6 @@
 //! Deterministic CPU tests for the NemoChonk multi-lane continuous batching scheduler.
 //!
-//! Loaded with `#[path]` so this Wave 3A module stays independent of `lib.rs`.
-
-#[path = "../src/nemochonk_batch_sched.rs"]
-mod nemochonk_batch_sched;
-
-use nemochonk_batch_sched::{
+use bare_model::nemochonk_batch_sched::{
     estimate_multilane_state_bytes, BatchPolicy, BatchStep, LaneGeometry, LaneId, LaneState,
     NemoChonkBatchScheduler,
 };

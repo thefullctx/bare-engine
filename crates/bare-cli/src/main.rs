@@ -79,7 +79,7 @@ fn top_level_help() -> String {
     format!(
         "bare {VERSION} — Blackwell Accelerated Runtime Engine (GB10)\n\n\
 USAGE:\n    bare <COMMAND> [OPTIONS]\n\n\
-COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Benchmark a running server or use bare bench <model> locally\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    service  Run bare serve in the background: start, stop, restart, status, logs\n    monitor  Watch live throughput, unified memory, and recent requests\n    xray     Watch where each token comes from: target, drafter or lookup\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n    theme    Show or set the terminal theme (dark or light), saved between runs\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|solospec[:dir]|path>   Speculative drafter\n    --mode <exact|fast>               EXACT (default): bit-identical output; FAST: same precision, reordered sums\n    --fp8-dense                       FP8 dense projections / LM head\n    --fp8-trunk / --fp8-gdp           NemoChonk FP8 trunk / GDP projections (--fp8-gdp is experimental)\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default: 65536 Qwen4, 131072 Inkling, full 202048 head Muse Glimmer)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=16>             Concurrent requests (default: 2 Muse Glimmer, 1 others; maximum 16 Qwen4, 8 Inkling and Muse Glimmer)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
+COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Benchmark a running server or use bare bench <model> locally\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    service  Run bare serve in the background: start, stop, restart, status, logs\n    monitor  Watch live throughput, unified memory, and recent requests\n    xray     Watch where each token comes from: target, drafter or lookup\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n    theme    Show or set the terminal theme (dark or light), saved between runs\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|solospec[:dir]|path>   Speculative drafter\n    --mode <exact|fast>               EXACT (default): bit-identical output; FAST: same precision, reordered sums\n    --fp8-dense                       FP8 dense projections / LM head\n    --fp8-trunk / --fp8-gdp           NemoChonk FP8 trunk / GDP projections (--fp8-gdp is experimental)\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default: 65536 Qwen4, 131072 Inkling, full 202048 head Muse Glimmer)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=16>             Concurrent requests (default: 2 Muse Glimmer, 1 others; maximum 16 Qwen4, 8 Inkling and Muse Glimmer, 4 NemoChonk)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
 VMM KV OPTIONS (serve, run, bench, chat, diag, inspect):\n{}\n\n\
 DIAG OPTIONS:\n    --max-mem-gb <N>      Simulate or cap total unified memory in GiB (e.g. 64)\n    --os-reserve-gb <N>   Override OS safety buffer in GiB (default: 8 for <=72G, 12 otherwise)\n    -h, --help            Print help\n    -V, --version         Print version\n\n\
 THEME:\n    --theme <dark|light>  Theme for chat, monitor, xray, bench and serve (this run only)\n    BARE_THEME            Same, from the environment\n    bare theme <name>     Save a theme for future runs (default: dark)",
@@ -110,7 +110,7 @@ Model and speed
     the full 202048-row head; --shortlist-len <N> opts in to a shortlist.
     --max-seq-len <N|512K|1M>  --batch-lanes <1..=16>  --prefix-slots <auto|N>
     Batch lanes default: 2 Muse Glimmer, 1 others. Maximum: 16 Qwen4, 8 Inkling and
-    Muse Glimmer. --batch-lanes 1 serves one Muse Glimmer request at a time.
+    Muse Glimmer, 4 NemoChonk. --batch-lanes 1 serves one Muse Glimmer request at a time.
 
 Execution
     --mode <exact|fast> (default: exact). EXACT output is bit-identical to the
@@ -5090,14 +5090,17 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         );
     }
     if kind == ModelKind::NemoChonk {
-        if batch_lanes != 1 {
-            return Err("NemoChonk supports one live sequence".into());
+        if batch_lanes > bare_model::nemochonk_batch::MAX_LANES {
+            return Err(format!(
+                "NemoChonk supports --batch-lanes 1..={}, got {batch_lanes}",
+                bare_model::nemochonk_batch::MAX_LANES
+            ));
         }
         if engine_options.fp8_dense {
             return Err("--fp8-dense does not apply to NemoChonk; use --fp8-trunk".into());
         }
-        ui.single_lane(false);
         let modes = engine_options.nemochonk_modes()?;
+        ui.muse(modes.dflash2_dir.is_some(), batch_lanes);
         serve_config.execution = Some(format!(
             "mode={}; dense={}; reordered-ops=none", engine_options.exec_mode, modes.dense_label()
         ));
@@ -5119,6 +5122,16 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             .to_string_lossy()
             .trim_end_matches('/')
             .to_string();
+        if batch_lanes > 1 {
+            return nemochonk_cli::serve_nemochonk_multilane(
+                &dir,
+                model_id,
+                &opts,
+                batch_lanes,
+                &bind_addr,
+                serve_config,
+            );
+        }
         return nemochonk_cli::serve_nemochonk(&dir, model_id, &opts, &bind_addr, serve_config);
     }
     if engine_options.fp8_trunk {
@@ -6150,6 +6163,29 @@ mod inkling_cli_tests {
         }
         assert_eq!(options.lora_flags.specs.len(), 2);
         assert!(run_serve(&["--batch-lanes".into(), "9".into()]).is_err());
+    }
+
+    #[test]
+    fn nemochonk_serve_validates_batch_lanes_one_to_four() {
+        let dir = std::env::temp_dir().join(format!(
+            "bare-nemochonk-lanes-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("params.json"),
+            r#"{"hybrid_layer_pattern":"M-","gdp":{},"residual":{"wide_residual":{}}}"#,
+        )
+        .unwrap();
+        let err = run_serve(&[
+            dir.to_string_lossy().into_owned(),
+            "--batch-lanes".into(),
+            "5".into(),
+        ])
+        .unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.contains("1..=4"), "{err}");
     }
 
     #[test]

@@ -366,6 +366,13 @@ impl NemoChonkMultiLaneEngine {
         Ok(())
     }
 
+    /// Detaches the drafters from whichever idle lane last owned them without resetting any
+    /// lane's target KV cache, so the next lane starting at position 0 can claim MTP / DFlash-2.
+    pub fn release_drafters(&mut self) {
+        self.drafter_owner = None;
+        self.attach_drafters(false);
+    }
+
     /// Appends prompt tokens to `lane`, in passes of up to 2048. [`Self::lane_logits`] then
     /// describes the last one if `predict`, and is empty otherwise.
     ///

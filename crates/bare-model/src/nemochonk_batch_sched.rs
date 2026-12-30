@@ -263,6 +263,19 @@ impl NemoChonkBatchScheduler {
         best
     }
 
+    /// Synchronizes an empty lane's cached tokens with the runtime's exact resident prefix.
+    pub fn sync_lane_cache(&mut self, lane: LaneId, tokens: Vec<u32>) -> Result<(), String> {
+        let slot = self.lane_mut(lane)?;
+        if slot.state != LaneState::Empty {
+            return Err(format!(
+                "lane {} cannot sync cache while {:?}",
+                lane.0, slot.state
+            ));
+        }
+        slot.cache = tokens;
+        Ok(())
+    }
+
     pub fn next_step(&mut self) -> BatchStep {
         let decoding = self.decoding_lanes();
         let prefilling = self.prefilling_lanes();

@@ -5,11 +5,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bare_cuda::vmm::VmmSlabStats;
 use bare_model::model_engine::BareModelEngine;
+use bare_model::nemochonk_batch::{NemoChonkMultiLaneEngine, NemoChonkMultiLaneOptions};
+use bare_model::nemochonk_batch_sched::LaneSpecStep;
 use bare_model::nemochonk_cuda::NemoChonkCudaOptions;
 use bare_model::prefix_cache::ssd_cache::{
     format::{CkptId, FormatError, GuaranteeTier},
@@ -39,7 +41,6 @@ use bare_server::{
 use serde_json::Value;
 
 #[path = "nemochonk_multilane.rs"]
-#[allow(dead_code)]
 pub(crate) mod multilane;
 
 const DEFAULT_MAX_SEQ_LEN: usize = 32_768;
@@ -1966,6 +1967,103 @@ impl InferenceBackend for NemoChonkBackend {
     }
 }
 
+fn attach_shortlist_multilane(
+    engine: &mut NemoChonkMultiLaneEngine,
+    dir: &Path,
+    opts: &NemoChonkCliOptions,
+) -> Result<(), String> {
+    if !engine.has_mtp() {
+        return Ok(());
+    }
+    match nemochonk_mtp_head_mode(
+        engine.vocab_size(),
+        opts.shortlist_len,
+        opts.no_shortlist,
+        full_mtp_head_from_env(),
+        q4_mtp_head_from_env(),
+    ) {
+        MtpDraftHeadMode::FullBf16 => {
+            engine.set_shortlist(None)?;
+            engine.set_q4_draft_head(false)?;
+            Ok(())
+        }
+        MtpDraftHeadMode::ShortlistBf16(cap) => {
+            let shortlist = DraftShortlist::for_nemochonk(dir, cap)?;
+            engine.set_shortlist(Some(shortlist))
+        }
+        MtpDraftHeadMode::FullQ4 => engine.set_q4_draft_head(true),
+    }
+}
+
+impl multilane::NemoChonkLaneRuntime for NemoChonkMultiLaneEngine {
+    fn num_lanes(&self) -> usize {
+        NemoChonkMultiLaneEngine::num_lanes(self)
+    }
+
+    fn max_seq_len(&self) -> usize {
+        NemoChonkMultiLaneEngine::max_seq_len(self)
+    }
+
+    fn vocab_size(&self) -> usize {
+        NemoChonkMultiLaneEngine::vocab_size(self)
+    }
+
+    fn eos_token_id(&self) -> u32 {
+        NemoChonkMultiLaneEngine::eos_token_id(self)
+    }
+
+    fn vmm_stats(&self) -> VmmSlabStats {
+        NemoChonkMultiLaneEngine::vmm_stats(self)
+    }
+
+    fn reset_lane(&mut self, lane: usize) -> Result<(), String> {
+        NemoChonkMultiLaneEngine::reset_lane(self, lane)
+    }
+
+    fn release_drafters(&mut self) {
+        NemoChonkMultiLaneEngine::release_drafters(self);
+    }
+
+    fn lane_resident_tokens(&self, lane: usize) -> &[u32] {
+        NemoChonkMultiLaneEngine::lane_resident_tokens(self, lane)
+    }
+
+    fn prefill_lane_chunk(
+        &mut self,
+        lane: usize,
+        tokens: &[u32],
+        predict: bool,
+    ) -> Result<(), String> {
+        NemoChonkMultiLaneEngine::prefill_lane_chunk(self, lane, tokens, predict)
+    }
+
+    fn lane_logits(&self, lane: usize) -> &[f32] {
+        NemoChonkMultiLaneEngine::lane_logits(self, lane)
+    }
+
+    fn decode_lanes_batch(
+        &mut self,
+        lanes: &[usize],
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>, String> {
+        NemoChonkMultiLaneEngine::decode_lanes_batch(self, lanes, tokens)
+    }
+
+    fn single_lane_spec_step(
+        &mut self,
+        lane: usize,
+        anchor: u32,
+        max_steps: usize,
+        sampling: &SamplingParams,
+        history: &mut bare_model::sampling::TokenHistory,
+        rng: &mut Rng,
+    ) -> Result<LaneSpecStep, String> {
+        NemoChonkMultiLaneEngine::single_lane_spec_step(
+            self, lane, anchor, max_steps, sampling, history, rng,
+        )
+    }
+}
+
 pub fn serve_nemochonk(
     dir: &Path,
     model_id: String,
@@ -1979,6 +2077,45 @@ pub fn serve_nemochonk(
         println!(
             "bare serve listening on http://{bind_addr} (nemochonk, max_seq_len={}, auth={})",
             backend.capacity(),
+            config.api_key.is_some()
+        );
+    }
+    serve_http_with_config(bind_addr, backend, config)
+}
+
+pub fn serve_nemochonk_multilane(
+    dir: &Path,
+    model_id: String,
+    opts: &NemoChonkCliOptions,
+    batch_lanes: usize,
+    bind_addr: &str,
+    mut config: ServeConfig,
+) -> Result<(), String> {
+    apply_serve_sampling_defaults(&mut config.sampling_defaults);
+    let cfg = NemoChonkConfig::from_dir(dir)?;
+    let tokenizer = TekkenTokenizer::from_dir(dir)?;
+    let max_seq_len = opts
+        .max_seq_len
+        .unwrap_or(DEFAULT_MAX_SEQ_LEN)
+        .min(cfg.max_position_embeddings.max(1));
+    if max_seq_len == 0 {
+        return Err("--max-seq-len must be > 0".into());
+    }
+    let mut engine = NemoChonkMultiLaneEngine::load(
+        dir,
+        NemoChonkMultiLaneOptions {
+            engine: opts.engine_options(max_seq_len),
+            num_lanes: batch_lanes,
+        },
+    )?;
+    attach_shortlist_multilane(&mut engine, dir, opts)?;
+    let engine_max_seq_len = engine.max_seq_len();
+    let codec = Arc::new(multilane::TekkenNemoChonkCodec::new(tokenizer));
+    let backend = multilane::NemoChonkMultiLaneBackend::new(engine, codec, model_id)?;
+    if config.on_listening.is_none() {
+        println!(
+            "bare serve listening on http://{bind_addr} (nemochonk multi-lane, batch_lanes={batch_lanes}, max_seq_len={}, auth={})",
+            engine_max_seq_len,
             config.api_key.is_some()
         );
     }

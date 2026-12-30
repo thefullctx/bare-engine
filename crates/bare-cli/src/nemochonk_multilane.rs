@@ -39,6 +39,7 @@ pub trait NemoChonkLaneRuntime: Send {
     fn eos_token_id(&self) -> u32;
     fn vmm_stats(&self) -> VmmSlabStats;
     fn reset_lane(&mut self, lane: usize) -> Result<(), String>;
+    fn release_drafters(&mut self) {}
     fn lane_resident_tokens(&self, lane: usize) -> &[u32];
     fn prefill_lane_chunk(
         &mut self,
@@ -156,9 +157,23 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
             prefill_chunk_tokens: 512,
             decode_priority_steps: 4,
         };
-        Self::with_policy(runtime, codec, model_id, policy)
+        if policy.max_lanes != runtime.num_lanes() {
+            return Err(format!(
+                "policy max_lanes {} != runtime lanes {}",
+                policy.max_lanes,
+                runtime.num_lanes()
+            ));
+        }
+        NemoChonkBatchScheduler::new(policy)?;
+        Ok(Self {
+            runtime,
+            codec,
+            model_id,
+            policy,
+        })
     }
 
+    #[cfg(test)]
     pub fn with_policy(
         runtime: R,
         codec: Arc<dyn NemoChonkCodec>,
@@ -181,10 +196,12 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         })
     }
 
+    #[cfg(test)]
     pub fn runtime(&self) -> &R {
         &self.runtime
     }
 
+    #[cfg(test)]
     pub fn runtime_mut(&mut self) -> &mut R {
         &mut self.runtime
     }
@@ -219,10 +236,13 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         }
 
         loop {
-            self.admit_pending(&mut pending, &mut active, &mut scheduler, &mut request_seq);
-            let occupied = active.iter().filter(|slot| slot.is_some()).count();
-            if occupied < self.policy.max_lanes {
-                let wait = if occupied == 0 {
+            loop {
+                self.admit_pending(&mut pending, &mut active, &mut scheduler, &mut request_seq);
+                let occupied = active.iter().filter(|slot| slot.is_some()).count();
+                if occupied >= self.policy.max_lanes {
+                    break;
+                }
+                let wait = if occupied == 0 && pending.is_empty() {
                     IDLE_POLL
                 } else {
                     Duration::ZERO
@@ -237,8 +257,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
                             &mut request_seq,
                         );
                     }
-                    None if occupied == 0 && pending.is_empty() => break,
-                    None => {}
+                    None => break,
                 }
             }
             self.admit_pending(&mut pending, &mut active, &mut scheduler, &mut request_seq);
@@ -365,12 +384,14 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         if params.max_tokens == 0 {
             return Err("max_tokens must be > 0".into());
         }
+        let room = self.runtime.max_seq_len().saturating_sub(prompt.len());
+        let max_tokens = params.max_tokens.min(room);
         let sampling = sampling_from_params(&params);
         let constraints = constraints_for(&params.response_format)?;
         let chat = params.is_chat;
         let allow_thinking = chat && effort_from_params(&params) != NemoChonkReasoningEffort::None;
         Ok(PreparedChoice {
-            max_tokens: params.max_tokens,
+            max_tokens,
             prompt,
             sampling,
             constraints,
@@ -392,6 +413,18 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         if self.empty_lane_count(scheduler, active) == 0 {
             return Some(PendingJob { job, choice });
         }
+        for (idx, slot) in active.iter().enumerate().take(self.policy.max_lanes) {
+            let candidate = LaneId(idx);
+            if slot.is_none() && scheduler.lane_state(candidate) == Some(LaneState::Empty) {
+                let resident = self.runtime.lane_resident_tokens(idx);
+                let cache = if exact_append(resident, &prepared.prompt) {
+                    resident.to_vec()
+                } else {
+                    Vec::new()
+                };
+                let _ = scheduler.sync_lane_cache(candidate, cache);
+            }
+        }
         let request_id = *request_seq;
         *request_seq = request_seq.saturating_add(1);
         let (lane, prefix_len) =
@@ -410,6 +443,9 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
                 job.finish(choice, Err(err.clone()));
                 finish_remaining_choices_err(&job, choice, err);
                 return None;
+            }
+            if active.iter().all(Option::is_none) {
+                self.runtime.release_drafters();
             }
         }
         if !job.event(
@@ -671,7 +707,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
                         return;
                     }
                     for token in step.tokens {
-                        match self.emit_token(&mut work, token) {
+                        match self.emit_token(&mut work, token, false) {
                             Ok(SampleOutcome::Continue(token)) => {
                                 if let Err(err) = scheduler.record_decode_token(lane, token, false)
                                 {
@@ -831,16 +867,19 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         }
         let vocab = self.runtime.vocab_size();
         let token = sample_next(work, logits, vocab)?;
-        self.emit_token(work, token)
+        self.emit_token(work, token, true)
     }
 
     fn emit_token<J: BatchJob>(
         &mut self,
         work: &mut LaneWork<J>,
         token: u32,
+        record_history: bool,
     ) -> Result<SampleOutcome, String> {
         work.generated.push(token);
-        work.history.push(token);
+        if record_history {
+            work.history.push(token);
+        }
         if work.ttft_ms.is_none() {
             work.ttft_ms = Some(work.started.elapsed().as_secs_f64() * 1000.0);
         }
@@ -983,6 +1022,10 @@ impl<R: NemoChonkLaneRuntime> BatchInferenceBackend for NemoChonkMultiLaneBacken
 
     fn max_seq_len(&self) -> Option<usize> {
         Some(self.runtime.max_seq_len())
+    }
+
+    fn worker_start(&mut self) {
+        let _ = bare_runtime::affinity::pin_current_thread_to_p_cores();
     }
 
     fn default_reasoning_effort() -> Option<f32>
@@ -1273,18 +1316,15 @@ mod tests {
     #[derive(Clone, Debug)]
     enum Call {
         Reset(usize),
+        ReleaseDrafters,
         Prefill {
-            lane: usize,
             tokens: Vec<u32>,
-            predict: bool,
         },
         Decode {
             lanes: Vec<usize>,
-            tokens: Vec<u32>,
         },
         Spec {
             lane: usize,
-            anchor: u32,
         },
     }
 
@@ -1299,6 +1339,8 @@ mod tests {
         fail_prefill_lane: Option<usize>,
         emit: Vec<u32>,
         stats: VmmSlabStats,
+        spec_push_history: bool,
+        spec_history_seen: Vec<u8>,
     }
 
     impl MockRuntime {
@@ -1320,6 +1362,8 @@ mod tests {
                     peak_committed_bytes: 2048,
                     ..VmmSlabStats::default()
                 },
+                spec_push_history: true,
+                spec_history_seen: Vec::new(),
             }
         }
 
@@ -1362,6 +1406,9 @@ mod tests {
             self.resident[lane].clear();
             Ok(())
         }
+        fn release_drafters(&mut self) {
+            self.log.push(Call::ReleaseDrafters);
+        }
         fn lane_resident_tokens(&self, lane: usize) -> &[u32] {
             &self.resident[lane]
         }
@@ -1375,9 +1422,7 @@ mod tests {
                 return Err(format!("prefill failed on lane {lane}"));
             }
             self.log.push(Call::Prefill {
-                lane,
                 tokens: tokens.to_vec(),
-                predict,
             });
             self.resident[lane].extend_from_slice(tokens);
             if predict {
@@ -1395,7 +1440,6 @@ mod tests {
         ) -> Result<Vec<Vec<f32>>, String> {
             self.log.push(Call::Decode {
                 lanes: lanes.to_vec(),
-                tokens: tokens.to_vec(),
             });
             let mut out = Vec::new();
             for (&lane, &token) in lanes.iter().zip(tokens.iter()) {
@@ -1414,14 +1458,21 @@ mod tests {
             history: &mut TokenHistory,
             _rng: &mut Rng,
         ) -> Result<LaneSpecStep, String> {
-            self.log.push(Call::Spec { lane, anchor });
+            self.log.push(Call::Spec { lane });
+            self.spec_history_seen.push(history.state(25));
             self.resident[lane].push(anchor);
             let n = max_steps.clamp(1, 2);
             let mut tokens = Vec::new();
-            for _ in 0..n {
-                let token = self.emit[lane];
+            for offset in 0..n {
+                let token = if self.spec_push_history {
+                    self.emit[lane]
+                } else {
+                    25 + offset as u32
+                };
                 tokens.push(token);
-                history.push(token);
+                if self.spec_push_history {
+                    history.push(token);
+                }
             }
             if let Some((_last, rest)) = tokens.split_last() {
                 self.resident[lane].extend_from_slice(rest);
@@ -1905,5 +1956,103 @@ mod tests {
         );
         assert!(backend.uses_ordered_chat());
         assert_eq!(backend.multimodal_rejection(), Some(TEXT_ONLY_REJECT));
+    }
+
+    #[test]
+    fn nemochonk_multilane_spec_history_not_double_pushed_and_drafter_release() {
+        let mut backend = backend(2);
+        backend.runtime_mut().set_emit(0, 10);
+        // Disable MockRuntime's own push: if emit_token double-pushed returned tokens,
+        // round 2 would observe token 25 in history (state == 2) instead of unseen (state == 0).
+        backend.runtime_mut().spec_push_history = false;
+        let mut first = TestJob::generate(vec![4, 5, 6], 6);
+        first.params.repetition_penalty = 1.1;
+        let p1 = first.clone();
+        drive(&mut backend, vec![first]);
+        assert_eq!(p1.stats().completion_tokens, 6);
+        assert_eq!(backend.runtime().spec_history_seen, vec![0, 0]);
+        assert_eq!(
+            backend
+                .runtime()
+                .log
+                .iter()
+                .filter(|c| matches!(c, Call::ReleaseDrafters))
+                .count(),
+            1
+        );
+
+        // Exact-append multi-turn request must NOT call release_drafters().
+        backend.runtime_mut().log.clear();
+        let mut append_prompt = backend.runtime().lane_resident_tokens(0).to_vec();
+        append_prompt.push(19);
+        let followup = TestJob::generate(append_prompt, 3);
+        let p2 = followup.clone();
+        drive(&mut backend, vec![followup]);
+        assert!(p2.stats().cached_tokens > 0);
+        assert!(
+            !backend
+                .runtime()
+                .log
+                .iter()
+                .any(|c| matches!(c, Call::ReleaseDrafters)),
+            "exact append must keep drafter ownership: {:?}",
+            backend.runtime().log
+        );
+
+        // Unrelated solo request with no active lanes MUST call release_drafters().
+        backend.runtime_mut().log.clear();
+        let unrelated = TestJob::generate(vec![20, 21, 22], 2);
+        drive(&mut backend, vec![unrelated]);
+        assert_eq!(
+            backend
+                .runtime()
+                .log
+                .iter()
+                .filter(|c| matches!(c, Call::ReleaseDrafters))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn nemochonk_multilane_shared_partial_prefix_does_not_split_prefill() {
+        let mut backend = backend(1);
+        backend.runtime_mut().set_emit(0, 10);
+        let first = TestJob::generate(vec![1, 2, 3, 10, 11], 2);
+        let second = TestJob::generate(vec![1, 2, 3, 20, 21, 22], 2);
+        let p1 = first.clone();
+        let p2 = second.clone();
+        let mut queued = Some(second);
+        backend.drive(vec![first], &mut |_, _| {
+            if p1.result.lock().unwrap().is_some() {
+                queued.take()
+            } else {
+                None
+            }
+        });
+        assert_eq!(p1.stats().completion_tokens, 2);
+        assert_eq!(p2.stats().completion_tokens, 2);
+        let prefills: Vec<_> = backend
+            .runtime()
+            .log
+            .iter()
+            .filter_map(|call| match call {
+                Call::Prefill { tokens } => Some(tokens.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            prefills,
+            vec![vec![1, 2, 3, 10, 11], vec![1, 2, 3, 20, 21, 22]]
+        );
+        assert_eq!(
+            backend
+                .runtime()
+                .log
+                .iter()
+                .filter(|c| matches!(c, Call::Reset(0)))
+                .count(),
+            2
+        );
     }
 }
