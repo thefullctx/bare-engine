@@ -2,7 +2,7 @@
 //!
 //! Each slot holds the token prefix, every live DSA KV/indexer row, GDP conv/SSM
 //! snapshots, and optional MTP planes. Fingerprints cover geometry plus
-//! `fp8_trunk`, `fp8_gdp` and MTP so a mode change cannot reuse foreign state.
+//! `fp8_trunk`, `fp8_gdp`, `fast_indexer` and MTP so a mode change cannot reuse foreign state.
 //!
 //! A [`NemoChonkPromptBoundary`] is what it takes to return a live sequence to the end of its last
 //! prompt. Attention rows are append-only, so the recurrent state alone is enough. Clients that
@@ -26,12 +26,13 @@ const FINGERPRINT_DOMAIN: &[u8] = b"BARE-NEMOCHONK-CHECKPOINT-V1\0";
 
 /// SHA-256 over model geometry and the numeric modes that change KV bytes.
 ///
-/// `fp8_gdp` enters only when set, so every other mode keeps the fingerprint it had before that
-/// mode existed.
+/// `fp8_gdp` and `fast_indexer` enter only when set, so every other mode keeps the fingerprint it
+/// had before they existed.
 pub fn checkpoint_fingerprint(
     cfg: &NemoChonkConfig,
     fp8_trunk: bool,
     fp8_gdp: bool,
+    fast_indexer: bool,
     mtp_enabled: bool,
 ) -> [u8; 32] {
     let mut hash = Sha256::new();
@@ -78,6 +79,9 @@ pub fn checkpoint_fingerprint(
     }
     if fp8_gdp {
         hash.update(b"fp8-gdp");
+    }
+    if fast_indexer {
+        hash.update(b"fast-indexer");
     }
     hash.finalize().into()
 }
@@ -624,13 +628,13 @@ mod tests {
     #[test]
     fn fingerprint_changes_with_fp8_trunk_and_mtp() {
         let cfg = cfg();
-        let base = checkpoint_fingerprint(&cfg, false, false, false);
-        assert_eq!(base, checkpoint_fingerprint(&cfg, false, false, false));
-        assert_ne!(base, checkpoint_fingerprint(&cfg, true, false, false));
-        assert_ne!(base, checkpoint_fingerprint(&cfg, false, false, true));
+        let base = checkpoint_fingerprint(&cfg, false, false, false, false);
+        assert_eq!(base, checkpoint_fingerprint(&cfg, false, false, false, false));
+        assert_ne!(base, checkpoint_fingerprint(&cfg, true, false, false, false));
+        assert_ne!(base, checkpoint_fingerprint(&cfg, false, false, false, true));
         assert_ne!(
-            checkpoint_fingerprint(&cfg, true, false, false),
-            checkpoint_fingerprint(&cfg, true, false, true)
+            checkpoint_fingerprint(&cfg, true, false, false, false),
+            checkpoint_fingerprint(&cfg, true, false, false, true)
         );
     }
 
@@ -639,7 +643,7 @@ mod tests {
         let cfg = cfg();
         let modes = [false, true].map(|trunk| {
             [false, true].map(|gdp| {
-                [false, true].map(|mtp| checkpoint_fingerprint(&cfg, trunk, gdp, mtp))
+                [false, true].map(|mtp| checkpoint_fingerprint(&cfg, trunk, gdp, false, mtp))
             })
         });
         let all = modes.concat().concat();
@@ -653,10 +657,56 @@ mod tests {
         assert_eq!(hex, "e98b28ffb8bf4f917947af6ff245253297232393db52cb38ff223f622ab85439");
     }
 
+    /// By `fp8_trunk`, `fp8_gdp` and MTP, the last changing fastest. Printed by commit 40f8d4c,
+    /// which had no fast indexer.
+    const EXACT_AT_40F8D4C: [&str; 8] = [
+        "f0ff181e2cc7fd6eed61e5cec97f9fb063d51097341fb872f5eb57993b88f0fb",
+        "e98b28ffb8bf4f917947af6ff245253297232393db52cb38ff223f622ab85439",
+        "e25362af5fc041960036f30d8193e6d4d6f3b0dbafdf90724d39596c0f9afeeb",
+        "f8e186a44c3e2e5d407308e2358d1565d846ccc8027df3b3f30eaf8dab47cbf5",
+        "c7d3ab6b721a327023c5ce040a79b0ae12ca9adcaf9354b63cfef311b810b65b",
+        "97b54f7727d94ee449ca6a2d39861365cff502a13c55eb01abbaeb86d1edaf70",
+        "10f854350c11cd98a1f4678697171ae9542f2012e6cbb76b87759eae1b296c5d",
+        "c244e4c33c85a4950a5955b2dd08c9c8c90fdbee3e3d751b64ecf347ceeb7a38",
+    ];
+
+    #[test]
+    fn fingerprint_tells_the_fast_indexer_apart_and_keeps_exact() {
+        let cfg = cfg();
+        let hex = |fp: [u8; 32]| fp.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let modes = |fast| {
+            [false, true].map(|trunk| {
+                [false, true].map(|gdp| {
+                    [false, true].map(|mtp| checkpoint_fingerprint(&cfg, trunk, gdp, fast, mtp))
+                })
+            })
+        };
+        let (exact, fast) = (modes(false).concat().concat(), modes(true).concat().concat());
+        for (got, want) in exact.iter().zip(EXACT_AT_40F8D4C) {
+            assert_eq!(hex(*got), want);
+        }
+        let all = [exact, fast].concat();
+        for (i, a) in all.iter().enumerate() {
+            assert!(!all[..i].contains(a), "mode {i}");
+        }
+    }
+
+    #[test]
+    fn a_fast_snapshot_does_not_enter_an_exact_cache() {
+        let [exact, fast] =
+            [false, true].map(|fast| checkpoint_fingerprint(&cfg(), false, false, fast, true));
+        for (own, other) in [(exact, fast), (fast, exact)] {
+            let mut cache = NemoChonkPrefixCache::new(1 << 24, own, None).unwrap();
+            let tokens: Vec<u32> = (1..=8).collect();
+            let foreign = NemoChonkSnapshot::capture(&device(other, 8, 3), &tokens, other).unwrap();
+            assert!(cache.put(foreign).is_err());
+        }
+    }
+
     #[test]
     fn l1_lru_eviction_and_longest_prefix() {
         let cfg = cfg();
-        let fp = checkpoint_fingerprint(&cfg, false, false, true);
+        let fp = checkpoint_fingerprint(&cfg, false, false, false, true);
         let short_tokens: Vec<u32> = (1..=8).collect();
         let long_tokens: Vec<u32> = (1..=20).collect();
         let short = NemoChonkSnapshot::capture(&device(fp, 8, 1), &short_tokens, fp).unwrap();
@@ -686,8 +736,8 @@ mod tests {
     #[test]
     fn fingerprint_mismatch_is_rejected_and_l1_roundtrip_restores_bytes() {
         let cfg = cfg();
-        let fp = checkpoint_fingerprint(&cfg, false, false, true);
-        let other = checkpoint_fingerprint(&cfg, true, false, true);
+        let fp = checkpoint_fingerprint(&cfg, false, false, false, true);
+        let other = checkpoint_fingerprint(&cfg, true, false, false, true);
         let tokens: Vec<u32> = (1..=12).collect();
         let source = device(fp, 12, 7);
         let snap = NemoChonkSnapshot::capture(&source, &tokens, fp).unwrap();
@@ -715,7 +765,7 @@ mod tests {
     #[test]
     fn l2_save_and_restore_roundtrip() {
         let cfg = cfg();
-        let fp = checkpoint_fingerprint(&cfg, false, false, true);
+        let fp = checkpoint_fingerprint(&cfg, false, false, false, true);
         let dir = std::env::temp_dir().join(format!(
             "bare-nemochonk-cache-{}-{}",
             std::process::id(),
@@ -818,7 +868,7 @@ mod tests {
     }
 
     fn fp() -> [u8; 32] {
-        checkpoint_fingerprint(&cfg(), false, false, true)
+        checkpoint_fingerprint(&cfg(), false, false, false, true)
     }
 
     #[test]

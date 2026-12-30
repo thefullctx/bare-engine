@@ -53,8 +53,9 @@ fn expect_eq<T: PartialEq + std::fmt::Display>(what: &str, got: T, want: T) -> R
 /// Compatibility inputs the layout cannot supply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NemoChonkCompatIdentity {
-    /// [`ExecModeWire::Exact`] for the FP8 modes too: a restored state continues bit for bit in
-    /// the mode that saved it, and the fingerprint keeps other modes from loading it.
+    /// [`ExecModeWire::Fast`] with the fast indexer. [`ExecModeWire::Exact`] otherwise, for the
+    /// FP8 modes too: a restored state continues bit for bit in the mode that saved it, and the
+    /// fingerprint keeps other modes from loading it.
     pub exec_mode: ExecModeWire,
     pub fp8_trunk: bool,
     pub fp8_gdp: bool,
@@ -254,7 +255,9 @@ pub fn nemochonk_compat_spec(
     identity: &NemoChonkCompatIdentity,
 ) -> Result<BareCompatSpec, String> {
     let (trunk, gdp) = (identity.fp8_trunk, identity.fp8_gdp);
-    let fingerprint = checkpoint_fingerprint(cfg, trunk, gdp, layout.include_mtp);
+    let fast_indexer = identity.exec_mode == ExecModeWire::Fast;
+    let fingerprint =
+        checkpoint_fingerprint(cfg, trunk, gdp, fast_indexer, layout.include_mtp);
     let mut model_fingerprint = [0u8; 16];
     model_fingerprint.copy_from_slice(&fingerprint[..16]);
     let mut quant = 0u32;
@@ -972,7 +975,7 @@ mod tests {
     ) -> NemoChonkHybridAdapter<CpuNemoChonkDevice> {
         let cfg = tiny_cfg();
         let layout = tiny_layout(mtp);
-        let fp = checkpoint_fingerprint(&cfg, fp8_trunk, false, mtp);
+        let fp = checkpoint_fingerprint(&cfg, fp8_trunk, false, false, mtp);
         let mut device = CpuNemoChonkDevice::new(layout.clone(), fp, shrink);
         if !tokens.is_empty() {
             device.fill_prefix(tokens.len(), seed);
@@ -1076,6 +1079,27 @@ mod tests {
                 assert_ne!(a.model_fingerprint, b.model_fingerprint);
                 assert_ne!(a.layout_sha256, b.layout_sha256);
             }
+        }
+    }
+
+    #[test]
+    fn exact_and_fast_never_share_checkpoints() {
+        let spec = |exec_mode| {
+            let identity = NemoChonkCompatIdentity {
+                exec_mode,
+                ..NemoChonkCompatIdentity::cpu_exact(false)
+            };
+            nemochonk_compat_spec(&tiny_cfg(), &tiny_layout(true), &identity).unwrap()
+        };
+        let (exact, fast) = (spec(ExecModeWire::Exact), spec(ExecModeWire::Fast));
+        assert_eq!(exact.exec_mode, ExecModeWire::Exact);
+        assert_eq!(fast.exec_mode, ExecModeWire::Fast);
+        assert_ne!(exact.model_fingerprint, fast.model_fingerprint);
+        assert_ne!(exact.layout_sha256, fast.layout_sha256);
+        // The engine's fingerprint and that of its checkpoints agree in both modes.
+        for (spec, fast) in [(exact, false), (fast, true)] {
+            let fp = checkpoint_fingerprint(&tiny_cfg(), false, false, fast, true);
+            assert_eq!(spec.model_fingerprint, fp[..16]);
         }
     }
 

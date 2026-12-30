@@ -113,6 +113,9 @@ pub struct NemoChonkCudaOptions {
     /// Experimental: keep the projections of the Gated DeltaProduct layers in MXFP8 too. The
     /// checkpoint has no scales for them, so they are computed at load.
     pub fp8_gdp: bool,
+    /// BARE FAST: prefill scores the DSA indexer on tensor cores, at the same precision but in
+    /// another order. Past `topk` cached tokens this can change the output.
+    pub fast_indexer: bool,
     /// Sublayers whose features every pass keeps for a drafter
     /// ([`NemoChonkCudaEngine::taps_device_ptr`]), ascending. A mixer's index taps its
     /// normalized input; the number of sublayers taps the final hidden state. Empty costs
@@ -132,6 +135,7 @@ impl Default for NemoChonkCudaOptions {
             extra_resident_bytes: 0,
             fp8_trunk: false,
             fp8_gdp: false,
+            fast_indexer: false,
             tap_layers: Vec::new(),
         }
     }
@@ -1468,6 +1472,8 @@ pub(crate) struct Layers {
     pub(crate) stream: CudaStream,
     pub(crate) cfg: Config,
     pub(crate) s: Scratch,
+    /// [`NemoChonkCudaOptions::fast_indexer`].
+    pub(crate) fast_indexer: bool,
     /// `[kv, indexer]` cache base of each DSA layer.
     pub(crate) caches: Vec<[u64; 2]>,
 }
@@ -1942,6 +1948,7 @@ impl Layers {
                         heads: c.index_heads,
                         dim: c.index_dim,
                         row0,
+                        fast_indexer: self.fast_indexer,
                     },
                     pass.pos,
                     c.topk,
@@ -2451,6 +2458,7 @@ pub(crate) struct TargetShare {
     pub(crate) shrink: bool,
     pub(crate) use_graph: bool,
     pub(crate) fp8_trunk: bool,
+    pub(crate) fast_indexer: bool,
 }
 
 /// Single-sequence NemoChonk engine on one GB10.
@@ -2623,6 +2631,7 @@ impl NemoChonkCudaEngine {
                     stream,
                     cfg,
                     s: parts.s,
+                    fast_indexer: opts.fast_indexer,
                     caches,
                 },
                 embeddings: parts.embeddings,
@@ -2646,7 +2655,13 @@ impl NemoChonkCudaEngine {
             shrink: opts.vmm_shrink || vmm_shrink_enabled_by_env(),
             use_graph: opts.use_cuda_graph,
             tracker,
-            fingerprint: checkpoint_fingerprint(&model, opts.fp8_trunk, opts.fp8_gdp, false),
+            fingerprint: checkpoint_fingerprint(
+                &model,
+                opts.fp8_trunk,
+                opts.fp8_gdp,
+                opts.fast_indexer,
+                false,
+            ),
             fp8_trunk: opts.fp8_trunk,
             fp8_gdp: opts.fp8_gdp,
             model,
@@ -2788,6 +2803,7 @@ impl NemoChonkCudaEngine {
             shrink: self.shrink,
             use_graph: self.use_graph,
             fp8_trunk: self.fp8_trunk,
+            fast_indexer: self.fast_indexer(),
         }
     }
 
@@ -2799,6 +2815,11 @@ impl NemoChonkCudaEngine {
     /// Whether the Gated DeltaProduct projections are MXFP8.
     pub fn fp8_gdp(&self) -> bool {
         self.fp8_gdp
+    }
+
+    /// Whether prefill scores the DSA indexer on tensor cores (BARE FAST).
+    pub fn fast_indexer(&self) -> bool {
+        self.net.layers.fast_indexer
     }
 
     /// Features of the last pass for a drafter, `[tokens, taps, dim]` BF16, in the order of
@@ -3593,6 +3614,11 @@ pub(crate) mod tests {
         let fp8 = LinearWeight::MxFp8 { data: 1000, scales: 50 };
         let want = LinearWeight::MxFp8 { data: 1192, scales: 56 };
         assert_eq!(fp8.at_row(3, 64), want);
+    }
+
+    #[test]
+    fn nemochonk_fast_indexer_is_opt_in() {
+        assert!(!NemoChonkCudaOptions::default().fast_indexer);
     }
 
     /// FP8 is off by default, takes a byte per weight and one per 32 when on, and needs the

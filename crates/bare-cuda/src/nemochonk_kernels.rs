@@ -56,7 +56,7 @@ const ROW_SIZES: [usize; 3] = [1, 4, 8];
 /// SMs of a GB10.
 const SMS: usize = 48;
 const INDEX_BLOCK_KEYS: usize = 512;
-/// Fewest rows that score the indexer on tensor cores, and the rows and keys of one block there.
+/// Fewest rows that BARE FAST scores the indexer on tensor cores for, and the rows and keys of one block there.
 pub const INDEX_TC_MIN_ROWS: usize = 16;
 const INDEX_TC_BLOCK_ROWS: usize = 64;
 const INDEX_TC_BLOCK_KEYS: usize = 1024;
@@ -175,6 +175,9 @@ pub struct IndexerQuery {
     pub dim: usize,
     /// First of these rows within the chunk that starts at `pos`.
     pub row0: usize,
+    /// BARE FAST: score enough rows on tensor cores, which add in another order. Otherwise
+    /// every row count runs the scalar kernel.
+    pub fast_indexer: bool,
 }
 
 /// Inputs of the attention kernels.
@@ -278,10 +281,11 @@ impl MoeLaunch {
     }
 }
 
-/// Whether the indexer scores `rows` rows on tensor cores. Fewer rows stay on the scalar kernel,
-/// whose results do not depend on the row count.
+/// Whether the indexer scores `rows` rows on tensor cores, which only BARE FAST may. Fewer rows
+/// stay on the scalar kernel, whose results do not depend on the row count.
 fn indexer_on_tensor_cores(rows: usize, query: &IndexerQuery) -> bool {
-    rows >= INDEX_TC_MIN_ROWS
+    query.fast_indexer
+        && rows >= INDEX_TC_MIN_ROWS
         && (query.heads, query.dim) == (4, 128)
         && query.keys.is_multiple_of(16)
 }
@@ -1168,8 +1172,9 @@ impl NemoChonkKernels {
     /// Picks the `topk` best-scored visible positions of each row into `selected [rows, topk]`
     /// i32, ascending; the lowest position wins ties. A row that sees at most `topk` positions
     /// gets all of them. `scores [rows, ld_scores]` FP32 is scratch and covers `max_keys`
-    /// positions, which bounds the grid but not the work. From [`INDEX_TC_MIN_ROWS`] rows on,
-    /// 4 heads of 128 channels are scored on tensor cores, which may round scores differently.
+    /// positions, which bounds the grid but not the work. With [`IndexerQuery::fast_indexer`],
+    /// from [`INDEX_TC_MIN_ROWS`] rows on, 4 heads of 128 channels are scored on tensor cores,
+    /// which may round scores differently.
     pub fn indexer_score_topk(
         &self,
         stream: &CudaStream,
@@ -1868,6 +1873,7 @@ mod tests {
             heads: 4,
             dim: 128,
             row0: 0,
+            fast_indexer: true,
         };
         for rows in 1..INDEX_TC_MIN_ROWS {
             assert!(!indexer_on_tensor_cores(rows, &query), "{rows}");
@@ -1883,6 +1889,30 @@ mod tests {
                 ..query
             };
             assert!(!indexer_on_tensor_cores(64, &query), "{query:?}");
+        }
+    }
+
+    #[test]
+    fn nemochonk_exact_indexer_never_uses_tensor_cores() {
+        let exact = IndexerQuery {
+            q: 0,
+            ld_q: 512,
+            weights: 0,
+            ld_w: 4,
+            keys: 4096,
+            heads: 4,
+            dim: 128,
+            row0: 0,
+            fast_indexer: false,
+        };
+        let fast = IndexerQuery {
+            fast_indexer: true,
+            ..exact
+        };
+        for rows in 1..=2048 {
+            assert!(!indexer_on_tensor_cores(rows, &exact), "{rows}");
+            let on = indexer_on_tensor_cores(rows, &fast);
+            assert_eq!(on, rows >= INDEX_TC_MIN_ROWS, "{rows}");
         }
     }
 
@@ -2047,6 +2077,7 @@ mod tests {
                 heads,
                 dim,
                 row0: 0,
+                fast_indexer: true,
             };
             g.k.indexer_score_topk(
                 &g.st,
@@ -2216,6 +2247,8 @@ mod tests {
                 heads,
                 dim,
                 row0: 0,
+                // Set for each launch below.
+                fast_indexer: false,
             };
             for n in [128, 2048, 2049, 4096, 16_384, most] {
                 for rows in [1, 4, 16, 32, 64] {

@@ -690,6 +690,7 @@ impl NemoChonkEngine {
         let max_seq_len = opts.cuda.max_seq_len;
         let mut cuda = opts.cuda;
         let (fp8_trunk, fp8_gdp, max_mem_gb) = (cuda.fp8_trunk, cuda.fp8_gdp, cuda.max_mem_gb);
+        let fast_indexer = cuda.fast_indexer;
         let dflash2 = opts.dflash2_dir.as_deref();
         let block = match (dflash2, opts.dflash2_active_block_size) {
             (None, None) => 0,
@@ -724,7 +725,8 @@ impl NemoChonkEngine {
         let dflash2 = dflash2
             .map(|dir| DflashDrafter::load(dir, &target, block, max_mem_gb))
             .transpose()?;
-        let fingerprint = checkpoint_fingerprint(&config, fp8_trunk, fp8_gdp, with_mtp);
+        let fingerprint =
+            checkpoint_fingerprint(&config, fp8_trunk, fp8_gdp, fast_indexer, with_mtp);
         let (bytes, store) = (opts.prefix_cache_bytes, opts.prefix_store);
         let cache = (bytes > 0 || store.is_some())
             .then(|| NemoChonkPrefixCache::new(bytes, fingerprint, store))
@@ -852,6 +854,11 @@ impl NemoChonkEngine {
 
     pub fn fp8_gdp(&self) -> bool {
         self.target.fp8_gdp()
+    }
+
+    /// Whether prefill scores the DSA indexer on tensor cores (BARE FAST).
+    pub fn fast_indexer(&self) -> bool {
+        self.target.fast_indexer()
     }
 
     /// Whether the suffix co-drafter is on.
@@ -1675,7 +1682,11 @@ impl NemoChonkEngine {
     /// What checkpoints of this engine depend on besides the model and its layout.
     fn compat_identity(&self) -> NemoChonkCompatIdentity {
         NemoChonkCompatIdentity {
-            exec_mode: ExecModeWire::Exact,
+            exec_mode: if self.target.fast_indexer() {
+                ExecModeWire::Fast
+            } else {
+                ExecModeWire::Exact
+            },
             fp8_trunk: self.target.fp8_trunk(),
             fp8_gdp: self.target.fp8_gdp(),
             sm_arch_code: SM_ARCH_CODE,
@@ -2294,8 +2305,8 @@ pub(crate) mod tests {
         let tokenizer = synth_tokenizer(&dir);
         assert_eq!(tokenizer.vocab_size(), config.vocab_size);
         assert_ne!(
-            checkpoint_fingerprint(&config, false, false, true),
-            checkpoint_fingerprint(&config, false, false, false)
+            checkpoint_fingerprint(&config, false, false, false, true),
+            checkpoint_fingerprint(&config, false, false, false, false)
         );
         let params = read_json(&dir.join("params.json")).unwrap();
         let [kv, index] = Config::parse(&params).unwrap().cache_row_bytes();
