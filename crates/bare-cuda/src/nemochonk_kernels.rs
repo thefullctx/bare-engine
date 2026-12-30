@@ -56,6 +56,10 @@ const ROW_SIZES: [usize; 3] = [1, 4, 8];
 /// SMs of a GB10.
 const SMS: usize = 48;
 const INDEX_BLOCK_KEYS: usize = 512;
+/// Fewest rows that score the indexer on tensor cores, and the rows and keys of one block there.
+pub const INDEX_TC_MIN_ROWS: usize = 16;
+const INDEX_TC_BLOCK_ROWS: usize = 64;
+const INDEX_TC_BLOCK_KEYS: usize = 1024;
 const FP8_GROUP: usize = 128;
 
 /// Bytes of one FP8 KV row: `[K e4m3 | V e4m3 | K scales f32 | V scales f32]`, with one scale
@@ -274,6 +278,24 @@ impl MoeLaunch {
     }
 }
 
+/// Whether the indexer scores `rows` rows on tensor cores. Fewer rows stay on the scalar kernel,
+/// whose results do not depend on the row count.
+fn indexer_on_tensor_cores(rows: usize, query: &IndexerQuery) -> bool {
+    rows >= INDEX_TC_MIN_ROWS
+        && (query.heads, query.dim) == (4, 128)
+        && query.keys.is_multiple_of(16)
+}
+
+/// Grid of the indexer's scoring kernel.
+fn indexer_grid(rows: usize, max_keys: usize, tensor_cores: bool) -> (u32, u32) {
+    if tensor_cores {
+        let keys = blocks(max_keys, INDEX_TC_BLOCK_KEYS);
+        (keys, blocks(rows, INDEX_TC_BLOCK_ROWS))
+    } else {
+        (blocks(max_keys, INDEX_BLOCK_KEYS), rows as u32)
+    }
+}
+
 /// Whether the chunkwise recurrence can run `rows` tokens.
 fn gdp_in_chunks(rows: usize, snap: u64, shape: GdpShape) -> bool {
     snap == 0
@@ -385,6 +407,7 @@ pub struct NemoChonkKernels {
     kv_write_bf16: *mut c_void,
     indexer_k_write: *mut c_void,
     indexer_score: *mut c_void,
+    indexer_score_tc: *mut c_void,
     indexer_topk: *mut c_void,
     attn_fp8: *mut c_void,
     attn_fp8_tc: *mut c_void,
@@ -451,6 +474,7 @@ impl NemoChonkKernels {
             kv_write_bf16: get("dsa_kv_write_bf16")?,
             indexer_k_write: get("indexer_k_write_fp8")?,
             indexer_score: get("indexer_score")?,
+            indexer_score_tc: get("indexer_score_tc")?,
             indexer_topk: get("indexer_topk")?,
             attn_fp8: get("dsa_mqa_attn_fp8")?,
             attn_fp8_tc: get("dsa_mqa_attn_fp8_tc")?,
@@ -1144,7 +1168,8 @@ impl NemoChonkKernels {
     /// Picks the `topk` best-scored visible positions of each row into `selected [rows, topk]`
     /// i32, ascending; the lowest position wins ties. A row that sees at most `topk` positions
     /// gets all of them. `scores [rows, ld_scores]` FP32 is scratch and covers `max_keys`
-    /// positions, which bounds the grid but not the work.
+    /// positions, which bounds the grid but not the work. From [`INDEX_TC_MIN_ROWS`] rows on,
+    /// 4 heads of 128 channels are scored on tensor cores, which may round scores differently.
     pub fn indexer_score_topk(
         &self,
         stream: &CudaStream,
@@ -1166,29 +1191,76 @@ impl NemoChonkKernels {
                 && max_keys <= ld_scores,
             || format!("indexer_score_topk: {query:?}, {max_keys} keys, stride {ld_scores}"),
         )?;
+        let tensor_cores = indexer_on_tensor_cores(rows, &query);
+        let to = (scores, ld_scores);
+        self.indexer_score_on(stream, tensor_cores, query, pos, topk, to, max_keys, rows)?;
+        self.indexer_topk(stream, to, pos, query.row0, topk, selected, rows)
+    }
+
+    fn indexer_score_on(
+        &self,
+        stream: &CudaStream,
+        tensor_cores: bool,
+        query: IndexerQuery,
+        pos: u64,
+        topk: usize,
+        (scores, ld_scores): (u64, usize),
+        max_keys: usize,
+        rows: usize,
+    ) -> Result<(), CudaError> {
+        let IndexerQuery { heads, dim, .. } = query;
         let gain = ((dim as f64).powf(-0.5) * (heads as f64).powf(-0.5)) as f32;
-        self.launch(
-            stream,
-            self.indexer_score,
-            (blocks(max_keys, INDEX_BLOCK_KEYS), rows as u32),
-            256,
-            0,
-            [
-                Arg::P(query.q),
-                long(query.ld_q),
-                Arg::P(query.weights),
-                long(query.ld_w),
-                Arg::P(query.keys),
-                Arg::P(pos),
-                int(query.row0),
-                int(topk),
-                int(heads),
-                int(dim),
-                Arg::F(gain),
-                Arg::P(scores),
-                long(ld_scores),
-            ],
-        )?;
+        let grid = indexer_grid(rows, max_keys, tensor_cores);
+        let (q, ld_q) = (Arg::P(query.q), long(query.ld_q));
+        let (weights, ld_w) = (Arg::P(query.weights), long(query.ld_w));
+        let (keys, pos) = (Arg::P(query.keys), Arg::P(pos));
+        let (row0, topk, gain) = (int(query.row0), int(topk), Arg::F(gain));
+        let (scores, ld_scores) = (Arg::P(scores), long(ld_scores));
+        if tensor_cores {
+            let args = [
+                q,
+                ld_q,
+                weights,
+                ld_w,
+                keys,
+                pos,
+                row0,
+                topk,
+                gain,
+                scores,
+                ld_scores,
+                int(rows),
+            ];
+            return self.launch(stream, self.indexer_score_tc, grid, 256, 0, args);
+        }
+        let args = [
+            q,
+            ld_q,
+            weights,
+            ld_w,
+            keys,
+            pos,
+            row0,
+            topk,
+            int(heads),
+            int(dim),
+            gain,
+            scores,
+            ld_scores,
+        ];
+        self.launch(stream, self.indexer_score, grid, 256, 0, args)
+    }
+
+    fn indexer_topk(
+        &self,
+        stream: &CudaStream,
+        (scores, ld_scores): (u64, usize),
+        pos: u64,
+        row0: usize,
+        topk: usize,
+        selected: u64,
+        rows: usize,
+    ) -> Result<(), CudaError> {
         self.launch(
             stream,
             self.indexer_topk,
@@ -1199,7 +1271,7 @@ impl NemoChonkKernels {
                 Arg::P(scores),
                 long(ld_scores),
                 Arg::P(pos),
-                int(query.row0),
+                int(row0),
                 int(topk),
                 Arg::P(selected),
             ],
@@ -1785,6 +1857,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn nemochonk_indexer_uses_tensor_cores_from_sixteen_rows() {
+        let query = IndexerQuery {
+            q: 0,
+            ld_q: 512,
+            weights: 0,
+            ld_w: 4,
+            keys: 4096,
+            heads: 4,
+            dim: 128,
+            row0: 0,
+        };
+        for rows in 1..INDEX_TC_MIN_ROWS {
+            assert!(!indexer_on_tensor_cores(rows, &query), "{rows}");
+        }
+        for rows in [16, 17, 32, 64, 65] {
+            assert!(indexer_on_tensor_cores(rows, &query), "{rows}");
+        }
+        for (heads, dim, keys) in [(2, 128, 4096), (4, 64, 4096), (4, 128, 4100)] {
+            let query = IndexerQuery {
+                heads,
+                dim,
+                keys,
+                ..query
+            };
+            assert!(!indexer_on_tensor_cores(64, &query), "{query:?}");
+        }
+    }
+
+    #[test]
+    fn nemochonk_indexer_grids_cover_every_row_and_key() {
+        assert_eq!(indexer_grid(8, 70_000, false), (137, 8));
+        assert_eq!(indexer_grid(64, 70_000, true), (69, 1));
+        assert_eq!(indexer_grid(64, 262_144, true), (256, 1));
+        assert_eq!(indexer_grid(16, 1024, true), (1, 1));
+        assert_eq!(indexer_grid(65, 1025, true), (2, 2));
+    }
+
     // --- GPU ---
 
     struct Gpu {
@@ -1989,6 +2099,207 @@ mod tests {
                     .map(|&i| i as usize)
                     .collect();
                 assert!(got == want, "{prefix} keys, {distinct} distinct, row {r}");
+            }
+        }
+    }
+
+    /// Positions of the `topk` best scores, ascending, as a stable sort ranks them. NaN is on
+    /// top and zeros of either sign are equal.
+    fn stable_topk(scores: &[f32], topk: usize) -> Vec<i32> {
+        let value = |i: i32| match scores[i as usize] {
+            v if v.is_nan() => f32::INFINITY,
+            v => v + 0.0,
+        };
+        let mut order: Vec<i32> = (0..scores.len() as i32).collect();
+        if order.len() > topk {
+            order.sort_by(|&a, &b| value(b).total_cmp(&value(a)));
+            order.truncate(topk);
+            order.sort_unstable();
+        }
+        order
+    }
+
+    /// Ties, clustered scores and special values, against a stable sort.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_indexer_topk_matches_a_stable_sort() {
+        let g = Gpu::new();
+        let ptr = DeviceBuffer::as_device_ptr;
+        let mut next = random(23);
+        type Scores<'a> = (&'a str, Box<dyn FnMut() -> f32 + 'a>);
+        let mut other = random(29);
+        let mut bits = random(31);
+        let cases: [Scores; 4] = [
+            ("constant", Box::new(|| 0.25)),
+            (
+                "mostly zero",
+                Box::new(move || match next() % 1000 {
+                    v @ 800.. => (v - 799) as f32 / 977.0,
+                    v if v % 2 == 0 => -0.0,
+                    _ => 0.0,
+                }),
+            ),
+            (
+                "clustered",
+                Box::new(move || 1.0 + (other() % 4096) as f32 * f32::EPSILON),
+            ),
+            ("any bits", Box::new(move || f32::from_bits(bits() as u32))),
+        ];
+        let rows = 5;
+        for (label, mut score) in cases {
+            for (n, topk) in [(67, 3), (2050, 2048), (4097, 2048), (20_003, 2048)] {
+                let ld = usize::next_multiple_of(n, 4);
+                let scores: Vec<f32> = (0..rows * ld).map(|_| score()).collect();
+                let d_scores = g.upload(scores.iter().map(|v| v.to_le_bytes()));
+                let pos = g.upload([((n - rows) as i32).to_le_bytes()].into_iter());
+                let selected = DeviceBuffer::alloc(rows * topk * 4).unwrap();
+                let from = (ptr(&d_scores), ld);
+                g.k.indexer_topk(&g.st, from, ptr(&pos), 0, topk, ptr(&selected), rows)
+                    .unwrap();
+                let got = g.download(&selected).into_iter().map(i32::from_le_bytes);
+                let got: Vec<i32> = got.collect();
+                for r in 0..rows {
+                    let want = stable_topk(&scores[r * ld..][..n - rows + r + 1], topk);
+                    assert!(
+                        got[r * topk..][..want.len()] == want,
+                        "{label}: {n} keys, top {topk}, row {r}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Scores and selections of the tensor-core kernel against the scalar one at the published
+    /// size. Small integers sum without rounding, so there both kernels must agree bit for bit,
+    /// ties included. On noise a dot product may round differently, so a selection may differ
+    /// only in keys whose scores lie that close to the last one taken.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_indexer_tc_matches_scalar_and_bench() {
+        const TOLERANCE: f32 = 4e-6;
+        let g = Gpu::new();
+        let ptr = DeviceBuffer::as_device_ptr;
+        let (heads, dim, topk, max_rows, most) = (4, 128, 2048, 64, 70_000usize);
+        let ld = most.next_multiple_of(4);
+        let zero = g.upload([0i32.to_le_bytes()].into_iter());
+        let scratch = [(); 2].map(|_| DeviceBuffer::alloc(max_rows * ld * 4).unwrap());
+        let picks = [(); 2].map(|_| DeviceBuffer::alloc(max_rows * topk * 4).unwrap());
+        let mut next = random(17);
+        for exact in [true, false] {
+            let mut values = |n: usize| -> Vec<f32> {
+                let mut value = || match exact {
+                    true => (next() % 5) as f32 - 2.0,
+                    false => (next() % 4096) as f32 / 2048.0 - 1.0,
+                };
+                (0..n).map(|_| value()).collect()
+            };
+            // Repeated keys tie exactly.
+            let distinct = if exact { 5000 } else { most };
+            let patterns = values(distinct * dim);
+            let keys: Vec<f32> = (0..most)
+                .flat_map(|j| &patterns[(j * 7919 % distinct) * dim..][..dim])
+                .copied()
+                .collect();
+            let d_keys = g.upload_bf16(&keys);
+            let cache = DeviceBuffer::alloc(most * indexer_row_bytes(dim)).unwrap();
+            let from = (ptr(&d_keys), dim);
+            g.k.indexer_k_write(&g.st, from, ptr(&cache), ptr(&zero), most, dim)
+                .unwrap();
+            let d_q = g.upload_bf16(&values(max_rows * heads * dim));
+            let d_w = g.upload_bf16(&[1.0, 0.5, 0.25, 2.0].repeat(max_rows));
+            let query = IndexerQuery {
+                q: ptr(&d_q),
+                ld_q: heads * dim,
+                weights: ptr(&d_w),
+                ld_w: heads,
+                keys: ptr(&cache),
+                heads,
+                dim,
+                row0: 0,
+            };
+            for n in [128, 2048, 2049, 4096, 16_384, most] {
+                for rows in [1, 4, 16, 32, 64] {
+                    let label = format!("exact {exact}, {n} keys, {rows} rows");
+                    let pos = g.upload([((n - rows) as i32).to_le_bytes()].into_iter());
+                    let pos = ptr(&pos);
+                    let [scored, picked] = [&scratch, &picks].map(|b| [ptr(&b[0]), ptr(&b[1])]);
+                    let score = |tc: bool| {
+                        let to = (scored[tc as usize], ld);
+                        g.k.indexer_score_on(&g.st, tc, query, pos, topk, to, n, rows)
+                            .unwrap();
+                    };
+                    let select = |tc: bool| {
+                        let (from, to) = ((scored[tc as usize], ld), picked[tc as usize]);
+                        g.k.indexer_topk(&g.st, from, pos, 0, topk, to, rows)
+                            .unwrap();
+                    };
+                    for tc in [false, true] {
+                        score(tc);
+                        select(tc);
+                    }
+                    let scores = scratch.each_ref().map(|b| -> Vec<f32> {
+                        g.download(b).into_iter().map(f32::from_le_bytes).collect()
+                    });
+                    let selected = picks.each_ref().map(|b| -> Vec<i32> {
+                        g.download(b).into_iter().map(i32::from_le_bytes).collect()
+                    });
+                    let mut swapped = 0;
+                    for r in 0..rows {
+                        let visible = n - rows + r + 1;
+                        let [scalar, tc] = scores.each_ref().map(|s| &s[r * ld..][..visible]);
+                        let [from_scalar, from_tc] = selected
+                            .each_ref()
+                            .map(|s| &s[r * topk..][..visible.min(topk)]);
+                        if visible <= topk {
+                            let all: Vec<i32> = (0..visible as i32).collect();
+                            assert!(from_scalar == all && from_tc == all, "{label}, row {r}");
+                            continue;
+                        }
+                        assert!(from_scalar == stable_topk(scalar, topk), "{label}, row {r}");
+                        assert!(from_tc == stable_topk(tc, topk), "{label}, row {r}");
+                        if exact {
+                            let same = |(a, b): (&f32, &f32)| a.to_bits() == b.to_bits();
+                            assert!(scalar.iter().zip(tc).all(same), "{label}, row {r}");
+                            assert!(from_scalar == from_tc, "{label}, row {r}");
+                            continue;
+                        }
+                        let scale = scalar.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                        let slack = scale * TOLERANCE;
+                        let close = |(a, b): (&f32, &f32)| (a - b).abs() <= slack;
+                        assert!(scalar.iter().zip(tc).all(close), "{label}, row {r}");
+                        let at = |&i: &i32| scalar[i as usize];
+                        let last = from_scalar.iter().map(at).fold(f32::INFINITY, f32::min);
+                        for i in from_tc {
+                            if from_scalar.binary_search(i).is_err() {
+                                swapped += 1;
+                                assert!(last - at(i) <= 2.0 * slack, "{label}, row {r}, key {i}");
+                            }
+                        }
+                    }
+                    if !exact && n > topk {
+                        let pairs = rows * topk;
+                        eprintln!("indexer {label}: {swapped} of {pairs} picks swapped");
+                    }
+                    if exact || n != most {
+                        continue;
+                    }
+                    let ms = |run: &dyn Fn()| {
+                        const RUNS: u32 = 50;
+                        run();
+                        g.st.synchronize().unwrap();
+                        let start = std::time::Instant::now();
+                        (0..RUNS).for_each(|_| run());
+                        g.st.synchronize().unwrap();
+                        start.elapsed().as_secs_f64() * 1e3 / RUNS as f64
+                    };
+                    let (scalar, tc) = (ms(&|| score(false)), ms(&|| score(true)));
+                    let top = ms(&|| select(true));
+                    eprintln!(
+                        "indexer {n} keys, {rows} rows: scalar {scalar:.3} ms, tensor cores \
+                         {tc:.3} ms ({:.2}x), top-k {top:.3} ms",
+                        scalar / tc
+                    );
+                }
             }
         }
     }

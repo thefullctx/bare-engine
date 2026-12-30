@@ -130,6 +130,150 @@ extern "C" __global__ void __launch_bounds__(256)
     }
 }
 
+// Tensor-core version of the scores above for 4 heads of 128 channels. A block scores up to 64
+// rows against 1024 keys. Each warp keeps 16 quantized rows of every head in registers as MMA
+// operands, so the block reads a key from memory once, into shared memory, for all rows and
+// heads. Quantization, the order of the heads and the scaling equal the scalar kernel's; only
+// the order in which a dot product adds its FP32 terms differs.
+#define NC_IDX_TC_HEADS 4
+#define NC_IDX_TC_DIM 128
+#define NC_IDX_TC_ROWS 64
+#define NC_IDX_TC_BLOCK_KEYS 1024
+#define NC_IDX_TC_TILE 256     // keys in shared memory
+#define NC_IDX_TC_ROW_WORDS 33 // of a cached key and its scale
+#define NC_IDX_TC_STRIDE 36    // words per key in shared memory; 4 mod 32 avoids bank conflicts
+
+// c [16, 8] += a [16, 32] . b [32, 8], all E4M3.
+__device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// Arguments as in the scalar kernel, for `rows` rows. `keys` is 16-byte aligned.
+// grid (ceil(max position / 1024), ceil(rows / 64)), block 256.
+extern "C" __global__ void __launch_bounds__(256)
+    nemochonk_indexer_score_tc(const bf16* __restrict__ q, long long ldq, const bf16* __restrict__ weights,
+                               long long ldw, const uint8_t* __restrict__ keys, const int* __restrict__ d_pos,
+                               int row0, int topk, float gain, float* __restrict__ scores, long long lds, int rows) {
+    __shared__ uint32_t Ks[NC_IDX_TC_TILE * NC_IDX_TC_STRIDE];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int top = blockIdx.y * NC_IDX_TC_ROWS, seen = *d_pos + row0 + 1;
+    const int limit = seen + min(top + NC_IDX_TC_ROWS, rows) - 1; // most keys a row of this block sees
+    const int first = blockIdx.x * NC_IDX_TC_BLOCK_KEYS;
+    if (top >= rows || limit <= topk || first >= limit) return;
+
+    // MMA fragments: this lane holds rows r[0] and r[1] = r[0] + 8, and of every 16 channels
+    // the 4 from `c0` on. Warps 0-3 score the first half of a key tile, 4-7 the second.
+    const int c0 = (lane & 3) * 4;
+    const int r[2] = {top + (warp & 3) * 16 + (lane >> 2), top + (warp & 3) * 16 + (lane >> 2) + 8};
+    uint32_t a[NC_IDX_TC_HEADS][4][4];
+    float wh[NC_IDX_TC_HEADS][2];
+#pragma unroll
+    for (int h = 0; h < NC_IDX_TC_HEADS; ++h) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const bool live = r[i] < rows;
+            const bf16* src = q + r[i] * ldq + h * NC_IDX_TC_DIM + c0;
+            float f[8][4] = {}, amax = 0.0f;
+#pragma unroll
+            for (int s = 0; s < 8; ++s) {
+                if (live) load4(src + s * 16, f[s]);
+#pragma unroll
+                for (int e = 0; e < 4; ++e) amax = fmaxf(amax, fabsf(f[s][e]));
+            }
+            // The 4 lanes of a row hold all of its channels.
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+            float inverse;
+            const float scale = fp8_scale(amax, inverse);
+#pragma unroll
+            for (int s = 0; s < 8; ++s) {
+                uint32_t bits = 0;
+#pragma unroll
+                for (int e = 0; e < 4; ++e) bits |= (uint32_t)fp8_quant(f[s][e], inverse) << (8 * e);
+                a[h][s >> 1][(s & 1) * 2 + i] = bits;
+            }
+            wh[h][i] = live ? bf(__ldg(weights + r[i] * ldw + h)) * scale * gain : 0.0f;
+        }
+    }
+    int visible[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) visible[i] = r[i] < rows && seen + r[i] > topk ? seen + r[i] : 0;
+
+    const int end = min(first + NC_IDX_TC_BLOCK_KEYS, limit);
+    for (int tile = first; tile < end; tile += NC_IDX_TC_TILE) {
+        // Four cached keys are 33 aligned 16-byte words. Reads stop at the last visible key.
+        const uint4* src = reinterpret_cast<const uint4*>(keys + (long long)tile * (NC_IDX_TC_ROW_WORDS * 4));
+        const int words = (min(end - tile, NC_IDX_TC_TILE) * NC_IDX_TC_ROW_WORDS + 3) / 4;
+        for (int i0 = tid; i0 < words; i0 += 3 * 256) {
+            uint4 v[3];
+#pragma unroll
+            for (int s = 0; s < 3; ++s)
+                if (i0 + s * 256 < words) v[s] = __ldg(src + i0 + s * 256);
+#pragma unroll
+            for (int s = 0; s < 3; ++s) {
+                if (i0 + s * 256 >= words) continue;
+                const uint32_t w[4] = {v[s].x, v[s].y, v[s].z, v[s].w};
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const uint32_t at = (i0 + s * 256) * 4 + e, key = at / NC_IDX_TC_ROW_WORDS;
+                    if (key < NC_IDX_TC_TILE) Ks[key * NC_IDX_TC_STRIDE + at % NC_IDX_TC_ROW_WORDS] = w[e];
+                }
+            }
+        }
+        __syncthreads();
+        const int half = (warp >> 2) * (NC_IDX_TC_TILE / 2);
+        for (int n0 = half; n0 < half + NC_IDX_TC_TILE / 2 && tile + n0 < end; n0 += 8) {
+            const uint32_t* key = Ks + (n0 + (lane >> 2)) * NC_IDX_TC_STRIDE + (lane & 3);
+            uint32_t b[8];
+#pragma unroll
+            for (int s = 0; s < 8; ++s) b[s] = key[s * 4];
+            float sum[4] = {};
+#pragma unroll
+            for (int h = 0; h < NC_IDX_TC_HEADS; ++h) {
+                float d[4] = {};
+#pragma unroll
+                for (int s = 0; s < 4; ++s) mma_e4m3(d, a[h][s], b[2 * s], b[2 * s + 1]);
+#pragma unroll
+                for (int e = 0; e < 4; ++e) sum[e] = fmaf(wh[h][e >> 1], fmaxf(d[e], 0.0f), sum[e]);
+            }
+            const int n = n0 + (lane & 3) * 2, j = tile + n;
+            const float ks0 = __uint_as_float(Ks[n * NC_IDX_TC_STRIDE + NC_IDX_TC_DIM / 4]);
+            const float ks1 = __uint_as_float(Ks[(n + 1) * NC_IDX_TC_STRIDE + NC_IDX_TC_DIM / 4]);
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                float* out = scores + r[i] * lds + j;
+                const float2 pair = make_float2(sum[2 * i] * ks0, sum[2 * i + 1] * ks1);
+                if (j + 1 < visible[i]) *reinterpret_cast<float2*>(out) = pair;
+                else if (j < visible[i]) *out = pair.x;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__device__ __forceinline__ int warp_sum(int v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
+    return v;
+}
+
+// Sum over this lane and the ones below it.
+__device__ __forceinline__ int warp_scan(int v) {
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int below = __shfl_up_sync(0xFFFFFFFFu, v, o);
+        if (lane >= o) v += below;
+    }
+    return v;
+}
+
+#define NC_TOPK_BINS 256
+#define NC_TOPK_BANKS 8 // copies of the histogram, by lane
+
 // The `topk` best-scored positions of each row, ascending; the lowest position wins ties.
 // Rows with no more than `topk` positions get all of them. A radix search finds the
 // topk-th largest key, then one ordered pass collects the winners. `lds` is a multiple of 4.
@@ -137,9 +281,9 @@ extern "C" __global__ void __launch_bounds__(256)
 extern "C" __global__ void __launch_bounds__(1024)
     nemochonk_indexer_topk(const float* __restrict__ scores, long long lds, const int* __restrict__ d_pos, int row0,
                            int topk, int* __restrict__ selected) {
-    __shared__ int hist[256];
+    __shared__ int hist[NC_TOPK_BINS * NC_TOPK_BANKS];
     __shared__ uint32_t warp_lo[32], warp_hi[32];
-    __shared__ int warp_gt[32], warp_eq[32];
+    __shared__ int warp_gt[32], warp_eq[32], bins_above[NC_TOPK_BINS / 32];
     __shared__ uint32_t s_prefix;
     __shared__ int s_need;
     const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -167,82 +311,125 @@ extern "C" __global__ void __launch_bounds__(1024)
         lo = min(lo, key);
         hi = max(hi, key);
     });
+    auto warp_range = [&]() {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        lo = min(lo, __shfl_xor_sync(0xFFFFFFFFu, lo, o));
-        hi = max(hi, __shfl_xor_sync(0xFFFFFFFFu, hi, o));
-    }
+        for (int o = 16; o > 0; o >>= 1) {
+            lo = min(lo, __shfl_xor_sync(0xFFFFFFFFu, lo, o));
+            hi = max(hi, __shfl_xor_sync(0xFFFFFFFFu, hi, o));
+        }
+    };
+    warp_range();
     if (lane == 0) {
         warp_lo[warp] = lo;
         warp_hi[warp] = hi;
     }
+    for (int i = tid; i < NC_TOPK_BINS * NC_TOPK_BANKS; i += 1024) hist[i] = 0;
     __syncthreads();
-    for (int w = 0; w < 32; ++w) {
-        lo = min(lo, warp_lo[w]);
-        hi = max(hi, warp_hi[w]);
-    }
+    lo = warp_lo[lane];
+    hi = warp_hi[lane];
+    warp_range();
     // `threshold` agrees with the topk-th largest key above its low `bits` bits, and `need`
     // is that key's rank among the keys that share this prefix.
     int bits = lo == hi ? 0 : 32 - __clz(lo ^ hi), need = topk;
     uint32_t threshold = bits == 32 ? 0u : (hi >> bits) << bits;
     while (bits > 0) {
         const int width = min(bits, 8), shift = bits - width;
-        const uint32_t mask = (1u << width) - 1u;
-        for (int i = tid; i < 256; i += 1024) hist[i] = 0;
-        __syncthreads();
+        const uint32_t digit = (1u << width) - 1u, prefix = bits == 32 ? 0u : 0xFFFFFFFFu << bits;
+        // Close scores fall into few bins. A thread adds a run of equal bins at once, and the
+        // lanes of a warp spread over the banks, so few of its atomics meet.
+        int bin = 0, run = 0;
+        auto flush = [&]() {
+            if (run > 0) atomicAdd(&hist[bin * NC_TOPK_BANKS + lane % NC_TOPK_BANKS], run);
+        };
         each_key([&](uint32_t key) {
-            if (bits == 32 || (key >> bits) == (threshold >> bits)) atomicAdd(&hist[(key >> shift) & mask], 1);
+            if ((key ^ threshold) & prefix) return;
+            const int b = (key >> shift) & digit;
+            if (b != bin) {
+                flush();
+                bin = b;
+                run = 0;
+            }
+            ++run;
         });
+        flush();
         __syncthreads();
-        if (tid == 0) {
-            int bin = (int)mask;
-            for (; need > hist[bin]; --bin) need -= hist[bin];
-            s_prefix = threshold | ((uint32_t)bin << shift);
-            s_need = need;
+        // The first 8 warps rank the bins from the top one down, and clear them.
+        const bool ranks = tid < NC_TOPK_BINS;
+        bin = NC_TOPK_BINS - 1 - tid;
+        int count = 0, above = 0;
+        if (ranks) {
+#pragma unroll
+            for (int b = 0; b < NC_TOPK_BANKS; ++b) {
+                count += hist[bin * NC_TOPK_BANKS + b];
+                hist[bin * NC_TOPK_BANKS + b] = 0;
+            }
+            above = warp_scan(count);
+            if (lane == 31) bins_above[warp] = above;
+            above -= count;
+        }
+        __syncthreads();
+        if (ranks) {
+            for (int w = 0; w < warp; ++w) above += bins_above[w];
+            if (above < need && need <= above + count) {
+                s_prefix = threshold | ((uint32_t)bin << shift);
+                s_need = need - above;
+            }
         }
         __syncthreads();
         threshold = s_prefix;
         need = s_need;
         bits = shift;
-        __syncthreads();
     }
 
-    // Take every key above the threshold and the first `need` keys equal to it.
-    const int share = (n + 1023) / 1024;
-    const int begin = min(tid * share, n), end = min(begin + share, n);
+    // Take every key above the threshold and the first `need` keys equal to it. Warps own
+    // consecutive ranges of whole 128-key strides, of which a lane reads 4 keys.
+    const int share = (n + 4095) / 4096 * 128;
+    const int begin = min(warp * share, n), end = min(begin + share, n);
     int gt = 0, eq = 0;
-    for (int i = begin; i < end; ++i) {
-        const uint32_t key = order_key(row[i]);
-        gt += key > threshold;
-        eq += key == threshold;
-    }
-    int gt_before = gt, eq_before = eq;
+    for (int i = begin + lane * 4; i < end; i += 128) {
+        const float4 v = *reinterpret_cast<const float4*>(row + i);
+        const float f[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
-    for (int o = 1; o < 32; o <<= 1) {
-        const int g = __shfl_up_sync(0xFFFFFFFFu, gt_before, o), e = __shfl_up_sync(0xFFFFFFFFu, eq_before, o);
-        if (lane >= o) {
-            gt_before += g;
-            eq_before += e;
+        for (int e = 0; e < 4; ++e) {
+            const uint32_t key = order_key(f[e]);
+            gt += i + e < end && key > threshold;
+            eq += i + e < end && key == threshold;
         }
     }
-    if (lane == 31) {
-        warp_gt[warp] = gt_before;
-        warp_eq[warp] = eq_before;
+    gt = warp_sum(gt);
+    eq = warp_sum(eq);
+    if (lane == 0) {
+        warp_gt[warp] = gt;
+        warp_eq[warp] = eq;
     }
     __syncthreads();
-    gt_before -= gt;
-    eq_before -= eq;
-    for (int w = 0; w < warp; ++w) {
-        gt_before += warp_gt[w];
-        eq_before += warp_eq[w];
-    }
-    for (int i = begin; i < end; ++i) {
-        const uint32_t key = order_key(row[i]);
-        if (key < threshold) continue;
-        const bool above = key > threshold;
-        if (above || eq_before < need) out[gt_before + min(eq_before, need)] = i;
-        if (above) ++gt_before;
-        else ++eq_before;
+    int gt_before = warp_sum(lane < warp ? warp_gt[lane] : 0);
+    int eq_before = warp_sum(lane < warp ? warp_eq[lane] : 0);
+    for (int i0 = begin; i0 < end; i0 += 128) {
+        const int i = i0 + lane * 4;
+        bool is_gt[4] = {}, is_eq[4] = {};
+        int found = 0; // keys above the threshold, and 65536 times those equal to it
+        if (i < end) {
+            const float4 v = *reinterpret_cast<const float4*>(row + i);
+            const float f[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const uint32_t key = order_key(f[e]);
+                is_gt[e] = i + e < end && key > threshold;
+                is_eq[e] = i + e < end && key == threshold;
+                found += (is_gt[e] ? 1 : 0) + (is_eq[e] ? 65536 : 0);
+            }
+        }
+        const int upto = warp_scan(found), all = __shfl_sync(0xFFFFFFFFu, upto, 31);
+        int g = gt_before + ((upto - found) & 0xFFFF), q = eq_before + ((upto - found) >> 16);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            if (is_gt[e] || (is_eq[e] && q < need)) out[g + min(q, need)] = i + e;
+            g += is_gt[e];
+            q += is_eq[e];
+        }
+        gt_before += all & 0xFFFF;
+        eq_before += all >> 16;
     }
 }
 

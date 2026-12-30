@@ -65,8 +65,9 @@ use crate::safetensors::{DType, SafetensorsArchive, TensorView};
 /// smaller. At 512 tokens a pass already uses nearly every expert of a layer, so one of 2048
 /// reads hardly more expert weights and spreads them over 4 times the tokens.
 pub const PREFILL_ROWS: usize = 2048;
-/// Rows per indexer launch, which bounds the `[rows, max_seq_len]` score scratch.
-const INDEX_ROWS: usize = 32;
+/// Most rows per indexer launch, and most bytes of its `[rows, max_seq_len]` score scratch.
+const INDEX_ROWS: usize = 64;
+const INDEX_SCORE_BYTES: usize = 64 << 20;
 /// Most tokens per verify pass.
 pub const MAX_VERIFY_ROWS: usize = 16;
 /// Verify passes of up to this many tokens equal decoding bit for bit. Longer ones leave the
@@ -1330,9 +1331,11 @@ pub(crate) struct Scratch {
     index_in: u64,
     index_q: u64,
     index_k: u64,
-    /// `[INDEX_ROWS, ld_scores]` FP32.
+    /// `[index_rows, ld_scores]` FP32.
     scores: u64,
     ld_scores: usize,
+    /// Rows per indexer launch, from [`index_rows`].
+    index_rows: usize,
     /// `[rows, topk]` i32.
     selected: u64,
     /// `[rows, experts]` FP32.
@@ -1360,6 +1363,14 @@ pub(crate) struct Scratch {
     argmax: u64,
 }
 
+/// Rows per indexer launch of passes of up to `rows` tokens: [`INDEX_ROWS`], or on long contexts
+/// as many as [`INDEX_SCORE_BYTES`] holds, in whole tensor-core operands of 16 where possible.
+fn index_rows(rows: usize, ld_scores: usize) -> usize {
+    let fit = (INDEX_SCORE_BYTES / (ld_scores * 4)).clamp(1, INDEX_ROWS);
+    let whole = if fit >= 16 { fit / 16 * 16 } else { fit };
+    rows.min(whole)
+}
+
 impl Scratch {
     pub(crate) fn new(
         a: &mut Arena,
@@ -1370,6 +1381,7 @@ impl Scratch {
         let width = c.heads * c.head_dim;
         let ld_proj = c.gdp_proj().max(c.dsa_proj()).next_multiple_of(8);
         let ld_scores = max_seq_len.next_multiple_of(4);
+        let index_rows = index_rows(rows, ld_scores);
         let pairs = rows * c.moe.topk;
         let mut bf16 = |n: usize| a.alloc(n * 2);
         Ok(Self {
@@ -1396,8 +1408,9 @@ impl Scratch {
             ffn_out: bf16(rows * c.dim)?,
             hidden: bf16(c.dim)?,
             hiddens: bf16(rows * c.dim)?,
-            scores: a.alloc(rows.min(INDEX_ROWS) * ld_scores * 4)?,
+            scores: a.alloc(index_rows * ld_scores * 4)?,
             ld_scores,
+            index_rows,
             selected: a.alloc(rows * c.topk.min(max_seq_len) * 4)?,
             router_logits: a.alloc(rows * c.moe.experts * 4)?,
             expert_ids: a.alloc(pairs * 4)?,
@@ -1917,7 +1930,7 @@ impl Layers {
                 index_q,
                 DenseOut::Bf16,
             )?;
-            for row0 in (0..rows).step_by(INDEX_ROWS) {
+            for row0 in (0..rows).step_by(s.index_rows) {
                 k.indexer_score_topk(
                     st,
                     IndexerQuery {
@@ -1935,7 +1948,7 @@ impl Layers {
                     (s.scores, s.ld_scores),
                     pass.keys,
                     selected + (row0 * c.topk * 4) as u64,
-                    INDEX_ROWS.min(rows - row0),
+                    s.index_rows.min(rows - row0),
                 )?;
             }
         }
@@ -3369,6 +3382,20 @@ pub(crate) mod tests {
             "residual": { "wide_residual": { "num_residuals": 3, "wide_embedding": false,
                                              "retention": { "max_forget": 0.1 } } }
         })
+    }
+
+    #[test]
+    fn nemochonk_index_scratch_stays_within_64_mib() {
+        assert_eq!(index_rows(PREFILL_ROWS, 32_768), 64);
+        assert_eq!(index_rows(PREFILL_ROWS, 262_144), 64);
+        assert_eq!(index_rows(PREFILL_ROWS, 262_148), 48);
+        assert_eq!(index_rows(PREFILL_ROWS, 1 << 20), 16);
+        assert_eq!(index_rows(PREFILL_ROWS, 1 << 21), 8);
+        assert_eq!(index_rows(1, 262_144), 1);
+        assert_eq!(index_rows(12, 32_768), 12);
+        for ld in [4, 4096, 262_144, 262_148, 1 << 20, 3 << 20] {
+            assert!(index_rows(PREFILL_ROWS, ld) * ld * 4 <= INDEX_SCORE_BYTES);
+        }
     }
 
     #[test]
