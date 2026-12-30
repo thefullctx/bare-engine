@@ -433,7 +433,8 @@ def usage_fields(payload):
         "mean_k": mean_k,
         "content": content,
         "reasoning_content": reasoning,
-        "hash": hash_text(content),
+        # Short runs can end inside the reasoning, which leaves `content` empty.
+        "hash": hash_text(reasoning + content),
         "usage": usage,
     }
 
