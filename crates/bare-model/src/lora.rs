@@ -47,6 +47,26 @@ pub type AdapterFingerprint = [u8; 16];
 /// Fingerprint of the unadapted base checkpoint (`0` overhead, backward-compatible with v0.5 `.bssd`).
 pub const BASE_ADAPTER_FP: AdapterFingerprint = [0u8; 16];
 
+/// Keep the last successful selection for the public fingerprint accessor.
+/// A partial upload invalidates it for deduplication until a full retry succeeds.
+struct Selection {
+    last: AdapterFingerprint,
+    dirty: bool,
+}
+
+impl Selection {
+    fn update(&mut self, fp: AdapterFingerprint, upload: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        if !self.dirty && self.last == fp {
+            return Ok(());
+        }
+        self.dirty = true;
+        upload()?;
+        self.last = fp;
+        self.dirty = false;
+        Ok(())
+    }
+}
+
 /// Maximum supported LoRA rank per module in Wave 1.
 pub const MAX_LORA_RANK: usize = 128;
 
@@ -1229,7 +1249,7 @@ pub struct LoraBank {
     tmp_f32: DeviceBuffer,
     tmp_bf16: DeviceBuffer,
     max_rows: usize,
-    active_fp: AdapterFingerprint,
+    active_fp: Selection,
     merged: bool,
     moe_hooks: Vec<LoraMoeHookDesc>,
     base_moe: Vec<GpuLoraMoeSlot>,
@@ -1475,7 +1495,7 @@ impl LoraBank {
             tmp_f32,
             tmp_bf16,
             max_rows: rows,
-            active_fp,
+            active_fp: Selection { last: active_fp, dirty: false },
             merged: merge_static,
             moe_hooks,
             base_moe,
@@ -1628,7 +1648,7 @@ impl LoraBank {
     }
 
     pub fn active_fingerprint(&self) -> AdapterFingerprint {
-        self.active_fp
+        self.active_fp.last
     }
 
     /// Whether any loaded adapter adapts `hook` (only those hooks launch kernels).
@@ -1724,7 +1744,7 @@ impl LoraBank {
         if self.merged {
             return match name {
                 None => Err("cannot deselect a statically merged LoRA".into()),
-                Some(n) if n == self.infos[0].name => Ok(self.active_fp),
+                Some(n) if n == self.infos[0].name => Ok(self.active_fp.last),
                 Some(n) => Err(format!("model_not_found: LoRA adapter {n:?} is not loaded")),
             };
         }
@@ -1738,7 +1758,7 @@ impl LoraBank {
                 (&a.table, &a.moe_table, self.infos[i].fingerprint)
             }
         };
-        if fp != self.active_fp {
+        self.active_fp.update(fp, || {
             self.active
                 .copy_from_host(slots_as_bytes(table), stream)
                 .map_err(ce)?;
@@ -1747,8 +1767,8 @@ impl LoraBank {
                     .copy_from_host(moe_slots_as_bytes(moe_table), stream)
                     .map_err(ce)?;
             }
-            self.active_fp = fp;
-        }
+            Ok(())
+        })?;
         Ok(fp)
     }
 }
@@ -1850,6 +1870,24 @@ pub(crate) mod test_util {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_moe_upload_forces_both_tables_to_reload() {
+        let a = [1; 16];
+        let b = [2; 16];
+        let mut selected = Selection { last: a, dirty: false };
+        let mut copies = Vec::new();
+        let mut upload = |fp, fail| {
+            copies.push(("linear", fp));
+            copies.push(("moe", fp));
+            if fail { Err("second copy".into()) } else { Ok(()) }
+        };
+        assert!(selected.update(b, || upload(b, true)).is_err());
+        assert!(selected.dirty);
+        selected.update(a, || upload(a, false)).unwrap();
+        selected.update(a, || panic!("duplicate upload")).unwrap();
+        assert_eq!(copies, [("linear", b), ("moe", b), ("linear", a), ("moe", a)]);
+    }
 
     #[test]
     fn normalizes_common_prefixes() {

@@ -30,6 +30,7 @@ struct GpuDsparkLayer {
     down_proj: u64,
 }
 
+#[derive(Default)]
 pub struct SpecGenOutput {
     pub token_ids: Vec<u32>,
     pub prefill_ms: f64,
@@ -1170,8 +1171,28 @@ pub fn prewarm_speculative_graphs(
             d.prewarm_tree_draft_graphs(engine, ks.iter().copied())?;
         }
     }
+    dspark.prewarm_sampled_graphs(engine, ks.iter().copied())?;
     dspark.prewarm_draft_graphs(engine, ks)?;
     Ok(())
+}
+
+pub(crate) fn empty_generation(budget: usize, draft_steps: usize) -> Option<SpecGenOutput> {
+    (budget == 0).then(|| SpecGenOutput { draft_steps, ..Default::default() })
+}
+
+// None means no input fits. Some(0) still verifies the anchor as a single target step.
+pub(crate) fn draft_capacity(pos: usize, limit: usize, requested: usize) -> Option<usize> {
+    limit.saturating_sub(pos).checked_sub(1).map(|room| requested.min(room))
+}
+
+fn accept_sample(p: f32, q: f32, u: f32) -> bool {
+    p > 0.0 && q > 0.0 && u * q < p
+}
+
+// Fused acceptance stops before descending on EOS or budget. Count only those
+// descents for reporting, retaining the host comparison for controller feedback.
+fn reported_counts(committed: usize, stopped: bool, accepted: usize, examined: usize) -> (usize, usize) {
+    if stopped { (committed - 1, committed - 1) } else { (accepted, examined) }
 }
 
 /// Greedy speculation with a full prompt for lookup when prefill reuses cached KV.
@@ -1186,6 +1207,9 @@ pub fn generate_speculative_with_lookup_history(
     draft_steps: usize,
     on_tokens: &mut dyn FnMut(&[u32]) -> bool,
 ) -> Result<SpecGenOutput, String> {
+    if let Some(empty) = empty_generation(max_new_tokens, draft_steps) {
+        return Ok(empty);
+    }
     if prompt_ids.is_empty() {
         return Err(String::from("prompt_ids cannot be empty"));
     }
@@ -1293,9 +1317,11 @@ pub fn generate_speculative_with_lookup_history(
     while generated.len() < max_new_tokens {
         let base_pos = engine.pos();
         let t_step = Instant::now();
-        let requested_k = kctl.current();
+        let Some(requested_k) = draft_capacity(base_pos, engine.max_seq_len(), kctl.current()) else {
+            break;
+        };
         let t0 = Instant::now();
-        let proposal = lookup.as_ref().and_then(|index| {
+        let proposal = lookup.as_ref().filter(|_| requested_k > 0).and_then(|index| {
             if is_dflash2 && !aggressive_lookup {
                 index.propose_skip_drafter(requested_k)
             } else {
@@ -1303,7 +1329,9 @@ pub fn generate_speculative_with_lookup_history(
             }
         });
         let from_lookup = proposal.is_some();
-        let (toks, parents, k_steps) = if let Some(continuation) = proposal {
+        let (toks, parents, k_steps) = if requested_k == 0 {
+            (vec![cur_tok], vec![-1], 0)
+        } else if let Some(continuation) = proposal {
             let mut v = Vec::with_capacity(continuation.len() + 1);
             v.push(cur_tok);
             v.extend_from_slice(continuation);
@@ -1319,7 +1347,7 @@ pub fn generate_speculative_with_lookup_history(
                 let (a, e) = recent.iter().fold((0, 0), |(a, e), &(x, y)| (a + x, e + y));
                 if e == 0 { 1.0 } else { a as f64 / e as f64 }
             };
-            let (v, p) = tree_policy.build(&dt, recent_accept);
+            let (v, p) = tree_policy.build_capped(&dt, recent_accept, engine.max_seq_len() - base_pos);
             (v, p, requested_k)
         } else {
             let v = dspark.draft_block(engine, cur_tok, base_pos, requested_k)?;
@@ -1402,6 +1430,7 @@ pub fn generate_speculative_with_lookup_history(
             (out.path.len(), out.taps, accepted, examined, out.hit_stop)
         };
 
+        let (reported_accepted, reported_examined) = reported_counts(n_commit, hit_eos, accepted, examined);
         if !on_tokens(&generated[step_start_idx..]) {
             hit_eos = true;
         }
@@ -1417,8 +1446,8 @@ pub fn generate_speculative_with_lookup_history(
             tpot_samples_ms.push(per_tok_ms);
         }
 
-        total_accepted_draft += accepted;
-        total_drafted += examined;
+        total_accepted_draft += reported_accepted;
+        total_drafted += reported_examined;
         if let Some(index) = lookup.as_mut() {
             // The shifted target outputs include the next anchor. Never index rejected candidates.
             index.push_tokens(&generated[step_start_idx..]);
@@ -1513,6 +1542,9 @@ pub fn generate_speculative_sampled_stream(
     sampling: &crate::sampling::SamplingParams,
     on_tokens: &mut dyn FnMut(&[u32]) -> bool,
 ) -> Result<SpecGenOutput, String> {
+    if let Some(empty) = empty_generation(max_new_tokens, draft_steps) {
+        return Ok(empty);
+    }
     if sampling.is_greedy() {
         return generate_speculative_multimodal_stream(
             engine,
@@ -1578,19 +1610,25 @@ pub fn generate_speculative_sampled_stream(
     let mut commit_ms = 0.0;
     // Capture every verify graph this run can use before timing starts (no kernels execute).
     engine.prewarm_verify_graphs(kctl.possible_ks().into_iter().map(|k| k + 1))?;
-    dspark.prewarm_draft_graphs(engine, kctl.possible_ks())?;
+    dspark.prewarm_sampled_graphs(engine, kctl.possible_ks())?;
     let mut sum_k = 0usize;
     let t_dec = Instant::now();
 
     while generated.len() < max_new_tokens {
         let base_pos = engine.pos();
         let t_step = Instant::now();
-        let k_steps = kctl.current();
+        let Some(k_steps) = draft_capacity(base_pos, engine.max_seq_len(), kctl.current()) else {
+            break;
+        };
         let accepted_before = total_accepted_draft;
         let drafted_before = total_drafted;
         let t0 = Instant::now();
-        let (draft, q_probs) =
-            dspark.draft_block_sampled(engine, cur_tok, base_pos, k_steps, sampling, &mut rng)?;
+        let (draft, q_probs) = if k_steps == 0 {
+            (vec![cur_tok], Vec::new())
+        } else {
+            dspark.draft_block_sampled(engine, cur_tok, base_pos, k_steps, sampling, &mut rng)?
+        };
+        let k_steps = draft.len() - 1;
         draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
         dspark.show_xray(&draft, None, false, on_tokens);
 
@@ -1603,6 +1641,13 @@ pub fn generate_speculative_sampled_stream(
         let mut next_anchor = 0u32;
         let step_start_idx = generated.len();
 
+        if k_steps == 0 {
+            next_anchor = sampling.sample(engine.logits_row_slice(0), unpadded, &history, &mut rng);
+            generated.push(next_anchor);
+            accepted_in_step = 1;
+            hit_eos = true; // Anchor consumed the final context slot.
+        }
+
         for i in 0..k_steps {
             // Row i follows the anchor and the i accepted drafts `draft[1..=i]`.
             let p_i = sampling.probs(engine.logits_row_slice(i), unpadded, &history, &draft[1..=i]);
@@ -1612,7 +1657,7 @@ pub fn generate_speculative_sampled_stream(
             let u = rng.next_f32();
             total_drafted += 1;
 
-            if q_x > 0.0 && u * q_x <= p_x {
+            if accept_sample(p_x, q_x, u) {
                 let tok = draft[i + 1];
                 accepted_in_step += 1;
                 generated.push(tok);
@@ -1780,7 +1825,7 @@ pub(crate) fn select_structured_rows<'a>(
             let id = token as usize;
             let q_x = q[id];
             let p_x = p.get(id).copied().unwrap_or(0.0);
-            if p_x > 0.0 && rng.next_f32() * q_x < p_x {
+            if p_x > 0.0 && accept_sample(p_x, q_x, rng.next_f32()) {
                 (token, true)
             } else {
                 (sample_residual(&p, q, rng), false)
@@ -1862,7 +1907,11 @@ pub fn generate_speculative_structured_stream(
     let mut kctl = DraftLenController::new(draft_steps);
     let ks = kctl.possible_ks();
     engine.prewarm_verify_graphs(1..=ks.iter().copied().max().unwrap_or(1) + 1)?;
-    drafter.prewarm_draft_graphs(engine, ks)?;
+    if greedy {
+        drafter.prewarm_draft_graphs(engine, ks)?;
+    } else {
+        drafter.prewarm_sampled_graphs(engine, ks)?;
+    }
     let started = Instant::now();
 
     while result.completion_tokens < max_tokens && engine.pos() < engine.max_seq_len() {
@@ -1933,6 +1982,48 @@ pub fn generate_speculative_structured_stream(
 #[cfg(test)]
 mod adaptive_k_tests {
     use super::*;
+
+    #[test]
+    fn context_tail_reserves_anchor_and_preserves_full_width() {
+        for k in 1..=7 {
+            assert_eq!(draft_capacity(64, 64, k), None);
+            assert_eq!(draft_capacity(65, 64, k), None);
+            for remaining in 1..=8 {
+                let actual = draft_capacity(64 - remaining, 64, k).unwrap();
+                assert_eq!(actual + 1, remaining.min(k + 1));
+                assert_eq!(actual == 0, remaining == 1);
+            }
+        }
+    }
+
+    #[test]
+    fn zero_budget_returns_no_output() {
+        let out = empty_generation(0, 7).unwrap();
+        assert!(out.token_ids.is_empty());
+        assert_eq!((out.steps, out.accepted, out.draft_steps), (0, 0, 7));
+        assert!(empty_generation(1, 7).is_none());
+    }
+
+    #[test]
+    fn strict_sample_boundaries() {
+        assert!(!accept_sample(0.0, 0.5, 0.0));
+        assert!(!accept_sample(0.25, 0.0, 0.0));
+        assert!(accept_sample(0.25, 0.5, 0.5_f32.next_down()));
+        assert!(!accept_sample(0.25, 0.5, 0.5));
+        assert!(!accept_sample(0.25, 0.5, 0.5_f32.next_up()));
+    }
+
+    #[test]
+    fn terminal_host_and_fused_counts_exclude_uncommitted_comparisons() {
+        for depth in 0..8 {
+            let fused = reported_counts(depth + 1, true, depth, depth);
+            for matched in [0, 1] {
+                assert_eq!(reported_counts(depth + 1, true, depth + matched, depth + 1), fused);
+            }
+            assert_eq!(fused, (depth, depth));
+            assert_eq!(reported_counts(depth + 1, false, depth, depth + 1), (depth, depth + 1));
+        }
+    }
 
     #[test]
     fn fixed_mode_never_changes() {
