@@ -40,13 +40,14 @@ use crate::engine::{AcceptOutcome, GenOutput};
 use crate::model_engine::{
     generate_stream_after, BareModelEngine, SpecTargetEngine, SpecTargetHead, TapSink,
 };
+use crate::nemochonk_batch_sched::LaneSpecStep;
 use crate::nemochonk_cache::{checkpoint_fingerprint, NemoChonkPrefixCache, NemoChonkSnapshot};
 use crate::nemochonk_codrafter::{
     NemoChonkCoDrafter, NemoChonkCoDrafterConfig, NemoChonkCoDrafterStats,
 };
 use crate::nemochonk_config::NemoChonkConfig;
 use crate::nemochonk_cuda::{
-    NemoChonkCudaEngine, NemoChonkCudaOptions, EXACT_VERIFY_ROWS, PREFILL_ROWS,
+    CudaLane, ExtraLanes, LanePtrs, NemoChonkCudaEngine, NemoChonkCudaOptions, EXACT_VERIFY_ROWS, PREFILL_ROWS,
 };
 use crate::nemochonk_kv::{NemoChonkGdpSnapshot, NemoChonkKvLayout, NEMOCHONK_PAGE_TOKENS};
 use crate::nemochonk_mtp::{
@@ -499,6 +500,80 @@ impl Round {
     }
 }
 
+/// The tokens a greedy round emits, up to and including the first `</s>`, and how many of them
+/// were drafted. As many of the round's own tokens are consumed as are emitted.
+fn emitted_by(round: Round) -> (Vec<u32>, usize) {
+    let mut next = round.next;
+    if let Some(eos) = next.iter().position(|&t| t == EOS_TOKEN_ID) {
+        next.truncate(eos + 1);
+    }
+    let accepted = next.len().min(round.tokens.len() - 1);
+    (next, accepted)
+}
+
+/// The sequence of a [`NemoChonkEngine`] while the engine works on another one.
+pub(crate) struct EngineLane {
+    target: CudaLane,
+    codrafter: Option<NemoChonkCoDrafter>,
+    prefix: Vec<u32>,
+    broken: bool,
+}
+
+impl EngineLane {
+    pub(crate) fn ptrs(&self) -> LanePtrs {
+        self.target.ptrs()
+    }
+
+    pub(crate) fn logits(&self) -> &[f32] {
+        self.target.logits()
+    }
+
+    pub(crate) fn resident_tokens(&self) -> &[u32] {
+        &self.prefix
+    }
+
+    pub(crate) fn vmm_stats(&self) -> VmmSlabStats {
+        self.target.vmm_stats()
+    }
+
+    /// Refuses steps until the lane is reset.
+    pub(crate) fn invalidate(&mut self) {
+        self.broken = true;
+    }
+}
+
+/// The drafters that hold device state of one sequence. An engine without them still drafts
+/// with the co-drafter, and is otherwise the same.
+#[derive(Default)]
+pub(crate) struct Drafters {
+    dflash2: Option<DflashDrafter>,
+    mtp: Option<NemoChonkMtpDrafter>,
+}
+
+impl Drafters {
+    pub(crate) fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    pub(crate) fn has_dflash2(&self) -> bool {
+        self.dflash2.is_some()
+    }
+
+    /// Forgets the sequence they followed.
+    pub(crate) fn reset(&mut self) -> Result<(), String> {
+        if let Some(dflash2) = &mut self.dflash2 {
+            dflash2.context = SyncedContext::default();
+        }
+        self.mtp.as_mut().map_or(Ok(()), NemoChonkMtpDrafter::reset)
+    }
+
+    pub(crate) fn vmm_stats(&self) -> VmmSlabStats {
+        self.mtp
+            .as_ref()
+            .map_or_else(VmmSlabStats::default, NemoChonkMtpDrafter::vmm_stats)
+    }
+}
+
 /// Single-sequence NemoChonk engine with speculative decoding and checkpoints.
 pub struct NemoChonkEngine {
     /// First, because its graphs and buffers live in the target's context.
@@ -543,6 +618,40 @@ impl NemoChonkEngine {
         tokenizer: TekkenTokenizer,
         opts: NemoChonkEngineOptions,
     ) -> Result<Self, String> {
+        Self::load_with(tokenizer, model_dir, opts, |cuda| {
+            Ok((NemoChonkCudaEngine::load(model_dir, cuda)?, ()))
+        })
+        .map(|(engine, ())| engine)
+    }
+
+    /// [`Self::load_with_tokenizer`] with `lanes` sequences. The engine starts on the first;
+    /// the others, and the device's `[lanes, vocab]` FP32 logits rows, are returned.
+    pub(crate) fn load_lanes(
+        model_dir: &Path,
+        tokenizer: TekkenTokenizer,
+        opts: NemoChonkEngineOptions,
+        lanes: usize,
+    ) -> Result<(Self, Vec<EngineLane>, DeviceBuffer), String> {
+        let codrafter = opts.codrafter.filter(|c| c.enabled);
+        let (engine, extra) = Self::load_with(tokenizer, model_dir, opts, |cuda| {
+            NemoChonkCudaEngine::load_lanes(model_dir, cuda, lanes)
+        })?;
+        let ExtraLanes { lanes, logits } = extra;
+        let lane = |target| EngineLane {
+            target,
+            codrafter: codrafter.map(NemoChonkCoDrafter::new),
+            prefix: Vec::new(),
+            broken: false,
+        };
+        Ok((engine, lanes.into_iter().map(lane).collect(), logits))
+    }
+
+    fn load_with<T>(
+        tokenizer: TekkenTokenizer,
+        model_dir: &Path,
+        opts: NemoChonkEngineOptions,
+        load_target: impl FnOnce(NemoChonkCudaOptions) -> Result<(NemoChonkCudaEngine, T), String>,
+    ) -> Result<(Self, T), String> {
         let config = NemoChonkConfig::from_dir(model_dir)?;
         let trained = config.mtp.as_ref().filter(|_| opts.load_mtp);
         let depth = match (trained, opts.draft_depth) {
@@ -586,7 +695,7 @@ impl NemoChonkEngine {
             cuda.extra_resident_bytes +=
                 NemoChonkMtpDrafter::planned_bytes(model_dir, max_seq_len, paged, fp8_trunk)?;
         }
-        let target = NemoChonkCudaEngine::load(model_dir, cuda)?;
+        let (target, extra) = load_target(cuda)?;
         let drafter = with_mtp
             .then(|| NemoChonkMtpDrafter::load(model_dir, &target))
             .transpose()?;
@@ -598,7 +707,7 @@ impl NemoChonkEngine {
         let cache = (bytes > 0 || store.is_some())
             .then(|| NemoChonkPrefixCache::new(bytes, fingerprint, store))
             .transpose()?;
-        Ok(Self {
+        let engine = Self {
             layout: NemoChonkKvLayout::from_config(&config, max_seq_len, with_mtp)?,
             dflash2,
             target,
@@ -622,7 +731,57 @@ impl NemoChonkEngine {
             stats: NemoChonkMtpStats::default(),
             dflash2_stats: NemoChonkSpecStats::default(),
             broken: false,
-        })
+        };
+        Ok((engine, extra))
+    }
+
+    /// Exchanges the current sequence with `lane`. Only for engines that are driven without
+    /// [`BareModelEngine::greedy_step`], whose open round belongs to the current sequence, and
+    /// without checkpoints. The drafters stay: see [`Self::swap_drafters`].
+    pub(crate) fn swap_lane(&mut self, lane: &mut EngineLane) -> Result<(), String> {
+        self.settle()?;
+        if !self.broken {
+            self.target.keep_logits()?;
+        }
+        self.target.swap_lane(&mut lane.target);
+        std::mem::swap(&mut self.codrafter, &mut lane.codrafter);
+        std::mem::swap(&mut self.prefix, &mut lane.prefix);
+        std::mem::swap(&mut self.broken, &mut lane.broken);
+        Ok(())
+    }
+
+    pub(crate) fn swap_drafters(&mut self, drafters: &mut Drafters) {
+        std::mem::swap(&mut self.dflash2, &mut drafters.dflash2);
+        std::mem::swap(&mut self.drafter, &mut drafters.mtp);
+    }
+
+    pub(crate) fn target(&self) -> &NemoChonkCudaEngine {
+        &self.target
+    }
+
+    pub(crate) fn target_mut(&mut self) -> &mut NemoChonkCudaEngine {
+        &mut self.target
+    }
+
+    /// Whether `tokens` can be appended now, without changing anything.
+    pub(crate) fn check(&self, tokens: &[u32]) -> Result<(), String> {
+        if self.broken {
+            return Err("NemoChonk state is invalid after a failed step; reset first".into());
+        }
+        self.target.check(tokens).map(|_| ())
+    }
+
+    /// Refuses steps until the current sequence is reset.
+    pub(crate) fn invalidate(&mut self) {
+        self.broken = true;
+    }
+
+    /// The current sequence took `token` in a batched step that gave `logits`, which makes it
+    /// valid again if it was invalidated for the time of the step.
+    pub(crate) fn record_lane_step(&mut self, token: u32, logits: Vec<f32>) {
+        self.target.record_lane_step(logits);
+        self.extend_prefix(&[token]);
+        self.broken = false;
     }
 
     pub fn config(&self) -> &NemoChonkConfig {
@@ -667,6 +826,11 @@ impl NemoChonkEngine {
 
     pub fn fp8_gdp(&self) -> bool {
         self.target.fp8_gdp()
+    }
+
+    /// Whether the suffix co-drafter is on.
+    pub(crate) fn has_codrafter(&self) -> bool {
+        self.codrafter.is_some()
     }
 
     /// Turns the suffix co-drafter on, with fresh stats, or off. The output of greedy decoding
@@ -892,7 +1056,7 @@ impl NemoChonkEngine {
     }
 
     /// Feeds one token without drafting. Expects a settled state.
-    fn plain_step(&mut self, token: u32) -> Result<u32, String> {
+    pub(crate) fn plain_step(&mut self, token: u32) -> Result<u32, String> {
         self.target.check(&[token])?;
         self.guarded(|e| {
             let start = e.target.pos();
@@ -904,6 +1068,36 @@ impl NemoChonkEngine {
                 drafter.prefill_sync(&[token], e.target.last_hidden_device_ptr())?;
             }
             e.extend_prefix(&[token]);
+            Ok(next)
+        })
+    }
+
+    /// [`BareModelEngine::prefill`] that computes the greedy next token and its logits only if
+    /// `predict`.
+    pub(crate) fn prefill_tokens(
+        &mut self,
+        tokens: &[u32],
+        predict: bool,
+    ) -> Result<Option<u32>, String> {
+        if tokens.is_empty() {
+            return Err("prefill needs at least one token".into());
+        }
+        self.settle()?;
+        self.target.check(tokens)?;
+        self.guarded(|e| {
+            let mut next = None;
+            let chunks = tokens.len().div_ceil(PREFILL_ROWS);
+            for (i, chunk) in tokens.chunks(PREFILL_ROWS).enumerate() {
+                let start = e.target.pos();
+                next = e.target.prefill_chunk(chunk, predict && i + 1 == chunks)?;
+                if let Some(dflash2) = &mut e.dflash2 {
+                    dflash2.sync(&e.target, start, chunk.len())?;
+                }
+                if let Some(drafter) = &mut e.drafter {
+                    drafter.prefill_sync(chunk, e.target.hiddens_device_ptr())?;
+                }
+                e.extend_prefix(chunk);
+            }
             Ok(next)
         })
     }
@@ -997,37 +1191,18 @@ impl NemoChonkEngine {
                 open = on_tokens(&[next]) && next != EOS_TOKEN_ID && generated.len() < limit;
                 continue;
             };
-            let (drafted, rows) = self.guarded(|e| {
-                let with = DraftSampling {
-                    params: sampling,
-                    history: &history,
-                    rng: &mut rng,
-                };
-                let drafted = e.draft_tokens(next, draft, Some(with))?;
-                let rows = e.target.forward_verify_batch(&drafted.tokens)?;
-                Ok((drafted, rows))
-            })?;
-            let tokens = &drafted.tokens;
-            let (mut used, mut accepted) = (0, 0);
-            for logits in &rows {
-                used += 1;
-                let draft = tokens.get(used).copied();
-                let probs = scratch.target_probs(sampling, logits, vocab, &history, &[]);
-                next = match (draft, drafted.proposals.get(used - 1)) {
-                    (Some(draft), Some(q)) => verify_sampled(probs, draft, q, &mut rng),
-                    (draft, _) => verify_row(probs, draft, &mut rng),
-                };
-                accepted += usize::from(draft == Some(next));
-                history.push(next);
-                generated.push(next);
-                open = on_tokens(&[next]) && next != EOS_TOKEN_ID && generated.len() < limit;
-                if !open || draft != Some(next) {
-                    break;
-                }
-            }
-            self.guarded(|e| e.commit(&tokens[..used]))?;
-            self.extend_prefix(&tokens[..used]);
-            self.record_round(drafted.source, tokens.len() - 1, accepted);
+            self.sampled_round(
+                next,
+                draft,
+                sampling,
+                (&mut history, &mut rng, &mut scratch),
+                &mut |token| {
+                    next = token;
+                    generated.push(token);
+                    open = on_tokens(&[token]) && token != EOS_TOKEN_ID && generated.len() < limit;
+                    open
+                },
+            )?;
         }
         let decode_ms = decode.elapsed().as_secs_f64() * 1000.0;
         let decode_tok_s = if generated.len() > 1 && decode_ms > 0.0 {
@@ -1041,6 +1216,103 @@ impl NemoChonkEngine {
             decode_ms,
             decode_tok_s,
         })
+    }
+
+    /// Drafts after `anchor`, verifies, and samples what follows until a draft is rejected or
+    /// `emit`, which gets every chosen token, returns `false`. Commits the consumed tokens: the
+    /// anchor and all chosen ones but the last. `history` gets the chosen ones. Returns how many
+    /// tokens were drafted and how many of them chosen.
+    fn sampled_round(
+        &mut self,
+        anchor: u32,
+        draft: Draft,
+        sampling: &SamplingParams,
+        (history, rng, scratch): (&mut TokenHistory, &mut Rng, &mut SamplingScratch),
+        emit: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<(usize, usize), String> {
+        let vocab = self.target.vocab_size();
+        let (drafted, rows) = self.guarded(|e| {
+            let with = DraftSampling {
+                params: sampling,
+                history,
+                rng,
+            };
+            let drafted = e.draft_tokens(anchor, draft, Some(with))?;
+            let rows = e.target.forward_verify_batch(&drafted.tokens)?;
+            Ok((drafted, rows))
+        })?;
+        let tokens = &drafted.tokens;
+        let (mut used, mut accepted) = (0, 0);
+        for logits in &rows {
+            used += 1;
+            let draft = tokens.get(used).copied();
+            let probs = scratch.target_probs(sampling, logits, vocab, history, &[]);
+            let next = match (draft, drafted.proposals.get(used - 1)) {
+                (Some(draft), Some(q)) => verify_sampled(probs, draft, q, rng),
+                (draft, _) => verify_row(probs, draft, rng),
+            };
+            accepted += usize::from(draft == Some(next));
+            history.push(next);
+            if !emit(next) || draft != Some(next) {
+                break;
+            }
+        }
+        self.guarded(|e| e.commit(&tokens[..used]))?;
+        self.extend_prefix(&tokens[..used]);
+        self.record_round(drafted.source, tokens.len() - 1, accepted);
+        Ok((tokens.len() - 1, accepted))
+    }
+
+    /// Feeds `anchor`, the last chosen token, and returns `1..=most` tokens that follow it, of
+    /// which it feeds all but the last. Ends early at `</s>` or where the drafts do. One round
+    /// of whichever drafter is ready, or `None`, with nothing changed, if none is; then
+    /// [`Self::plain_step`] is due.
+    ///
+    /// Greedy tokens are the device's argmax, as in [`BareModelEngine::greedy_step`]; others are
+    /// chosen as in [`Self::generate_speculative`]. `history` must hold `anchor` already and
+    /// gets the returned tokens.
+    pub(crate) fn spec_round(
+        &mut self,
+        anchor: u32,
+        most: usize,
+        sampling: &SamplingParams,
+        history: &mut TokenHistory,
+        rng: &mut Rng,
+    ) -> Result<Option<LaneSpecStep>, String> {
+        self.settle()?;
+        self.check(&[anchor])?;
+        let Some(draft) = self.plan_draft(anchor, most) else {
+            return Ok(None);
+        };
+        let mut tokens = Vec::new();
+        let (drafted, accepted) = if sampling.is_greedy() {
+            let drafted = self.guarded(|e| {
+                let drafted = e.draft_tokens(anchor, draft, None)?;
+                let greedy = e.target.forward_verify_greedy(&drafted.tokens)?;
+                let accepted;
+                (tokens, accepted) = emitted_by(Round::new(anchor, &drafted.tokens[1..], greedy));
+                e.commit(&drafted.tokens[..tokens.len()])?;
+                Ok((drafted, accepted))
+            });
+            let (drafted, accepted) = drafted?;
+            self.extend_prefix(&drafted.tokens[..tokens.len()]);
+            self.record_round(drafted.source, drafted.tokens.len() - 1, accepted);
+            history.extend(&tokens);
+            (drafted.tokens.len() - 1, accepted)
+        } else {
+            let mut scratch = SamplingScratch::default();
+            let with = (history, rng, &mut scratch);
+            self.sampled_round(anchor, draft, sampling, with, &mut |token| {
+                tokens.push(token);
+                token != EOS_TOKEN_ID && tokens.len() < most
+            })?
+        };
+        Ok(Some(LaneSpecStep {
+            tokens,
+            drafted: drafted as u64,
+            accepted: accepted as u64,
+            rounds: 1,
+        }))
     }
 
     // ------------------------------------------------------ snapshots and checkpoints
@@ -1226,7 +1498,7 @@ fn page_table(max_seq_len: usize) -> PageMetaTable {
     PageMetaTable::new(max_seq_len.div_ceil(NEMOCHONK_PAGE_TOKENS))
 }
 
-fn add_stats(a: VmmSlabStats, b: VmmSlabStats) -> VmmSlabStats {
+pub(crate) fn add_stats(a: VmmSlabStats, b: VmmSlabStats) -> VmmSlabStats {
     VmmSlabStats {
         reserved_bytes: a.reserved_bytes + b.reserved_bytes,
         committed_bytes: a.committed_bytes + b.committed_bytes,
@@ -1284,27 +1556,8 @@ impl BareModelEngine for NemoChonkEngine {
     }
 
     fn prefill(&mut self, tokens: &[u32]) -> Result<u32, String> {
-        if tokens.is_empty() {
-            return Err("prefill needs at least one token".into());
-        }
-        self.settle()?;
-        self.target.check(tokens)?;
-        self.guarded(|e| {
-            let mut next = None;
-            let chunks = tokens.len().div_ceil(PREFILL_ROWS);
-            for (i, chunk) in tokens.chunks(PREFILL_ROWS).enumerate() {
-                let start = e.target.pos();
-                next = e.target.prefill_chunk(chunk, i + 1 == chunks)?;
-                if let Some(dflash2) = &mut e.dflash2 {
-                    dflash2.sync(&e.target, start, chunk.len())?;
-                }
-                if let Some(drafter) = &mut e.drafter {
-                    drafter.prefill_sync(chunk, e.target.hiddens_device_ptr())?;
-                }
-                e.extend_prefix(chunk);
-            }
-            next.ok_or_else(|| "prefill made no prediction".into())
-        })
+        let next = self.prefill_tokens(tokens, true)?;
+        next.ok_or_else(|| "prefill made no prediction".into())
     }
 
     fn decode_step(&mut self, token: u32) -> Result<u32, String> {
@@ -1492,6 +1745,25 @@ pub(crate) mod tests {
         assert_eq!(round.advance(6), Some(7));
         assert_eq!(round.advance(4), None);
         assert_eq!(&round.tokens[..round.used], [5, 6]);
+    }
+
+    /// What a lane emits is what it feeds, shifted by one: the anchor goes in, the last emitted
+    /// token stays pending.
+    #[test]
+    fn nemochonk_round_emits_one_pending_token_and_stops_at_eos() {
+        let emitted = |drafts: &[u32], greedy: &[u32]| {
+            let fed = [&[5], drafts].concat();
+            let (tokens, accepted) = emitted_by(Round::new(5, drafts, greedy.to_vec()));
+            assert_eq!(fed[1..tokens.len()], tokens[..tokens.len() - 1]);
+            (tokens, accepted)
+        };
+        assert_eq!(emitted(&[6, 7], &[6, 7, 8]), (vec![6, 7, 8], 2));
+        assert_eq!(emitted(&[6, 7], &[6, 9, 8]), (vec![6, 9], 1));
+        assert_eq!(emitted(&[6, 7], &[4, 9, 8]), (vec![4], 0));
+        // `</s>` drafted and accepted, or the target's own; nothing follows it.
+        let eos = EOS_TOKEN_ID;
+        assert_eq!(emitted(&[6, eos, 7], &[6, eos, 7, 8]), (vec![6, eos], 2));
+        assert_eq!(emitted(&[6, 7], &[6, eos, 8]), (vec![6, eos], 1));
     }
 
     #[test]

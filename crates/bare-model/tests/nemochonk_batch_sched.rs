@@ -1,0 +1,562 @@
+//! Deterministic CPU tests for the NemoChonk multi-lane continuous batching scheduler.
+//!
+use bare_model::nemochonk_batch_sched::{
+    estimate_multilane_state_bytes, BatchPolicy, BatchStep, LaneGeometry, LaneId, LaneState,
+    NemoChonkBatchScheduler,
+};
+
+fn policy(max_lanes: usize, chunk: usize, decode_priority: usize) -> BatchPolicy {
+    BatchPolicy {
+        max_lanes,
+        prefill_chunk_tokens: chunk,
+        decode_priority_steps: decode_priority,
+    }
+}
+
+fn scheduler(max_lanes: usize, chunk: usize, decode_priority: usize) -> NemoChonkBatchScheduler {
+    NemoChonkBatchScheduler::new(policy(max_lanes, chunk, decode_priority)).expect("valid policy")
+}
+
+fn apply_progress(sched: &mut NemoChonkBatchScheduler, step: &BatchStep) {
+    match step {
+        BatchStep::PrefillChunk { lane, len, .. } => {
+            sched
+                .complete_prefill_chunk(*lane, *len)
+                .expect("complete prefill chunk");
+        }
+        BatchStep::SingleLaneSpeculative { lane } => {
+            sched
+                .record_decode_token(*lane, 7, false)
+                .expect("record decode token while draining prefill");
+        }
+        BatchStep::BatchedDecode { lanes } => {
+            for &lane in lanes {
+                sched
+                    .record_decode_token(lane, 7, false)
+                    .expect("record batched decode token while draining prefill");
+            }
+        }
+        BatchStep::Idle => panic!("scheduler went Idle while draining work"),
+    }
+}
+
+fn drain_prefill(sched: &mut NemoChonkBatchScheduler, lane: LaneId) {
+    if sched.lane_state(lane) == Some(LaneState::Decoding) {
+        return;
+    }
+    for _ in 0..256 {
+        let step = sched.next_step();
+        apply_progress(&mut *sched, &step);
+        if sched.lane_state(lane) == Some(LaneState::Decoding) {
+            return;
+        }
+    }
+    panic!("lane {lane:?} did not reach Decoding");
+}
+
+fn finish_prefill_all(sched: &mut NemoChonkBatchScheduler) {
+    for _ in 0..256 {
+        let prefilling = (0..4).any(|i| {
+            matches!(
+                sched.lane_state(LaneId(i)),
+                Some(LaneState::Prefilling { .. })
+            )
+        });
+        if !prefilling {
+            return;
+        }
+        let step = sched.next_step();
+        apply_progress(sched, &step);
+    }
+    panic!("prefills did not complete");
+}
+
+fn record_trace(sched: &mut NemoChonkBatchScheduler, steps: usize) -> Vec<BatchStep> {
+    let mut trace = Vec::new();
+    for _ in 0..steps {
+        let step = sched.next_step();
+        match &step {
+            BatchStep::PrefillChunk { lane, len, .. } => {
+                sched
+                    .complete_prefill_chunk(*lane, *len)
+                    .expect("complete traced prefill");
+            }
+            BatchStep::SingleLaneSpeculative { lane } => {
+                sched
+                    .record_decode_token(*lane, 7, false)
+                    .expect("record traced single decode");
+            }
+            BatchStep::BatchedDecode { lanes } => {
+                for &lane in lanes {
+                    sched
+                        .record_decode_token(lane, 7, false)
+                        .expect("record traced batched decode");
+                }
+            }
+            BatchStep::Idle => {}
+        }
+        let idle = matches!(step, BatchStep::Idle);
+        trace.push(step);
+        if idle {
+            break;
+        }
+    }
+    trace
+}
+
+#[test]
+fn policy_rejects_max_lanes_zero_and_five() {
+    let zero = NemoChonkBatchScheduler::new(policy(0, 512, 4)).unwrap_err();
+    assert!(
+        zero.contains("max_lanes") && zero.contains("1..=4"),
+        "zero max_lanes error should name the 1..=4 range, got {zero}"
+    );
+    let five = NemoChonkBatchScheduler::new(policy(5, 512, 4)).unwrap_err();
+    assert!(
+        five.contains("max_lanes") && five.contains("1..=4"),
+        "max_lanes=5 error should name the 1..=4 range, got {five}"
+    );
+    assert!(NemoChonkBatchScheduler::new(policy(1, 512, 4)).is_ok());
+    assert!(NemoChonkBatchScheduler::new(policy(4, 2048, 4)).is_ok());
+}
+
+#[test]
+fn policy_rejects_zero_prefill_chunk_tokens() {
+    let err = NemoChonkBatchScheduler::new(policy(2, 0, 4)).unwrap_err();
+    assert!(
+        err.contains("prefill_chunk_tokens"),
+        "zero chunk size should be rejected, got {err}"
+    );
+}
+
+#[test]
+fn idle_scheduler_returns_idle() {
+    let mut sched = scheduler(4, 512, 4);
+    assert_eq!(sched.next_step(), BatchStep::Idle);
+    assert_eq!(sched.active_lanes(), 0);
+    assert_eq!(sched.lane_state(LaneId(0)), Some(LaneState::Empty));
+    assert_eq!(sched.lane_state(LaneId(4)), None);
+}
+
+#[test]
+fn single_request_prefill_then_speculative_eos_release_idle() {
+    let mut sched = scheduler(2, 512, 4);
+    let (lane, prefix_len) = sched
+        .submit(1, vec![11, 12, 13], 8)
+        .expect("submit single request");
+    assert_eq!(lane, LaneId(0));
+    assert_eq!(prefix_len, 0);
+    assert_eq!(
+        sched.lane_state(lane),
+        Some(LaneState::Prefilling { done: 0, total: 3 })
+    );
+
+    match sched.next_step() {
+        BatchStep::PrefillChunk {
+            lane: step_lane,
+            start,
+            len,
+        } => {
+            assert_eq!(step_lane, lane);
+            assert_eq!(start, 0);
+            assert_eq!(len, 3);
+            sched.complete_prefill_chunk(lane, len).unwrap();
+        }
+        other => panic!("expected PrefillChunk, got {other:?}"),
+    }
+    assert_eq!(sched.lane_state(lane), Some(LaneState::Decoding));
+
+    match sched.next_step() {
+        BatchStep::SingleLaneSpeculative { lane: step_lane } => {
+            assert_eq!(step_lane, lane);
+        }
+        other => panic!("expected SingleLaneSpeculative for one decoder, got {other:?}"),
+    }
+    sched.record_decode_token(lane, 99, true).unwrap();
+    assert_eq!(sched.lane_state(lane), Some(LaneState::Finished));
+    assert_eq!(sched.next_step(), BatchStep::Idle);
+
+    sched.release_lane(lane).unwrap();
+    assert_eq!(sched.lane_state(lane), Some(LaneState::Empty));
+    assert_eq!(sched.next_step(), BatchStep::Idle);
+    assert_eq!(sched.active_lanes(), 0);
+}
+
+#[test]
+fn two_three_and_four_decoding_lanes_emit_sorted_batched_decode() {
+    for n in 2..=4 {
+        let mut sched = scheduler(4, 512, 8);
+        let mut assigned = Vec::new();
+        for i in 0..n {
+            let (lane, _) = sched
+                .submit(100 + i as u64, vec![1, 2, 3], 64)
+                .unwrap_or_else(|e| panic!("submit lane {i}: {e}"));
+            assigned.push(lane);
+        }
+        finish_prefill_all(&mut sched);
+        match sched.next_step() {
+            BatchStep::BatchedDecode { lanes } => {
+                assert_eq!(lanes.len(), n);
+                let mut sorted = lanes.clone();
+                sorted.sort();
+                assert_eq!(lanes, sorted, "BatchedDecode lanes must be sorted");
+                assert_eq!(lanes, assigned);
+            }
+            other => panic!("expected BatchedDecode for {n} lanes, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn batched_decode_switches_back_to_single_when_one_lane_finishes_or_cancels() {
+    let mut sched = scheduler(2, 512, 8);
+    let (a, _) = sched.submit(1, vec![1, 2], 64).unwrap();
+    let (b, _) = sched.submit(2, vec![3, 4], 64).unwrap();
+    finish_prefill_all(&mut sched);
+
+    match sched.next_step() {
+        BatchStep::BatchedDecode { lanes } => assert_eq!(lanes, vec![a, b]),
+        other => panic!("expected BatchedDecode, got {other:?}"),
+    }
+    sched.record_decode_token(a, 10, false).unwrap();
+    sched.record_decode_token(b, 20, true).unwrap();
+    assert_eq!(sched.lane_state(b), Some(LaneState::Finished));
+    match sched.next_step() {
+        BatchStep::SingleLaneSpeculative { lane } => assert_eq!(lane, a),
+        other => panic!("expected SingleLaneSpeculative after one finish, got {other:?}"),
+    }
+    sched.record_decode_token(a, 11, false).unwrap();
+
+    sched.release_lane(b).unwrap();
+    let (c, _) = sched.submit(3, vec![5, 6], 64).unwrap();
+    finish_prefill_all(&mut sched);
+    match sched.next_step() {
+        BatchStep::BatchedDecode { lanes } => {
+            let mut expect = vec![a, c];
+            expect.sort();
+            assert_eq!(lanes, expect);
+        }
+        other => panic!("expected BatchedDecode after re-admit, got {other:?}"),
+    }
+    sched.record_decode_token(a, 12, false).unwrap();
+    sched.record_decode_token(c, 21, false).unwrap();
+    sched.cancel(c).unwrap();
+    assert_eq!(sched.lane_state(c), Some(LaneState::Cancelled));
+    match sched.next_step() {
+        BatchStep::SingleLaneSpeculative { lane } => assert_eq!(lane, a),
+        other => panic!("expected SingleLaneSpeculative after cancel, got {other:?}"),
+    }
+}
+
+#[test]
+fn chunked_prefill_respects_chunk_size_and_final_partial_chunk() {
+    let mut sched = scheduler(1, 4, 2);
+    let prompt: Vec<u32> = (0..10).collect();
+    let (lane, prefix_len) = sched.submit(1, prompt, 4).unwrap();
+    assert_eq!(prefix_len, 0);
+
+    let expected = [(0, 4), (4, 4), (8, 2)];
+    for (start, len) in expected {
+        match sched.next_step() {
+            BatchStep::PrefillChunk {
+                lane: step_lane,
+                start: step_start,
+                len: step_len,
+            } => {
+                assert_eq!(step_lane, lane);
+                assert_eq!(step_start, start);
+                assert_eq!(step_len, len);
+                sched.complete_prefill_chunk(lane, step_len).unwrap();
+            }
+            other => panic!("expected PrefillChunk start={start} len={len}, got {other:?}"),
+        }
+    }
+    assert_eq!(sched.lane_state(lane), Some(LaneState::Decoding));
+}
+
+#[test]
+fn fairness_prefill_does_not_starve_decode_and_decode_does_not_starve_prefill() {
+    let mut sched = scheduler(2, 4, 3);
+    let (decode_lane, _) = sched.submit(1, vec![1, 2], 64).unwrap();
+    drain_prefill(&mut sched, decode_lane);
+    assert_eq!(sched.lane_state(decode_lane), Some(LaneState::Decoding));
+
+    let long_prompt: Vec<u32> = (100..124).collect();
+    let (prefill_lane, _) = sched.submit(2, long_prompt, 8).unwrap();
+    assert_eq!(
+        sched.lane_state(prefill_lane),
+        Some(LaneState::Prefilling { done: 0, total: 24 })
+    );
+
+    let mut consecutive_decode = 0usize;
+    let mut saw_prefill_while_decoding = false;
+    let mut decode_steps = 0usize;
+    let mut prefill_steps = 0usize;
+    for _ in 0..40 {
+        match sched.next_step() {
+            BatchStep::SingleLaneSpeculative { lane } => {
+                assert_eq!(lane, decode_lane);
+                consecutive_decode += 1;
+                decode_steps += 1;
+                assert!(
+                    consecutive_decode <= 3,
+                    "decode ran {consecutive_decode} consecutive steps past decode_priority_steps"
+                );
+                sched.record_decode_token(lane, 7, false).unwrap();
+            }
+            BatchStep::PrefillChunk { lane, len, .. } => {
+                assert_eq!(lane, prefill_lane);
+                if decode_steps > 0 {
+                    saw_prefill_while_decoding = true;
+                    assert!(
+                        consecutive_decode == 3 || consecutive_decode == 0,
+                        "prefill should run after the decode budget, consecutive_decode={consecutive_decode}"
+                    );
+                }
+                consecutive_decode = 0;
+                prefill_steps += 1;
+                sched.complete_prefill_chunk(lane, len).unwrap();
+            }
+            BatchStep::BatchedDecode { lanes } => {
+                panic!("second lane should still be prefilling, got BatchedDecode {lanes:?}");
+            }
+            BatchStep::Idle => panic!("scheduler went idle while work remained"),
+        }
+        if sched.lane_state(prefill_lane) == Some(LaneState::Decoding) {
+            break;
+        }
+    }
+    assert!(
+        saw_prefill_while_decoding,
+        "waiting prefill never ran while decode was active"
+    );
+    assert!(
+        decode_steps >= 3,
+        "active decode was starved by long prefill"
+    );
+    assert!(prefill_steps >= 6, "long prefill did not advance in chunks");
+    assert_eq!(sched.lane_state(prefill_lane), Some(LaneState::Decoding));
+}
+
+#[test]
+fn prefix_affinity_reuses_longest_matching_lane_and_prefills_only_suffix() {
+    let mut sched = scheduler(2, 512, 4);
+
+    let (lane0, _) = sched.submit(1, vec![1, 2, 3], 8).unwrap();
+    drain_prefill(&mut sched, lane0);
+    sched.record_decode_token(lane0, 4, false).unwrap();
+    sched.record_decode_token(lane0, 5, true).unwrap();
+    assert_eq!(sched.lane_state(lane0), Some(LaneState::Finished));
+
+    let (lane1, _) = sched.submit(2, vec![1, 2, 9], 8).unwrap();
+    assert_eq!(lane1, LaneId(1));
+    drain_prefill(&mut sched, lane1);
+    sched.record_decode_token(lane1, 8, true).unwrap();
+    sched.release_lane(lane0).unwrap();
+    sched.release_lane(lane1).unwrap();
+
+    let prompt = vec![1, 2, 3, 4, 77, 78];
+    let best = sched.best_lane_for_prefix(&prompt).expect("reusable lane");
+    assert_eq!(best, (LaneId(0), 4));
+
+    let (lane, prefix_len) = sched.submit(3, prompt, 4).unwrap();
+    assert_eq!(lane, LaneId(0));
+    assert_eq!(prefix_len, 4);
+    assert_eq!(
+        sched.lane_state(lane),
+        Some(LaneState::Prefilling { done: 4, total: 6 })
+    );
+    match sched.next_step() {
+        BatchStep::PrefillChunk { start, len, .. } => {
+            assert_eq!(start, 4, "only the uncached suffix should prefill");
+            assert_eq!(len, 2);
+        }
+        other => panic!("expected suffix PrefillChunk, got {other:?}"),
+    }
+}
+
+#[test]
+fn prefix_tie_breaking_selects_lowest_lane_id() {
+    let mut sched = scheduler(3, 512, 4);
+    let (lane0, _) = sched.submit(0, vec![4, 5, 6], 8).unwrap();
+    drain_prefill(&mut sched, lane0);
+    sched.record_decode_token(lane0, 9, true).unwrap();
+    let (lane1, _) = sched.submit(1, vec![4, 5, 6], 8).unwrap();
+    assert_eq!((lane0, lane1), (LaneId(0), LaneId(1)));
+    drain_prefill(&mut sched, lane1);
+    sched.record_decode_token(lane1, 9, true).unwrap();
+    sched.release_lane(lane0).unwrap();
+    sched.release_lane(lane1).unwrap();
+    let prompt = vec![4, 5, 6, 7];
+    assert_eq!(
+        sched.best_lane_for_prefix(&prompt),
+        Some((LaneId(0), 3)),
+        "equal prefix lengths must pick the lowest LaneId"
+    );
+    let (lane, prefix_len) = sched.submit(9, prompt, 2).unwrap();
+    assert_eq!(lane, LaneId(0));
+    assert_eq!(prefix_len, 3);
+}
+
+#[test]
+fn capacity_rejection_when_all_lanes_are_occupied() {
+    let mut sched = scheduler(2, 512, 4);
+    sched.submit(1, vec![1], 4).unwrap();
+    sched.submit(2, vec![2], 4).unwrap();
+    let err = sched.submit(3, vec![3], 4).unwrap_err();
+    assert!(
+        err.contains("busy") || err.contains("capacity") || err.contains("occupied"),
+        "full scheduler should reject with a clear occupancy error, got {err}"
+    );
+    assert_eq!(sched.active_lanes(), 2);
+}
+
+#[test]
+fn cancellation_mid_prefill_and_mid_decode_reclaims_lane() {
+    let mut sched = scheduler(2, 4, 4);
+    let (prefill_lane, _) = sched.submit(1, (0..12).collect(), 8).unwrap();
+    match sched.next_step() {
+        BatchStep::PrefillChunk { lane, len, .. } => {
+            assert_eq!(lane, prefill_lane);
+            sched.complete_prefill_chunk(lane, len).unwrap();
+        }
+        other => panic!("expected first prefill chunk, got {other:?}"),
+    }
+    sched.cancel(prefill_lane).unwrap();
+    assert_eq!(sched.lane_state(prefill_lane), Some(LaneState::Cancelled));
+    assert_eq!(sched.next_step(), BatchStep::Idle);
+    sched.release_lane(prefill_lane).unwrap();
+    assert_eq!(sched.lane_state(prefill_lane), Some(LaneState::Empty));
+
+    let (decode_lane, _) = sched.submit(2, vec![1, 2, 3], 8).unwrap();
+    drain_prefill(&mut sched, decode_lane);
+    match sched.next_step() {
+        BatchStep::SingleLaneSpeculative { lane } => {
+            sched.record_decode_token(lane, 4, false).unwrap();
+        }
+        other => panic!("expected decode before cancel, got {other:?}"),
+    }
+    sched.cancel(decode_lane).unwrap();
+    assert_eq!(sched.lane_state(decode_lane), Some(LaneState::Cancelled));
+    assert_eq!(sched.next_step(), BatchStep::Idle);
+    sched.release_lane(decode_lane).unwrap();
+
+    // Cancelled prefix keeps only committed tokens, so a matching follow-up can reuse them.
+    let (reused, prefix_len) = sched.submit(3, vec![1, 2, 3, 4, 5], 4).unwrap();
+    assert_eq!(reused, decode_lane);
+    assert_eq!(prefix_len, 4);
+}
+
+#[test]
+fn max_new_tokens_completion_transitions_to_finished() {
+    let mut sched = scheduler(1, 512, 2);
+    let (lane, _) = sched.submit(1, vec![1, 2], 2).unwrap();
+    drain_prefill(&mut sched, lane);
+    sched.record_decode_token(lane, 10, false).unwrap();
+    assert_eq!(sched.lane_state(lane), Some(LaneState::Decoding));
+    sched.record_decode_token(lane, 11, false).unwrap();
+    assert_eq!(sched.lane_state(lane), Some(LaneState::Finished));
+    let err = sched.record_decode_token(lane, 12, false).unwrap_err();
+    assert!(!err.is_empty());
+    assert_eq!(sched.next_step(), BatchStep::Idle);
+}
+
+#[test]
+fn invalid_lane_id_and_illegal_state_transitions_return_err() {
+    let mut sched = scheduler(2, 512, 2);
+    assert!(sched.complete_prefill_chunk(LaneId(9), 1).is_err());
+    assert!(sched.record_decode_token(LaneId(9), 1, false).is_err());
+    assert!(sched.cancel(LaneId(9)).is_err());
+    assert!(sched.release_lane(LaneId(9)).is_err());
+    assert_eq!(sched.lane_state(LaneId(9)), None);
+
+    assert!(sched.complete_prefill_chunk(LaneId(0), 1).is_err());
+    assert!(sched.record_decode_token(LaneId(0), 1, false).is_err());
+    assert!(sched.cancel(LaneId(0)).is_err());
+    assert!(sched.release_lane(LaneId(0)).is_err());
+
+    let (lane, _) = sched.submit(1, vec![1, 2, 3], 4).unwrap();
+    assert!(sched.record_decode_token(lane, 1, false).is_err());
+    assert!(sched.release_lane(lane).is_err());
+    drain_prefill(&mut sched, lane);
+    assert!(sched.complete_prefill_chunk(lane, 1).is_err());
+    sched.record_decode_token(lane, 8, true).unwrap();
+    assert!(sched.complete_prefill_chunk(lane, 1).is_err());
+    assert!(sched.record_decode_token(lane, 9, false).is_err());
+    sched.release_lane(lane).unwrap();
+    assert!(sched.cancel(lane).is_err());
+}
+
+#[test]
+fn estimate_multilane_state_bytes_matches_95b_geometry_and_rejects_overflow() {
+    let geom = LaneGeometry::nemochonk_95b_default();
+    let gdp = 32u64 * 24 * 64 * 128 * 4;
+    assert_eq!(gdp, 25_165_824);
+    let conv = 32u64 * 18_432 * 3 * 2;
+    assert_eq!(conv, 3_538_944);
+    let fixed = gdp + conv;
+    let mib = fixed as f64 / (1024.0 * 1024.0);
+    assert!(
+        (27.0..30.0).contains(&mib),
+        "GDP+conv should land near 28-30 MiB/lane, got {mib:.2} MiB ({fixed} bytes)"
+    );
+
+    let tokens = 1024usize;
+    let one = estimate_multilane_state_bytes(geom, 1, tokens).unwrap();
+    assert_eq!(one, fixed + (tokens as u64) * 5280);
+    let four = estimate_multilane_state_bytes(geom, 4, tokens).unwrap();
+    assert_eq!(four, one * 4);
+
+    assert!(estimate_multilane_state_bytes(geom, 0, tokens).is_err());
+    assert!(estimate_multilane_state_bytes(geom, 1, usize::MAX).is_err());
+    assert!(estimate_multilane_state_bytes(geom, usize::MAX, 1).is_err());
+}
+
+#[test]
+fn deterministic_replay_across_identical_operation_sequences() {
+    fn run() -> Vec<BatchStep> {
+        let mut sched = scheduler(3, 4, 2);
+        sched.submit(1, vec![1, 2, 3, 4, 5], 6).unwrap();
+        sched.submit(2, vec![9, 8, 7], 6).unwrap();
+        record_trace(&mut sched, 24)
+    }
+    let a = run();
+    let b = run();
+    assert_eq!(a, b, "identical schedules must replay identically");
+    assert!(
+        a.iter()
+            .any(|s| matches!(s, BatchStep::PrefillChunk { .. })),
+        "replay should include prefill chunks"
+    );
+    assert!(
+        a.iter().any(|s| matches!(
+            s,
+            BatchStep::SingleLaneSpeculative { .. } | BatchStep::BatchedDecode { .. }
+        )),
+        "replay should include decode steps"
+    );
+}
+
+#[test]
+fn full_prefix_hit_skips_prefill_and_enters_decoding() {
+    let mut sched = scheduler(1, 512, 2);
+    let (lane, _) = sched.submit(1, vec![1, 2, 3], 4).unwrap();
+    drain_prefill(&mut sched, lane);
+    sched.record_decode_token(lane, 4, true).unwrap();
+    sched.release_lane(lane).unwrap();
+
+    let (lane, prefix_len) = sched.submit(2, vec![1, 2, 3], 4).unwrap();
+    assert_eq!(prefix_len, 3);
+    assert_eq!(sched.lane_state(lane), Some(LaneState::Decoding));
+    match sched.next_step() {
+        BatchStep::SingleLaneSpeculative { lane: step_lane } => assert_eq!(step_lane, lane),
+        other => panic!("full cache hit should decode immediately, got {other:?}"),
+    }
+}
+
+#[test]
+fn submit_rejects_empty_prompt_and_zero_max_new_tokens() {
+    let mut sched = scheduler(1, 512, 2);
+    assert!(sched.submit(1, vec![], 4).is_err());
+    assert!(sched.submit(2, vec![1, 2], 0).is_err());
+}

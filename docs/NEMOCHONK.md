@@ -263,6 +263,57 @@ accepted)** while reading more routed experts per round when acceptance is low
 --fp8-gdp + mtp` lowers unified memory footprint to `59.6 / 121.6 GiB`
 (`62.0 GiB` free, `1.52` GPU tok/J).
 
+### Wave 3: Multi-Lane Concurrent Serving (`--batch-lanes 1..=4`)
+
+```sh
+# Up to 4 concurrent requests sharing one set of weights (lossless BF16 default)
+bare serve /home/spark/NemoChonk-Nano-95B-A7B-Preview --batch-lanes 4
+
+# Optional FP8 trunk + GDP with 4 concurrent lanes
+bare serve /home/spark/NemoChonk-Nano-95B-A7B-Preview --batch-lanes 4 --fp8-trunk --fp8-gdp
+```
+
+When a single request is active (`C=1`), the server automatically runs the
+single-lane speculative fast path (MTP-3 / DFlash-2 / Co-Drafter). When 2–4
+requests overlap (`C=2..=4`), it switches to weight-shared batched decode with
+no new CUDA kernels: all linear, MoE, and LM-head reads happen once across the
+active lanes while each lane runs its own GDP recurrence and DSA attention
+inside a cached `(lane_mask, sparse_mask)` CUDA graph.
+
+Per additional lane on the 95B shapes: `28.4 MB` recurrent state, `1 MiB`
+logits row, and `32 MiB` initial 2 MiB VMM KV pages (all counted in the
+startup budget). Because GDP recurrent states cannot rewind backwards, prefix
+reuse is strictly exact-append (`prompt.starts_with(resident)` and strictly
+longer); diverged or shared-template prompts reset the lane cleanly before
+prefill so outputs match single-lane serving byte-for-byte.
+
+#### Live 95B concurrent benchmark (`scripts/bench_nemochonk_multilane.sh`, `d381`, `max_tokens=128`, `temp=0`, `seed=42`)
+
+**Default lossless BF16 + MTP-3 (Q4 draft head):**
+
+| Concurrency | Wall (s) | TTFT p50 / p95 (ms) | Per-Lane (tok/s) | Aggregate (tok/s) | Parity vs `C=1` |
+|---:|---:|---:|---:|---:|---|
+| `1` (4 seq) | `11.865` | `239.2 / 267.0` | `47.23` | `43.15` | `baseline` |
+| `2` | `6.548` | `234.1 / 646.7` | `21.96` | `39.10` | **`OK`** |
+| `3` | `7.566` | `627.5 / 1,020.7` | `19.40` | **`50.75`** | **`OK`** |
+| `4` | `8.626` | `637.6 / 1,405.3` | `17.30` | **`59.36`** | **`OK`** |
+
+**Opt-in FP8 (`--fp8-trunk --fp8-gdp`) + MTP-3 (Q4 draft head):**
+
+| Concurrency | Wall (s) | TTFT p50 / p95 (ms) | Per-Lane (tok/s) | Aggregate (tok/s) | Parity vs `C=1` |
+|---:|---:|---:|---:|---:|---|
+| `1` (4 seq) | `9.388` | `227.9 / 250.4` | `60.73` | `54.54` | `baseline` |
+| `2` | `4.897` | `224.3 / 590.0` | `29.81` | `52.27` | **`OK`** |
+| `3` | `5.897` | `563.9 / 922.9` | `25.20` | **`65.12`** | **`OK`** |
+| `4` | `6.862` | `577.0 / 1,248.1` | `21.98` | **`74.61`** | **`OK`** |
+
+At `C=2`, the engine trades single-lane MTP-3 speculation for plain 2-lane
+weight-shared decode (serving 2 users in parallel in ~half the wall time of 4
+sequential requests while keeping exact output). At `C=3` and `C=4`, aggregate
+throughput pulls clearly ahead of solo MTP-3 (`+37.6%` BF16 / `+36.8%` FP8 at
+`C=4`). GB10 GPU verification also passed `nemochonk_batch::tests` (`2/2`,
+bitwise parity + lossless spec) and single-lane regression (`17/17`).
+
 ## Invariants
 
 - CPU-only builds/tests: `CUDA_VISIBLE_DEVICES=""` and

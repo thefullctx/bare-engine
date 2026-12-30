@@ -41,7 +41,9 @@ use bare_cuda::nemochonk_kernels::{
     ARGMAX_SCRATCH_BYTES, GDP_CONV, GEMV_ROWS, MAX_EXPERTS, MAX_GDP_K_DIM, MAX_GDP_V_DIM,
     MAX_HEAD_DIM, MAX_INDEX_DIM, MAX_INDEX_HEADS, MAX_STREAMS, MOE_JOB_BYTES,
 };
-use bare_cuda::vmm::{vmm_disabled_by_env, vmm_shrink_enabled_by_env, VmmSlabStats};
+use bare_cuda::vmm::{
+    vmm_disabled_by_env, vmm_shrink_enabled_by_env, VmmSlabStats, DEFAULT_VMM_GRANULARITY_BYTES,
+};
 use bare_cuda::{
     copy_device_async, copy_from_device_on_stream, copy_to_device_async, copy_to_device_sync,
     current_context_raw, set_current_context_raw, CudaContext, CudaDevice, CudaError,
@@ -80,6 +82,8 @@ const UPLOAD_GAP_BYTES: usize = 256 << 10;
 const QUANTIZE_STAGING_BYTES: usize = 256 << 20;
 const KV_GROUP: usize = 128;
 const MX_BLOCK: usize = 32;
+/// A sequence position on the device, one i32.
+const POS_BYTES: usize = 4;
 
 #[derive(Debug, Clone)]
 pub struct NemoChonkCudaOptions {
@@ -1503,6 +1507,51 @@ impl Net {
     /// Enqueues one pass. Every launch depends only on `pass`, so it can be captured.
     fn forward(&self, pass: Pass) -> Launch {
         let l = &self.layers;
+        self.forward_with(pass, |mixer| match mixer {
+            Mixer::Gdp(gdp) => l.gdp(gdp, pass.rows, pass.readout == Readout::Verify),
+            Mixer::Dsa(dsa) => l.dsa(dsa, pass),
+        })
+    }
+
+    /// Enqueues one token for each of `lanes`, whose ids start the token buffer, and leaves
+    /// their logits in `logits [lanes, vocab]`. Everything without sequence state runs once
+    /// over all rows; on up to [`GEMV_ROWS`] of them, no row depends on the others. Each lane's
+    /// recurrence and attention run alone on its own state. Depends only on its arguments.
+    fn forward_lanes(&self, lanes: &[LaneRow<'_>], logits: u64) -> Launch {
+        let (l, rows) = (&self.layers, lanes.len());
+        let pass = |rows, pos, keys, sparse| Pass {
+            rows,
+            pos,
+            keys,
+            sparse,
+            readout: Readout::Hiddens { predict: false },
+        };
+        let mut gdp_layer = 0;
+        self.forward_with(pass(rows, 0, 0, false), |mixer| match mixer {
+            Mixer::Gdp(gdp) => {
+                l.gdp_project(gdp, rows)?;
+                for (r, lane) in lanes.iter().enumerate() {
+                    l.gdp_advance(gdp, r, 1, lane.state.gdp[gdp_layer], [0, 0])?;
+                }
+                gdp_layer += 1;
+                l.gdp_finish(gdp, rows)
+            }
+            Mixer::Dsa(dsa) => {
+                l.dsa_project(dsa, rows)?;
+                for (r, lane) in lanes.iter().enumerate() {
+                    let pass = pass(1, lane.state.pos, lane.keys, lane.sparse);
+                    l.dsa_attend(dsa, r, pass, lane.state.caches[dsa.cache])?;
+                }
+                l.dsa_finish(dsa, rows)
+            }
+        })?;
+        let shape = (l.cfg.vocab, l.cfg.dim);
+        l.dense(rows, l.s.hiddens, self.output, shape, logits, DenseOut::F32)
+    }
+
+    /// The pass around the mixers. `mixer` takes `s.mixer_in` to `s.mixer_out`.
+    fn forward_with(&self, pass: Pass, mut mixer: impl FnMut(&Mixer) -> Launch) -> Launch {
+        let l = &self.layers;
         let (k, st, c, s) = (&l.kernels, &l.stream, &l.cfg, &l.s);
         let Pass { rows, .. } = pass;
         let wide = |write, read, second| {
@@ -1539,10 +1588,7 @@ impl Net {
             };
             wide(pending, block.connection.read.to(s.mixer_in), shortcut)?;
             self.tap(block.sublayer, s.mixer_in, rows)?;
-            match &block.mixer {
-                Mixer::Gdp(gdp) => l.gdp(gdp, rows, pass.readout == Readout::Verify)?,
-                Mixer::Dsa(dsa) => l.dsa(dsa, pass)?,
-            }
+            mixer(&block.mixer)?;
             pending = write(&block.connection, s.mixer_out, 0);
             match &block.ffn {
                 Ffn::None => {}
@@ -1693,15 +1739,18 @@ impl Layers {
 
     /// With `snap`, also keeps the recurrent state from before each row.
     fn gdp(&self, w: &Gdp, rows: usize, snap: bool) -> Launch {
-        let (k, st, c, s, g) = (
-            &self.kernels,
-            &self.stream,
-            &self.cfg,
-            &self.s,
-            self.cfg.gdp,
-        );
-        let channels = g.conv_dim();
-        let kept = |at: u64| if snap { at } else { 0 };
+        let snaps = if snap {
+            [w.conv_snap, w.state_snap]
+        } else {
+            [0, 0]
+        };
+        self.gdp_project(w, rows)?;
+        self.gdp_advance(w, 0, rows, [w.conv_state, w.state], snaps)?;
+        self.gdp_finish(w, rows)
+    }
+
+    fn gdp_project(&self, w: &Gdp, rows: usize) -> Launch {
+        let (c, s) = (&self.cfg, &self.s);
         self.linear(
             rows,
             (s.mixer_in, c.dim),
@@ -1709,14 +1758,30 @@ impl Layers {
             (s.proj, s.ld_proj),
             (c.gdp_proj(), c.dim),
             DenseOut::Bf16,
-        )?;
+        )
+    }
+
+    /// Advances one sequence's `[convolution, recurrent]` state by the projected rows
+    /// `row0 .. row0 + rows`. The state from before each goes to `snaps`, unless they are 0.
+    fn gdp_advance(
+        &self,
+        w: &Gdp,
+        row0: usize,
+        rows: usize,
+        [conv_state, state]: [u64; 2],
+        [conv_snap, state_snap]: [u64; 2],
+    ) -> Launch {
+        let (k, st, s, g) = (&self.kernels, &self.stream, &self.s, self.cfg.gdp);
+        let channels = g.conv_dim();
+        let proj = bf16_at(s.proj, row0 * s.ld_proj);
+        let conv = bf16_at(s.conv, row0 * channels);
         k.gdp_conv(
             st,
-            (s.proj, s.ld_proj),
+            (proj, s.ld_proj),
             w.conv,
-            w.conv_state,
-            kept(w.conv_snap),
-            (s.conv, channels),
+            conv_state,
+            conv_snap,
+            (conv, channels),
             rows,
             channels,
         )?;
@@ -1724,21 +1789,31 @@ impl Layers {
         k.gdp_recurrence(
             st,
             GdpIn {
-                qkv: s.conv,
+                qkv: conv,
                 ld_qkv: channels,
-                decay: bf16_at(s.proj, decay),
-                beta: bf16_at(s.proj, decay + g.heads),
+                decay: bf16_at(proj, decay),
+                beta: bf16_at(proj, decay + g.heads),
                 ld_gates: s.ld_proj,
                 a_log: w.a_log,
                 dt_bias: w.dt_bias,
             },
-            w.state,
-            kept(w.state_snap),
-            s.gdp_out,
+            state,
+            state_snap,
+            bf16_at(s.gdp_out, row0 * g.out_dim()),
             rows,
             g,
-        )?;
-        let gate = (bf16_at(s.proj, channels), s.ld_proj);
+        )
+    }
+
+    fn gdp_finish(&self, w: &Gdp, rows: usize) -> Launch {
+        let (k, st, c, s, g) = (
+            &self.kernels,
+            &self.stream,
+            &self.cfg,
+            &self.s,
+            self.cfg.gdp,
+        );
+        let gate = (bf16_at(s.proj, g.conv_dim()), s.ld_proj);
         k.gdp_gated_norm(st, s.gdp_out, gate, w.o_norm, s.mixed, rows, g, c.eps)?;
         self.dense(
             rows,
@@ -1758,8 +1833,19 @@ impl Layers {
         pos: u64,
         rows: usize,
     ) -> Launch {
-        let (k, st, hd) = (&self.kernels, &self.stream, self.cfg.head_dim);
         let [kv, _] = self.caches[cache];
+        self.write_kv_at((keys, values, ld), kv, pos, rows)
+    }
+
+    /// [`Self::write_kv`] to the cache at `kv`.
+    fn write_kv_at(
+        &self,
+        (keys, values, ld): (u64, u64, usize),
+        kv: u64,
+        pos: u64,
+        rows: usize,
+    ) -> Launch {
+        let (k, st, hd) = (&self.kernels, &self.stream, self.cfg.head_dim);
         if self.cfg.fp8_kv {
             k.kv_write_fp8(st, keys, values, ld, kv, pos, rows, hd)
         } else {
@@ -1768,19 +1854,33 @@ impl Layers {
     }
 
     pub(crate) fn dsa(&self, w: &Dsa, pass: Pass) -> Launch {
+        self.dsa_project(w, pass.rows)?;
+        self.dsa_attend(w, 0, pass, self.caches[w.cache])?;
+        self.dsa_finish(w, pass.rows)
+    }
+
+    fn dsa_project(&self, w: &Dsa, rows: usize) -> Launch {
+        let s = &self.s;
+        let (part, to) = (0..self.cfg.dsa_proj(), (s.proj, s.ld_proj));
+        self.project_dsa(w, part, s.mixer_in, to, rows)
+    }
+
+    /// Appends the projected rows from `first` on to one sequence's `[kv, indexer]` caches and
+    /// attends them. `pass` describes these rows alone.
+    fn dsa_attend(&self, w: &Dsa, first: usize, pass: Pass, [kv, index]: [u64; 2]) -> Launch {
         let (k, st, c, s, rows) = (&self.kernels, &self.stream, &self.cfg, &self.s, pass.rows);
-        let [kv, index] = self.caches[w.cache];
         let width = c.heads * c.head_dim;
         let ld = s.ld_proj;
-        self.project_dsa(w, 0..c.dsa_proj(), s.mixer_in, (s.proj, ld), rows)?;
-        let keys = bf16_at(s.proj, width);
+        let queries = bf16_at(s.proj, first * ld);
+        let selected = s.selected + (first * c.topk * 4) as u64;
+        let keys = bf16_at(queries, width);
         let values = bf16_at(keys, c.head_dim);
         let index_keys = bf16_at(values, c.head_dim);
         let index_weights = bf16_at(index_keys, c.index_dim);
         // All rows enter the caches first. Each row then reads up to its own position.
-        self.write_kv((keys, values, ld), w.cache, pass.pos, rows)?;
+        self.write_kv_at((keys, values, ld), kv, pass.pos, rows)?;
         let (weight, bias) = w.k_norm;
-        let normed = (s.index_k, c.index_dim);
+        let normed = (bf16_at(s.index_k, first * c.index_dim), c.index_dim);
         k.layernorm(
             st,
             (index_keys, ld),
@@ -1796,10 +1896,12 @@ impl Layers {
         if pass.sparse {
             let query_width = c.index_heads * c.index_dim;
             let (weight, bias) = w.q_norm;
-            let normed = (s.index_in, c.dim);
+            let index_in = bf16_at(s.index_in, first * c.dim);
+            let index_q = bf16_at(s.index_q, first * query_width);
+            let normed = (index_in, c.dim);
             k.layernorm(
                 st,
-                (s.mixer_in, c.dim),
+                (bf16_at(s.mixer_in, first * c.dim), c.dim),
                 weight,
                 bias,
                 normed,
@@ -1809,17 +1911,17 @@ impl Layers {
             )?;
             self.dense(
                 rows,
-                s.index_in,
+                index_in,
                 w.index_wq,
                 (query_width, c.dim),
-                s.index_q,
+                index_q,
                 DenseOut::Bf16,
             )?;
             for row0 in (0..rows).step_by(INDEX_ROWS) {
                 k.indexer_score_topk(
                     st,
                     IndexerQuery {
-                        q: bf16_at(s.index_q, row0 * query_width),
+                        q: bf16_at(index_q, row0 * query_width),
                         ld_q: query_width,
                         weights: bf16_at(index_weights, row0 * ld),
                         ld_w: ld,
@@ -1832,25 +1934,31 @@ impl Layers {
                     c.topk,
                     (s.scores, s.ld_scores),
                     pass.keys,
-                    s.selected + (row0 * c.topk * 4) as u64,
+                    selected + (row0 * c.topk * 4) as u64,
                     INDEX_ROWS.min(rows - row0),
                 )?;
             }
         }
         let input = MqaIn {
-            q: s.proj,
+            q: queries,
             ld_q: ld,
             cache: kv,
-            selected: s.selected,
+            selected,
             topk: c.topk,
             heads: c.heads,
             head_dim: c.head_dim,
         };
+        let mixed = bf16_at(s.mixed, first * width);
         if c.fp8_kv {
-            k.attn_fp8(st, input, pass.pos, s.mixed, rows)?;
+            k.attn_fp8(st, input, pass.pos, mixed, rows)
         } else {
-            k.attn_bf16(st, input, pass.pos, s.mixed, rows)?;
+            k.attn_bf16(st, input, pass.pos, mixed, rows)
         }
+    }
+
+    fn dsa_finish(&self, w: &Dsa, rows: usize) -> Launch {
+        let (c, s) = (&self.cfg, &self.s);
+        let width = c.heads * c.head_dim;
         self.dense(
             rows,
             s.mixed,
@@ -2165,6 +2273,159 @@ impl GraphSlot {
     }
 }
 
+/// Device addresses of one sequence's state. They stay valid for as long as the lane lives,
+/// also while it is swapped into the engine.
+pub(crate) struct LanePtrs {
+    /// `[convolution, recurrent]` state of each Gated DeltaProduct layer.
+    gdp: Vec<[u64; 2]>,
+    /// `[kv, indexer]` cache of each DSA layer.
+    caches: Vec<[u64; 2]>,
+    /// The position, one i32.
+    pos: u64,
+}
+
+/// One row of a batched decode step.
+pub(crate) struct LaneRow<'a> {
+    state: &'a LanePtrs,
+    /// Bound on the positions the row sees.
+    keys: usize,
+    /// The row sees more than `topk` positions.
+    sparse: bool,
+}
+
+/// The lane-owned part of the fixed device state, apart from the position.
+struct LaneState {
+    gdp: Vec<[u64; 2]>,
+    hidden: u64,
+}
+
+impl LaneState {
+    fn build(a: &mut Arena, c: &Config) -> Result<Self, String> {
+        let layers = c.blocks.iter().filter(|b| b.gdp);
+        let gdp = layers.map(|_| {
+            let conv = a.alloc(conv_state_bytes(c.gdp))?;
+            Ok([conv, a.alloc(recurrent_state_bytes(c.gdp))?])
+        });
+        Ok(Self {
+            gdp: gdp.collect::<Result<_, String>>()?,
+            hidden: a.alloc(c.dim * 2)?,
+        })
+    }
+}
+
+/// Memory that `lanes` sequences on one set of weights take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LaneBudget {
+    /// On top of a single-sequence engine: the state of the other lanes, and a logits row for
+    /// every lane.
+    pub(crate) fixed: u64,
+    /// What the first token of every lane commits: one granule per cache plane.
+    pub(crate) initial_kv: u64,
+    /// All caches at full length.
+    pub(crate) max_kv: u64,
+}
+
+impl Config {
+    pub(crate) fn lane_budget(
+        &self,
+        lanes: usize,
+        max_seq_len: usize,
+        granule: usize,
+    ) -> Result<LaneBudget, String> {
+        let mut state = Arena::new(true);
+        LaneState::build(&mut state, self)?;
+        let dsa_layers = self.blocks.iter().filter(|b| !b.gdp).count();
+        let planes = plane_bytes(self.cache_row_bytes(), dsa_layers, max_seq_len);
+        let others = lanes.saturating_sub(1) as u64;
+        Ok(LaneBudget {
+            fixed: others * (state.bytes + POS_BYTES as u64) + (lanes * self.vocab * 4) as u64,
+            initial_kv: (lanes * planes.len() * granule) as u64,
+            max_kv: lanes as u64 * planes.iter().sum::<usize>() as u64,
+        })
+    }
+}
+
+/// Everything of a [`NemoChonkCudaEngine`] that belongs to one sequence. Weights and
+/// activations are shared, so [`NemoChonkCudaEngine::swap_lane`] turns the engine to another
+/// sequence without touching the device. Captured graphs hold a lane's addresses and move
+/// along.
+pub(crate) struct CudaLane {
+    // Graphs drop before the memory they use.
+    graphs: [GraphSlot; 2],
+    verify_graphs: Vec<[GraphSlot; 2]>,
+    planes: CachePlanes,
+    state: Arena,
+    d_pos: DeviceBuffer,
+    caches: Vec<[u64; 2]>,
+    gdp: Vec<[u64; 2]>,
+    /// Hidden state after the last token.
+    hidden: u64,
+    pos: usize,
+    broken: bool,
+    predicted: bool,
+    unverified: Option<usize>,
+    restoring: Option<usize>,
+    host_logits: OnceLock<Vec<f32>>,
+}
+
+impl CudaLane {
+    fn new(
+        c: &Config,
+        verify_rows: usize,
+        planes: CachePlanes,
+        stream: &CudaStream,
+    ) -> Result<Self, String> {
+        let mut state = Arena::new(false);
+        let LaneState { gdp, hidden } = LaneState::build(&mut state, c)?;
+        state.zero(stream)?;
+        Ok(Self {
+            graphs: empty_graph_pair(),
+            verify_graphs: (0..verify_rows).map(|_| empty_graph_pair()).collect(),
+            caches: planes.ptrs().as_chunks().0.to_vec(),
+            planes,
+            state,
+            d_pos: DeviceBuffer::alloc(POS_BYTES).map_err(cuda)?,
+            gdp,
+            hidden,
+            pos: 0,
+            broken: false,
+            predicted: false,
+            unverified: None,
+            restoring: None,
+            host_logits: OnceLock::new(),
+        })
+    }
+
+    pub(crate) fn ptrs(&self) -> LanePtrs {
+        LanePtrs {
+            gdp: self.gdp.clone(),
+            caches: self.caches.clone(),
+            pos: self.d_pos.as_device_ptr(),
+        }
+    }
+
+    /// Logits after the last token, or empty without a prediction.
+    pub(crate) fn logits(&self) -> &[f32] {
+        self.host_logits.get().map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn vmm_stats(&self) -> VmmSlabStats {
+        self.planes.stats()
+    }
+}
+
+fn empty_graph_pair() -> [GraphSlot; 2] {
+    [GraphSlot::Empty, GraphSlot::Empty]
+}
+
+/// What [`NemoChonkCudaEngine::load_lanes`] allocates next to the engine, which holds lane 0.
+pub(crate) struct ExtraLanes {
+    /// Lanes 1 and up.
+    pub(crate) lanes: Vec<CudaLane>,
+    /// `[lanes, vocab]` FP32.
+    pub(crate) logits: DeviceBuffer,
+}
+
 /// What a drafter borrows from its target. The weights stay alive as long as this does.
 pub(crate) struct TargetShare {
     pub(crate) kernels: Arc<NemoChonkKernels>,
@@ -2220,6 +2481,24 @@ pub(crate) fn cuda(e: CudaError) -> String {
 
 impl NemoChonkCudaEngine {
     pub fn load(model_dir: &Path, opts: NemoChonkCudaOptions) -> Result<Self, String> {
+        Self::load_with(model_dir, opts, None).map(|(engine, _)| engine)
+    }
+
+    /// [`Self::load`] with memory for `lanes` sequences, all of it in the startup budget.
+    pub(crate) fn load_lanes(
+        model_dir: &Path,
+        opts: NemoChonkCudaOptions,
+        lanes: usize,
+    ) -> Result<(Self, ExtraLanes), String> {
+        let (engine, extra) = Self::load_with(model_dir, opts, Some(lanes))?;
+        Ok((engine, extra.ok_or("no NemoChonk lanes")?))
+    }
+
+    fn load_with(
+        model_dir: &Path,
+        opts: NemoChonkCudaOptions,
+        lanes: Option<usize>,
+    ) -> Result<(Self, Option<ExtraLanes>), String> {
         let params = read_json(&model_dir.join("params.json"))?;
         let cfg = Config::parse(&params)?;
         let limit = field(&params, "max_position_embeddings").and_then(Value::as_u64);
@@ -2258,13 +2537,30 @@ impl NemoChonkCudaEngine {
             max_mem_bytes: opts.max_mem_gb.map(|gb| (gb * (1u64 << 30) as f64) as u64),
             os_reserve_bytes: None,
         });
+        let budget = match lanes {
+            None => LaneBudget {
+                fixed: 0,
+                initial_kv: 0,
+                max_kv: plane_total,
+            },
+            Some(lanes) => {
+                let granule = if paged {
+                    let device = device.vmm_granularity_bytes().map_err(cuda)?;
+                    device.max(DEFAULT_VMM_GRANULARITY_BYTES)
+                } else {
+                    0
+                };
+                cfg.lane_budget(lanes, max_seq_len, granule)?
+            }
+        };
+        let planned = planned + budget.fixed;
         let (fixed, virtual_kv) = if paged {
-            (planned, plane_total)
+            (planned, budget.max_kv)
         } else {
-            (planned + plane_total, 0)
+            (planned + budget.max_kv, 0)
         };
         let host = HostMemInfo::read_proc_meminfo().map_err(|e| e.to_string())?;
-        let plan = plan_vmm_startup(&guard, &host, fixed, 0, virtual_kv)
+        let plan = plan_vmm_startup(&guard, &host, fixed, budget.initial_kv, virtual_kv)
             .map_err(|e| format!("NemoChonk memory budget: {e}"))?;
         if plan.oversubscribed_virtual {
             if let Some(warning) = plan.warnings.last() {
@@ -2291,13 +2587,23 @@ impl NemoChonkCudaEngine {
             })
             .transpose()
             .map_err(|e| e.to_string())?;
+        let extra = lanes
+            .map(|lanes| {
+                let lane = |_| {
+                    let planes = CachePlanes::new(planes.clone(), tracker.clone())?;
+                    CudaLane::new(&cfg, verify_rows, planes, &stream)
+                };
+                Ok::<_, String>(ExtraLanes {
+                    lanes: (1..lanes).map(lane).collect::<Result<_, _>>()?,
+                    logits: DeviceBuffer::alloc(lanes * cfg.vocab * 4).map_err(cuda)?,
+                })
+            })
+            .transpose()?;
         let planes = CachePlanes::new(planes, tracker.clone())?;
         let caches = planes.ptrs().as_chunks().0.to_vec();
-        Ok(Self {
-            graphs: [GraphSlot::Empty, GraphSlot::Empty],
-            verify_graphs: (0..verify_rows)
-                .map(|_| [GraphSlot::Empty, GraphSlot::Empty])
-                .collect(),
+        let engine = Self {
+            graphs: empty_graph_pair(),
+            verify_graphs: (0..verify_rows).map(|_| empty_graph_pair()).collect(),
             net: Net {
                 layers: Layers {
                     kernels,
@@ -2312,7 +2618,7 @@ impl NemoChonkCudaEngine {
                 blocks: parts.blocks,
                 verify: parts.verify,
                 d_tokens: DeviceBuffer::alloc(PREFILL_ROWS * 4).map_err(cuda)?,
-                d_pos: DeviceBuffer::alloc(4).map_err(cuda)?,
+                d_pos: DeviceBuffer::alloc(POS_BYTES).map_err(cuda)?,
                 argmax_scratch: parts.argmax_scratch,
                 tap_layers: opts.tap_layers,
                 taps: parts.taps,
@@ -2338,7 +2644,124 @@ impl NemoChonkCudaEngine {
             unverified: None,
             restoring: None,
             host_logits: OnceLock::new(),
-        })
+        };
+        Ok((engine, extra))
+    }
+
+    /// State addresses of the sequence the engine is turned to.
+    pub(crate) fn lane_ptrs(&self) -> LanePtrs {
+        let gdp = self.gdp_state_ptrs().into_iter();
+        LanePtrs {
+            gdp: gdp.map(|state| [state.conv, state.recurrent]).collect(),
+            caches: self.net.layers.caches.clone(),
+            pos: self.net.d_pos.as_device_ptr(),
+        }
+    }
+
+    /// Copies the logits to the host, so that they outlive the shared device buffer.
+    pub(crate) fn keep_logits(&mut self) -> Result<(), String> {
+        if self.predicted && self.host_logits.get().is_none() {
+            self.host_logits = OnceLock::from(self.download_logits()?);
+        }
+        Ok(())
+    }
+
+    /// Exchanges the current sequence with `lane`. [`Self::keep_logits`] first, or those of the
+    /// current sequence are lost.
+    pub(crate) fn swap_lane(&mut self, lane: &mut CudaLane) {
+        use std::mem::swap;
+        let layers = &mut self.net.layers;
+        swap(&mut self.graphs, &mut lane.graphs);
+        swap(&mut self.verify_graphs, &mut lane.verify_graphs);
+        swap(&mut self.planes, &mut lane.planes);
+        swap(&mut self.state, &mut lane.state);
+        swap(&mut self.net.d_pos, &mut lane.d_pos);
+        swap(&mut layers.caches, &mut lane.caches);
+        swap(&mut layers.s.hidden, &mut lane.hidden);
+        let gdps = self.net.blocks.iter_mut().filter_map(|b| match &mut b.mixer {
+            Mixer::Gdp(gdp) => Some(gdp),
+            Mixer::Dsa(_) => None,
+        });
+        for (gdp, [conv, state]) in gdps.zip(&mut lane.gdp) {
+            swap(&mut gdp.conv_state, conv);
+            swap(&mut gdp.state, state);
+        }
+        swap(&mut self.pos, &mut lane.pos);
+        swap(&mut self.broken, &mut lane.broken);
+        swap(&mut self.predicted, &mut lane.predicted);
+        swap(&mut self.unverified, &mut lane.unverified);
+        swap(&mut self.restoring, &mut lane.restoring);
+        swap(&mut self.host_logits, &mut lane.host_logits);
+    }
+
+    /// The batch row of a lane that holds `pos` tokens.
+    pub(crate) fn lane_row<'a>(&self, state: &'a LanePtrs, pos: usize) -> LaneRow<'a> {
+        LaneRow {
+            state,
+            // A graph's grid must cover every later position too.
+            keys: if self.use_graph { self.max_seq_len } else { pos + 1 },
+            sparse: self.is_sparse(pos),
+        }
+    }
+
+    /// Whether the token at `pos` sees more positions than attention selects.
+    pub(crate) fn is_sparse(&self, pos: usize) -> bool {
+        pos + 1 > self.net.layers.cfg.topk
+    }
+
+    /// Feeds `tokens[i]` at `positions[i]` to `rows[i]` and returns the logits after each,
+    /// through the graph in `slot` if graphs are on. `logits` holds a row per token.
+    ///
+    /// The caller has checked every token and backed its cache rows ([`Self::begin`]), and
+    /// records the step in every lane ([`Self::record_lane_step`]). If this fails, their states
+    /// are undefined.
+    pub(crate) fn run_lanes(
+        &mut self,
+        rows: &[LaneRow<'_>],
+        (tokens, positions): (&[u32], &[usize]),
+        logits: &DeviceBuffer,
+        slot: Option<&mut GraphSlot>,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        let vocab = self.net.layers.cfg.vocab;
+        let fits = rows.len() * vocab * 4 <= logits.len_bytes();
+        if tokens.len() != rows.len() || positions.len() != rows.len() || !fits {
+            return Err("NemoChonk batch rows, tokens and positions differ".into());
+        }
+        self.ctx.set_current().map_err(cuda)?;
+        let ids: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+        let positions: Vec<[u8; POS_BYTES]> =
+            positions.iter().map(|&p| (p as i32).to_le_bytes()).collect();
+        let logits = logits.as_device_ptr();
+        let enqueue = || -> Launch {
+            let stream = &self.net.layers.stream;
+            self.net.d_tokens.copy_from_host(&ids, stream)?;
+            for (row, pos) in rows.iter().zip(&positions) {
+                copy_to_device_async(row.state.pos, pos, stream)?;
+            }
+            let forward = || self.net.forward_lanes(rows, logits);
+            match slot {
+                Some(slot) => slot.run(stream, forward),
+                None => forward(),
+            }
+        };
+        let enqueued = enqueue();
+        // `ids` and `positions` must outlive the copies, so wait even after an error.
+        let stream = &self.net.layers.stream;
+        stream.synchronize().and(enqueued).map_err(cuda)?;
+        let all = download_f32(logits, rows.len() * vocab, stream)?;
+        Ok(all.chunks(vocab).map(<[f32]>::to_vec).collect())
+    }
+
+    /// The current sequence took one token of a [`Self::run_lanes`] that gave `logits`.
+    /// The device keeps neither its hidden state nor these logits.
+    pub(crate) fn record_lane_step(&mut self, logits: Vec<f32>) {
+        self.pos += 1;
+        self.predicted = true;
+        self.host_logits = OnceLock::from(logits);
+    }
+
+    pub(crate) fn uses_graphs(&self) -> bool {
+        self.use_graph
     }
 
     pub(crate) fn share(&self) -> TargetShare {
@@ -2658,7 +3081,7 @@ impl NemoChonkCudaEngine {
     }
 
     /// Checks a request before anything changes, and backs the cache rows it will write.
-    fn begin(&mut self, tokens: &[u32]) -> Result<(), String> {
+    pub(crate) fn begin(&mut self, tokens: &[u32]) -> Result<(), String> {
         let end = self.check(tokens)?;
         self.ctx.set_current().map_err(cuda)?;
         let row_bytes = self.net.layers.cfg.cache_row_bytes();
