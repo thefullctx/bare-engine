@@ -13,6 +13,10 @@
 //! the co-drafter, which each lane has on the host, drafts for it until its next reset. Steps of
 //! other lanes alone leave an idle owner, and what the drafters know of it, as they are.
 //!
+//! What the drafters know of an owner that a batch took from them stays valid up to that batch,
+//! until they follow another sequence. If the lane returns to a prompt boundary before it, it is
+//! the owner again.
+//!
 //! The recurrent state only moves forward. A lane can return to the end of its last prompt, whose
 //! recurrent state it keeps on the host; to any other point only a reset or a restore leads.
 //!
@@ -97,6 +101,35 @@ fn owner_after_decode(owner: Option<usize>, lanes: &[usize]) -> Option<usize> {
     owner.filter(|owner| lanes == [*owner] || !lanes.contains(owner))
 }
 
+/// Which lane the drafters still have rows of though they do not follow it, and of how many tokens,
+/// after a batch of `lanes` that were at `positions`. `owner` and `detached` are from before it.
+fn detached_after_batch(
+    owner: Option<usize>,
+    detached: Option<(usize, usize)>,
+    lanes: &[usize],
+    positions: &[usize],
+) -> Option<(usize, usize)> {
+    if lanes.len() < 2 {
+        return detached;
+    }
+    let mut batch = lanes.iter().zip(positions);
+    let left = batch.find(|&(&lane, _)| owner == Some(lane));
+    left.map(|(&lane, &pos)| (lane, pos)).or(detached)
+}
+
+/// How many tokens of `lane` the drafters, which follow no lane, still know, if that covers the
+/// `boundary` tokens of its prompt boundary.
+fn detached_rows(
+    owner: Option<usize>,
+    detached: Option<(usize, usize)>,
+    lane: usize,
+    boundary: Option<usize>,
+) -> Option<usize> {
+    let (of, synced) = detached.filter(|_| owner.is_none())?;
+    let covered = boundary.is_some_and(|tokens| (1..=synced).contains(&tokens));
+    (of == lane && covered).then_some(synced)
+}
+
 /// Whether a prompt chunk of `lane`, which holds `pos` tokens, goes to the drafters too.
 fn drafters_follow(owner: Option<usize>, lane: usize, pos: usize) -> bool {
     match owner {
@@ -174,6 +207,9 @@ pub struct NemoChonkMultiLaneEngine {
     attached: bool,
     /// The lane whose sequence the drafters have followed without a gap.
     drafter_owner: Option<usize>,
+    /// While there is no owner: the lane that a batch took the drafters from, and how many of its
+    /// tokens they had seen. Their rows of those are still in place.
+    detached_owner: Option<(usize, usize)>,
     /// State addresses of every lane.
     states: Vec<LanePtrs>,
 }
@@ -211,6 +247,7 @@ impl NemoChonkMultiLaneEngine {
             active: 0,
             attached: false,
             drafter_owner: None,
+            detached_owner: None,
             states,
         })
     }
@@ -260,6 +297,17 @@ impl NemoChonkMultiLaneEngine {
     /// The lane that the MTP and DFlash-2 drafters follow, if any.
     pub fn drafter_owner(&self) -> Option<usize> {
         self.drafter_owner
+    }
+
+    /// Whether the drafters follow `lane` once it is at its prompt boundary: they follow it now,
+    /// or a batch took them from it after the boundary and they still have its rows.
+    pub fn boundary_reclaims_drafters(&self, lane: usize) -> bool {
+        self.drafter_owner == Some(lane) || self.detached_rows(lane).is_some()
+    }
+
+    fn detached_rows(&self, lane: usize) -> Option<usize> {
+        let boundary = self.lane_prompt_boundary_tokens(lane).map(<[u32]>::len);
+        detached_rows(self.drafter_owner, self.detached_owner, lane, boundary)
     }
 
     /// Whether the suffix co-drafter is on. Every lane has its own.
@@ -354,10 +402,22 @@ impl NemoChonkMultiLaneEngine {
         f: impl FnOnce(&mut NemoChonkEngine) -> Result<T, String>,
     ) -> Result<T, String> {
         let result = f(&mut self.engine);
-        if result.is_err() && self.drafter_owner == Some(self.active) {
-            self.drafter_owner = None;
+        if result.is_err() {
+            self.drafters_lose(self.active);
         }
         result
+    }
+
+    /// Notes that the sequence of `lane` ends or changes, if it is one that the drafters know.
+    fn drafters_lose(&mut self, lane: usize) {
+        self.drafter_owner = self.drafter_owner.filter(|&owner| owner != lane);
+        self.detached_owner = self.detached_owner.filter(|&(owner, _)| owner != lane);
+    }
+
+    /// Makes the drafters, which the engine does not have, forget every sequence.
+    fn reset_drafters(&mut self) -> Result<(), String> {
+        self.detached_owner = None;
+        self.drafters.reset()
     }
 
     /// Empties `lane`: zeroes its recurrent state, forgets its tokens and logits, returns its
@@ -366,13 +426,11 @@ impl NemoChonkMultiLaneEngine {
     pub fn reset_lane(&mut self, lane: usize) -> Result<(), String> {
         check_lane(lane, self.num_lanes())?;
         let owned = self.drafter_owner == Some(lane);
-        if owned {
-            self.drafter_owner = None;
-        }
+        self.drafters_lose(lane);
         self.activate(lane)?;
         self.engine.reset_caches()?;
         if owned {
-            self.drafters.reset()?;
+            self.reset_drafters()?;
         }
         Ok(())
     }
@@ -403,7 +461,7 @@ impl NemoChonkMultiLaneEngine {
     }
 
     /// [`NemoChonkEngine::rewind_to_prompt_boundary`] for `lane`. The drafters stay with it if
-    /// they followed it.
+    /// they followed it, and return to it if [`Self::boundary_reclaims_drafters`].
     pub fn rewind_lane_to_prompt_boundary(
         &mut self,
         lane: usize,
@@ -411,7 +469,21 @@ impl NemoChonkMultiLaneEngine {
     ) -> Result<Option<usize>, String> {
         check_lane(lane, self.num_lanes())?;
         self.activate(lane)?;
-        self.step(|engine| engine.rewind_to_prompt_boundary(prompt))
+        let detached = self.detached_rows(lane);
+        if detached.is_some() {
+            // The rewind has to take them back to the boundary too.
+            self.detached_owner = None;
+            self.drafter_owner = Some(lane);
+            self.attach_drafters(true);
+        }
+        let rewound = self.step(|engine| engine.rewind_to_prompt_boundary(prompt));
+        if let (Some(synced), Ok(None) | Err(_)) = (detached, &rewound) {
+            self.drafter_owner = None;
+            self.attach_drafters(false);
+            // Without a rewind, the lane and the rows are as before.
+            self.detached_owner = rewound.is_ok().then_some((lane, synced));
+        }
+        rewound
     }
 
     /// What the prefix cache and its store have of `prompt`, for [`Self::restore_lane`]. Each
@@ -429,13 +501,11 @@ impl NemoChonkMultiLaneEngine {
         source: NemoChonkPrefixSource,
     ) -> Result<usize, String> {
         check_lane(lane, self.num_lanes())?;
-        if self.drafter_owner == Some(lane) {
-            self.drafter_owner = None;
-        }
+        self.drafters_lose(lane);
         self.activate(lane)?;
         let claim = self.drafter_owner.is_none() && (self.has_mtp() || self.has_dflash2());
         if claim {
-            self.drafters.reset()?;
+            self.reset_drafters()?;
             self.attach_drafters(true);
         }
         let restored = self.engine.restore_stored(source);
@@ -487,7 +557,7 @@ impl NemoChonkMultiLaneEngine {
             if pos == 0 {
                 self.drafter_owner = None;
                 self.attach_drafters(false);
-                self.drafters.reset()?;
+                self.reset_drafters()?;
             }
             self.drafter_owner = Some(lane);
             self.attach_drafters(true);
@@ -520,6 +590,9 @@ impl NemoChonkMultiLaneEngine {
             let target = self.engine.target_mut();
             target.begin(std::slice::from_ref(token))?;
         }
+        let drafters = self.has_mtp() || self.has_dflash2();
+        let detached = (self.drafter_owner, self.detached_owner);
+        let detached = detached_after_batch(detached.0, detached.1, lanes, &positions);
         self.drafter_owner = owner_after_decode(self.drafter_owner, lanes);
         if let (&[lane], &[token]) = (lanes, tokens) {
             // The lane's own decode graph, which also shows the token to the drafters.
@@ -529,6 +602,7 @@ impl NemoChonkMultiLaneEngine {
         }
 
         // Until the pass is known to have succeeded.
+        self.detached_owner = None;
         for &lane in lanes {
             match &mut self.parked[lane] {
                 Some(parked) => parked.invalidate(),
@@ -551,6 +625,7 @@ impl NemoChonkMultiLaneEngine {
             self.activate(lane)?;
             self.engine.record_lane_step(token, logits.clone());
         }
+        self.detached_owner = detached.filter(|_| drafters);
         Ok(logits)
     }
 
@@ -759,6 +834,39 @@ mod tests {
         let owner = owner_after_decode(owner, &[0, 1]);
         assert_eq!(owner, None);
         assert!(!drafters_follow(owner, 0, 15_000));
+    }
+
+    /// The rows of an owner that joins a batch count up to that batch, for a boundary before it.
+    #[test]
+    fn nemochonk_detached_drafters_keep_the_rows_from_before_the_batch() {
+        // The first batch with the owner decides; later ones and other lanes change nothing.
+        let detached = detached_after_batch(Some(2), None, &[0, 2], &[70, 900]);
+        assert_eq!(detached, Some((2, 900)));
+        for (lanes, positions) in [(&[0, 2][..], &[71, 901][..]), (&[0, 1], &[72, 5])] {
+            assert_eq!(
+                detached_after_batch(None, detached, lanes, positions),
+                detached
+            );
+        }
+        assert_eq!(detached_after_batch(None, detached, &[2], &[902]), detached);
+        // An owner that is alone, or not in the batch, is not detached.
+        assert_eq!(detached_after_batch(Some(2), None, &[2], &[900]), None);
+        assert_eq!(detached_after_batch(Some(2), None, &[0, 1], &[70, 5]), None);
+
+        for (boundary, want) in [
+            (None, None),
+            (Some(0), None),
+            (Some(1), Some(900)),
+            (Some(900), Some(900)),
+            (Some(901), None),
+        ] {
+            let rows = detached_rows(None, detached, 2, boundary);
+            assert_eq!(rows, want, "{boundary:?}");
+        }
+        assert_eq!(detached_rows(None, detached, 0, Some(1)), None);
+        assert_eq!(detached_rows(None, None, 2, Some(1)), None);
+        // They follow another lane now.
+        assert_eq!(detached_rows(Some(0), detached, 2, Some(1)), None);
     }
 
     /// Steps of any length bring a lane to its limit, with one unfed token at any time.
@@ -1071,9 +1179,49 @@ mod tests {
         assert_eq!(out[..15], want[1..]);
         assert!(rounds > 0, "nothing was drafted");
 
-        let anchors = [0, 1].map(|lane| argmax(lanes.lane_logits(lane)));
-        lanes.decode_lanes_batch(&[0, 1], &anchors).unwrap();
+        let batch = |lanes: &mut NemoChonkMultiLaneEngine| {
+            let anchors = [0, 1].map(|lane| argmax(lanes.lane_logits(lane)));
+            lanes.decode_lanes_batch(&[0, 1], &anchors).unwrap();
+        };
+        let synced = lanes.lane_resident_tokens(0).len();
+        batch(&mut lanes);
         assert_eq!(lanes.drafter_owner(), None);
+        assert_eq!(lanes.detached_owner, Some((0, synced)));
+        // Later steps of either lane do not touch the rows, nor does a rewind that does not apply.
+        batch(&mut lanes);
+        for lane in [0, 1] {
+            lanes.decode_lanes_batch(&[lane], &[7]).unwrap();
+        }
+        assert!(!lanes.boundary_reclaims_drafters(1));
+        assert_eq!(
+            lanes.rewind_lane_to_prompt_boundary(0, &short).unwrap(),
+            None
+        );
+        assert_eq!(lanes.drafter_owner(), None);
+        assert_eq!(lanes.detached_owner, Some((0, synced)));
+        // The boundary brings the drafters back, in step.
+        assert!(lanes.boundary_reclaims_drafters(0));
+        let rewound = lanes.rewind_lane_to_prompt_boundary(0, &next).unwrap();
+        assert_eq!(rewound, Some(long.len()));
+        assert_eq!(lanes.drafter_owner(), Some(0));
+        assert_eq!(lanes.detached_owner, None);
+        lanes.prefill_lane_chunk(0, &want[..1], true).unwrap();
+        let (out, rounds) = run(&mut lanes, 0, &next);
+        assert_eq!(out[..15], want[1..]);
+        assert!(rounds > 0, "nothing was drafted after the batch");
+
+        // Not once they follow another lane.
+        batch(&mut lanes);
+        assert!(lanes.boundary_reclaims_drafters(0));
+        lanes.reset_lane(1).unwrap();
+        assert!(lanes.boundary_reclaims_drafters(0));
+        lanes.prefill_lane_chunk(1, &short, true).unwrap();
+        assert_eq!(lanes.drafter_owner(), Some(1));
+        assert_eq!(lanes.detached_owner, None);
+        assert!(!lanes.boundary_reclaims_drafters(0));
+        lanes.rewind_lane_to_prompt_boundary(0, &next).unwrap();
+        assert_eq!(lanes.drafter_owner(), Some(1));
+        lanes.release_drafters();
 
         // The prompt was saved with the rows of the drafter.
         let stored = lanes.stored_prefixes(&next);
@@ -1087,6 +1235,11 @@ mod tests {
         lanes.reset_lane(1).unwrap();
         lanes.prefill_lane_chunk(1, &short, true).unwrap();
         assert_eq!(lanes.drafter_owner(), Some(1));
+        lanes.decode_lanes_batch(&[0, 1], &[7, 8]).unwrap();
+        assert_eq!(lanes.detached_owner, Some((1, short.len())));
+        lanes.reset_lane(1).unwrap();
+        assert_eq!(lanes.detached_owner, None);
+        lanes.prefill_lane_chunk(1, &short, true).unwrap();
         lanes.reset_lane(0).unwrap();
         assert_eq!(lanes.drafter_owner(), Some(1));
         lanes.reset_lane(1).unwrap();

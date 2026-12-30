@@ -49,6 +49,8 @@ pub trait NemoChonkDrafterState {
     fn has_gpu_drafter(&self) -> bool;
     /// The lane whose sequence they follow.
     fn drafter_owner(&self) -> Option<usize>;
+    /// Whether they follow `lane` once it is back at its prompt boundary.
+    fn boundary_reclaims_drafters(&self, lane: usize) -> bool;
 }
 
 impl NemoChonkDrafterState for NemoChonkMultiLaneEngine {
@@ -58,6 +60,10 @@ impl NemoChonkDrafterState for NemoChonkMultiLaneEngine {
 
     fn drafter_owner(&self) -> Option<usize> {
         NemoChonkMultiLaneEngine::drafter_owner(self)
+    }
+
+    fn boundary_reclaims_drafters(&self, lane: usize) -> bool {
+        NemoChonkMultiLaneEngine::boundary_reclaims_drafters(self, lane)
     }
 }
 
@@ -611,8 +617,8 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
     /// Brings the longest available strict prefix of `prompt` into one of the `idle` lanes. `None`
     /// if there is none, or none that works. `alone` tells that no other lane is in use.
     ///
-    /// Of equally long ones, what a lane holds is cheapest. But a lane that lost the drafters does
-    /// not get them back that way, so a stored prefix, which can bring their state along, comes
+    /// Of equally long ones, what a lane holds is cheapest. But a lane that lost the drafters may
+    /// not get them back that way, and then a stored prefix, which can bring their state along, comes
     /// before it and replaces it in the same lane. If that fails, the lane is usually empty.
     fn reuse_prefix(&mut self, idle: &[usize], alone: bool, prompt: &[u32]) -> Option<LaneReuse> {
         use NemoChonkPrefixSource::{Boundary, Resident};
@@ -632,8 +638,10 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         let reclaim = alone && self.runtime.has_gpu_drafter();
         let owner = self.runtime.drafter_owner();
         let (undrafted, mut candidates): (Vec<_>, Vec<_>) =
-            live.into_iter().partition(|&(_, (lane, _))| {
-                reclaim && owner != Some(lane) && !self.long_owner_keeps(lane, prompt)
+            live.into_iter().partition(|&(_, (lane, source))| {
+                let drafted = owner == Some(lane)
+                    || source == Boundary && self.runtime.boundary_reclaims_drafters(lane);
+                reclaim && !drafted && !self.long_owner_keeps(lane, prompt)
             });
         // A stored prefix replaces what is cheapest to lose.
         let held = |&lane: &usize| self.runtime.lane_resident_tokens(lane).len();
@@ -1536,6 +1544,8 @@ mod tests {
         refuse_restore: bool,
         gpu_drafter: bool,
         owner: Option<usize>,
+        /// The lane that lost the drafters to a batch, and its tokens that they know.
+        detached: Option<(usize, usize)>,
         /// Saved sequences that came with the rows of the drafter.
         drafter_rows: Vec<Vec<u32>>,
         /// What each lane says before it repeats `emit`.
@@ -1570,9 +1580,19 @@ mod tests {
                 refuse_restore: false,
                 gpu_drafter: false,
                 owner: None,
+                detached: None,
                 drafter_rows: Vec::new(),
                 script: vec![VecDeque::new(); lanes],
             }
+        }
+
+        fn drafters_lose(&mut self, lane: usize) {
+            self.owner = self.owner.filter(|&owner| owner != lane);
+            self.detached = self.detached.filter(|&(owner, _)| owner != lane);
+        }
+
+        fn drafters_follow(&mut self, lane: usize) {
+            (self.owner, self.detached) = (Some(lane), None);
         }
 
         fn next_token(&mut self, lane: usize) -> u32 {
@@ -1622,6 +1642,12 @@ mod tests {
         fn drafter_owner(&self) -> Option<usize> {
             self.owner
         }
+        fn boundary_reclaims_drafters(&self, lane: usize) -> bool {
+            let boundary = self.boundary[lane].as_ref().map(Vec::len);
+            let rows = self.detached.filter(|&(of, _)| of == lane);
+            let covered = rows.is_some_and(|(_, synced)| boundary.is_some_and(|b| b <= synced));
+            self.owner == Some(lane) || self.owner.is_none() && covered
+        }
     }
 
     /// Drafter ownership changes as in `NemoChonkMultiLaneEngine`.
@@ -1643,7 +1669,7 @@ mod tests {
         }
         fn reset_lane(&mut self, lane: usize) -> Result<(), String> {
             self.log.push(Call::Reset(lane));
-            self.owner = self.owner.filter(|&owner| owner != lane);
+            self.drafters_lose(lane);
             self.resident[lane].clear();
             self.boundary[lane] = None;
             Ok(())
@@ -1665,6 +1691,9 @@ mod tests {
                 return Ok(None);
             };
             self.log.push(Call::Rewind(lane));
+            if self.boundary_reclaims_drafters(lane) {
+                self.drafters_follow(lane);
+            }
             self.resident[lane] = boundary;
             Ok(Some(self.resident[lane].len()))
         }
@@ -1695,7 +1724,7 @@ mod tests {
             source: NemoChonkPrefixSource,
         ) -> Result<usize, String> {
             self.log.push(Call::Restore(lane, source));
-            self.owner = self.owner.filter(|&owner| owner != lane);
+            self.drafters_lose(lane);
             if self.refuse_restore {
                 return Err("refused".into());
             }
@@ -1713,8 +1742,9 @@ mod tests {
                 live => return Err(format!("{live:?} is not stored")),
             };
             let rows = self.drafter_rows.contains(&self.resident[lane]);
-            if self.gpu_drafter && self.owner.is_none() && rows {
-                self.owner = Some(lane);
+            if self.gpu_drafter && self.owner.is_none() {
+                self.detached = None;
+                self.owner = rows.then_some(lane);
             }
             Ok(self.resident[lane].len())
         }
@@ -1746,7 +1776,7 @@ mod tests {
                 tokens: tokens.to_vec(),
             });
             if self.gpu_drafter && self.owner.is_none() && self.resident[lane].is_empty() {
-                self.owner = Some(lane);
+                self.drafters_follow(lane);
             }
             self.resident[lane].extend_from_slice(tokens);
             if predict {
@@ -1767,7 +1797,9 @@ mod tests {
                 lanes: lanes.to_vec(),
             });
             let missed = |owner: &usize| lanes.len() > 1 && lanes.contains(owner);
-            self.owner = self.owner.filter(|owner| !missed(owner));
+            if let Some(owner) = self.owner.take_if(|owner| missed(owner)) {
+                self.detached = Some((owner, self.resident[owner].len()));
+            }
             let mut out = Vec::new();
             for (&lane, &token) in lanes.iter().zip(tokens.iter()) {
                 self.resident[lane].push(token);
@@ -2822,7 +2854,7 @@ mod tests {
     #[test]
     fn nemochonk_multilane_stored_prefix_brings_the_drafters_back() {
         for l1 in [true, false] {
-            // Lost to a batch, and to another large session.
+            // Lost to another large session, before which a batch may have taken them.
             for batch in [true, false] {
                 let ssd = Ssd::default();
                 let mut backend = drafted_backend();
@@ -2836,10 +2868,9 @@ mod tests {
                     let runtime = backend.runtime_mut();
                     runtime.decode_lanes_batch(&[0, 1], &[8, 8]).unwrap();
                     assert_eq!(runtime.drafter_owner(), None);
-                } else {
-                    solo(&mut backend, chat_prompt(4, 5000));
-                    assert_eq!(backend.runtime().drafter_owner(), Some(1));
                 }
+                solo(&mut backend, chat_prompt(4, 5000));
+                assert_eq!(backend.runtime().drafter_owner(), Some(1));
                 let other = backend.runtime().resident[1].clone();
                 let next = reasoning_turn(&mut backend, 0, &next_prompt(&first));
                 let stats = next.stats();
@@ -2854,6 +2885,68 @@ mod tests {
                 assert_eq!(backend.runtime().log[0], Call::Rewind(0));
                 assert_eq!(backend.runtime().drafter_owner(), Some(0));
             }
+        }
+    }
+
+    /// Runs a chat turn in lane 0 that a short request joins, so that both decode in batches.
+    fn overlapped_turn(backend: &mut NemoChonkMultiLaneBackend<MockRuntime>, prompt: &[u32]) {
+        let runtime = backend.runtime_mut();
+        runtime.log.clear();
+        let thought = [&[THINK][..], &[12; 20], &[END_THINK, 18, 19, 1]].concat();
+        runtime.script[0] = thought.into();
+        let mut chat = TestJob::generate(prompt.to_vec(), 64);
+        chat.params.is_chat = true;
+        let title = TestJob::generate(chat_prompt(4, 150), 4);
+        let mut queued = Some(title.clone());
+        backend.drive(vec![chat.clone()], &mut |_, _| {
+            let events = chat.events.lock().unwrap();
+            let decodes = |e: &StreamEvent| matches!(e, StreamEvent::OutputTokens(_));
+            events.iter().any(decodes).then(|| queued.take())?
+        });
+        assert!(chat.stats().reasoning_tokens.unwrap() > 0);
+        assert_eq!(chat.stats().finish_reason, "stop");
+        assert_eq!(title.stats().completion_tokens, 4);
+        let log = &backend.runtime().log;
+        assert!(log.contains(&Call::Decode { lanes: vec![0, 1] }));
+        assert!(log.contains(&Call::Persist(0, true)));
+        // The turn was saved without the rows of the drafter.
+        assert_eq!(backend.runtime().drafter_owner(), None);
+        assert!(!backend.runtime().drafter_rows.contains(&prompt.to_vec()));
+    }
+
+    #[test]
+    fn nemochonk_multilane_turn_after_a_batch_rewinds_and_regains_the_drafters() {
+        let mut backend = drafted_backend();
+        let mut prompt = chat_prompt(3, LONG);
+        // Again and again, not only the first time.
+        for _ in 0..3 {
+            overlapped_turn(&mut backend, &prompt);
+            let cached = prompt.len();
+            prompt = next_prompt(&prompt);
+            let next = reasoning_turn(&mut backend, 0, &prompt);
+            assert_eq!(next.stats().cached_tokens, cached);
+            let runtime = backend.runtime();
+            assert_eq!(runtime.log[0], Call::Rewind(0), "{:?}", runtime.log);
+            assert!(restores(runtime).is_empty());
+            assert_eq!(runtime.drafter_owner(), Some(0));
+            assert!(runtime.drafter_rows.contains(&prompt));
+            prompt = next_prompt(&prompt);
+        }
+    }
+
+    /// The boundary is no better than a stored prefix once the drafters know less of it.
+    #[test]
+    fn nemochonk_multilane_boundary_past_the_drafter_rows_does_not_regain_them() {
+        let first = chat_prompt(3, LONG);
+        for (synced, rewinds) in [(LONG, true), (LONG - 1, false)] {
+            let mut backend = drafted_backend();
+            overlapped_turn(&mut backend, &first);
+            backend.runtime_mut().detached = Some((0, synced));
+            let next = reasoning_turn(&mut backend, 0, &next_prompt(&first));
+            assert_eq!(next.stats().cached_tokens, LONG);
+            let runtime = backend.runtime();
+            assert_eq!(restores(runtime).is_empty(), rewinds, "{synced}");
+            assert_eq!(runtime.drafter_owner(), rewinds.then_some(0), "{synced}");
         }
     }
 
