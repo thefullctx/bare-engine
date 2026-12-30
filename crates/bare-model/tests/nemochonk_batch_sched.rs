@@ -793,3 +793,68 @@ fn complete_prefill_chunk_rejects_2049_when_remaining_exceeds_solo_chunk() {
     );
     sched.complete_prefill_chunk(lane, 2048).unwrap();
 }
+
+#[test]
+fn submit_on_lane_uses_the_given_idle_lane_and_its_prefix() {
+    let mut sched = scheduler(3, 4, 1);
+    sched.sync_lane_cache(LaneId(0), vec![1, 2, 3, 4]).unwrap();
+    sched.sync_lane_cache(LaneId(1), vec![1, 2, 9]).unwrap();
+    // `submit` would take lane 0, which has the longest prefix.
+    let prompt = vec![1, 2, 3, 4, 5];
+    assert_eq!(
+        sched.best_lane_for_prefix(&prompt),
+        Some((LaneId(0), 4)),
+        "precondition"
+    );
+    assert_eq!(sched.submit_on_lane(LaneId(1), 1, prompt.clone(), 8), Ok(2));
+    assert_eq!(
+        sched.lane_state(LaneId(1)),
+        Some(LaneState::Prefilling { done: 2, total: 5 })
+    );
+    assert_eq!(sched.lane_state(LaneId(0)), Some(LaneState::Empty));
+    assert_eq!(sched.active_lanes(), 1);
+    assert_eq!(
+        sched.next_step(),
+        BatchStep::PrefillChunk {
+            lane: LaneId(1),
+            start: 2,
+            len: 3
+        }
+    );
+    // Lane 0 keeps its cache, and an empty lane has no prefix.
+    assert_eq!(sched.best_lane_for_prefix(&prompt), Some((LaneId(0), 4)));
+    assert_eq!(sched.submit_on_lane(LaneId(2), 2, prompt, 8), Ok(0));
+}
+
+#[test]
+fn submit_on_lane_with_the_whole_prompt_cached_decodes() {
+    let mut sched = scheduler(2, 4, 1);
+    sched.sync_lane_cache(LaneId(1), vec![1, 2, 3, 4]).unwrap();
+    assert_eq!(sched.submit_on_lane(LaneId(1), 1, vec![1, 2, 3], 8), Ok(3));
+    assert_eq!(sched.lane_state(LaneId(1)), Some(LaneState::Decoding));
+}
+
+#[test]
+fn submit_on_lane_rejects_bad_lanes_and_requests() {
+    let mut sched = scheduler(2, 4, 1);
+    assert!(sched.submit_on_lane(LaneId(2), 1, vec![1], 8).is_err());
+    // The same errors as `submit`.
+    for (prompt, max_new) in [(vec![], 8), (vec![1], 0)] {
+        let want = sched.submit(1, prompt.clone(), max_new).unwrap_err();
+        let got = sched.submit_on_lane(LaneId(0), 1, prompt, max_new);
+        assert_eq!(got, Err(want));
+    }
+    assert_eq!(sched.active_lanes(), 0);
+
+    assert_eq!(sched.submit_on_lane(LaneId(0), 1, vec![1, 2], 8), Ok(0));
+    assert!(sched.submit_on_lane(LaneId(0), 2, vec![3], 8).is_err());
+    assert_eq!(
+        sched.lane_state(LaneId(0)),
+        Some(LaneState::Prefilling { done: 0, total: 2 })
+    );
+    // Cancelled but not released still counts as occupied.
+    sched.cancel(LaneId(0)).unwrap();
+    assert!(sched.submit_on_lane(LaneId(0), 3, vec![3], 8).is_err());
+    sched.release_lane(LaneId(0)).unwrap();
+    assert_eq!(sched.submit_on_lane(LaneId(0), 4, vec![3], 8), Ok(0));
+}

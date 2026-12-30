@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Long-context HTTP benchmark for a running NemoChonk `bare serve`.
 #
-# Measures three operator suites against POST /v1/chat/completions:
-#   cold   unique-nonce synthetic prompts at each --lengths value
-#   strip  Hermes-style reasoning-strip across two turns on a ~16K prompt
-#   prose  real prose decode tok/s at short context and after ~32K context
+# Measures operator suites against POST /v1/chat/completions:
+#   cold        unique-nonce synthetic prompts at each --lengths value
+#   strip       Hermes-style reasoning-strip across two turns on a ~16K prompt
+#   prose       real prose decode tok/s at short context and after ~32K context
+#   chat_temp1  Hermes-realistic multi-turn chat at temperature=1.0
+#
+# --suite all stays cold+strip+prose. chat_temp1 is opt-in.
 #
 # The client is bash plus inline python3 (stdlib only). Execute mode talks
 # HTTP to --url and never takes /tmp/bare-gpu.lock, never spawns `bare`,
@@ -19,6 +22,10 @@ PROSE_TOKENS=256
 SUITE="all"
 JSON_OUT=""
 DRY_RUN=0
+CHAT_TEMP="1.0"
+CHAT_EFFORT="low"
+CHAT_SEED="42"
+CHAT_SYS_WORDS="8200"
 
 usage() {
   cat <<'EOF'
@@ -27,7 +34,11 @@ USAGE
                                      [--model <NemoChonk-Nano-95B-A7B-Preview>]
                                      [--lengths <4096,16384,32768,65536>]
                                      [--prose-tokens <256>]
-                                     [--suite <all|cold|strip|prose>]
+                                     [--suite <all|cold|strip|prose|chat_temp1>]
+                                     [--chat-temp <1.0>]
+                                     [--chat-effort <low|high|none>]
+                                     [--chat-seed <42>]
+                                     [--chat-sys-words <8200>]
                                      [--json-out <path>] [--dry-run]
 
 FLAGS
@@ -42,7 +53,17 @@ FLAGS
                         word count approximates the target; the table
                         reports the server's actual prompt_tokens.
   --prose-tokens <n>    max_tokens for the prose suite (default: 256).
-  --suite <name>        all (default), cold, strip, or prose.
+  --suite <name>        all (default: cold+strip+prose), cold, strip,
+                        prose, or chat_temp1.
+  --chat-temp <float>   Sampling temperature for --suite chat_temp1
+                        (default: 1.0). Must be a finite number in 0..=2.
+  --chat-effort <name>  reasoning_effort for --suite chat_temp1:
+                        low (default), high, or none.
+  --chat-seed <int>     Sampling seed for --suite chat_temp1 (default: 42).
+                        Non-negative integer.
+  --chat-sys-words <n>  Word count of the chat_temp1 system prompt
+                        (default: 8200, about 14K tokens, matching
+                        Hermes's live system prompt). Positive integer.
   --json-out <path>     Write a structured JSON report to this path.
   --dry-run             Print the full execution plan and exit 0 without
                         sending any HTTP request or taking any lock.
@@ -73,6 +94,33 @@ SUITES
             Context Tok | Out Tok | TTFT (ms) | Decode (tok/s) |
             Acc/Rd | Mean K | Hash
 
+  chat_temp1
+          Hermes-realistic multi-turn chat. Not included in --suite all.
+          Uses a unique-nonce system prompt of --chat-sys-words words
+          (~14K tokens at the default 8200) so Turn 1 is cold.
+          Sampling on every request: temperature=--chat-temp, top_p=1.0,
+          min_p=0.005, reasoning_effort=--chat-effort, seed=--chat-seed.
+            Turn 1: system prompt + "Hi, how are you?" (max_tokens=512)
+            Background (between Turn 1 and Turn 2): short unrelated
+              "Generate a 4-word title for a chat greeting."
+              (max_tokens=32, no system prompt) to exercise multi-lane
+              Lane-1 handling and expose drafter-loss regressions.
+            Turn 2: "What can you help me with today?"
+            Turn 3: "Give me a quick 3-bullet summary of Rust ownership."
+            Turn 4: "Thanks, keep the next answer to one sentence."
+          Turns 2-4 replay assistant history with reasoning stripped,
+          keeping only visible content (Hermes behavior).
+          After every request, including the background title request,
+          snapshots GET /metrics and records wall latency (s),
+          bare_last_ttft_ms, bare_last_prefill_ms, bare_last_decode_ms,
+          bare_last_decode_tok_s, bare_dspark_accept_rate_pct,
+          bare_last_mean_k, prompt_tokens, cached_tokens,
+          completion_tokens, reasoning_chars, content_chars, and the
+          X-Bare-Execution response header. Prints a per-request table
+          plus Turns 2-4 aggregates: mean TTFT ms, mean total latency s,
+          mean decode tok/s, mean acceptance %, mean mean_k, and total
+          cached tokens. --json-out includes the full structured results.
+
 NOTES
   Requests are sequential. The server must already be running with a
   max_seq_len large enough for the longest prompt plus generation.
@@ -94,6 +142,16 @@ die() {
 
 is_positive_int() {
   [[ "$1" =~ ^[0-9]+$ ]] && [[ $((10#$1)) -gt 0 ]]
+}
+
+is_nonneg_int() {
+  [[ "$1" =~ ^[0-9]+$ ]]
+}
+
+is_chat_temp() {
+  local value="$1"
+  [[ "$value" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
+  awk -v v="$value" 'BEGIN { if (v + 0 != v) exit 1; if (v < 0 || v > 2) exit 1; exit 0 }'
 }
 
 need_value() {
@@ -151,6 +209,42 @@ while [[ $# -gt 0 ]]; do
       SUITE="${1#--suite=}"
       [[ -n "$SUITE" ]] || die "--suite needs a non-empty value"
       ;;
+    --chat-temp)
+      need_value --chat-temp "${2-}"
+      CHAT_TEMP="$2"
+      shift
+      ;;
+    --chat-temp=*)
+      CHAT_TEMP="${1#--chat-temp=}"
+      [[ -n "$CHAT_TEMP" ]] || die "--chat-temp needs a non-empty value"
+      ;;
+    --chat-effort)
+      need_value --chat-effort "${2-}"
+      CHAT_EFFORT="$2"
+      shift
+      ;;
+    --chat-effort=*)
+      CHAT_EFFORT="${1#--chat-effort=}"
+      [[ -n "$CHAT_EFFORT" ]] || die "--chat-effort needs a non-empty value"
+      ;;
+    --chat-seed)
+      need_value --chat-seed "${2-}"
+      CHAT_SEED="$2"
+      shift
+      ;;
+    --chat-seed=*)
+      CHAT_SEED="${1#--chat-seed=}"
+      [[ -n "$CHAT_SEED" ]] || die "--chat-seed needs a non-empty value"
+      ;;
+    --chat-sys-words)
+      need_value --chat-sys-words "${2-}"
+      CHAT_SYS_WORDS="$2"
+      shift
+      ;;
+    --chat-sys-words=*)
+      CHAT_SYS_WORDS="${1#--chat-sys-words=}"
+      [[ -n "$CHAT_SYS_WORDS" ]] || die "--chat-sys-words needs a non-empty value"
+      ;;
     --json-out)
       need_value --json-out "${2-}"
       JSON_OUT="$2"
@@ -170,11 +264,20 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$SUITE" in
-  all|cold|strip|prose) ;;
-  *) die "--suite must be one of all, cold, strip, prose (got: $SUITE)" ;;
+  all|cold|strip|prose|chat_temp1) ;;
+  *) die "--suite must be one of all, cold, strip, prose, chat_temp1 (got: $SUITE)" ;;
 esac
 
 is_positive_int "$PROSE_TOKENS" || die "--prose-tokens must be a positive integer (got: $PROSE_TOKENS)"
+is_chat_temp "$CHAT_TEMP" || die "--chat-temp must be a finite number in 0..=2 (got: $CHAT_TEMP)"
+case "$CHAT_EFFORT" in
+  low|high|none) ;;
+  *) die "--chat-effort must be one of low, high, none (got: $CHAT_EFFORT)" ;;
+esac
+is_nonneg_int "$CHAT_SEED" || die "--chat-seed must be a non-negative integer (got: $CHAT_SEED)"
+is_positive_int "$CHAT_SYS_WORDS" || die "--chat-sys-words must be a positive integer (got: $CHAT_SYS_WORDS)"
+CHAT_SEED="$((10#$CHAT_SEED))"
+CHAT_SYS_WORDS="$((10#$CHAT_SYS_WORDS))"
 
 if [[ "$URL" =~ ^https?://([^/:]+)(:([0-9]+))?(/.*)?$ ]]; then
   url_host="${BASH_REMATCH[1]}"
@@ -206,11 +309,13 @@ done
 run_cold=0
 run_strip=0
 run_prose=0
+run_chat_temp1=0
 case "$SUITE" in
   all) run_cold=1; run_strip=1; run_prose=1 ;;
   cold) run_cold=1 ;;
   strip) run_strip=1 ;;
   prose) run_prose=1 ;;
+  chat_temp1) run_chat_temp1=1 ;;
 esac
 
 if [[ "$DRY_RUN" == "1" ]]; then
@@ -252,6 +357,23 @@ if [[ "$DRY_RUN" == "1" ]]; then
     echo "    POST ~32768-token context + the same prose prompt, temperature=0, max_tokens=$PROSE_TOKENS"
     echo "    table: Context Tok | Out Tok | TTFT (ms) | Decode (tok/s) | Acc/Rd | Mean K | Hash"
   fi
+  if [[ $run_chat_temp1 -eq 1 ]]; then
+    echo "  suite chat_temp1:"
+    echo "    Hermes-realistic multi-turn chat; unique-nonce system prompt of $CHAT_SYS_WORDS words (~14K tokens at 8200)"
+    echo "    sampling: temperature=$CHAT_TEMP top_p=1.0 min_p=0.005 reasoning_effort=$CHAT_EFFORT seed=$CHAT_SEED stream=false"
+    echo "    Turn 1: POST system prompt + \"Hi, how are you?\" max_tokens=512"
+    echo "    GET $URL/metrics"
+    echo "    Background: POST \"Generate a 4-word title for a chat greeting.\" max_tokens=32 (no system prompt)"
+    echo "    GET $URL/metrics"
+    echo "    Turn 2: POST history with stripped Turn-1 assistant content + \"What can you help me with today?\" max_tokens=512"
+    echo "    GET $URL/metrics"
+    echo "    Turn 3: POST history with stripped assistant content + \"Give me a quick 3-bullet summary of Rust ownership.\" max_tokens=512"
+    echo "    GET $URL/metrics"
+    echo "    Turn 4: POST history with stripped assistant content + \"Thanks, keep the next answer to one sentence.\" max_tokens=512"
+    echo "    GET $URL/metrics"
+    echo "    table: Turn | Wall (s) | TTFT (ms) | Prefill (ms) | Decode (ms) | Decode (tok/s) | Acc (%) | Mean K | Prompt Tok | Cached Tok | Out Tok | Reason Chars | Content Chars | X-Bare-Execution"
+    echo "    aggregate Turns 2-4: mean TTFT ms, mean total latency s, mean decode tok/s, mean acceptance %, mean mean_k, total cached tokens"
+  fi
   if [[ -n "$JSON_OUT" ]]; then
     echo "  write JSON report to $JSON_OUT"
   fi
@@ -273,8 +395,14 @@ echo "model: $MODEL"
 echo "lengths: $LENGTHS"
 echo "prose-tokens: $PROSE_TOKENS"
 echo "suite: $SUITE"
+if [[ $run_chat_temp1 -eq 1 ]]; then
+  echo "chat-temp: $CHAT_TEMP"
+  echo "chat-effort: $CHAT_EFFORT"
+  echo "chat-seed: $CHAT_SEED"
+  echo "chat-sys-words: $CHAT_SYS_WORDS"
+fi
 
-python3 - "$URL" "$MODEL" "$LENGTHS" "$PROSE_TOKENS" "$SUITE" "$JSON_OUT" <<'PYEOF'
+python3 - "$URL" "$MODEL" "$LENGTHS" "$PROSE_TOKENS" "$SUITE" "$JSON_OUT" "$CHAT_TEMP" "$CHAT_EFFORT" "$CHAT_SEED" "$CHAT_SYS_WORDS" <<'PYEOF'
 import hashlib
 import json
 import os
@@ -289,6 +417,11 @@ PROSE_PROMPT = (
     "support ecosystems without sunlight."
 )
 STRIP_FOLLOWUP = "Summarise the previous answer in one sentence."
+CHAT_TURN1 = "Hi, how are you?"
+CHAT_BACKGROUND = "Generate a 4-word title for a chat greeting."
+CHAT_TURN2 = "What can you help me with today?"
+CHAT_TURN3 = "Give me a quick 3-bullet summary of Rust ownership."
+CHAT_TURN4 = "Thanks, keep the next answer to one sentence."
 WORDS = (
     "amber", "basalt", "cedar", "delta", "ember", "fjord", "garnet", "harbor",
     "ivory", "jasper", "kelp", "lumen", "maple", "nimbus", "onyx", "pebble",
@@ -299,6 +432,14 @@ METRIC_NAMES = (
     "bare_prefix_cache_hits_total",
     "bare_ssd_spills_total",
     "bare_ssd_restores_total",
+)
+CHAT_METRIC_NAMES = (
+    "bare_last_ttft_ms",
+    "bare_last_prefill_ms",
+    "bare_last_decode_ms",
+    "bare_last_decode_tok_s",
+    "bare_dspark_accept_rate_pct",
+    "bare_last_mean_k",
 )
 TIMEOUT_S = 900
 
@@ -338,7 +479,15 @@ def synthetic_prompt(target_tokens, nonce, tag):
     return header + body
 
 
-def http_json(url, payload, timeout=TIMEOUT_S):
+def chat_system_prompt(sys_words, nonce):
+    header = "run-nonce %s suite chat_temp1. " % (nonce,)
+    header_words = max(1, len(header.split()))
+    fill = max(1, int(sys_words) - header_words)
+    body = " ".join(WORDS[i % len(WORDS)] for i in range(fill))
+    return header + body
+
+
+def http_json(url, payload, timeout=TIMEOUT_S, with_headers=False):
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -349,6 +498,7 @@ def http_json(url, payload, timeout=TIMEOUT_S):
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
+            execution = resp.headers.get("X-Bare-Execution")
     except urllib.error.HTTPError as exc:
         try:
             detail = exc.read().decode("utf-8", "replace")
@@ -358,9 +508,12 @@ def http_json(url, payload, timeout=TIMEOUT_S):
     except urllib.error.URLError as exc:
         raise RuntimeError("request to %s failed: %s" % (url, exc))
     try:
-        return json.loads(raw.decode("utf-8"))
+        parsed = json.loads(raw.decode("utf-8"))
     except ValueError as exc:
         raise RuntimeError("invalid JSON from %s: %s" % (url, exc))
+    if with_headers:
+        return parsed, execution
+    return parsed
 
 
 def http_get(url, timeout=30):
@@ -380,6 +533,26 @@ def http_get(url, timeout=30):
 
 def parse_metrics(text):
     found = {name: None for name in METRIC_NAMES}
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        name = parts[0]
+        if name in found:
+            try:
+                found[name] = float(parts[1])
+            except ValueError:
+                found[name] = None
+    missing = [name for name, value in found.items() if value is None]
+    if missing:
+        raise RuntimeError("metrics missing %s" % (", ".join(missing),))
+    return found
+
+
+def parse_chat_metrics(text):
+    found = {name: None for name in CHAT_METRIC_NAMES}
     for line in text.splitlines():
         if not line or line.startswith("#"):
             continue
@@ -422,6 +595,8 @@ def usage_fields(payload):
     if content is None:
         content = ""
     reasoning = message.get("reasoning_content") or ""
+    if reasoning is None:
+        reasoning = ""
     return {
         "prompt_tokens": prompt_tokens,
         "cached_tokens": cached,
@@ -462,12 +637,105 @@ def chat(base, model, messages, max_tokens, temperature, reasoning_effort=None):
     return parsed
 
 
+def chat_sampled(
+    base,
+    model,
+    messages,
+    max_tokens,
+    temperature,
+    reasoning_effort,
+    seed,
+):
+    payload = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": int(max_tokens),
+        "temperature": float(temperature),
+        "top_p": 1.0,
+        "min_p": 0.005,
+        "reasoning_effort": reasoning_effort,
+        "seed": int(seed),
+        "stream": False,
+    }
+    started = time.monotonic()
+    raw, execution = http_json(
+        base.rstrip("/") + "/v1/chat/completions",
+        payload,
+        with_headers=True,
+    )
+    elapsed_s = time.monotonic() - started
+    parsed = usage_fields(raw)
+    parsed["elapsed_s"] = elapsed_s
+    parsed["elapsed_ms"] = elapsed_s * 1000.0
+    parsed["execution"] = execution
+    parsed["raw"] = raw
+    parsed["reasoning_chars"] = len(parsed["reasoning_content"] or "")
+    parsed["content_chars"] = len(parsed["content"] or "")
+    return parsed
+
+
+def snapshot_chat_turn(base, row):
+    metrics = parse_chat_metrics(http_get(base.rstrip("/") + "/metrics"))
+    return {
+        "wall_s": row["elapsed_s"],
+        "bare_last_ttft_ms": metrics["bare_last_ttft_ms"],
+        "bare_last_prefill_ms": metrics["bare_last_prefill_ms"],
+        "bare_last_decode_ms": metrics["bare_last_decode_ms"],
+        "bare_last_decode_tok_s": metrics["bare_last_decode_tok_s"],
+        "bare_dspark_accept_rate_pct": metrics["bare_dspark_accept_rate_pct"],
+        "bare_last_mean_k": metrics["bare_last_mean_k"],
+        "prompt_tokens": row["prompt_tokens"],
+        "cached_tokens": row["cached_tokens"],
+        "completion_tokens": row["completion_tokens"],
+        "reasoning_chars": row["reasoning_chars"],
+        "content_chars": row["content_chars"],
+        "x_bare_execution": row["execution"],
+        "metrics": metrics,
+    }
+
+
+def print_chat_row(label, record):
+    print(
+        "%s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s"
+        % (
+            label,
+            fmt_num(record["wall_s"], 3),
+            fmt_num(record["bare_last_ttft_ms"]),
+            fmt_num(record["bare_last_prefill_ms"]),
+            fmt_num(record["bare_last_decode_ms"]),
+            fmt_num(record["bare_last_decode_tok_s"]),
+            fmt_num(record["bare_dspark_accept_rate_pct"]),
+            fmt_num(record["bare_last_mean_k"]),
+            fmt_int(record["prompt_tokens"]),
+            fmt_int(record["cached_tokens"]),
+            fmt_int(record["completion_tokens"]),
+            fmt_int(record["reasoning_chars"]),
+            fmt_int(record["content_chars"]),
+            record["x_bare_execution"] or "—",
+        )
+    )
+
+
+def mean_or_none(values):
+    nums = []
+    for value in values:
+        if value is None:
+            return None
+        try:
+            nums.append(float(value))
+        except (TypeError, ValueError):
+            return None
+    if not nums:
+        return None
+    return sum(nums) / float(len(nums))
+
+
 def metric_delta(before, after, name):
     return float(after[name]) - float(before[name])
 
 
 def main():
-    if len(sys.argv) < 7:
+    if len(sys.argv) < 11:
         die("internal: missing benchmark arguments", 2)
     base = sys.argv[1]
     model = sys.argv[2]
@@ -475,6 +743,10 @@ def main():
     prose_tokens = int(sys.argv[4])
     suite = sys.argv[5]
     json_out = sys.argv[6]
+    chat_temp = float(sys.argv[7])
+    chat_effort = sys.argv[8]
+    chat_seed = int(sys.argv[9])
+    chat_sys_words = int(sys.argv[10])
     nonce = uuid.uuid4().hex
     report = {
         "config": {
@@ -485,10 +757,17 @@ def main():
             "suite": suite,
             "json_out": json_out or None,
             "nonce": nonce,
+            "chat_temp": chat_temp,
+            "chat_effort": chat_effort,
+            "chat_seed": chat_seed,
+            "chat_sys_words": chat_sys_words,
+            "chat_top_p": 1.0,
+            "chat_min_p": 0.005,
         },
         "cold": [],
         "strip": None,
         "prose": [],
+        "chat_temp1": None,
     }
 
     try:
@@ -500,6 +779,7 @@ def main():
     run_cold = suite in ("all", "cold")
     run_strip = suite in ("all", "strip")
     run_prose = suite in ("all", "prose")
+    run_chat_temp1 = suite == "chat_temp1"
 
     try:
         if run_cold:
@@ -660,6 +940,102 @@ def main():
                         row["hash"],
                     )
                 )
+
+        if run_chat_temp1:
+            print()
+            print("suite chat_temp1")
+            system_prompt = chat_system_prompt(chat_sys_words, nonce)
+            history = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": CHAT_TURN1},
+            ]
+            records = []
+
+            def run_chat_request(label, messages, max_tokens):
+                row = chat_sampled(
+                    base,
+                    model,
+                    messages,
+                    max_tokens=max_tokens,
+                    temperature=chat_temp,
+                    reasoning_effort=chat_effort,
+                    seed=chat_seed,
+                )
+                record = snapshot_chat_turn(base, row)
+                record["id"] = label
+                record["max_tokens"] = max_tokens
+                record["stripped_assistant"] = row["content"]
+                records.append(record)
+                print_chat_row(label, record)
+                return row
+
+            print(
+                "Turn | Wall (s) | TTFT (ms) | Prefill (ms) | Decode (ms) | "
+                "Decode (tok/s) | Acc (%) | Mean K | Prompt Tok | Cached Tok | "
+                "Out Tok | Reason Chars | Content Chars | X-Bare-Execution"
+            )
+            turn1 = run_chat_request("1", history, 512)
+            history.append({"role": "assistant", "content": turn1["content"]})
+
+            run_chat_request(
+                "background",
+                [{"role": "user", "content": CHAT_BACKGROUND}],
+                32,
+            )
+
+            history.append({"role": "user", "content": CHAT_TURN2})
+            turn2 = run_chat_request("2", history, 512)
+            history.append({"role": "assistant", "content": turn2["content"]})
+
+            history.append({"role": "user", "content": CHAT_TURN3})
+            turn3 = run_chat_request("3", history, 512)
+            history.append({"role": "assistant", "content": turn3["content"]})
+
+            history.append({"role": "user", "content": CHAT_TURN4})
+            run_chat_request("4", history, 512)
+
+            followups = [row for row in records if row["id"] in ("2", "3", "4")]
+            cached_total = 0
+            cached_ok = True
+            for row in followups:
+                if row["cached_tokens"] is None:
+                    cached_ok = False
+                    break
+                cached_total += int(row["cached_tokens"])
+            aggregate = {
+                "mean_ttft_ms": mean_or_none([row["bare_last_ttft_ms"] for row in followups]),
+                "mean_total_latency_s": mean_or_none([row["wall_s"] for row in followups]),
+                "mean_decode_tok_s": mean_or_none(
+                    [row["bare_last_decode_tok_s"] for row in followups]
+                ),
+                "mean_acceptance_pct": mean_or_none(
+                    [row["bare_dspark_accept_rate_pct"] for row in followups]
+                ),
+                "mean_mean_k": mean_or_none([row["bare_last_mean_k"] for row in followups]),
+                "total_cached_tokens": cached_total if cached_ok else None,
+            }
+            report["chat_temp1"] = {
+                "system_prompt_words": len(system_prompt.split()),
+                "system_prompt_chars": len(system_prompt),
+                "nonce": nonce,
+                "temperature": chat_temp,
+                "top_p": 1.0,
+                "min_p": 0.005,
+                "reasoning_effort": chat_effort,
+                "seed": chat_seed,
+                "turns": [
+                    {key: value for key, value in row.items() if key != "stripped_assistant"}
+                    for row in records
+                ],
+                "aggregate_turns_2_4": aggregate,
+            }
+            print("Turns 2-4 aggregate:")
+            print("  mean TTFT (ms): %s" % (fmt_num(aggregate["mean_ttft_ms"]),))
+            print("  mean total latency (s): %s" % (fmt_num(aggregate["mean_total_latency_s"], 3),))
+            print("  mean decode tok/s: %s" % (fmt_num(aggregate["mean_decode_tok_s"]),))
+            print("  mean acceptance %%: %s" % (fmt_num(aggregate["mean_acceptance_pct"]),))
+            print("  mean mean_k: %s" % (fmt_num(aggregate["mean_mean_k"]),))
+            print("  total cached tokens: %s" % (fmt_int(aggregate["total_cached_tokens"]),))
     except RuntimeError as exc:
         die(str(exc))
 

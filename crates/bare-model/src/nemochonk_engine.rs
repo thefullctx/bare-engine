@@ -57,7 +57,8 @@ use crate::nemochonk_cuda::{
 };
 use crate::nemochonk_kv::{NemoChonkGdpSnapshot, NemoChonkKvLayout, NEMOCHONK_PAGE_TOKENS};
 use crate::nemochonk_mtp::{
-    accepted_drafts, verify_row, DraftHeadRef, NemoChonkMtpDrafter, Q4DraftHead, MAX_DRAFT_DEPTH,
+    accepted_drafts, verify_row, DraftHeadRef, NemoChonkMtpDrafter, Proposal, Q4DraftHead,
+    MAX_DRAFT_DEPTH,
 };
 use crate::nemochonk_v2::{
     nemochonk_compat_spec, NemoChonkCompatIdentity, NemoChonkHybridAdapter, NemoChonkStateDevice,
@@ -154,6 +155,18 @@ fn suffix_draft(
     (tokens.len() > 1).then_some(tokens)
 }
 
+/// The LM head that the MTP drafter uses.
+fn draft_head<'a>(
+    q4_head: &'a Option<Q4DraftHead>,
+    shortlist: &'a Option<DeviceBuffer>,
+) -> DraftHeadRef<'a> {
+    match (q4_head, shortlist) {
+        (Some(head), _) => DraftHeadRef::Q4(head),
+        (None, Some(ids)) => DraftHeadRef::Shortlist(ids),
+        (None, None) => DraftHeadRef::Full,
+    }
+}
+
 /// Where the drafts of a round come from.
 enum Draft {
     /// The anchor and the co-drafter's tokens.
@@ -176,7 +189,7 @@ struct Drafted {
     tokens: Vec<u32>,
     source: DraftSource,
     /// The distribution each draft was sampled from. Empty if they were chosen, not sampled.
-    proposals: Vec<Vec<(u32, f32)>>,
+    proposals: Vec<Proposal>,
 }
 
 /// What sampled drafts are drawn with.
@@ -189,7 +202,18 @@ struct DraftSampling<'a> {
 /// The token after one verified row, distributed exactly as the target's `p`, given a `draft`
 /// that was sampled from `q`: speculative rejection sampling, as in [`verify_row`] for a `q` with
 /// all its mass on one token.
-fn verify_sampled(p: TargetProbs<'_>, draft: u32, q: &[(u32, f32)], rng: &mut Rng) -> u32 {
+///
+/// `q` lists distinct tokens and must be the distribution that `draft` was really drawn from; it
+/// need not resemble `p`. Tokens that `p` rules out, or that a sparse `p` does not list, are never
+/// accepted, and their share of `q` goes to the tokens that `q` leaves short. If rounding leaves
+/// no such token after a rejection, `p` and `q` are equal but for that rounding, and `p` itself is
+/// sampled.
+pub(crate) fn verify_sampled(
+    p: TargetProbs<'_>,
+    draft: u32,
+    q: &[(u32, f32)],
+    rng: &mut Rng,
+) -> u32 {
     let proposed = |token: u32| q.iter().find(|e| e.0 == token).map_or(0.0, |e| e.1);
     let mass = proposed(draft);
     if mass > 0.0 && rng.next_f32() * mass < p.prob(draft) {
@@ -1036,29 +1060,36 @@ impl NemoChonkEngine {
         (ready && depth > 0).then_some(Draft::Mtp(depth))
     }
 
-    /// Runs the drafter that `draft` names. Only DFlash-2 samples its drafts, if `sampling` is
-    /// given; the others choose them.
+    /// Runs the drafter that `draft` names. DFlash-2 and the MTP drafter sample their drafts if
+    /// `sampling` is given; otherwise, and from the co-drafter, they are chosen.
     fn draft_tokens(
         &mut self,
         anchor: u32,
         draft: Draft,
         sampling: Option<DraftSampling<'_>>,
     ) -> Result<Drafted, String> {
-        let chosen = |tokens, source| Drafted {
-            tokens,
-            source,
-            proposals: Vec::new(),
-        };
         match draft {
-            Draft::Suffix(tokens) => Ok(chosen(tokens, DraftSource::Suffix)),
+            Draft::Suffix(tokens) => Ok(Drafted {
+                tokens,
+                source: DraftSource::Suffix,
+                proposals: Vec::new(),
+            }),
             Draft::Dflash2(most) => {
                 let dflash2 = self.dflash2.as_mut().ok_or("no DFlash-2 drafter")?;
                 dflash2.draft(&self.target, anchor, most, sampling)
             }
             Draft::Mtp(depth) => {
+                let (drafts, proposals) = match sampling {
+                    None => (self.draft(anchor, depth)?, Vec::new()),
+                    Some(s) => self.draft_sampled(anchor, depth, s)?,
+                };
                 let mut tokens = vec![anchor];
-                tokens.extend(self.draft(anchor, depth)?);
-                Ok(chosen(tokens, DraftSource::Mtp))
+                tokens.extend(drafts);
+                Ok(Drafted {
+                    tokens,
+                    source: DraftSource::Mtp,
+                    proposals,
+                })
             }
         }
     }
@@ -1080,12 +1111,22 @@ impl NemoChonkEngine {
     fn draft(&mut self, anchor: u32, depth: usize) -> Result<Vec<u32>, String> {
         let drafter = self.drafter.as_mut().ok_or("no MTP drafter")?;
         let hidden = self.target.last_hidden_device_ptr();
-        let head = match (&self.q4_head, &self.shortlist) {
-            (Some(head), _) => DraftHeadRef::Q4(head),
-            (None, Some(ids)) => DraftHeadRef::Shortlist(ids),
-            (None, None) => DraftHeadRef::Full,
-        };
+        let head = draft_head(&self.q4_head, &self.shortlist);
         drafter.draft_chain_with_head(anchor, hidden, depth, head)
+    }
+
+    /// [`Self::draft`] with sampled drafts, and the distribution each was drawn from.
+    fn draft_sampled(
+        &mut self,
+        anchor: u32,
+        depth: usize,
+        s: DraftSampling<'_>,
+    ) -> Result<(Vec<u32>, Vec<Proposal>), String> {
+        let drafter = self.drafter.as_mut().ok_or("no MTP drafter")?;
+        let hidden = self.target.last_hidden_device_ptr();
+        let head = draft_head(&self.q4_head, &self.shortlist);
+        drafter
+            .draft_chain_sampled_with_head(anchor, hidden, depth, head, s.params, s.history, s.rng)
     }
 
     /// Feeds one token without drafting. Expects a settled state.
@@ -2161,6 +2202,46 @@ pub(crate) mod tests {
         }
     }
 
+    /// A draft that the target rules out never comes through, also if a sparse `p` does not list
+    /// it, if it is past the vocabulary, or if nothing else was proposed.
+    #[test]
+    fn nemochonk_impossible_drafts_are_rejected() {
+        let dense = [0.0f32, 0.25, 0.0, 0.75];
+        let entries = &[(1, 0.25f32), (3, 0.75)][..];
+        let mut rng = Rng::from_seed(Some(6));
+        for p in [
+            TargetProbs::Dense(&dense),
+            TargetProbs::Sparse { n: 4, entries },
+        ] {
+            for (draft, q) in [
+                (2, &[(2, 1.0f32)][..]),
+                (0, &[(0, 0.5), (2, 0.5)]),
+                (9, &[(9, 0.9), (3, 0.1)]),
+                (2, &[(3, 0.75), (2, 0.25)]),
+            ] {
+                for _ in 0..2000 {
+                    let token = verify_sampled(p, draft, q, &mut rng);
+                    assert!(p.prob(token) > 0.0, "{draft} from {q:?} gave {token}");
+                }
+            }
+            // `q` covers all of 3's mass, so only 1 can follow a rejection.
+            let q = [(3, 0.75), (2, 0.25)];
+            assert_eq!(verify_sampled(p, 2, &q, &mut rng), 1);
+            // Certain on both sides, and equal distributions.
+            for _ in 0..2000 {
+                assert_eq!(verify_sampled(p, 3, &[(3, 0.75), (1, 0.25)], &mut rng), 3);
+            }
+        }
+        let one = TargetProbs::Sparse {
+            n: 4,
+            entries: &[(3, 1.0)],
+        };
+        for _ in 0..2000 {
+            assert_eq!(verify_sampled(one, 3, &[(3, 1.0)], &mut rng), 3);
+            assert_eq!(verify_sampled(one, 1, &[(1, 1.0)], &mut rng), 3);
+        }
+    }
+
     #[test]
     fn nemochonk_suffix_drafts_start_with_the_anchor_once() {
         let prefix: Vec<u32> = (0..30).chain(0..5).collect();
@@ -2500,6 +2581,133 @@ pub(crate) mod tests {
             eprintln!("graph={use_cuda_graph}: {:?}", mtp.mtp_stats());
             assert!(q4_rounds > 0, "graph={use_cuda_graph}: nothing was drafted");
         }
+    }
+
+    /// Sampled MTP drafts with the parameters of a live client, from the full and the Q4 head,
+    /// with and without captured graphs: every token is one that plain sampling could choose, the
+    /// state afterwards is that of decoding the same tokens, and graphs change nothing.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_mtp_sampled_runs_and_is_lossless_realdims() {
+        let mut plain = load(false, 0);
+        let vocab = plain.vocab_size();
+        let greedy = SamplingParams::default();
+        let sampling = |seed| SamplingParams {
+            temperature: 1.0,
+            top_p: 1.0,
+            min_p: 0.005,
+            seed: Some(seed),
+            ..Default::default()
+        };
+        let top1 = SamplingParams {
+            top_k: 1,
+            ..sampling(3)
+        };
+        let mut runs: [Vec<Vec<u32>>; 2] = Default::default();
+        for use_cuda_graph in [false, true] {
+            let mut mtp = load_with(true, 0, use_cuda_graph);
+            for q4 in [false, true, false] {
+                mtp.set_q4_draft_head(q4).unwrap();
+                let before = mtp.mtp_stats();
+                for n in [1, 7, 60, 530] {
+                    let prompt = prompt(n);
+                    let label = format!("graph={use_cuda_graph} q4={q4} n={n}");
+                    let sampling = sampling(u64::from(n));
+
+                    forget_last_prompt([&mut plain, &mut mtp]);
+                    let out = generate(&mut mtp, &prompt, &sampling);
+                    assert!(
+                        out.len() == 48 || out.last() == Some(&EOS_TOKEN_ID),
+                        "{label}"
+                    );
+                    let (&last, fed) = out.split_last().unwrap();
+                    let consumed = [&prompt[..], fed].concat();
+                    assert_eq!(mtp.prefix, consumed, "{label}");
+                    assert_eq!(mtp.pos(), consumed.len(), "{label}");
+                    assert_eq!(mtp.target.pos(), consumed.len(), "{label}");
+                    let drafter = mtp.drafter.as_ref().unwrap();
+                    assert_eq!(drafter.pos(), consumed.len() - 1, "{label}");
+                    assert_eq!(drafter.synced_pos(), consumed.len() - 1, "{label}");
+
+                    plain.prefill(&prompt).unwrap();
+                    let history = sampling.history(&prompt);
+                    for (i, &token) in out.iter().enumerate() {
+                        let p = sampling.probs(plain.logits(), vocab, &history, &[]);
+                        assert!(p[token as usize] > 0.0, "{label}: token {i}");
+                        plain.decode_step(token).unwrap();
+                    }
+                    mtp.decode_step(last).unwrap();
+                    assert!(mtp.logits() == plain.logits(), "{label}: logits");
+                    runs[usize::from(use_cuda_graph)].push(out);
+
+                    // With one possible token, sampled drafts change nothing either.
+                    forget_last_prompt([&mut plain, &mut mtp]);
+                    let want = generate(&mut plain, &prompt, &greedy);
+                    assert_eq!(generate(&mut mtp, &prompt, &top1), want, "{label}: top-1");
+                    assert_eq!(
+                        generate(&mut mtp, &prompt, &greedy),
+                        want,
+                        "{label}: greedy"
+                    );
+
+                    sampled_chain_checks(&mut mtp, &prompt, &sampling, &top1, &label);
+                }
+                let after = mtp.mtp_stats();
+                eprintln!("graph={use_cuda_graph} q4={q4}: {before:?} to {after:?}");
+                assert!(after.rounds > before.rounds, "nothing was drafted");
+                assert!(
+                    after.accepted_tokens > before.accepted_tokens,
+                    "nothing was accepted"
+                );
+            }
+        }
+        assert_eq!(runs[0], runs[1], "graphs changed a sampled token");
+    }
+
+    /// One sampled chain after `prompt`: its proposals, its cache rows, and the same chain again
+    /// after a rewind. With one possible token it is the greedy chain.
+    fn sampled_chain_checks(
+        engine: &mut NemoChonkEngine,
+        prompt: &[u32],
+        sampling: &SamplingParams,
+        top1: &SamplingParams,
+        label: &str,
+    ) {
+        engine.reset_caches().unwrap();
+        let anchor = engine.prefill(prompt).unwrap();
+        let synced = prompt.len() - 1;
+        let mut chain = |params: Option<&SamplingParams>| {
+            let mut rng = Rng::from_seed(Some(17));
+            let history = params.map(|p| p.history(prompt)).unwrap_or_default();
+            let with = params.map(|params| DraftSampling {
+                params,
+                history: &history,
+                rng: &mut rng,
+            });
+            let drafted = engine.draft_tokens(anchor, Draft::Mtp(3), with).unwrap();
+            assert_eq!(drafted.source, DraftSource::Mtp);
+            assert_eq!((drafted.tokens.len(), drafted.tokens[0]), (4, anchor));
+            let drafter = engine.drafter.as_mut().unwrap();
+            assert_eq!(drafter.pos(), synced + 3, "{label}");
+            drafter.rewind(synced).unwrap();
+            assert_eq!((drafter.pos(), drafter.synced_pos()), (synced, synced));
+            (drafted.tokens, drafted.proposals)
+        };
+        let (tokens, proposals) = chain(Some(sampling));
+        assert_eq!(proposals.len(), 3, "{label}");
+        for (draft, q) in tokens[1..].iter().zip(&proposals) {
+            assert!((1..=16).contains(&q.len()), "{label}: {q:?}");
+            assert!(
+                q.iter().any(|e| e.0 == *draft && e.1 > 0.0),
+                "{label}: {q:?}"
+            );
+            let sum: f32 = q.iter().map(|e| e.1).sum();
+            assert!((sum - 1.0).abs() < 1e-5, "{label}: {q:?}");
+        }
+        let (greedy, none) = chain(None);
+        assert!(none.is_empty());
+        assert_eq!(chain(Some(top1)).0, greedy, "{label}");
+        assert_eq!(chain(Some(sampling)), (tokens, proposals), "{label}: again");
     }
 
     /// The logits and the position follow the consumed tokens, also in the middle of a round,

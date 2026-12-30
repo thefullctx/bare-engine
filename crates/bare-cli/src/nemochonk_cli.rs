@@ -333,6 +333,63 @@ fn dump_first_step_logits(logits: &[f32], vocab: usize) -> Result<(), String> {
 const MAX_DFLASH2_STEPS: usize = 15;
 const DFLASH2_DIR_ENV: &str = "BARE_DFLASH2_DIR";
 const DFLASH2_STEPS_ENV: &str = "BARE_NEMOCHONK_DFLASH_K";
+const CODRAFTER_MIN_MATCH_ENV: &str = "BARE_NEMOCHONK_CODRAFTER_MIN_MATCH";
+const CODRAFTER_MIN_DRAFT_ENV: &str = "BARE_NEMOCHONK_CODRAFTER_MIN_DRAFT";
+const CODRAFTER_ADAPTIVE_ENV: &str = "BARE_NEMOCHONK_CODRAFTER_ADAPTIVE";
+const CODRAFTER_MIN_MATCH_RANGE: std::ops::RangeInclusive<usize> = 2..=16;
+const CODRAFTER_MIN_DRAFT_RANGE: std::ops::RangeInclusive<usize> = 1..=7;
+
+fn env_value(env: &impl Fn(&str) -> Option<String>, name: &str) -> Option<String> {
+    env(name).filter(|value| !value.trim().is_empty())
+}
+
+fn parse_codrafter_usize(
+    name: &str,
+    raw: &str,
+    range: std::ops::RangeInclusive<usize>,
+) -> Result<usize, String> {
+    match raw.trim().parse::<usize>() {
+        Ok(value) if range.contains(&value) => Ok(value),
+        _ => Err(format!(
+            "{name} must be {}..={}, got {raw:?}",
+            range.start(),
+            range.end()
+        )),
+    }
+}
+
+fn parse_codrafter_adaptive(raw: &str) -> Result<bool, String> {
+    match raw.trim() {
+        "0" | "false" => Ok(false),
+        "1" | "true" => Ok(true),
+        _ => Err(format!(
+            "{CODRAFTER_ADAPTIVE_ENV} must be 0, 1, true, or false, got {raw:?}"
+        )),
+    }
+}
+
+/// `--codrafter` starts from serving defaults, then optional env overrides.
+fn nemochonk_codrafter_config(
+    enabled: bool,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Option<NemoChonkCoDrafterConfig>, String> {
+    if !enabled {
+        return Ok(None);
+    }
+    let mut config = NemoChonkCoDrafterConfig::serve_default();
+    if let Some(raw) = env_value(&env, CODRAFTER_MIN_MATCH_ENV) {
+        config.min_match_len =
+            parse_codrafter_usize(CODRAFTER_MIN_MATCH_ENV, &raw, CODRAFTER_MIN_MATCH_RANGE)?;
+    }
+    if let Some(raw) = env_value(&env, CODRAFTER_MIN_DRAFT_ENV) {
+        config.min_draft_len =
+            parse_codrafter_usize(CODRAFTER_MIN_DRAFT_ENV, &raw, CODRAFTER_MIN_DRAFT_RANGE)?;
+    }
+    if let Some(raw) = env_value(&env, CODRAFTER_ADAPTIVE_ENV) {
+        config.adaptive_backoff = parse_codrafter_adaptive(&raw)?;
+    }
+    Ok(Some(config))
+}
 
 /// Flags of `run`, `bench`, `serve` and `chat` that only NemoChonk has.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -529,8 +586,16 @@ impl NemoChonkCliOptions {
         self.dflash2_steps = modes.dflash2_steps;
     }
 
-    fn engine_options(&self, max_seq_len: usize) -> NemoChonkEngineOptions {
-        NemoChonkEngineOptions {
+    fn engine_options(&self, max_seq_len: usize) -> Result<NemoChonkEngineOptions, String> {
+        self.engine_options_with_env(max_seq_len, |name| std::env::var(name).ok())
+    }
+
+    fn engine_options_with_env(
+        &self,
+        max_seq_len: usize,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<NemoChonkEngineOptions, String> {
+        Ok(NemoChonkEngineOptions {
             cuda: NemoChonkCudaOptions {
                 max_seq_len,
                 use_vmm_kv: self.use_vmm_kv,
@@ -546,14 +611,11 @@ impl NemoChonkCliOptions {
             draft_depth: self.use_mtp.then_some(NEMOCHONK_MTP_DEPTH),
             prefix_cache_bytes: l1_bytes(self.prefix_slots),
             prefix_store: None,
-            codrafter: self.codrafter.then(|| NemoChonkCoDrafterConfig {
-                enabled: true,
-                ..NemoChonkCoDrafterConfig::default()
-            }),
+            codrafter: nemochonk_codrafter_config(self.codrafter, env)?,
             dflash2_dir: self.dflash2_dir.clone(),
             // The block counts the anchor.
             dflash2_active_block_size: self.dflash2_steps.map(|steps| steps + 1),
-        }
+        })
     }
 }
 
@@ -592,7 +654,7 @@ impl Loaded {
         if max_seq_len == 0 {
             return Err("--max-seq-len must be > 0".into());
         }
-        let mut engine_options = opts.engine_options(max_seq_len);
+        let mut engine_options = opts.engine_options(max_seq_len)?;
         engine_options.prefix_store = store;
         let mut engine = NemoChonkEngine::load(dir, engine_options)?;
         attach_shortlist(&mut engine, dir, opts)?;
@@ -2169,7 +2231,7 @@ pub fn serve_nemochonk_multilane(
     if max_seq_len == 0 {
         return Err("--max-seq-len must be > 0".into());
     }
-    let mut engine_options = opts.engine_options(max_seq_len);
+    let mut engine_options = opts.engine_options(max_seq_len)?;
     engine_options.prefix_store = open_store(opts.ssd_cache.as_ref())?;
     let mut engine = NemoChonkMultiLaneEngine::load(
         dir,
@@ -2600,7 +2662,7 @@ mod tests {
             let modes = resolve(&none, choice.clone(), steps, &env).unwrap();
             let mut opts = NemoChonkCliOptions::default();
             opts.set_modes(modes);
-            let engine = opts.engine_options(64);
+            let engine = opts.engine_options(64).unwrap();
             assert_eq!(engine.dflash2_active_block_size, block, "{steps:?} {env:?}");
             assert_eq!(engine.dflash2_dir.as_deref(), Some(dir.as_path()));
             assert!(!engine.load_mtp);
@@ -2615,7 +2677,7 @@ mod tests {
 
     #[test]
     fn modes_reach_the_engine_and_default_to_exact() {
-        let engine = NemoChonkCliOptions::default().engine_options(64);
+        let engine = NemoChonkCliOptions::default().engine_options(64).unwrap();
         assert!(!engine.cuda.fp8_trunk && !engine.cuda.fp8_gdp && !engine.cuda.fast_indexer);
         assert!(engine.codrafter.is_none() && engine.dflash2_dir.is_none());
         assert!(engine.dflash2_active_block_size.is_none() && engine.load_mtp);
@@ -2627,9 +2689,86 @@ mod tests {
             codrafter: true,
             ..Default::default()
         });
-        let engine = opts.engine_options(64);
+        let engine = opts.engine_options_with_env(64, |_| None).unwrap();
         assert!(engine.cuda.fp8_trunk && engine.cuda.fp8_gdp && !engine.load_mtp);
-        assert!(engine.codrafter.unwrap().enabled);
+        assert_eq!(
+            engine.codrafter,
+            Some(NemoChonkCoDrafterConfig::serve_default())
+        );
+    }
+
+    #[test]
+    fn codrafter_flag_uses_serve_defaults_and_env_overrides() {
+        let opts = NemoChonkCliOptions {
+            codrafter: true,
+            ..Default::default()
+        };
+        let engine = opts.engine_options_with_env(64, |_| None).unwrap();
+        let config = engine.codrafter.expect("--codrafter builds a config");
+        assert_eq!(config, NemoChonkCoDrafterConfig::serve_default());
+        assert_eq!(
+            (
+                config.min_match_len,
+                config.min_draft_len,
+                config.adaptive_backoff
+            ),
+            (5, 3, true)
+        );
+
+        let engine = opts
+            .engine_options_with_env(64, |name| match name {
+                CODRAFTER_MIN_MATCH_ENV => Some("8".into()),
+                CODRAFTER_MIN_DRAFT_ENV => Some("4".into()),
+                CODRAFTER_ADAPTIVE_ENV => Some("0".into()),
+                _ => None,
+            })
+            .unwrap();
+        let config = engine.codrafter.unwrap();
+        assert_eq!(
+            (
+                config.min_match_len,
+                config.min_draft_len,
+                config.adaptive_backoff
+            ),
+            (8, 4, false)
+        );
+
+        for (name, value) in [
+            (CODRAFTER_ADAPTIVE_ENV, "false"),
+            (CODRAFTER_ADAPTIVE_ENV, "1"),
+            (CODRAFTER_ADAPTIVE_ENV, "true"),
+        ] {
+            let engine = opts
+                .engine_options_with_env(64, |key| (key == name).then(|| value.to_string()))
+                .unwrap();
+            let want = matches!(value, "1" | "true");
+            assert_eq!(engine.codrafter.unwrap().adaptive_backoff, want, "{value}");
+        }
+
+        for (name, value, needle) in [
+            (CODRAFTER_MIN_MATCH_ENV, "1", "2..=16"),
+            (CODRAFTER_MIN_MATCH_ENV, "17", "2..=16"),
+            (CODRAFTER_MIN_MATCH_ENV, "x", "2..=16"),
+            (CODRAFTER_MIN_DRAFT_ENV, "0", "1..=7"),
+            (CODRAFTER_MIN_DRAFT_ENV, "8", "1..=7"),
+            (CODRAFTER_ADAPTIVE_ENV, "yes", "0, 1, true, or false"),
+        ] {
+            let error = match opts
+                .engine_options_with_env(64, |key| (key == name).then(|| value.to_string()))
+            {
+                Err(error) => error,
+                Ok(_) => panic!("{name}={value} should be rejected"),
+            };
+            assert!(error.contains(name), "{error}");
+            assert!(error.contains(needle), "{error}");
+            assert!(error.contains(&format!("{value:?}")), "{error}");
+        }
+
+        // Overrides apply only when --codrafter is on.
+        let off = NemoChonkCliOptions::default()
+            .engine_options_with_env(64, |_| Some("nope".into()))
+            .unwrap();
+        assert!(off.codrafter.is_none());
     }
 
     #[test]
@@ -2740,7 +2879,11 @@ mod tests {
             assert_eq!(modes.execution_label(), label);
             let mut opts = NemoChonkCliOptions::default();
             opts.set_modes(modes);
-            assert_eq!(opts.engine_options(64).cuda.fast_indexer, fast, "{list:?}");
+            assert_eq!(
+                opts.engine_options(64).unwrap().cuda.fast_indexer,
+                fast,
+                "{list:?}"
+            );
         }
         assert_eq!(
             NemoChonkModes::default().execution_label(),

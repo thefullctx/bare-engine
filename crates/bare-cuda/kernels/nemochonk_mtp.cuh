@@ -184,3 +184,88 @@ extern "C" __global__ void __launch_bounds__(256)
         if (lane == 0 && v0 + i < V) y[v0 + i] = v;
     }
 }
+
+// ------------------------------------------------------------------- top 16 of a logits row
+#define NC_TOPK16 16
+// Logits per stage 1 block, and the most blocks whose winners one stage 2 block merges.
+#define NC_TOPK16_CHUNK 4096
+#define NC_TOPK16_MAX_BLOCKS 256
+
+struct NcTopk16Entry {
+    uint32_t id;
+    float val;
+};
+
+// The larger key wins: the higher logit, then the lower token id. NaN ranks as -inf and zeros of
+// either sign are equal. No logit has key 0, which stands for "no entry".
+__device__ __forceinline__ unsigned long long topk16_key(float v, uint32_t id) {
+    return ((unsigned long long)order_key(isnan(v) ? -INFINITY : v) << 32) | (uint32_t)~id;
+}
+
+// The NC_TOPK16 largest of the block's distinct keys, 16 per thread, in descending order and
+// padded with 0. Thread 0 passes each to `emit(rank, key)`. A round finds the largest key below
+// the last one, so nothing has to be sorted or moved. `red` is shared memory.
+template <typename Emit>
+__device__ __forceinline__ void block_topk16(const unsigned long long (&keys)[16], unsigned long long* red,
+                                             Emit emit) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    unsigned long long last = ~0ull;
+    for (int rank = 0; rank < NC_TOPK16; ++rank) {
+        unsigned long long best = 0;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) best = keys[i] < last && keys[i] > best ? keys[i] : best;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const unsigned long long other = __shfl_xor_sync(0xFFFFFFFFu, best, o);
+            best = other > best ? other : best;
+        }
+        if (lane == 0) red[warp] = best;
+        __syncthreads();
+#pragma unroll
+        for (int w = 0; w < 8; ++w) best = red[w] > best ? red[w] : best;
+        __syncthreads();
+        if (threadIdx.x == 0) emit(rank, best);
+        last = best;
+    }
+}
+
+// Stage 1 of the top 16 of logits [n]: every block writes the keys of its best 16 to
+// scratch [blocks, 16]. Token i is ids[i], or i if `ids` is null; ids must be distinct.
+// grid ceil(n / 4096), at most 256; block 256.
+extern "C" __global__ void __launch_bounds__(256)
+    nemochonk_topk16_mapped_stage1(const float* __restrict__ logits, int n, const uint32_t* __restrict__ ids,
+                                   unsigned long long* __restrict__ scratch) {
+    __shared__ unsigned long long red[8];
+    const int base = blockIdx.x * NC_TOPK16_CHUNK + threadIdx.x;
+    unsigned long long keys[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int i = base + j * 256;
+        keys[j] = i < n ? topk16_key(logits[i], ids ? ids[i] : (uint32_t)i) : 0ull;
+    }
+    unsigned long long* out = scratch + blockIdx.x * NC_TOPK16;
+    block_topk16(keys, red, [=](int rank, unsigned long long key) { out[rank] = key; });
+}
+
+// Stage 2 merges the `blocks` rows of `scratch` into out [16], best first. Entries past the
+// number of logits are {0, -inf}. grid 1, block 256.
+extern "C" __global__ void __launch_bounds__(256)
+    nemochonk_topk16_mapped_stage2(const unsigned long long* __restrict__ scratch, int blocks,
+                                   NcTopk16Entry* __restrict__ out) {
+    static_assert(NC_TOPK16_MAX_BLOCKS * NC_TOPK16 == 256 * 16, "one block holds every winner of stage 1");
+    __shared__ unsigned long long red[8];
+    const int n = blocks * NC_TOPK16;
+    unsigned long long keys[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int i = threadIdx.x + j * 256;
+        keys[j] = i < n ? scratch[i] : 0ull;
+    }
+    block_topk16(keys, red, [=](int rank, unsigned long long key) {
+        // The inverse of order_key.
+        const uint32_t hi = (uint32_t)(key >> 32);
+        const float val = __uint_as_float((hi & 0x80000000u) ? hi ^ 0x80000000u : ~hi);
+        out[rank].id = key ? ~(uint32_t)key : 0u;
+        out[rank].val = key ? val : -INFINITY;
+    });
+}
