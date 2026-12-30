@@ -57,7 +57,8 @@ if [[ "$OS" != "Linux" || "$ARCH" != "aarch64" ]]; then
   exit 1
 fi
 
-if ! ldconfig -p 2>/dev/null | grep -q "libcuda\.so\.1" && [[ ! -e /usr/lib/aarch64-linux-gnu/libcuda.so.1 ]]; then
+ldconfig_bin="$(command -v ldconfig || { [ -x /sbin/ldconfig ] && echo /sbin/ldconfig; } || true)"
+if { [[ -z "$ldconfig_bin" ]] || ! "$ldconfig_bin" -p 2>/dev/null | grep -q "libcuda\.so\.1"; } && [[ ! -e /usr/lib/aarch64-linux-gnu/libcuda.so.1 ]]; then
   echo "error: libcuda.so.1 not found. Please install the NVIDIA CUDA driver." >&2
   exit 1
 fi
@@ -134,7 +135,9 @@ if [[ ":${PATH}:" != *":${PREFIX}:"* ]]; then
   echo "Note: add ${PREFIX} to your PATH: export PATH=\"${PREFIX}:\$PATH\""
 fi
 
-"${PREFIX}/bare" diag
+if ! "${PREFIX}/bare" diag; then
+  echo "warning: ${PREFIX}/bare diag exited non-zero; install is complete" >&2
+fi
 
 # A running background server keeps the old binary until it restarts.
 if command -v systemctl >/dev/null 2>&1; then

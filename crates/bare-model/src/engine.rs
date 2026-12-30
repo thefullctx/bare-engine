@@ -504,6 +504,11 @@ impl ContiguousKv {
         self.slabs.stats()
     }
 
+    /// Denied VMM commits charged to this KV budget.
+    pub(crate) fn vmm_denied_total(&self) -> u64 {
+        crate::kv_slab::vmm_denied_count(Some(self.budget.as_ref()))
+    }
+
     pub(crate) fn ensure(&mut self, tokens: usize, stream: &CudaStream) -> Result<(), String> {
         if tokens > self.capacity {
             return Err("KV prefix exceeds context capacity".into());
@@ -1407,6 +1412,11 @@ impl InklingEngine {
 
     pub fn vmm_stats(&self) -> VmmSlabStats {
         self.kv.stats()
+    }
+
+    /// Denied VMM commits for this engine's KV budget.
+    pub fn vmm_denied_total(&self) -> u64 {
+        self.kv.vmm_denied_total()
     }
 
     pub(crate) fn ensure_kv(&mut self, tokens: usize) -> Result<(), String> {

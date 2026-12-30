@@ -3,12 +3,13 @@ set -euo pipefail
 
 json_mode=0
 metrics_mode=0
+api_key="${BARE_API_KEY:-}"
 explicit_pids=()
 
 print_usage() {
     cat <<'USAGE_EOF'
 USAGE:
-  measure_vmm_rss.sh [--pid <pid> ...] [--metrics] [--json] [-h|--help]
+  measure_vmm_rss.sh [--pid <pid> ...] [--metrics] [--api-key <key>] [--json] [-h|--help]
 
 FLAGS
   --pid <pid>   Only report this PID. Repeatable. Must be a positive
@@ -17,6 +18,9 @@ FLAGS
   --metrics     Opt-in: scrape http://127.0.0.1:<port>/metrics for each
                 process and report bare_vmm_* gauges. Without this flag
                 no HTTP request is made.
+  --api-key <key>
+                Bearer token for /metrics. Default: $BARE_API_KEY.
+                Empty means no Authorization header.
   --json        Emit a JSON snapshot instead of human-readable text.
   -h, --help    Print this help and exit 0.
 
@@ -44,6 +48,20 @@ while (( $# > 0 )); do
             ;;
         --metrics)
             metrics_mode=1
+            shift
+            ;;
+        --api-key)
+            if (( $# < 2 )); then
+                fail_usage "--api-key requires a value"
+            fi
+            api_key=$2
+            shift 2
+            ;;
+        --api-key=*)
+            api_key=${1#--api-key=}
+            if [[ -z $api_key ]]; then
+                fail_usage "--api-key requires a value"
+            fi
             shift
             ;;
         --pid)
@@ -121,7 +139,11 @@ for line in "${raw_lines[@]}"; do
     vmm_peak=""
     vmm_denied=""
     if (( metrics_mode )); then
-        metrics_output=$(curl -sf --max-time 2 "http://127.0.0.1:${port}/metrics" 2>/dev/null) || metrics_output=""
+        curl_args=(-sf --max-time 2)
+        if [[ -n $api_key ]]; then
+            curl_args+=(-H "Authorization: Bearer ${api_key}")
+        fi
+        metrics_output=$(curl "${curl_args[@]}" "http://127.0.0.1:${port}/metrics" 2>/dev/null) || metrics_output=""
         if [[ -n $metrics_output ]]; then
             vmm_status=1
             vmm_reserved=$(awk '$1 == "bare_vmm_reserved_virtual_bytes" {print $2; exit}' <<< "$metrics_output")
