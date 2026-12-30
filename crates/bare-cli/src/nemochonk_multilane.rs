@@ -17,6 +17,7 @@ use bare_model::nemochonk_batch_sched::{
     BatchPolicy, BatchStep, LaneId, LaneSpecStep, LaneState, NemoChonkBatchScheduler,
 };
 use bare_model::nemochonk_cache::{longest_first, NemoChonkPrefixSource};
+use bare_model::nemochonk_cuda::PREFILL_ROWS;
 use bare_model::sampling::{Rng, SamplingParams, TokenHistory};
 use bare_model::structured::{Constraints, StructuredEvent, StructuredSampler, TokenVocabulary};
 use bare_model::{
@@ -154,6 +155,11 @@ impl NemoChonkDecoder for TekkenCodecDecoder {
     }
 }
 
+/// Chunks of `policy.prefill_chunk_tokens`, or [`PREFILL_ROWS`] while one lane prefills alone.
+fn new_scheduler(policy: BatchPolicy) -> Result<NemoChonkBatchScheduler, String> {
+    NemoChonkBatchScheduler::new(policy).and_then(|s| s.with_solo_prefill_chunk(PREFILL_ROWS))
+}
+
 /// Continuous-batching backend driven by [`NemoChonkBatchScheduler`].
 pub struct NemoChonkMultiLaneBackend<R> {
     runtime: R,
@@ -180,7 +186,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
                 runtime.num_lanes()
             ));
         }
-        NemoChonkBatchScheduler::new(policy)?;
+        new_scheduler(policy)?;
         Ok(Self {
             runtime,
             codec,
@@ -203,7 +209,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
                 runtime.num_lanes()
             ));
         }
-        NemoChonkBatchScheduler::new(policy)?;
+        new_scheduler(policy)?;
         Ok(Self {
             runtime,
             codec,
@@ -227,7 +233,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         jobs: Vec<J>,
         next: &mut dyn FnMut(&Self, Duration) -> Option<J>,
     ) {
-        let mut scheduler = match NemoChonkBatchScheduler::new(self.policy) {
+        let mut scheduler = match new_scheduler(self.policy) {
             Ok(scheduler) => scheduler,
             Err(err) => {
                 for job in jobs {
@@ -628,7 +634,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
             if work.job.is_cancelled() {
                 return Err("cancelled".into());
             }
-            let end = (work.prefill_done + self.policy.prefill_chunk_tokens).min(work.prompt.len());
+            let end = (work.prefill_done + PREFILL_ROWS).min(work.prompt.len());
             let last = end == work.prompt.len();
             self.runtime
                 .prefill_lane_chunk(lane, &work.prompt[work.prefill_done..end], last)?;
@@ -2239,6 +2245,57 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// Sizes of the prefill chunks made only of `token`, in order.
+    fn prefill_sizes(runtime: &MockRuntime, token: u32) -> Vec<usize> {
+        runtime
+            .log
+            .iter()
+            .filter_map(|call| match call {
+                Call::Prefill { tokens } if tokens.iter().all(|&t| t == token) => {
+                    Some(tokens.len())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nemochonk_multilane_solo_prefill_uses_full_rows_until_lanes_overlap() {
+        assert_eq!(PREFILL_ROWS, 2048);
+
+        let mut solo = backend(2);
+        solo.runtime_mut().max_seq_len = 8192;
+        drive(&mut solo, vec![TestJob::generate(vec![4; 5000], 2)]);
+        assert_eq!(prefill_sizes(solo.runtime(), 4), [2048, 2048, 904]);
+
+        let mut shared = backend(2);
+        shared.runtime_mut().max_seq_len = 8192;
+        let first = TestJob::generate(vec![4; 6144], 2);
+        // Decodes for longer than the first prompt takes to prefill, so the lanes stay overlapped.
+        let second = TestJob::generate(vec![5; 1000], 64);
+        let (p1, p2) = (first.clone(), second.clone());
+        let mut queued = Some(second);
+        shared.drive(vec![first], &mut |_, _| {
+            let started = p1
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event, StreamEvent::PrefillTokens(_)));
+            if started {
+                queued.take()
+            } else {
+                None
+            }
+        });
+        assert_eq!(p1.stats().completion_tokens, 2);
+        assert_eq!(p2.stats().completion_tokens, 64);
+        let mut expected = vec![2048];
+        expected.extend([512; 8]);
+        assert_eq!(prefill_sizes(shared.runtime(), 4), expected);
+        assert_eq!(prefill_sizes(shared.runtime(), 5), [512, 488]);
     }
 
     #[test]
