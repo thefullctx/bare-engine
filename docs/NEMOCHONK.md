@@ -425,6 +425,61 @@ Indexer scoring at `n = 70,000` keys, without the top-k (`nemochonk_indexer_tc_m
 | 32 | 0.906 ms | 0.053 ms | 17.22x |
 | 64 | 1.802 ms | 0.121 ms | 14.92x |
 
+### Wave 5: Sampled MTP Drafts & Drafter Ownership Across Lanes
+
+Wave 5 speeds up chat at `temperature > 0`, such as Hermes at 1.0:
+
+1. **Sampled MTP-3 drafts.** At `temperature > 0` each MTP draft is drawn from
+   the drafter's 16 best tokens under the request's sampling parameters, and
+   speculative rejection sampling verifies it, so output still follows the
+   target's distribution. Greedy decoding is unchanged.
+2. **Lane sharing.** A new request takes the idle lane that holds the least. A
+   small request in another lane leaves the drafters with a long idle chat, and
+   then decodes without them itself. After a two-lane batch, a chat gets its
+   MTP rows back when it rewinds to its prompt boundary.
+3. **Suffix co-drafter.** `--codrafter` in `serve` now needs a 5-token match and
+   at least 3 drafted tokens, and asks for longer matches after poor acceptance.
+
+`scripts/bench_nemochonk_longctx.sh --suite chat_temp1` measures this: four
+turns at `temperature=1.0` after a 13.9K-token system prompt, reasoning
+stripped between turns, with a title request between Turns 1 and 2.
+
+#### `chat_temp1` on `d381`
+
+Measured on 2026-12-30 with `--mode fast --fp8-trunk --fp8-gdp --batch-lanes 2
+--vmm-kv --max-seq-len 262144`. Each row is the mean of Turns 2–4 over three
+runs (seeds 42, 43, 44):
+
+| Build and drafter | Total latency | Decode | TTFT | Acceptance | Output tokens per turn |
+|---|---:|---:|---:|---:|---:|
+| `bf1dd964`, `--drafter mtp --codrafter` | 4.59 s | 44.9 tok/s | 168 ms | 41.6% | 185 |
+| Wave 5, `--drafter mtp` | 4.56 s | 48.9 tok/s | 166 ms | 52.6% | 191 |
+| **Wave 5, `--drafter mtp --codrafter`** | **4.51 s** | **48.9 tok/s** | **169 ms** | **49.2%** | 190 |
+| Wave 5, `--drafter dflash2 --draft-steps 4` | 6.87 s | 31.0 tok/s | 171 ms | none | 205 |
+| Wave 5, `--drafter dflash2 --draft-steps 5` | 7.27 s | 31.0 tok/s | 173 ms | none | 217 |
+
+- Decode is 9% faster than before. Replies are sampled and each run has its own
+  nonce, so their length varies (single-run latency ranged from 4.1 to 5.2 s
+  with MTP), and the latency change is within that noise.
+- The two MTP rows are tied. `d381` keeps `--codrafter` for code and JSON,
+  which this suite does not measure.
+- DFlash-2 speculates in Turn 1 but not in Turns 2–4, in all six runs, and
+  decodes at the plain 31 tok/s there. This happened even when the title request
+  itself ran without the drafter; the cause has not been isolated. Use MTP for
+  multi-turn chats.
+
+#### Lossless checks
+
+- Real 95B, `bare run --mode fast --fp8-trunk --temperature 0 --max-tokens 64`:
+  `--drafter none` and `--drafter mtp` both give output hash `896e5c84`.
+- The four Wave 5 servers above gave identical text for one 64-token greedy
+  request.
+- All 11 GB10 `--ignored` tests selected for Wave 5 pass on `d381`: mapped
+  top-16 against the CPU, sampled MTP, drafter ownership, MTP against the CPU
+  reference, engine and Q4-head speculation, batched speculation, batch against
+  single lane, both prompt-boundary rewinds, and the co-drafter. Ten of them run
+  on the synthetic real-dimension checkpoint.
+
 ## Invariants
 
 - CPU-only builds/tests: `CUDA_VISIBLE_DEVICES=""` and
