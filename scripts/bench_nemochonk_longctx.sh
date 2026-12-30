@@ -120,11 +120,17 @@ SUITES
           bare_last_ttft_ms, bare_last_prefill_ms, bare_last_decode_ms,
           bare_last_decode_tok_s, bare_dspark_accept_rate_pct,
           bare_last_mean_k, prompt_tokens, cached_tokens,
-          completion_tokens, reasoning_chars, content_chars, and the
-          X-Bare-Execution response header. Prints a per-request table
-          plus Turns 2-4 aggregates: mean TTFT ms, mean total latency s,
-          mean decode tok/s, mean acceptance %, mean mean_k, and total
-          cached tokens. --json-out includes the full structured results.
+          completion_tokens, reasoning_tokens, visible_tokens,
+          reasoning_chars, content_chars, and the
+          X-Bare-Execution response header. reasoning_tokens is taken from
+          usage.completion_tokens_details.reasoning_tokens (0 when missing
+          or null); visible_tokens is max(0, completion_tokens -
+          reasoning_tokens). Prints a per-request table with reason_tok
+          and vis_tok columns plus Turns 2-4 aggregates: mean TTFT ms,
+          mean total latency s, mean decode tok/s, mean acceptance %,
+          mean mean_k, total cached tokens, total reasoning tokens, and
+          mean reasoning tokens. --json-out includes the full structured
+          results.
 
 NOTES
   Requests are sequential. The server must already be running with a
@@ -385,8 +391,8 @@ if [[ "$DRY_RUN" == "1" ]]; then
     echo "    GET $URL/metrics"
     echo "    Turn 4: POST history with stripped assistant content + \"Thanks, keep the next answer to one sentence.\" max_tokens=512"
     echo "    GET $URL/metrics"
-    echo "    table: Turn | Wall (s) | TTFT (ms) | Prefill (ms) | Decode (ms) | Decode (tok/s) | Acc (%) | Mean K | Prompt Tok | Cached Tok | Out Tok | Reason Chars | Content Chars | X-Bare-Execution"
-    echo "    aggregate Turns 2-4: mean TTFT ms, mean total latency s, mean decode tok/s, mean acceptance %, mean mean_k, total cached tokens"
+    echo "    table: Turn | Wall (s) | TTFT (ms) | Prefill (ms) | Decode (ms) | Decode (tok/s) | Acc (%) | Mean K | Prompt Tok | Cached Tok | Out Tok | reason_tok | vis_tok | Reason Chars | Content Chars | X-Bare-Execution"
+    echo "    aggregate Turns 2-4: mean TTFT ms, mean total latency s, mean decode tok/s, mean acceptance %, mean mean_k, total cached tokens, total reasoning tokens, mean reasoning tokens"
   fi
   if [[ -n "$JSON_OUT" ]]; then
     echo "  write JSON report to $JSON_OUT"
@@ -602,6 +608,21 @@ def usage_fields(payload):
     ttft_ms = usage.get("ttft_ms")
     decode_tok_s = usage.get("decode_tok_s")
     completion_tokens = usage.get("completion_tokens")
+    completion_details = usage.get("completion_tokens_details") or {}
+    if not isinstance(completion_details, dict):
+        completion_details = {}
+    reasoning_tokens = completion_details.get("reasoning_tokens")
+    if reasoning_tokens is None:
+        reasoning_tokens = 0
+    try:
+        reasoning_tokens = int(reasoning_tokens)
+    except (TypeError, ValueError):
+        reasoning_tokens = 0
+    try:
+        completion_int = int(completion_tokens) if completion_tokens is not None else 0
+    except (TypeError, ValueError):
+        completion_int = 0
+    visible_tokens = max(0, completion_int - reasoning_tokens)
     acc = usage.get("accepted_per_round")
     if acc is None:
         acc = usage.get("mean_k")
@@ -626,6 +647,8 @@ def usage_fields(payload):
         "ttft_ms": ttft_ms,
         "decode_tok_s": decode_tok_s,
         "completion_tokens": completion_tokens,
+        "reasoning_tokens": reasoning_tokens,
+        "visible_tokens": visible_tokens,
         "prefill_tok_s": prefill_tok_s,
         "accepted_per_round": acc,
         "mean_k": mean_k,
@@ -710,6 +733,8 @@ def snapshot_chat_turn(base, row):
         "prompt_tokens": row["prompt_tokens"],
         "cached_tokens": row["cached_tokens"],
         "completion_tokens": row["completion_tokens"],
+        "reasoning_tokens": row.get("reasoning_tokens", 0),
+        "visible_tokens": row.get("visible_tokens", 0),
         "reasoning_chars": row["reasoning_chars"],
         "content_chars": row["content_chars"],
         "x_bare_execution": row["execution"],
@@ -719,7 +744,7 @@ def snapshot_chat_turn(base, row):
 
 def print_chat_row(label, record):
     print(
-        "%s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s"
+        "%s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s"
         % (
             label,
             fmt_num(record["wall_s"], 3),
@@ -732,6 +757,8 @@ def print_chat_row(label, record):
             fmt_int(record["prompt_tokens"]),
             fmt_int(record["cached_tokens"]),
             fmt_int(record["completion_tokens"]),
+            fmt_int(record.get("reasoning_tokens", 0)),
+            fmt_int(record.get("visible_tokens", 0)),
             fmt_int(record["reasoning_chars"]),
             fmt_int(record["content_chars"]),
             record["x_bare_execution"] or "—",
@@ -997,7 +1024,7 @@ def main():
             print(
                 "Turn | Wall (s) | TTFT (ms) | Prefill (ms) | Decode (ms) | "
                 "Decode (tok/s) | Acc (%) | Mean K | Prompt Tok | Cached Tok | "
-                "Out Tok | Reason Chars | Content Chars | X-Bare-Execution"
+                "Out Tok | reason_tok | vis_tok | Reason Chars | Content Chars | X-Bare-Execution"
             )
             turn1 = run_chat_request("1", history, 512)
             history.append({"role": "assistant", "content": turn1["content"]})
@@ -1038,6 +1065,12 @@ def main():
                 ),
                 "mean_mean_k": mean_or_none([row["bare_last_mean_k"] for row in followups]),
                 "total_cached_tokens": cached_total if cached_ok else None,
+                "total_reasoning_tokens": sum(
+                    int(row.get("reasoning_tokens") or 0) for row in followups
+                ),
+                "mean_reasoning_tokens": mean_or_none(
+                    [row.get("reasoning_tokens") for row in followups]
+                ),
             }
             report["chat_temp1"] = {
                 "system_prompt_words": len(system_prompt.split()),
@@ -1061,6 +1094,14 @@ def main():
             print("  mean acceptance %%: %s" % (fmt_num(aggregate["mean_acceptance_pct"]),))
             print("  mean mean_k: %s" % (fmt_num(aggregate["mean_mean_k"]),))
             print("  total cached tokens: %s" % (fmt_int(aggregate["total_cached_tokens"]),))
+            print(
+                "  total reasoning tokens: %s"
+                % (fmt_int(aggregate["total_reasoning_tokens"]),)
+            )
+            print(
+                "  mean reasoning tokens: %s"
+                % (fmt_num(aggregate["mean_reasoning_tokens"]),)
+            )
     except RuntimeError as exc:
         die(str(exc))
 

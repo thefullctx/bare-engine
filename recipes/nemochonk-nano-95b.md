@@ -439,6 +439,14 @@ with model `mistralai/NemoChonk-Nano-95B-A7B-Preview`. Chat uses Tekken v15
 control tokens `[THINK]`, `[TOOL_CALLS]`, and `[ARGS]`. HTTP
 `reasoning_effort: "high"` maps to High while `"xhigh"` / `"max"` map to Max.
 
+`reasoning_effort: "none"` skips hidden thinking by prefilling an empty
+`[THINK][/THINK]` pair, token IDs `34` and `35`, instead of generating
+reasoning tokens. The empty pair keeps the assistant turn in the same shape
+as a reasoning turn, so multi-turn prefix-cache reuse is preserved across
+turns. `low`, `high`, and `max` are unchanged. With structured output,
+`reasoning_effort: "none"` disallows `[THINK]`: the response must be the
+structured payload directly, with no thinking block.
+
 ---
 
 ## 7. Verification checklist

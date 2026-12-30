@@ -444,6 +444,16 @@ Wave 5 speeds up chat at `temperature > 0`, such as Hermes at 1.0:
 turns at `temperature=1.0` after a 13.9K-token system prompt, reasoning
 stripped between turns, with a title request between Turns 1 and 2.
 
+#### `reasoning_effort: "none"`
+
+`reasoning_effort: "none"` skips hidden thinking by prefilling an empty
+`[THINK][/THINK]` pair, token IDs `34` and `35`, instead of generating
+reasoning tokens. The empty pair keeps the assistant turn in the same
+shape as a reasoning turn, so multi-turn prefix-cache reuse is preserved
+across turns. `low`, `high`, and `max` are unchanged. With structured
+output, `reasoning_effort: "none"` disallows `[THINK]`: the response must
+be the structured payload directly, with no thinking block.
+
 #### `chat_temp1` on `d381`
 
 Measured on 2026-12-30 with `--mode fast --fp8-trunk --fp8-gdp --batch-lanes 2
@@ -465,8 +475,73 @@ runs (seeds 42, 43, 44):
   which this suite does not measure.
 - DFlash-2 speculates in Turn 1 but not in Turns 2–4, in all six runs, and
   decodes at the plain 31 tok/s there. This happened even when the title request
-  itself ran without the drafter; the cause has not been isolated. Use MTP for
-  multi-turn chats.
+  itself ran without the drafter; PR #157 later fixed
+  part of this (next section). Use MTP for multi-turn chats.
+
+#### `chat_temp1` MTP-3 vs DFlash-2 v12 (after PR #157)
+
+Measured on `d381` on 2026-12-30 with master `2be09ad`, `reasoning_effort:
+"low"`, seed 42, `--codrafter`, and otherwise the flags above. Each row is the
+mean of Turns 2–4 over three runs. Pooled decode is total tokens over total
+decode time, which is fairer when reply lengths differ:
+
+| Drafter | Total latency | TTFT | Decode | Pooled decode | Acceptance | Mean K | Output tokens per turn |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **MTP-3** | **4.59 s** | 166 ms | **47.4 tok/s** | **45.3 tok/s** | 46.0% | 3.25 | 193 |
+| DFlash-2 v12, `k=4` | 5.85 s | 170 ms | 36.9 tok/s | 33.9 tok/s | 37.1% | 6.08 | 189 |
+| DFlash-2 v12, `k=5` | 6.06 s | 169 ms | 37.4 tok/s | 34.7 tok/s | 34.3% | 6.36 | 201 |
+| DFlash-2 v12, `k=7` | 6.59 s | 171 ms | 35.4 tok/s | 33.5 tok/s | 29.5% | 7.00 | 210 |
+
+The DFlash-2 rows mix two states. In run 1 the chat kept the GPU drafters. In
+runs 2–3 the background title request took them:
+
+| Drafter | Run 1: latency | Run 1: decode | Run 1: pooled | Runs 2–3: latency | Runs 2–3: decode | Runs 2–3: pooled |
+|---|---:|---:|---:|---:|---:|---:|
+| MTP-3 | 5.06 s | 44.7 tok/s | 44.5 tok/s | 4.36 s | 48.8 tok/s | 45.7 tok/s |
+| DFlash-2 v12, `k=4` | 4.66 s | 45.1 tok/s | 39.3 tok/s | 6.44 s | 32.8 tok/s | 32.0 tok/s |
+| DFlash-2 v12, `k=5` | 5.30 s | 46.8 tok/s | 40.9 tok/s | 6.43 s | 32.7 tok/s | 32.1 tok/s |
+| DFlash-2 v12, `k=7` | 5.81 s | 41.8 tok/s | 37.7 tok/s | 6.98 s | 32.1 tok/s | 31.9 tok/s |
+
+- **Keep `--drafter mtp`.** It is faster overall, and DFlash-2 has a lower pooled
+  rate even while it drafts.
+- PR #157 fixed the rewind: DFlash-2 now drafts on Turns 2–4 while the chat keeps
+  the drafters. A `k=5` run without the co-drafter accepted 25.8%, 26.8%, and
+  45.8% on those turns.
+- After the title request takes the drafters, DFlash-2 does not resume in that
+  chat, and only the co-drafter still drafts (`Mean K` 7.00 at `k=4` and `k=5`).
+  The likely cause, from reading the code, is that stored prefixes carry MTP rows
+  but not the DFlash-2 ring, so a restored chat must first refill the 2048-token
+  window. Fix this before testing DFlash-2 for multi-turn chat again.
+- `/metrics` acceptance includes the co-drafter, so a value above zero does not
+  prove that DFlash-2 is drafting.
+
+#### `reasoning_effort: "none"` before and after
+
+Real 95B on `d381` with `--drafter mtp --codrafter`. Before is master `2be09ad`
+(one `chat_temp1` run); after is the empty `[THINK][/THINK]` prefill (three runs,
+2026-12-31):
+
+| Check | Before | After |
+|---|---|---|
+| `chat_temp1` reasoning, all turns | leaked in Turn 3 and the title request | 0 `reasoning_tokens` in all 15 requests |
+| Title request (`max_tokens=32`) | 32 tokens of reasoning, no content | 7–8 tokens, 19–22 characters of content |
+| Turn 3 | 769 reasoning characters, 231 tokens, 5.63 s | no reasoning, 105–118 tokens, 2.83–3.36 s |
+| Turns 2–4 mean latency | 3.25 s | **2.35 s** (runs: 2.57, 2.28, 2.20 s) |
+| Turns 2–4 mean TTFT | 136 ms | 106 ms |
+| Turns 2–4 decode, mean / pooled | 43.3 / 40.9 tok/s | 46.0 / 42.4 tok/s |
+| Turns 2–4 mean output tokens | 125 | 86 |
+| Turn 4 prefix reuse | 14,094 of 14,176 tokens; Turn 3's reply is re-read | the whole previous turn except its last token, on Turns 2, 3, and 4 |
+| Capitals list, `max_tokens=300`, temperature 0 | 300 of 300 tokens were reasoning, no content | 0 reasoning, 300 tokens of list |
+| Capitals list, temperature 1.0 | not measured | 0 reasoning, 300 tokens of list |
+| `get_weather` tool call, temperature 0 and 1.0 | not measured | 0 reasoning, valid call with `{"location": "Paris"}` |
+| `low` control, "What is 17 * 23?" | not measured | reasons as usual (32 of 41 tokens), answers 391 |
+
+- The latency gain comes mainly from shorter output: the hidden reasoning is
+  gone. Decode speed is about the same.
+- The model may write a short sentence before a tool call. The call itself is
+  parsed normally, and the answer after the tool result was correct in both runs.
+- To try an exact prompt without the chat renderer, `bare run` accepts
+  comma-separated token IDs in `BARE_NEMOCHONK_PROMPT_IDS`.
 
 #### Lossless checks
 

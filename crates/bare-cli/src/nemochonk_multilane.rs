@@ -25,8 +25,7 @@ use bare_model::nemochonk_cuda::PREFILL_ROWS;
 use bare_model::sampling::{Rng, SamplingParams, TokenHistory};
 use bare_model::structured::{Constraints, StructuredEvent, StructuredSampler, TokenVocabulary};
 use bare_model::{
-    NemoChonkMtpStats, NemoChonkMultiLaneEngine, NemoChonkReasoningEffort, TekkenStreamDecoder,
-    TekkenTokenizer,
+    NemoChonkMtpStats, NemoChonkMultiLaneEngine, TekkenStreamDecoder, TekkenTokenizer,
 };
 use bare_server::{
     BatchInferenceBackend, BatchRequest, GenerateParams, GenerateStats, RequestValidator,
@@ -35,8 +34,8 @@ use bare_server::{
 
 use super::{
     accept_rate_pct, constraints_for, decode_output_token, effort_from_params,
-    render_request_tokens, request_validator, sampling_from_params, OutputFlow, OutputPiece,
-    OutputStream, TEXT_ONLY_REJECT,
+    render_request_tokens, request_validator, sampling_from_params, structured_allow_thinking,
+    OutputFlow, OutputPiece, OutputStream, TEXT_ONLY_REJECT,
 };
 
 const IDLE_POLL: Duration = Duration::from_millis(2);
@@ -457,7 +456,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         let max_tokens = params.max_tokens.min(room);
         let sampling = sampling_from_params(&params);
         let effort = effort_from_params(&params);
-        let allow_thinking = params.is_chat && effort != NemoChonkReasoningEffort::None;
+        let allow_thinking = structured_allow_thinking(params.is_chat, effort);
         let sampler = constraints_for(&params.response_format)?
             .map(|constraints| {
                 let vocabulary = self.codec.vocabulary()?;
@@ -3296,5 +3295,15 @@ mod tests {
         assert_eq!((held.strong_count(), rules.strong_count()), (1, 1));
         drop(sampler);
         assert_eq!((held.strong_count(), rules.strong_count()), (0, 0));
+    }
+
+    #[test]
+    fn nemochonk_multilane_structured_allow_thinking_follows_effort() {
+        use bare_model::NemoChonkReasoningEffort::{High, Low, Max, None as EffortNone};
+        assert!(!structured_allow_thinking(true, EffortNone));
+        assert!(structured_allow_thinking(true, Low));
+        assert!(structured_allow_thinking(true, High));
+        assert!(structured_allow_thinking(true, Max));
+        assert!(!structured_allow_thinking(false, High));
     }
 }

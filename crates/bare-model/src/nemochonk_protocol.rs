@@ -180,6 +180,10 @@ pub fn render_nemochonk_prompt_tokens(
                     ids.push(begin_think);
                     ids.extend(tok.encode(think, false)?);
                     ids.push(end_think);
+                } else if opts.reasoning_effort == NemoChonkReasoningEffort::None {
+                    // Match Turn 1's generation prefill so a stripped follow-up reuses the prefix.
+                    ids.push(begin_think);
+                    ids.push(end_think);
                 }
                 if !content.is_empty() {
                     ids.extend(tok.encode(content, false)?);
@@ -199,7 +203,17 @@ pub fn render_nemochonk_prompt_tokens(
             }
         }
     }
-    let _ = opts.add_generation_prompt;
+    if opts.add_generation_prompt
+        && opts.reasoning_effort == NemoChonkReasoningEffort::None
+        && !messages.is_empty()
+        && !matches!(
+            messages.last(),
+            Some(NemoChonkChatMessage::Assistant { .. })
+        )
+    {
+        ids.push(begin_think);
+        ids.push(end_think);
+    }
     Ok(ids)
 }
 
@@ -569,6 +583,185 @@ mod tests {
         let think = ids.iter().position(|&id| id == 34).unwrap();
         assert_eq!(&ids[think + 1..think + 2], &[11619]);
         assert_eq!(ids[think + 2], 35);
+    }
+
+    fn none_opts(add_generation_prompt: bool) -> NemoChonkChatOptions {
+        NemoChonkChatOptions {
+            reasoning_effort: NemoChonkReasoningEffort::None,
+            add_generation_prompt,
+            ..NemoChonkChatOptions::default()
+        }
+    }
+
+    fn effort_opts(
+        effort: NemoChonkReasoningEffort,
+        add_generation_prompt: bool,
+    ) -> NemoChonkChatOptions {
+        NemoChonkChatOptions {
+            reasoning_effort: effort,
+            add_generation_prompt,
+            ..NemoChonkChatOptions::default()
+        }
+    }
+
+    #[test]
+    fn none_single_turn_generation_prefills_empty_think() {
+        let Some(tok) = tok() else {
+            return;
+        };
+        let ids = render_nemochonk_prompt_tokens(
+            &tok,
+            &[NemoChonkChatMessage::User("Hi".into())],
+            &none_opts(true),
+        )
+        .unwrap();
+        assert_eq!(&ids[ids.len() - 3..], &[4, 34, 35]);
+    }
+
+    #[test]
+    fn none_tool_result_generation_prefills_empty_think() {
+        let Some(tok) = tok() else {
+            return;
+        };
+        let ids = render_nemochonk_prompt_tokens(
+            &tok,
+            &[
+                NemoChonkChatMessage::User("Hi".into()),
+                NemoChonkChatMessage::Assistant {
+                    content: String::new(),
+                    reasoning: None,
+                    tool_calls: vec![NemoChonkToolCall {
+                        name: "search".into(),
+                        arguments: chat(r#"{"q": "x"}"#),
+                        call_id: None,
+                    }],
+                },
+                NemoChonkChatMessage::Tool {
+                    content: "found".into(),
+                    call_id: Some("1".into()),
+                },
+            ],
+            &none_opts(true),
+        )
+        .unwrap();
+        assert_eq!(&ids[ids.len() - 3..], &[8, 34, 35]);
+    }
+
+    #[test]
+    fn none_multi_turn_prefix_matches_generation_prefill() {
+        let Some(tok) = tok() else {
+            return;
+        };
+        let turn1 = render_nemochonk_prompt_tokens(
+            &tok,
+            &[NemoChonkChatMessage::User("Hi".into())],
+            &none_opts(true),
+        )
+        .unwrap();
+        let mut generated = tok.encode("Paris", false).unwrap();
+        generated.push(tok.encode_special("</s>").unwrap());
+        let mut prefix = turn1;
+        prefix.extend(generated);
+        let turn2 = render_nemochonk_prompt_tokens(
+            &tok,
+            &[
+                NemoChonkChatMessage::User("Hi".into()),
+                NemoChonkChatMessage::Assistant {
+                    content: "Paris".into(),
+                    reasoning: None,
+                    tool_calls: vec![],
+                },
+                NemoChonkChatMessage::User("More".into()),
+            ],
+            &none_opts(true),
+        )
+        .unwrap();
+        assert!(
+            turn2.starts_with(&prefix),
+            "turn2={turn2:?} prefix={prefix:?}"
+        );
+    }
+
+    #[test]
+    fn none_without_generation_prompt_omits_trailing_think() {
+        let Some(tok) = tok() else {
+            return;
+        };
+        let ids = render_nemochonk_prompt_tokens(
+            &tok,
+            &[NemoChonkChatMessage::User("Hi".into())],
+            &none_opts(false),
+        )
+        .unwrap();
+        assert_eq!(*ids.last().unwrap(), 4);
+        assert!(!ids.ends_with(&[34, 35]));
+    }
+
+    #[test]
+    fn none_assistant_history_keeps_nonempty_reasoning() {
+        let Some(tok) = tok() else {
+            return;
+        };
+        let ids = render_nemochonk_prompt_tokens(
+            &tok,
+            &[
+                NemoChonkChatMessage::User("Hi".into()),
+                NemoChonkChatMessage::Assistant {
+                    content: "ok".into(),
+                    reasoning: Some("plan".into()),
+                    tool_calls: vec![],
+                },
+            ],
+            &none_opts(true),
+        )
+        .unwrap();
+        let think = ids.iter().position(|&id| id == 34).unwrap();
+        assert_eq!(&ids[think + 1..think + 2], &[11619]);
+        assert_eq!(ids[think + 2], 35);
+        assert_eq!(ids.iter().filter(|&&id| id == 34).count(), 1);
+        assert_eq!(ids.iter().filter(|&&id| id == 35).count(), 1);
+        assert_eq!(*ids.last().unwrap(), 2);
+    }
+
+    #[test]
+    fn low_high_max_prompts_do_not_prefill_empty_think() {
+        let Some(tok) = tok() else {
+            return;
+        };
+        for effort in [
+            NemoChonkReasoningEffort::Low,
+            NemoChonkReasoningEffort::High,
+            NemoChonkReasoningEffort::Max,
+        ] {
+            let user = render_nemochonk_prompt_tokens(
+                &tok,
+                &[NemoChonkChatMessage::User("Hi".into())],
+                &effort_opts(effort, true),
+            )
+            .unwrap();
+            assert_eq!(*user.last().unwrap(), 4, "{effort:?}");
+            assert!(!user.ends_with(&[34, 35]), "{effort:?}");
+            assert!(!user.contains(&34), "{effort:?}");
+            assert!(!user.contains(&35), "{effort:?}");
+
+            let history = render_nemochonk_prompt_tokens(
+                &tok,
+                &[
+                    NemoChonkChatMessage::User("Hi".into()),
+                    NemoChonkChatMessage::Assistant {
+                        content: "Paris".into(),
+                        reasoning: None,
+                        tool_calls: vec![],
+                    },
+                    NemoChonkChatMessage::User("More".into()),
+                ],
+                &effort_opts(effort, true),
+            )
+            .unwrap();
+            assert_eq!(*history.last().unwrap(), 4, "{effort:?}");
+            assert!(!history.contains(&34), "{effort:?}");
+            assert!(!history.contains(&35), "{effort:?}");
+        }
     }
 
     /// Text, or a control token.
