@@ -165,6 +165,59 @@ impl Drop for LanePermit<'_> {
     }
 }
 
+/// Keep admission on the server thread. Only idle lanes may be inspected or
+/// reassigned, and a completed choice releases its lane before the next poll.
+pub fn dispatch<J, W: Send>(
+    lanes: usize,
+    jobs: Vec<J>,
+    mut next: impl FnMut(Duration) -> Option<Vec<J>>,
+    mut prepare: impl FnMut(J, &[usize]) -> Option<(usize, W)>,
+    serve: impl Fn(usize, W) + Sync,
+) {
+    use std::sync::mpsc;
+    struct Done(usize, mpsc::Sender<usize>);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            let _ = self.1.send(self.0);
+        }
+    }
+
+    let mut queue = VecDeque::from(jobs);
+    let mut idle: Vec<_> = (0..lanes).collect();
+    let (done, finished) = mpsc::channel();
+    let serve = &serve;
+    std::thread::scope(|scope| loop {
+        idle.extend(finished.try_iter());
+        while !idle.is_empty() {
+            let Some(job) = queue.pop_front() else { break };
+            let Some((id, work)) = prepare(job, &idle) else {
+                continue;
+            };
+            idle.swap_remove(idle.iter().position(|&i| i == id).expect("idle lane"));
+            let guard = Done(id, done.clone());
+            scope.spawn(move || {
+                let _guard = guard;
+                serve(id, work);
+            });
+        }
+        if idle.len() == lanes {
+            break;
+        }
+        if idle.is_empty() {
+            idle.push(finished.recv().unwrap());
+        } else {
+            // A non-joinable caller or a queued checkpoint can return immediately.
+            let poll = Duration::from_millis(1);
+            let start = std::time::Instant::now();
+            if let Some(new) = next(poll) {
+                queue.extend(new);
+            } else if let Ok(id) = finished.recv_timeout(poll.saturating_sub(start.elapsed())) {
+                idle.push(id);
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::{LaneSchedule, LaneWork};
@@ -243,5 +296,39 @@ mod tests {
         assert!(result.is_err());
         let lane = schedule.lane(1, &|| false);
         assert!(lane.acquire(LaneWork::HeavyPrefill).is_some());
+    }
+
+    #[test]
+    fn joins_after_batch_window_and_refills_freed_lane_before_first_finishes() {
+        let (ready, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let wait = std::sync::Mutex::new(wait);
+        let mut joined = 0;
+        super::dispatch(
+            2,
+            vec![0],
+            |_| {
+                if joined == 0 {
+                    started.recv_timeout(TIMEOUT).unwrap();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                joined += 1;
+                (joined <= 2).then(|| vec![joined])
+            },
+            |job, idle| Some((idle[0], job)),
+            |lane, job| {
+                if job == 0 {
+                    assert_eq!(lane, 0);
+                    ready.send(()).unwrap();
+                    wait.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+                } else {
+                    assert_eq!(lane, 1);
+                    if job == 2 {
+                        release.send(()).unwrap();
+                    }
+                }
+            },
+        );
+        assert!(joined >= 2);
     }
 }

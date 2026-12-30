@@ -1,6 +1,7 @@
 //! Qwen4 serving lanes, paged QSA storage, and turn-boundary checkpoints.
 
 mod schedule;
+pub use schedule::dispatch as dispatch_qwen4;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -42,6 +43,22 @@ use crate::xray::{Proposal, Source};
 use crate::{
     BareModelEngine, DFlash2Engine, DraftShortlist, Qwen4Config, SpecTargetEngine, SuffixLookup,
 };
+
+/// Host allocations during capture include both packed and unpacked copies.
+pub fn snapshot_peak_bytes(view: &Qwen4DeviceStateView) -> usize {
+    2 * view.payload_bytes(view.pos) + view.pos * size_of::<u32>() + view.vocab_size * size_of::<f32>()
+}
+
+/// Reserve the final vectors and the packed capture buffer before a snapshot.
+pub fn prepare_snapshot(cache: &mut Qwen4PrefixCache, view: &Qwen4DeviceStateView) -> Result<(), String> {
+    let payload = view.payload_bytes(view.pos);
+    let retained = payload + view.pos * size_of::<u32>();
+    if cache.prepare_memory(retained, snapshot_peak_bytes(view) - retained) {
+        Ok(())
+    } else {
+        Err(format!("{} tokens need {retained} bytes plus capture scratch, budget {} bytes or insufficient free memory", view.pos, cache.capacity_bytes()))
+    }
+}
 
 pub const MAX_QWEN4_LANES: usize = 16;
 
@@ -361,6 +378,8 @@ fn checkpoint_page_runs(
 /// physical pages below `high_water_pages` are backed by memory; [`Self::reserve`]
 /// raises the mark before any block table names a new page.
 pub struct Qwen4PagedKvPool {
+    // Serialize peak scratch allocations without blocking cache hits or lane growth.
+    capture: Arc<Mutex<()>>,
     kv_slabs: BudgetedKvSlabs,
     high_water_pages: usize,
     slots: PageSlots,
@@ -415,6 +434,7 @@ impl Qwen4PagedKvPool {
             .map(|_| buffer(per_lane * 4))
             .collect::<Result<_, _>>()?;
         Ok(Self {
+            capture: Arc::default(),
             kv_slabs,
             high_water_pages: 0,
             slots: PageSlots::new(count, lanes, per_lane),
@@ -799,7 +819,25 @@ impl Qwen4LaneState {
         tokens: &[u32],
         drafter: Option<Qwen4DrafterStateView>,
     ) -> Result<bool, String> {
-        let view = self.view(tokens.len(), drafter);
+        self.store_view(
+            pool,
+            lane,
+            stream,
+            cache,
+            tokens,
+            self.view(tokens.len(), drafter),
+        )
+    }
+
+    fn store_view(
+        &self,
+        pool: &Qwen4PagedKvPool,
+        lane: usize,
+        stream: &CudaStream,
+        cache: &mut Qwen4PrefixCache,
+        tokens: &[u32],
+        view: Qwen4DeviceStateView,
+    ) -> Result<bool, String> {
         let payload = view.payload_bytes(view.pos);
         let snapshot_bytes = payload + std::mem::size_of_val(tokens);
         let staging_bytes = 2 * view.num_qsa * view.pos * KV_ROW_BYTES;
@@ -935,7 +973,32 @@ pub struct LaneCheckpoint {
     resume: bool,
 }
 
-pub type LaneOperation<'a> = dyn FnMut(&mut dyn HybridPageSource) -> StoreResult<()> + 'a;
+// The CUDA adapter forwards this operation to the underlying paged lane.
+// Boundary visits must happen before acquiring the V2 page-pool lock.
+pub enum LaneOperation<'a> {
+    V2(&'a mut dyn FnMut(&mut dyn HybridPageSource) -> StoreResult<()>),
+    Boundary(&'a mut dyn FnMut(&dyn Qwen4ServingLane)),
+}
+
+fn visit_boundary<T>(
+    lane: &mut dyn Qwen4ServingLane,
+    context: Option<&LaneCheckpoint>,
+    visit: impl FnOnce(&dyn Qwen4ServingLane) -> Result<T, String>,
+) -> Result<T, String> {
+    let Some(context) = context else {
+        return visit(lane);
+    };
+    let mut visit = Some(visit);
+    let mut result = None;
+    lane.with_checkpoint(
+        context,
+        &mut LaneOperation::Boundary(&mut |inner| {
+            result = Some(visit.take().expect("single boundary visit")(inner));
+        }),
+    )
+    .map_err(|e| e.to_string())?;
+    result.ok_or("missing Qwen4 boundary visit")?
+}
 
 impl LaneCheckpoint {
     fn clear(&mut self) {
@@ -982,12 +1045,15 @@ impl LaneCheckpoint {
         let mut restored = None;
         let mut overwritten = false;
         let result = lane
-            .with_checkpoint(self, &mut |source| {
-                let result = read.take().expect("single adapter visit")(source);
-                overwritten = result.is_ok() || source.committed_tokens().is_empty();
-                restored = Some(result?);
-                Ok(())
-            })
+            .with_checkpoint(
+                self,
+                &mut LaneOperation::V2(&mut |source| {
+                    let result = read.take().expect("single adapter visit")(source);
+                    overwritten = result.is_ok() || source.committed_tokens().is_empty();
+                    restored = Some(result?);
+                    Ok(())
+                }),
+            )
             .and_then(|()| {
                 let report = restored.ok_or(StoreError::Invalid("missing restore report"))?;
                 self.publish(lane, &report)?;
@@ -1002,11 +1068,14 @@ impl LaneCheckpoint {
 
     fn spill(&self, lane: &mut dyn Qwen4ServingLane, store: &mut V2Store) -> StoreResult<bool> {
         let mut queued = false;
-        lane.with_checkpoint(self, &mut |source| {
-            store.poll_lru_spills(source)?;
-            queued = store.enqueue_lru_spill(source)?;
-            Ok(())
-        })?;
+        lane.with_checkpoint(
+            self,
+            &mut LaneOperation::V2(&mut |source| {
+                store.poll_lru_spills(source)?;
+                queued = store.enqueue_lru_spill(source)?;
+                Ok(())
+            }),
+        )?;
         Ok(queued)
     }
 }
@@ -1033,6 +1102,9 @@ pub trait Qwen4ServingLane: BareModelEngine + Send {
         self.prefill(tokens)
     }
 
+    fn bind_thread(&self) -> Result<(), String> {
+        Ok(())
+    }
     fn start(&mut self) -> Result<(), String> {
         self.reset_caches()
     }
@@ -1056,6 +1128,26 @@ pub trait Qwen4ServingLane: BareModelEngine + Send {
     ) -> Result<Option<CacheReuse>, String> {
         Ok(None)
     }
+    /// Paged lanes freeze mutable regions and defer append-only rows. Other
+    /// engines may require a synchronous snapshot at this exact position.
+    fn stage_boundary(
+        &self,
+        _cache: &Mutex<Qwen4PrefixCache>,
+        _tokens: &[u32],
+    ) -> Result<Option<PendingBoundary>, String> {
+        Ok(None)
+    }
+
+    fn persist_boundary(
+        &self,
+        _cache: &Mutex<Qwen4PrefixCache>,
+        _boundary: PendingBoundary,
+        _adapter: crate::lora::AdapterFingerprint,
+        _name: Option<&str>,
+    ) -> Result<bool, String> {
+        Err("deferred boundary unsupported".into())
+    }
+
     fn store_turn(
         &mut self,
         _cache: &mut Qwen4PrefixCache,
@@ -1176,6 +1268,9 @@ impl<E: SpecTargetEngine> BareModelEngine for Qwen4SpecLane<E> {
 }
 
 impl<E: SpecTargetEngine + Send> Qwen4ServingLane for Qwen4SpecLane<E> {
+    fn bind_thread(&self) -> Result<(), String> {
+        self.engine.ctx().set_current().map_err(cuda_error)
+    }
     fn prefill_observed(
         &mut self,
         tokens: &[u32],
@@ -1310,6 +1405,7 @@ pub struct Qwen4ServingStats {
     pub completion_tokens: usize,
     pub token_ids: Vec<u32>,
     pub finish_reason: &'static str,
+    pub stop_sequence: Option<String>,
     pub ttft_ms: Option<f64>,
     pub decode_tok_s: Option<f64>,
     pub accept_rate_pct: Option<f64>,
@@ -1324,10 +1420,29 @@ pub struct Qwen4ServingStats {
     pub reasoning_tokens: Option<usize>,
 }
 
+#[derive(Default)]
+struct Resident {
+    tokens: Vec<u32>,
+    adapter: Option<String>,
+}
+
+struct Slot {
+    lane: Box<dyn Qwen4ServingLane>,
+    session: Option<LaneCheckpoint>,
+    resident: Resident,
+}
+
+impl Slot {
+    fn history(&self) -> &[u32] {
+        self.session.as_ref().map_or(&self.resident.tokens, |s| &s.tokens)
+    }
+}
+
 pub struct Qwen4ServingBackend {
     checkpoints: Option<Mutex<V2Store>>,
-    sessions: Vec<Option<LaneCheckpoint>>,
-    lanes: Vec<Box<dyn Qwen4ServingLane>>,
+    boundary_context: Option<LaneCheckpoint>,
+    lanes: Vec<Mutex<Slot>>,
+    schedule: Option<LaneSchedule>,
     tokenizer: Arc<Qwen4Tokenizer>,
     token_bytes: RawTokenBytes,
     vocabulary: TokenVocabulary,
@@ -1340,14 +1455,24 @@ impl Qwen4ServingBackend {
     /// conversation. Every lane still participates in automatic prefix caching.
     pub fn enable_checkpoints(&mut self, store: V2Store, identity: Qwen4CompatIdentity) {
         self.checkpoints = Some(Mutex::new(store));
-        for session in &mut self.sessions {
-            *session = Some(LaneCheckpoint {
+        for slot in &mut self.lanes {
+            slot.get_mut().unwrap().session = Some(LaneCheckpoint {
                 identity: identity.clone(),
                 tokens: Vec::new(),
                 sampler: None,
                 resume: false,
             });
         }
+    }
+
+    /// Enable paged boundary visits through the CUDA wrapper even without SSD.
+    pub fn enable_paged_boundaries(&mut self, identity: Qwen4CompatIdentity) {
+        self.boundary_context = Some(LaneCheckpoint {
+            identity,
+            tokens: Vec::new(),
+            sampler: None,
+            resume: false,
+        });
     }
 
     pub fn checkpoint_store(&self) -> Option<&Mutex<V2Store>> {
@@ -1361,18 +1486,20 @@ impl Qwen4ServingBackend {
             .ok_or(StoreError::Invalid("SSD disabled"))?
             .get_mut()
             .map_err(|_| StoreError::Invalid("checkpoint store unavailable"))?;
-        let session = self.sessions[0]
-            .as_ref()
-            .ok_or(StoreError::Invalid("SSD disabled"))?;
+        let slot = self.lanes[0].get_mut().unwrap();
+        let session = slot.session.as_ref().ok_or(StoreError::Invalid("SSD disabled"))?;
         if session.tokens.is_empty() {
             return Err(IndexError::CheckpointNotFound.into());
         }
         let mut saved = None;
-        self.lanes[0].with_checkpoint(session, &mut |source| {
-            store.poll_lru_spills(source)?;
-            saved = Some(store.save_pinned(source, None, tag, tier)?);
-            Ok(())
-        })?;
+        slot.lane.with_checkpoint(
+            session,
+            &mut LaneOperation::V2(&mut |source| {
+                store.poll_lru_spills(source)?;
+                saved = Some(store.save_pinned(source, None, tag, tier)?);
+                Ok(())
+            }),
+        )?;
         saved.ok_or(StoreError::Invalid("missing save report"))
     }
 
@@ -1388,10 +1515,9 @@ impl Qwen4ServingBackend {
             .ok_or(StoreError::Invalid("SSD disabled"))?
             .get_mut()
             .map_err(|_| StoreError::Invalid("checkpoint store unavailable"))?;
-        let session = self.sessions[0]
-            .as_mut()
-            .ok_or(StoreError::Invalid("SSD disabled"))?;
-        let report = session.restore(self.lanes[0].as_mut(), |source| {
+        let slot = self.lanes[0].get_mut().unwrap();
+        let session = slot.session.as_mut().ok_or(StoreError::Invalid("SSD disabled"))?;
+        let report = session.restore(slot.lane.as_mut(), |source| {
             store.restore_by_selector(selector, source, tier, fallback)
         })?;
         session.resume = report.achieved_tier == GuaranteeTier::BitwiseContinuation;
@@ -1442,11 +1568,24 @@ impl Qwen4ServingBackend {
         let tokenizer = Arc::new(Qwen4Tokenizer::from_dir(model_dir)?);
         let vocabulary = TokenVocabulary::from_dir(model_dir)?;
         let token_bytes = RawTokenBytes::from_dir(model_dir)?;
-        let sessions = (0..lanes).map(|_| None).collect();
-        let lanes = (0..lanes).map(factory).collect::<Result<_, _>>()?;
+        let schedule = (lanes > 1 && std::env::var("BARE_QWEN4_PREFILL_SCHEDULE").as_deref() != Ok("0"))
+            .then(|| LaneSchedule::new(lanes));
+        let lanes = (0..lanes)
+            .map(factory)
+            .map(|result| {
+                result.map(|lane| {
+                    Mutex::new(Slot {
+                        lane,
+                        session: None,
+                        resident: Resident::default(),
+                    })
+                })
+            })
+            .collect::<Result<_, _>>()?;
         Ok(Self {
             checkpoints: None,
-            sessions,
+            boundary_context: None,
+            schedule,
             lanes,
             tokenizer,
             token_bytes,
@@ -1468,7 +1607,9 @@ impl Qwen4ServingBackend {
     /// Shared paged-pool VMM accounting. Every lane holds the same
     /// `Arc<Mutex<Qwen4PagedKvPool>>`, so lane 0 is sufficient.
     pub fn vmm_stats(&self) -> Option<VmmSlabStats> {
-        self.lanes.first().and_then(|l| l.vmm_stats())
+        self.lanes
+            .iter()
+            .find_map(|l| l.try_lock().ok()?.lane.vmm_stats())
     }
 
     pub fn count_tokens(&self, request: &Qwen4ServeRequest<'_>) -> Result<usize, String> {
@@ -1517,154 +1658,297 @@ impl Qwen4ServingBackend {
         if jobs.len() > self.lanes.len() {
             return Err("Qwen4 batch exceeds configured lanes".into());
         }
-        let tokenizer = &self.tokenizer;
-        let vocabulary = &self.vocabulary;
-        let token_bytes = &self.token_bytes;
-        let cache = self.cache.as_ref();
-        let store = self.checkpoints.as_ref();
-        let watchers = &*self.watchers;
+        let backend = &*self;
         let on_complete = &on_complete;
         let is_cancelled = &is_cancelled;
-        let schedule = (jobs.len() > 1 && coordinated).then(|| LaneSchedule::new(jobs.len()));
-        let schedule = schedule.as_ref();
+        let mut idle: Vec<_> = (0..self.lanes.len()).collect();
         Ok(std::thread::scope(|scope| {
-            let workers: Vec<_> = self
-                .lanes
-                .iter_mut()
-                .zip(&mut self.sessions)
-                .zip(jobs)
+            let workers: Vec<_> = jobs
+                .into_iter()
                 .enumerate()
-                .map(|(index, ((lane, session), job))| {
-                    let run = move || {
-                        Self::pin_worker_to_performance_cores();
-                        let started = Instant::now();
-                        let plan = prompt_plan(tokenizer, &job.request)?;
-                        let cancelled = || is_cancelled(index);
-                        let turn = schedule.map(|schedule| schedule.lane(index, &cancelled));
-                        let mut sampler = job
-                            .request
-                            .schema
-                            .map(|schema| {
-                                StructuredSampler::for_qwen4(
-                                    schema,
-                                    vocabulary,
-                                    job.request.effort,
-                                    job.request.sampling.seed,
-                                )
-                            })
-                            .transpose()?;
-                        let mut writer = StreamWriter::new(
-                            tokenizer,
-                            token_bytes,
-                            &plan.tools,
-                            job.request.id,
-                            job.request.effort != "off",
-                        );
-                        let mut decode_error = None;
-                        let mut reasoning =
-                            Qwen4ReasoningCounter::new(job.request.effort != "off");
-                        let mut emit = |delta| {
-                            let advanced = match &delta {
-                                TokenEvent::Structured(
-                                    StructuredEvent::Reasoning(_) | StructuredEvent::Boundary,
-                                ) => {
-                                    reasoning.push_reasoning();
-                                    true
-                                }
-                                TokenEvent::Token(id) => reasoning.push(*id),
-                                _ => false,
-                            };
-                            if advanced
-                                && !(job.on_event)(Qwen4ServingEvent::ReasoningTokens(reasoning.count()))
-                            {
-                                return false;
-                            }
-                            match delta {
-                                TokenEvent::Start {
-                                    prompt_tokens,
-                                    cached_tokens,
-                                } => (job.on_event)(Qwen4ServingEvent::Start {
-                                    prompt_tokens,
-                                    cached_tokens,
-                                }),
-                                TokenEvent::Output => (job.on_event)(Qwen4ServingEvent::OutputTokens(1)),
-                                TokenEvent::Prefill(count) => (job.on_event)(Qwen4ServingEvent::PrefillTokens(count)),
-                                TokenEvent::Proposal(proposal) => (job.on_event)(Qwen4ServingEvent::Proposal(proposal)),
-                                TokenEvent::Produced(id) => {
-                                    let in_tool = writer.parser.in_tool_call();
-                                    (job.on_event)(Qwen4ServingEvent::Token { id, in_tool })
-                                }
-                                TokenEvent::Structured(event) => match event {
-                                    StructuredEvent::Reasoning(text) if !text.is_empty() => {
-                                        (job.on_event)(Qwen4ServingEvent::Reasoning(text))
-                                    }
-                                    StructuredEvent::Content(text) if !text.is_empty() => {
-                                        (job.on_event)(Qwen4ServingEvent::Content(text))
-                                    }
-                                    _ => true,
-                                },
-                                TokenEvent::Token(id) => match writer.token(id, job.on_event) {
-                                    Ok(accepted) => accepted,
-                                    Err(error) => {
-                                        decode_error = Some(error);
-                                        false
-                                    }
-                                },
-                            }
-                        };
-                        let mut result = run_lane(
-                            lane.as_mut(),
-                            store.zip(session.as_mut()),
-                            &plan,
-                            &job.request,
-                            cache,
-                            sampler.as_mut(),
-                            started,
-                            turn.as_ref(),
-                            &cancelled,
-                            watchers,
-                            &mut emit,
-                        )?;
-                        if let Some(error) = decode_error {
-                            return Err(error);
-                        }
-                        if watchers.load(Ordering::Relaxed) > 0 {
-                            (job.on_event)(Qwen4ServingEvent::Finished);
-                        }
-                        result.reasoning_tokens = Some(reasoning.count());
-                        if result.finish_reason != "cancelled" {
-                            writer.finish(job.on_event)?;
-                        }
-                        if writer.has_tools && result.finish_reason != "cancelled" {
-                            result.finish_reason = "tool_calls";
-                        } else if plan.tools_required && result.finish_reason != "cancelled" {
-                            return Err("Qwen4 finished without the requested tool call".into());
-                        }
-                        Ok(result)
-                    };
+                .map(|(index, job)| {
+                    let plan = backend.prepare(&job.request);
+                    let lane = plan.as_ref().ok().map(|plan| {
+                        let id = backend.preferred_lane(&idle, plan, job.request.requested_adapter);
+                        idle.retain(|&other| other != id);
+                        id
+                    });
                     scope.spawn(move || {
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
-                            .unwrap_or_else(|_| Err("Qwen4 lane panicked".into()));
+                        let result = plan.and_then(|plan| {
+                            backend.serve_prepared(lane.unwrap(), job, plan, coordinated, &|| {
+                                is_cancelled(index)
+                            })
+                        });
                         on_complete(index, result)
                     })
                 })
                 .collect();
             workers
                 .into_iter()
-                .map(|worker| worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+                .map(|worker| {
+                    worker
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
                 .collect()
         }))
     }
+
+    pub fn prepare(&self, request: &Qwen4ServeRequest<'_>) -> Result<PromptPlan, String> {
+        prompt_plan(&self.tokenizer, request)
+    }
+
+    pub fn preferred_lane(&self, idle: &[usize], plan: &PromptPlan, adapter: Option<&str>) -> usize {
+        use std::cmp::Reverse;
+        idle.iter()
+            .copied()
+            .max_by_key(|&id| {
+                let slot = self.lanes[id].lock().unwrap_or_else(|e| e.into_inner());
+                let history = slot.history();
+                let shared = if slot.resident.adapter.as_deref() == adapter {
+                    history
+                        .iter()
+                        .zip(&plan.tokens)
+                        .take_while(|(a, b)| a == b)
+                        .count()
+                } else {
+                    0
+                };
+                // The first boundary is the automatic effort/tools header. A
+                // common chat template alone should not displace a conversation.
+                let shared =
+                    if shared < history.len() && !plan.boundaries.iter().skip(1).any(|&n| n <= shared) {
+                        0
+                    } else {
+                        shared
+                    };
+                (
+                    shared,
+                    Reverse(if shared == 0 { history.len() } else { 0 }),
+                    Reverse(id),
+                )
+            })
+            .expect("at least one idle Qwen4 lane")
+    }
+
+    pub fn serve_prepared(
+        &self,
+        id: usize,
+        job: Qwen4ServeJob<'_>,
+        plan: PromptPlan,
+        coordinated: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Qwen4ServingStats, String> {
+        let mut slot = self.lanes[id].lock().unwrap_or_else(|e| e.into_inner());
+        let Slot {
+            lane,
+            session,
+            resident,
+        } = &mut *slot;
+        let run = || {
+            Self::pin_worker_to_performance_cores();
+            let started = Instant::now();
+            let tokenizer = &self.tokenizer;
+            let vocabulary = &self.vocabulary;
+            let token_bytes = &self.token_bytes;
+            let cache = self.cache.as_ref();
+            let store = self.checkpoints.as_ref();
+            let watchers = &*self.watchers;
+            let turn = self
+                .schedule
+                .as_ref()
+                .filter(|_| coordinated)
+                .map(|s| s.lane(id, cancelled));
+            let mut sampler = job
+                .request
+                .schema
+                .map(|schema| {
+                    StructuredSampler::for_qwen4(
+                        schema,
+                        vocabulary,
+                        job.request.effort,
+                        job.request.sampling.seed,
+                    )
+                })
+                .transpose()?;
+            let mut stops = ContentStops::default();
+            let mut invalid_call = None;
+            let mut output = |event| {
+                if let Qwen4ServingEvent::ToolCall { ref name, .. } = event {
+                    if !allows_call(job.request.tool_choice, &plan.tools, name) {
+                        invalid_call = Some(format!("Qwen4 tool_choice disallows {name}"));
+                        return false;
+                    }
+                }
+                stops.emit(event, &job.request.sampling.stop, job.on_event)
+            };
+            let mut writer = StreamWriter::new(
+                tokenizer,
+                token_bytes,
+                &plan.tools,
+                job.request.id,
+                job.request.effort != "off",
+            );
+            let mut decode_error = None;
+            let mut reasoning = Qwen4ReasoningCounter::new(job.request.effort != "off");
+            let mut emit = |delta| {
+                let advanced = match &delta {
+                    TokenEvent::Structured(StructuredEvent::Reasoning(_) | StructuredEvent::Boundary) => {
+                        reasoning.push_reasoning();
+                        true
+                    }
+                    TokenEvent::Token(id) => reasoning.push(*id),
+                    _ => false,
+                };
+                if advanced && !output(Qwen4ServingEvent::ReasoningTokens(reasoning.count())) {
+                    return false;
+                }
+                match delta {
+                    TokenEvent::Start {
+                        prompt_tokens,
+                        cached_tokens,
+                    } => output(Qwen4ServingEvent::Start {
+                        prompt_tokens,
+                        cached_tokens,
+                    }),
+                    TokenEvent::Output => output(Qwen4ServingEvent::OutputTokens(1)),
+                    TokenEvent::Prefill(count) => output(Qwen4ServingEvent::PrefillTokens(count)),
+                    TokenEvent::Proposal(proposal) => output(Qwen4ServingEvent::Proposal(proposal)),
+                    TokenEvent::Produced(id) => {
+                        let in_tool = writer.parser.in_tool_call();
+                        output(Qwen4ServingEvent::Token { id, in_tool })
+                    }
+                    TokenEvent::Structured(event) => match event {
+                        StructuredEvent::Reasoning(text) if !text.is_empty() => {
+                            output(Qwen4ServingEvent::Reasoning(text))
+                        }
+                        StructuredEvent::Content(text) if !text.is_empty() => {
+                            output(Qwen4ServingEvent::Content(text))
+                        }
+                        _ => true,
+                    },
+                    TokenEvent::Token(id) => match writer.token(id, &mut output) {
+                        Ok(accepted) => accepted,
+                        Err(error) => {
+                            decode_error = Some(error);
+                            false
+                        }
+                    },
+                }
+            };
+            let mut result = run_lane(
+                lane.as_mut(),
+                resident,
+                self.boundary_context.as_ref(),
+                store.zip(session.as_mut()),
+                &plan,
+                &job.request,
+                cache,
+                sampler.as_mut(),
+                started,
+                turn.as_ref(),
+                cancelled,
+                watchers,
+                &mut emit,
+            )?;
+            if let Some(error) = decode_error {
+                return Err(error);
+            }
+            if watchers.load(Ordering::Relaxed) > 0 {
+                output(Qwen4ServingEvent::Finished);
+            }
+            result.reasoning_tokens = Some(reasoning.count());
+            if result.finish_reason != "cancelled" {
+                writer.finish(&mut output)?;
+            }
+            if let Some(stop) = stops.matched {
+                result.finish_reason = "stop";
+                result.stop_sequence = Some(stop);
+            } else if result.finish_reason != "cancelled"
+                && !stops.pending.is_empty()
+                && !(job.on_event)(Qwen4ServingEvent::Content(stops.pending))
+            {
+                result.finish_reason = "cancelled";
+            }
+            if let Some(error) = invalid_call {
+                return Err(error);
+            }
+            if writer.has_tools && result.finish_reason != "cancelled" {
+                result.finish_reason = "tool_calls";
+            } else if plan.tools_required && result.finish_reason != "cancelled" {
+                return Err("Qwen4 finished without the requested tool call".into());
+            }
+            Ok(result)
+        };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+            .unwrap_or_else(|_| Err("Qwen4 lane panicked".into()))
+    }
 }
 
-struct PromptPlan {
-    tokens: Vec<u32>,
+pub fn allows_call(choice: Option<&Value>, tools: &[Value], name: &str) -> bool {
+    match choice {
+        Some(c) if c == "none" => false,
+        Some(c) if c.is_object() || c == "required" => {
+            tools.iter().any(|tool| tool["function"]["name"] == name)
+        }
+        _ => true,
+    }
+}
+
+// Model callers do not depend on bare-cli. Hold only the longest UTF-8 suffix
+// that could become a delimiter on a subsequent visible content event.
+#[derive(Default)]
+struct ContentStops {
+    pending: String,
+    matched: Option<String>,
+}
+
+impl ContentStops {
+    fn emit(&mut self, event: Qwen4ServingEvent, stops: &[String], send: &mut Emit<'_>) -> bool {
+        if self.matched.is_some() {
+            return matches!(event, Qwen4ServingEvent::Finished) && send(event);
+        }
+        if stops.is_empty() {
+            return send(event);
+        }
+        let Qwen4ServingEvent::Content(text) = event else {
+            return send(event);
+        };
+        self.pending.push_str(&text);
+        let hit = stops
+            .iter()
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| self.pending.find(s).map(|pos| (pos, s)))
+            .min_by_key(|&(pos, _)| pos);
+        let cut = if let Some((pos, stop)) = hit {
+            self.matched = Some(stop.clone());
+            pos
+        } else {
+            let max = stops.iter().map(String::len).max().unwrap_or_default();
+            self.pending
+                .char_indices()
+                .rev()
+                .take_while(|(i, _)| self.pending.len() - i < max)
+                .filter(|(i, _)| stops.iter().any(|s| s.starts_with(&self.pending[*i..])))
+                .last()
+                .map_or(self.pending.len(), |(i, _)| i)
+        };
+        if cut > 0 && !send(Qwen4ServingEvent::Content(self.pending.drain(..cut).collect())) {
+            self.matched = None;
+            return false;
+        }
+        self.matched.is_none()
+    }
+}
+
+pub struct PromptPlan {
+    pub tokens: Vec<u32>,
     boundaries: Vec<usize>,
-    tools: Vec<Value>,
-    tools_required: bool,
+    pub tools: Vec<Value>,
+    pub tools_required: bool,
 }
 
-fn prompt_plan(
+pub fn prompt_plan(
     tokenizer: &Qwen4Tokenizer,
     request: &Qwen4ServeRequest<'_>,
 ) -> Result<PromptPlan, String> {
@@ -1910,11 +2194,14 @@ fn restore_best(
     };
     let mut store = store.lock().map_err(|_| "checkpoint store unavailable")?;
     let mut hit = None;
-    lane.with_checkpoint(session, &mut |source| {
-        store.poll_lru_spills(source)?;
-        hit = store.best_prefix_match(prompt, &source.compat_spec(), GuaranteeTier::KvRestore, false);
-        Ok(())
-    })
+    lane.with_checkpoint(
+        session,
+        &mut LaneOperation::V2(&mut |source| {
+            store.poll_lru_spills(source)?;
+            hit = store.best_prefix_match(prompt, &source.compat_spec(), GuaranteeTier::KvRestore, false);
+            Ok(())
+        }),
+    )
     .map_err(|e| e.to_string())?;
     if let Some(hit) = hit.filter(|h| h.matched_tokens > live.max(l1)) {
         let report = session
@@ -1945,6 +2232,8 @@ fn restore_best(
 #[allow(clippy::too_many_arguments)]
 fn run_lane(
     lane: &mut dyn Qwen4ServingLane,
+    resident: &mut Resident,
+    boundary_context: Option<&LaneCheckpoint>,
     mut checkpoint: Option<LaneCache<'_>>,
     plan: &PromptPlan,
     request: &Qwen4ServeRequest<'_>,
@@ -1963,8 +2252,12 @@ fn run_lane(
             ..Default::default()
         });
     }
+    if plan.tokens.is_empty() || plan.tokens.len() > lane.max_seq_len() {
+        return Err("Qwen4 prompt exceeds lane context or is empty".into());
+    }
     // Activate this request's adapter on its own lane before any state is restored or
     // computed; an unknown adapter fails the request without touching the lane.
+    lane.bind_thread()?;
     let adapter = lane.select_lora(request.requested_adapter)?;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut reuse = None;
@@ -1994,12 +2287,43 @@ fn run_lane(
                 Err(error) => eprintln!("Qwen4 v2 prefix restore failed: {error}"),
             }
         }
+        if checkpoint.is_none() && resident.adapter.as_deref() == request.requested_adapter {
+            let n = lane.prefix_reuse_len(&plan.tokens);
+            if n > 0
+                && n == lane.pos()
+                && n == resident.tokens.len()
+                && plan.tokens.starts_with(&resident.tokens)
+            {
+                let longer = if let Some(cache) = cache {
+                    let mut cache = cache.lock().map_err(|_| "prefix cache unavailable")?;
+                    cache.set_active_adapter(adapter, request.requested_adapter);
+                    cache
+                        .best(
+                            &plan.tokens,
+                            Qwen4CacheUse {
+                                min_trailing: 1,
+                                has_visual: false,
+                            },
+                        )
+                        .is_some_and(|(_, len)| len > n)
+                } else {
+                    false
+                };
+                if !longer {
+                    reuse = Some(CacheReuse {
+                        tokens: n,
+                        from_ssd: false,
+                    });
+                }
+            }
+        }
         if reuse.is_none() {
             lane.start()?;
         }
         let mut wire = None;
         let mut stats = run_active_lane(
             lane,
+            boundary_context,
             plan,
             request,
             adapter,
@@ -2014,35 +2338,40 @@ fn run_lane(
             watchers,
             emit,
         )?;
+        resident.adapter = request.requested_adapter.map(str::to_owned);
+        let cancelled = stats.finish_reason == "cancelled";
+        let mut tokens = plan.tokens.clone();
+        tokens.extend_from_slice(&stats.token_ids);
+        // Only a completed checkpoint needs the last sampled token fed back.
+        if checkpoint.is_some() && !cancelled && lane.pos() + 1 == tokens.len() {
+            lane.decode_step(tokens[lane.pos()])?;
+        }
+        if lane.pos() > tokens.len() || (checkpoint.is_some() && !cancelled && lane.pos() != tokens.len()) {
+            return Err("Qwen4 committed position mismatch".to_owned());
+        }
+        tokens.truncate(lane.pos());
         if let Some((store, session)) = &mut checkpoint {
-            if stats.finish_reason != "cancelled" {
-                let mut tokens = plan.tokens.clone();
-                tokens.extend_from_slice(&stats.token_ids);
-                // Generation returns the last sampled token before feeding it back.
-                if lane.pos() + 1 == tokens.len() {
-                    lane.decode_step(tokens[lane.pos()])?;
-                }
-                if lane.pos() != tokens.len() {
-                    return Err("Qwen4 committed position mismatch".to_owned());
-                }
-                session.tokens = tokens;
-                session.sampler = wire;
+            session.tokens = tokens;
+            session.sampler = if cancelled { None } else { wire };
+            if !cancelled {
                 let mut store = store.lock().map_err(|_| "checkpoint store unavailable")?;
                 match session.spill(lane, &mut store) {
                     Ok(queued) => stats.ssd_spilled |= queued,
                     Err(error) => eprintln!("Qwen4 v2 spill failed: {error}"),
                 }
             }
+        } else {
+            resident.tokens = tokens;
         }
         Ok(stats)
     }));
     if let Some(turn) = turn {
         turn.finish_prefill();
     }
-    let keep = checkpoint.is_some() && matches!(&result, Ok(Ok(stats)) if stats.finish_reason != "cancelled");
-    let release = if keep {
+    let release = if matches!(&result, Ok(Ok(_))) {
         Ok(())
     } else {
+        *resident = Resident::default();
         if let Some((_, session)) = checkpoint {
             session.clear();
         }
@@ -2118,6 +2447,7 @@ impl Selection<'_, '_> {
 #[allow(clippy::too_many_arguments)]
 fn run_active_lane(
     lane: &mut dyn Qwen4ServingLane,
+    boundary_context: Option<&LaneCheckpoint>,
     plan: &PromptPlan,
     request: &Qwen4ServeRequest<'_>,
     adapter: crate::lora::AdapterFingerprint,
@@ -2133,9 +2463,6 @@ fn run_active_lane(
     emit: &mut dyn FnMut(TokenEvent) -> bool,
 ) -> Result<Qwen4ServingStats, String> {
     let prompt = &plan.tokens;
-    if prompt.is_empty() || prompt.len() > lane.max_seq_len() {
-        return Err("Qwen4 prompt exceeds lane context or is empty".into());
-    }
     let mut stats = Qwen4ServingStats {
         prompt_tokens: prompt.len(),
         finish_reason: "length",
@@ -2182,12 +2509,10 @@ fn run_active_lane(
         if is_cancelled() {
             return Ok(false);
         }
-        let mut cancelled = false;
         let mut observe = |count| {
             if emit(TokenEvent::Prefill(count)) && !is_cancelled() {
                 Ok(())
             } else {
-                cancelled = true;
                 Err("Qwen4 prefill cancelled".into())
             }
         };
@@ -2204,12 +2529,13 @@ fn run_active_lane(
         } else {
             lane.prefill_observed(tokens, &mut observe).map(|_| ())
         };
-        if cancelled || is_cancelled() {
+        if (result.is_ok() && is_cancelled()) || matches!(&result, Err(e) if e == "Qwen4 prefill cancelled") {
             return Ok(false);
         }
         result.map(|()| true)
     };
     let mut start = stats.cached_tokens;
+    let mut pending = None;
     if let Some((cache, &boundary)) = cache
         .zip(plan.boundaries.last())
         .filter(|(_, end)| **end > start && **end < prompt.len())
@@ -2218,18 +2544,23 @@ fn run_active_lane(
             stats.finish_reason = "cancelled";
             return Ok(stats);
         }
-        let mut cache = cache
-            .lock()
-            .map_err(|_| "Qwen4 prefix cache is unavailable")?;
         if is_cancelled() {
             stats.finish_reason = "cancelled";
             return Ok(stats);
         }
-        // Re-scope under the lock: another lane may have switched the shared cache since.
-        cache.set_active_adapter(adapter, request.requested_adapter);
-        match lane.store_turn(&mut cache, &prompt[..boundary]) {
-            Ok(spilled) => stats.ssd_spilled = spilled,
-            Err(error) => eprintln!("Qwen4 prefix store failed: {error}"),
+        match visit_boundary(lane, boundary_context, |inner| {
+            inner.stage_boundary(cache, &prompt[..boundary])
+        }) {
+            Ok(Some(snapshot)) => pending = Some((cache, snapshot)),
+            Ok(None) => {
+                let mut cache = cache.lock().map_err(|_| "Qwen4 prefix cache is unavailable")?;
+                cache.set_active_adapter(adapter, request.requested_adapter);
+                match lane.store_turn(&mut cache, &prompt[..boundary]) {
+                    Ok(spilled) => stats.ssd_spilled = spilled,
+                    Err(error) => eprintln!("Qwen4 prefix store failed: {error}"),
+                }
+            }
+            Err(error) => eprintln!("Qwen4 boundary skipped: {error}"),
         }
         start = boundary;
     }
@@ -2449,6 +2780,14 @@ fn run_active_lane(
         stats.mean_k = Some(proposed as f64 / spec_steps as f64);
         stats.accepted_per_round = Some(accepted as f64 / spec_steps as f64);
     }
+    if let Some((cache, snapshot)) = pending {
+        match visit_boundary(lane, boundary_context, |inner| {
+            inner.persist_boundary(cache, snapshot, adapter, request.requested_adapter)
+        }) {
+            Ok(spilled) => stats.ssd_spilled = spilled,
+            Err(error) => eprintln!("Qwen4 deferred prefix store failed: {error}"),
+        }
+    }
     Ok(stats)
 }
 
@@ -2468,6 +2807,83 @@ pub trait Qwen4PagedEngine: SpecTargetEngine + Send {
             Some(other) => Err(format!("model_not_found: LoRA adapter {other:?} is not loaded")),
         }
     }
+}
+
+/// The view owns copies of all mutable regions. Its K/V pointers stay empty
+/// until the lane gathers its still-assigned, append-only pages after decode.
+pub struct PendingBoundary {
+    tokens: Vec<u32>,
+    view: Qwen4DeviceStateView,
+    _storage: DeviceBuffer,
+}
+
+fn boundary_bytes(view: &Qwen4DeviceStateView) -> usize {
+    view.payload_bytes(view.pos) - 2 * view.num_qsa * view.pos * view.kv_heads * view.head_dim * 2
+}
+
+fn freeze_boundary(
+    mut view: Qwen4DeviceStateView,
+    tokens: &[u32],
+    stream: &CudaStream,
+) -> Result<PendingBoundary, String> {
+    let size = boundary_bytes(&view);
+    let (storage, ()) = checkpoint_transfer(
+        buffer(size)?,
+        |storage| {
+            let mut offset = 0;
+            let mut save = |ptr: &mut u64, bytes: usize| -> Result<(), String> {
+                if bytes == 0 {
+                    return Ok(());
+                }
+                if bytes > size - offset {
+                    return Err("Qwen4 boundary size mismatch".into());
+                }
+                let dst = storage.as_device_ptr() + offset as u64;
+                copy_device_async(dst, *ptr, bytes, stream).map_err(cuda_error)?;
+                *ptr = dst;
+                offset += bytes;
+                Ok(())
+            };
+            save(&mut view.logits_ptr, view.vocab_size * 4)?;
+            let ratio = view.indexer_compress_ratio.max(1);
+            for (ptrs, bytes) in [
+                (&mut view.linear_conv_bf16, 3 * view.conv_dim * 2),
+                (
+                    &mut view.linear_ssm_f32,
+                    view.ssm_heads * view.ssm_dim * view.ssm_dim * 4,
+                ),
+                (
+                    &mut view.qsa_indexer_block_keys_bf16,
+                    view.pos.div_ceil(ratio) * view.indexer_head_dim * 2,
+                ),
+                (
+                    &mut view.qsa_indexer_raw_tail_bf16,
+                    (view.pos % ratio) * view.indexer_head_dim * 2,
+                ),
+                (&mut view.ple_token_hist_u32, 8),
+                (&mut view.ple_conv_hist_bf16, 9 * view.conv_dim * 2),
+            ] {
+                for ptr in ptrs {
+                    save(ptr, bytes)?;
+                }
+            }
+            if let Some(d) = &mut view.drafter {
+                for ptr in d.k_ptrs.iter_mut().chain(&mut d.v_ptrs) {
+                    save(ptr, d.ring_len * d.row_bytes)?;
+                }
+            }
+            if offset != size {
+                return Err("Qwen4 incomplete boundary".into());
+            }
+            Ok(())
+        },
+        || stream.synchronize().map_err(cuda_error),
+    )?;
+    Ok(PendingBoundary {
+        tokens: tokens.to_vec(),
+        view,
+        _storage: storage,
+    })
 }
 
 /// Wires reservation, rollback, snapshots, and draft-ring persistence around
@@ -2589,6 +3005,9 @@ impl<E: Qwen4PagedEngine> BareModelEngine for Qwen4PagedLane<E> {
 }
 
 impl<E: Qwen4PagedEngine> Qwen4ServingLane for Qwen4PagedLane<E> {
+    fn bind_thread(&self) -> Result<(), String> {
+        self.inner.bind_thread()
+    }
     fn with_checkpoint(&mut self, session: &LaneCheckpoint, op: &mut LaneOperation<'_>) -> StoreResult<()> {
         self.inner
             .engine
@@ -2596,6 +3015,13 @@ impl<E: Qwen4PagedEngine> Qwen4ServingLane for Qwen4PagedLane<E> {
             .set_current()
             .map_err(cuda_error)
             .map_err(StoreError::Source)?;
+        let op = match op {
+            LaneOperation::V2(op) => op,
+            LaneOperation::Boundary(visit) => {
+                visit(self);
+                return Ok(());
+            }
+        };
         let ring = self.ring_view();
         let mut pool = self
             .pool
@@ -2669,6 +3095,87 @@ impl<E: Qwen4PagedEngine> Qwen4ServingLane for Qwen4PagedLane<E> {
                 .publish_restored_prefix(&prompt[..hit.tokens])?;
         }
         Ok(restored)
+    }
+
+    fn stage_boundary(
+        &self,
+        cache: &Mutex<Qwen4PrefixCache>,
+        tokens: &[u32],
+    ) -> Result<Option<PendingBoundary>, String> {
+        let view = self.state.view(tokens.len(), self.ring_view());
+        {
+            let cache = cache.lock().map_err(|_| "prefix cache unavailable")?;
+            if cache.ssd_tier().is_none()
+                && view.payload_bytes(view.pos) + std::mem::size_of_val(tokens) > cache.capacity_bytes()
+            {
+                return Err("snapshot exceeds L1 budget".into());
+            }
+            if !cache.has_headroom(boundary_bytes(&view)) {
+                return Err("insufficient boundary headroom".into());
+            }
+        }
+        freeze_boundary(view, tokens, self.inner.engine.stream()).map(Some)
+    }
+
+    fn persist_boundary(
+        &self,
+        cache: &Mutex<Qwen4PrefixCache>,
+        boundary: PendingBoundary,
+        adapter: crate::lora::AdapterFingerprint,
+        name: Option<&str>,
+    ) -> Result<bool, String> {
+        let PendingBoundary {
+            tokens,
+            view,
+            _storage,
+        } = boundary;
+        let gate = self
+            .pool
+            .lock()
+            .map_err(|_| "KV pool unavailable")?
+            .capture
+            .clone();
+        let _capture = gate.lock().map_err(|_| "boundary capture unavailable")?;
+        let stream = self.inner.engine.stream();
+        let meta = {
+            let mut cache = cache.lock().map_err(|_| "prefix cache unavailable")?;
+            cache.set_active_adapter(adapter, name);
+            // The legacy SSD tier owns its enqueue buffers and adapter selection.
+            // HTTP serving uses the separate V2 store and takes the unlocked path.
+            if cache.ssd_tier().is_some() {
+                let pool = self.pool.lock().map_err(|_| "KV pool unavailable")?;
+                return self
+                    .state
+                    .store_view(&pool, self.slot, stream, &mut cache, &tokens, view);
+            }
+            prepare_snapshot(&mut cache, &view)?;
+            cache.metadata().clone()
+        };
+        // No other worker can trim or rewrite this slot until we return.
+        // VMM growth preserves base addresses and assigned physical pages.
+        let (pages, page_size, kv) = {
+            let pool = self.pool.lock().map_err(|_| "KV pool unavailable")?;
+            let n = view.pos.div_ceil(pool.page_size);
+            let pages = pool
+                .lane_pages(self.slot)
+                .and_then(|p| p.get(..n))
+                .ok_or("lost boundary pages")?;
+            let kv = (0..view.num_qsa)
+                .map(|i| pool.layer_kv_ptrs(i).ok_or("missing KV layer"))
+                .collect::<Result<Vec<_>, _>>()?;
+            (pages.to_vec(), pool.page_size, kv)
+        };
+        let snapshot =
+            Qwen4Snapshot::capture_paged_on_stream(&view, &tokens, &meta, stream, |layer, value| {
+                let (k, v) = kv[layer];
+                let base = if value { v } else { k };
+                checkpoint_page_runs(&pages, view.pos, page_size)
+                    .map(move |(physical, logical, bytes)| (base + physical as u64, logical, bytes))
+            })?;
+        let mut cache = cache.lock().map_err(|_| "prefix cache unavailable")?;
+        cache.set_active_adapter(adapter, name);
+        cache.put(snapshot)?;
+        Ok(false)
     }
 
     fn store_turn(&mut self, cache: &mut Qwen4PrefixCache, tokens: &[u32]) -> Result<bool, String> {
@@ -2759,6 +3266,38 @@ mod tests {
             tap_layer_ids: vec![1],
             tap_mode: 0,
         }
+    }
+
+    #[test]
+    fn boundary_excludes_append_only_kv_but_keeps_indexer_tail_and_ring() {
+        let mut view = Qwen4DeviceStateView {
+            pos: 100_003,
+            num_qsa: 1,
+            kv_heads: 2,
+            head_dim: 256,
+            indexer_head_dim: 128,
+            indexer_compress_ratio: 4,
+            vocab_size: 10,
+            qsa_indexer_block_keys_bf16: vec![0],
+            qsa_indexer_raw_tail_bf16: vec![0],
+            drafter: Some(Qwen4DrafterStateView {
+                ring_len: 32,
+                row_bytes: 16,
+                k_ptrs: vec![0],
+                v_ptrs: vec![0],
+            }),
+            ..Default::default()
+        };
+        assert_eq!(boundary_bytes(&view), 40 + (25_001 + 3) * 256 + 1024);
+        assert_eq!(
+            view.payload_bytes(view.pos) - boundary_bytes(&view),
+            2048 * view.pos
+        );
+        view.pos = 4;
+        let mut cache = Qwen4PrefixCache::new(100, cache_metadata(), None).unwrap();
+        assert!(prepare_snapshot(&mut cache, &view)
+            .unwrap_err()
+            .contains("budget"));
     }
 
     #[test]
@@ -2892,6 +3431,44 @@ mod tests {
         let result = uploads.run((), || Ok(()), || Err("upload stream failed".into()));
         assert!(result.is_err());
         assert!(uploads.check_idle().is_err(), "lane could reuse unrestored state");
+    }
+
+    #[test]
+    #[ignore = "requires GB10 and /tmp/qwen4-synth"]
+    fn qwen4_deferred_boundary_matches_immediate_after_lane_advances() {
+        let device = bare_cuda::CudaDevice::get(0).unwrap();
+        let _ctx = bare_cuda::CudaContext::primary(&device).unwrap();
+        let stream = CudaStream::new_non_blocking().unwrap();
+        let cfg = Qwen4Config::from_dir(Path::new("/tmp/qwen4-synth")).unwrap();
+        let mut pool = Qwen4PagedKvPool::new(cfg.full_attention_layers().len(), 4, 64, 2, 192).unwrap();
+        pool.reserve(0, 64, &stream).unwrap();
+        pool.reserve(1, 64, &stream).unwrap();
+        pool.reserve(0, 65, &stream).unwrap();
+        let mut state = Qwen4LaneState::new(&cfg, 192).unwrap();
+        state.reset(&stream).unwrap();
+        let ring = buffer(1024).unwrap();
+        bare_cuda::copy_to_device_sync(ring.as_device_ptr(), &[7; 1024]).unwrap();
+        let view = state.view(
+            65,
+            Some(Qwen4DrafterStateView {
+                ring_len: 32,
+                row_bytes: 16,
+                k_ptrs: vec![ring.as_device_ptr()],
+                v_ptrs: vec![ring.as_device_ptr() + 512],
+            }),
+        );
+        let meta = cache_metadata();
+        let tokens: Vec<_> = (0..65).collect();
+        let before = pool.capture_paged(0, &stream, &view, &tokens, &meta).unwrap();
+        let pending = freeze_boundary(view, &tokens, &stream).unwrap();
+        pool.reserve(0, 130, &stream).unwrap();
+        bare_cuda::copy_to_device_sync(ring.as_device_ptr(), &[9; 1024]).unwrap();
+        bare_cuda::copy_to_device_sync(state.logits.as_device_ptr(), &[1; 4]).unwrap();
+        let after = pool
+            .capture_paged(0, &stream, &pending.view, &tokens, &meta)
+            .unwrap();
+        assert_eq!(snapshot_bytes(&before), snapshot_bytes(&after));
+        assert_eq!(before.drafter_payload, after.drafter_payload);
     }
 
     #[test]
@@ -3070,8 +3647,12 @@ mod tests {
             self.pos = 0;
             Ok(())
         }
-        fn prefix_reuse_len(&self, _: &[u32]) -> usize {
-            0
+        fn prefix_reuse_len(&self, prompt: &[u32]) -> usize {
+            if self.pos < prompt.len() {
+                self.pos
+            } else {
+                0
+            }
         }
         fn prefill(&mut self, tokens: &[u32]) -> Result<u32, String> {
             self.pos += tokens.len();
@@ -3201,6 +3782,13 @@ mod tests {
             session: &LaneCheckpoint,
             op: &mut LaneOperation<'_>,
         ) -> StoreResult<()> {
+            let op = match op {
+                LaneOperation::V2(op) => op,
+                LaneOperation::Boundary(visit) => {
+                    visit(self);
+                    return Ok(());
+                }
+            };
             let mut source = crate::qwen4_v2::tests::cpu_adapter(session);
             op(&mut source)
         }
@@ -3288,7 +3876,7 @@ mod tests {
             on_event: &mut |_| true,
         }]).unwrap().pop().unwrap().unwrap();
         assert!(result.ssd_spilled);
-        let session = backend.sessions[0].as_ref().unwrap();
+        let session = backend.lanes[0].get_mut().unwrap().session.as_ref().unwrap();
         let tokens = session.tokens.clone();
         let sampler = session.sampler.clone();
         assert!(tokens.len() >= 64 && sampler.is_some());
@@ -3296,22 +3884,44 @@ mod tests {
         assert_eq!(backend.list_checkpoints().unwrap()[0].ckpt_id, saved.ckpt_id.0);
         let verified = backend.verify_checkpoint(V2Selector::Tag("snap")).unwrap();
         assert_eq!(verified.verified_pages, tokens.len() / 64);
-        backend.sessions[0].as_mut().unwrap().clear();
-        backend.lanes[0].start().unwrap();
+        backend.lanes[0]
+            .get_mut()
+            .unwrap()
+            .session
+            .as_mut()
+            .unwrap()
+            .clear();
+        backend.lanes[0].get_mut().unwrap().lane.start().unwrap();
         let restored = backend
             .restore_checkpoint(V2Selector::Id(saved.ckpt_id), tier, false)
             .unwrap();
         assert_eq!(restored.committed_tokens, tokens);
-        assert_eq!(backend.lanes[0].pos(), tokens.len());
-        assert_eq!(backend.sessions[0].as_ref().unwrap().sampler, sampler);
-        assert_eq!(backend.lanes[1].pos(), 0);
-        backend.sessions[0].as_mut().unwrap().identity.adapter_fp = [9; 16];
+        assert_eq!(backend.lanes[0].get_mut().unwrap().lane.pos(), tokens.len());
+        assert_eq!(
+            backend.lanes[0]
+                .get_mut()
+                .unwrap()
+                .session
+                .as_ref()
+                .unwrap()
+                .sampler,
+            sampler
+        );
+        assert_eq!(backend.lanes[1].get_mut().unwrap().lane.pos(), 0);
+        backend.lanes[0]
+            .get_mut()
+            .unwrap()
+            .session
+            .as_mut()
+            .unwrap()
+            .identity
+            .adapter_fp = [9; 16];
         let context = backend
             .restore_checkpoint(V2Selector::Tag("snap"), GuaranteeTier::KvRestore, true)
             .unwrap();
         assert_eq!(context.achieved_tier, GuaranteeTier::ContextOnly);
         assert_eq!(context.restored_tokens, 0);
-        assert_eq!(backend.lanes[0].pos(), tokens.len());
+        assert_eq!(backend.lanes[0].get_mut().unwrap().lane.pos(), tokens.len());
         backend.unpin_checkpoint(saved.ckpt_id).unwrap();
         assert!(backend.list_checkpoints().unwrap().is_empty());
     }
@@ -3432,6 +4042,271 @@ mod tests {
         assert_eq!(stats.accepted_per_round, Some(2.0));
         assert_eq!(stats.positions.rate(1), Some(1.0));
         assert_eq!(stats.positions.rate(2), Some(0.0));
+    }
+
+    #[test]
+    fn qwen4_checkpoint_cancel_tracks_only_committed_tokens_and_drops_sampler() {
+        let dir = Scratch::new();
+        let store = Mutex::new(V2Store::open(dir.0.join("ssd")).unwrap());
+        let mut session = LaneCheckpoint {
+            identity: crate::qwen4_v2::tests::identity(),
+            tokens: vec![],
+            sampler: None,
+            resume: false,
+        };
+        let mut lane = SpecScriptLane {
+            pos: 0,
+            rows: 0,
+            logits: vec![],
+        };
+        let mut resident = Resident::default();
+        let request = Qwen4ServeRequest {
+            id: "cancel",
+            messages_json: "[]",
+            tools_json: None,
+            tool_choice: None,
+            effort: "off",
+            schema: None,
+            max_new_tokens: 4,
+            sampling: SamplingParams::default(),
+            draft_steps: 0,
+            suffix_lookup: false,
+            requested_adapter: None,
+        };
+        let mut plan = PromptPlan {
+            tokens: vec![1, 2, 3],
+            boundaries: vec![],
+            tools: vec![],
+            tools_required: false,
+        };
+        for cached in [0, 3] {
+            let stats = run_lane(
+                &mut lane,
+                &mut resident,
+                None,
+                Some((&store, &mut session)),
+                &plan,
+                &request,
+                None,
+                None,
+                Instant::now(),
+                None,
+                &|| false,
+                &AtomicUsize::new(0),
+                &mut |event| !matches!(event, TokenEvent::Output),
+            )
+            .unwrap();
+            assert_eq!(stats.finish_reason, "cancelled");
+            assert_eq!(stats.cached_tokens, cached);
+            assert_eq!(session.tokens, plan.tokens);
+            assert!(session.sampler.is_none());
+            assert_eq!(lane.pos(), session.tokens.len());
+            plan.tokens.push(4);
+        }
+        let pos = visit_boundary(&mut lane, Some(&session), |inner| Ok(inner.pos())).unwrap();
+        assert_eq!(pos, 4);
+    }
+
+    #[test]
+    fn qwen4_multilane_stop_reports_match_and_flushes_partial_at_eos() {
+        let dir = Scratch::new();
+        tokenizer_fixture(&dir.0);
+        let tok = Qwen4Tokenizer::from_dir(&dir.0).unwrap();
+        let request = || Qwen4ServeRequest {
+            id: "stop",
+            messages_json: r#"[{"role":"user","content":"hi"}]"#,
+            tools_json: None,
+            tool_choice: None,
+            effort: "off",
+            schema: None,
+            max_new_tokens: 32,
+            sampling: SamplingParams {
+                stop: vec!["STOP".into()],
+                ..Default::default()
+            },
+            draft_steps: 0,
+            suffix_lookup: false,
+            requested_adapter: None,
+        };
+        let n = prompt_plan(&tok, &request()).unwrap().tokens.len();
+        let mut backend = Qwen4ServingBackend::from_factory(&dir.0, 2, None, |i| {
+            let generated = tok.tokenize_segment(["okSTOPafter", "okST"][i], false)?;
+            Ok(Box::new(ScriptLane {
+                pos: 0,
+                input_len: n,
+                generated,
+                logits: vec![f32::NEG_INFINITY; 248_320],
+                previous: Default::default(),
+            }))
+        })
+        .unwrap();
+        let mut texts = [String::new(), String::new()];
+        let mut emitters: Vec<_> = texts
+            .iter_mut()
+            .map(|text| {
+                move |ev| {
+                    if let Qwen4ServingEvent::Content(delta) = ev {
+                        text.push_str(&delta);
+                    }
+                    true
+                }
+            })
+            .collect();
+        let results = backend
+            .serve_batch(
+                emitters
+                    .iter_mut()
+                    .map(|emit| Qwen4ServeJob {
+                        request: request(),
+                        on_event: emit,
+                    })
+                    .collect(),
+            )
+            .unwrap();
+        drop(emitters);
+        assert_eq!(texts, ["ok", "okST"]);
+        for (i, stats) in results.into_iter().enumerate() {
+            let stats = stats.unwrap();
+            assert_eq!(stats.finish_reason, "stop");
+            assert_eq!(stats.stop_sequence.as_deref(), (i == 0).then_some("STOP"));
+        }
+    }
+
+    #[test]
+    fn qwen4_affinity_reuses_cancelled_prefix_and_preserves_alternating_chats() {
+        let dir = Scratch::new();
+        tokenizer_fixture(&dir.0);
+        let mut backend = Qwen4ServingBackend::from_factory(&dir.0, 2, None, |_| {
+            Ok(Box::new(ScriptLane {
+                pos: 0,
+                input_len: 0,
+                generated: vec![],
+                logits: vec![f32::NEG_INFINITY; 248_320],
+                previous: Default::default(),
+            }))
+        })
+        .unwrap();
+        let request = |messages_json| Qwen4ServeRequest {
+            id: "test",
+            messages_json,
+            tools_json: None,
+            tool_choice: None,
+            effort: "off",
+            schema: None,
+            max_new_tokens: 1,
+            sampling: SamplingParams::default(),
+            draft_steps: 0,
+            suffix_lookup: false,
+            requested_adapter: None,
+        };
+        let a = r#"[{"role":"user","content":"A"}]"#;
+        let b = r#"[{"role":"user","content":"B"}]"#;
+        for (lane, msg) in [a, b].into_iter().enumerate() {
+            let plan = backend.prepare(&request(msg)).unwrap();
+            assert_eq!(backend.preferred_lane(&[1, 0], &plan, None), lane);
+            let result = backend
+                .serve_batch(vec![Qwen4ServeJob {
+                    request: request(msg),
+                    on_event: &mut |ev| !matches!(ev, Qwen4ServingEvent::OutputTokens(_)),
+                }])
+                .unwrap()
+                .pop()
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.finish_reason, "cancelled");
+            assert_eq!(backend.lanes[lane].lock().unwrap().history(), plan.tokens);
+        }
+        for (lane, msg) in [a, b].into_iter().enumerate() {
+            let mut plan = backend.prepare(&request(msg)).unwrap();
+            let n = plan.tokens.len();
+            plan.tokens.push(33);
+            assert_eq!(backend.preferred_lane(&[1, 0], &plan, None), lane);
+            let stats = backend
+                .serve_prepared(
+                    lane,
+                    Qwen4ServeJob {
+                        request: request(msg),
+                        on_event: &mut |_| true,
+                    },
+                    plan,
+                    false,
+                    &|| false,
+                )
+                .unwrap();
+            assert_eq!(stats.cached_tokens, n);
+            assert_eq!(backend.lanes[lane].lock().unwrap().history().len(), n + 1);
+        }
+    }
+
+    #[test]
+    fn qwen4_count_and_generation_share_selected_tools_and_effort() {
+        let dir = Scratch::new();
+        tokenizer_fixture(&dir.0);
+        let backend = Qwen4ServingBackend::from_factory(&dir.0, 1, None, |_| {
+            Ok(Box::new(SpecScriptLane {
+                pos: 0,
+                rows: 0,
+                logits: vec![],
+            }))
+        })
+        .unwrap();
+        let tools = r#"[{"type":"function","function":{"name":"first","parameters":{}}},{"type":"function","function":{"name":"other","parameters":{}}}]"#;
+        let mut counts = Vec::new();
+        for choice in [
+            serde_json::json!("none"),
+            serde_json::json!("auto"),
+            serde_json::json!("required"),
+            serde_json::json!({"function":{"name":"other"}}),
+        ] {
+            let req = Qwen4ServeRequest {
+                id: "test",
+                messages_json: r#"[{"role":"user","content":"hi"}]"#,
+                tools_json: Some(tools),
+                tool_choice: Some(&choice),
+                effort: "high",
+                schema: None,
+                max_new_tokens: 1,
+                sampling: SamplingParams::default(),
+                draft_steps: 0,
+                suffix_lookup: false,
+                requested_adapter: None,
+            };
+            let plan = backend.prepare(&req).unwrap();
+            let count = backend.count_tokens(&req).unwrap();
+            assert_eq!(count, plan.tokens.len());
+            assert!(count > *plan.boundaries.last().unwrap());
+            assert_eq!(plan.tools_required, choice == "required" || choice.is_object());
+            assert_eq!(
+                allows_call(Some(&choice), &plan.tools, "first"),
+                choice == "auto" || choice == "required"
+            );
+            assert!(backend
+                .tokenizer
+                .decode(&plan.tokens)
+                .unwrap()
+                .contains("effort is set to high"));
+            counts.push(count);
+        }
+        assert!(counts[0] < counts[3] && counts[3] < counts[1]);
+        assert_eq!(counts[1], counts[2]);
+    }
+
+    #[test]
+    fn qwen4_multi_stop_mid_delta_and_reasoning_isolation() {
+        let mut out = Vec::new();
+        let mut send = |ev| {
+            out.push(ev);
+            true
+        };
+        let mut state = ContentStops::default();
+        let stops = ["🛑end".to_owned()];
+        assert!(state.emit(Qwen4ServingEvent::Reasoning("🛑end".into()), &stops, &mut send));
+        assert!(state.emit(Qwen4ServingEvent::Content("ok🛑e".into()), &stops, &mut send));
+        assert!(!state.emit(Qwen4ServingEvent::Content("ndafter".into()), &stops, &mut send));
+        assert_eq!(state.matched.as_deref(), Some("🛑end"));
+        assert!(
+            matches!(&out[..], [Qwen4ServingEvent::Reasoning(_), Qwen4ServingEvent::Content(s)] if s == "ok")
+        );
     }
 
     #[test]
@@ -3804,6 +4679,8 @@ mod tests {
             let mut ids = Vec::new();
             let stats = run_lane(
                 solo.as_mut(),
+                &mut Resident::default(),
+                None,
                 None,
                 &plan,
                 &request,

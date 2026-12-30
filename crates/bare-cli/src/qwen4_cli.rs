@@ -13,7 +13,8 @@ use std::time::Instant;
 use bare_model::engine::QWEN4_MAX_PREFILL_B;
 use bare_model::prefix_cache::ssd_cache::SsdCacheConfig;
 use bare_model::qwen4_batch::{
-    Qwen4ServeJob, Qwen4ServeRequest, Qwen4ServingBackend, Qwen4ServingEvent, Qwen4ServingStats,
+    dispatch_qwen4, prompt_plan, PromptPlan, Qwen4ServeJob, Qwen4ServeRequest, Qwen4ServingBackend,
+    Qwen4ServingEvent, Qwen4ServingStats,
 };
 use bare_model::qwen4_config::{drafter_dir_for, MULTIMODAL_REJECT_MESSAGE};
 use bare_model::qwen4_engine::{
@@ -1436,33 +1437,128 @@ fn cache_metadata(rt: &Qwen4Runtime) -> Result<Qwen4CacheMetadata, String> {
     })
 }
 
-fn parse_wire_messages_and_tools(
+fn validate_qwen4_choice(params: &GenerateParams) -> Result<(), String> {
+    if params.prompt_ids.is_some() {
+        return Err("token-ID completion prompts are unavailable on this backend".into());
+    }
+    let Some(choice) = &params.tool_choice else {
+        return Ok(());
+    };
+    let tools = params.tools.as_deref().unwrap_or_default();
+    if choice == "auto" || choice == "none" {
+        return Ok(());
+    }
+    if choice == "required" {
+        if tools.is_empty() {
+            return Err("required tool_choice needs tools".into());
+        }
+    } else {
+        let name = choice["function"]["name"]
+            .as_str()
+            .ok_or("missing chosen tool name")?;
+        if !tools.iter().any(|tool| tool["function"]["name"] == name) {
+            return Err("tool_choice names an undeclared tool".into());
+        }
+    }
+    if !params.is_chat || !matches!(params.response_format, ResponseFormat::Text) {
+        return Err("Qwen4 cannot enforce tool_choice outside text chat generation".into());
+    }
+    Ok(())
+}
+
+struct ChatRequest {
+    messages: String,
+    tools: Option<String>,
+}
+
+impl ChatRequest {
+    fn new(params: &GenerateParams, wire: Option<&WireChat>) -> Self {
+        Self {
+            messages: qwen4_messages_json(params, wire),
+            tools: wire.and_then(|w| w.tools_json.clone()).or_else(|| {
+                params
+                    .tools
+                    .as_ref()
+                    .map(|t| serde_json::to_string(t).expect("JSON tools"))
+            }),
+        }
+    }
+
+    fn request<'a>(&'a self, params: &'a GenerateParams) -> Qwen4ServeRequest<'a> {
+        Qwen4ServeRequest {
+            id: "count",
+            messages_json: &self.messages,
+            tools_json: self.tools.as_deref(),
+            tool_choice: params.tool_choice.as_ref(),
+            effort: params.qwen4_reasoning_effort(),
+            schema: None,
+            max_new_tokens: params.max_tokens.max(1),
+            sampling: crate::sampling_params(params),
+            draft_steps: 0,
+            suffix_lookup: true,
+            requested_adapter: None,
+        }
+    }
+}
+
+fn single_prompt(
+    text: &Qwen4Text,
     params: &GenerateParams,
     wire: Option<&WireChat>,
-) -> Result<(Vec<ChatValue>, Option<Vec<ChatValue>>), String> {
-    let messages: Vec<ChatValue> = if let Some(w) = wire {
-        serde_json::from_str(&w.messages_json).map_err(|e| e.to_string())?
-    } else {
-        let messages = serde_json::to_string(&params.messages).map_err(|e| e.to_string())?;
-        serde_json::from_str(&messages).map_err(|e| e.to_string())?
-    };
-    let tools: Option<Vec<ChatValue>> = if let Some(w) = wire {
-        w.tools_json
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(|e| e.to_string())?
-    } else {
-        params
-            .tools
-            .as_ref()
-            .map(|tools| {
-                let tools = serde_json::to_string(tools).map_err(|e| e.to_string())?;
-                serde_json::from_str(&tools).map_err(|e| e.to_string())
-            })
-            .transpose()?
-    };
-    Ok((messages, tools.filter(|t| !t.is_empty())))
+) -> Result<(Vec<u32>, Vec<Value>, bool), String> {
+    validate_qwen4_choice(params)?;
+    if let (true, Qwen4Text::Real(tok)) = (params.is_chat, text) {
+        let plan = prompt_plan(tok, &ChatRequest::new(params, wire).request(params))?;
+        return Ok((plan.tokens, plan.tools, plan.tools_required));
+    }
+    if params
+        .tool_choice
+        .as_ref()
+        .is_some_and(|c| c == "required" || c.is_object())
+    {
+        return Err("Qwen4 cannot enforce tool_choice without a chat tokenizer".into());
+    }
+    Ok((text.encode(&params.prompt)?, Vec::new(), false))
+}
+
+#[derive(Default)]
+struct VisibleStops {
+    pending: crate::qwen35_cli::StopText,
+    matched: Option<String>,
+}
+
+impl VisibleStops {
+    fn emit(
+        &mut self,
+        event: StreamEvent,
+        stops: &[String],
+        send: &mut dyn FnMut(StreamEvent) -> bool,
+    ) -> bool {
+        if self.matched.is_some() {
+            return false;
+        }
+        let StreamEvent::Content(text) = event else {
+            return send(event);
+        };
+        let (safe, matched) = self.pending.push(text, stops);
+        if !safe.is_empty() && !send(StreamEvent::Content(safe)) {
+            return false;
+        }
+        self.matched = matched.map(str::to_owned);
+        self.matched.is_none()
+    }
+
+    fn finish(self, stats: &mut GenerateStats, send: &mut dyn FnMut(StreamEvent) -> bool) {
+        if let Some(stop) = self.matched {
+            stats.stop_sequence = Some(stop);
+            stats.finish_reason = "stop".into();
+        } else if stats.finish_reason != "cancelled"
+            && !self.pending.0.is_empty()
+            && !send(StreamEvent::Content(self.pending.0))
+        {
+            stats.finish_reason = "cancelled".into();
+        }
+    }
 }
 
 use bare_model::prefix_cache::ssd_cache::{
@@ -2016,22 +2112,43 @@ pub struct Qwen4ServeBackend {
     text: Qwen4Text,
     model_id: String,
     lora: LoraCliConfig,
+    vocabulary: Option<TokenVocabulary>,
     pending_checkpoint: bool,
     tap: Tap,
 }
 
-fn parse_qwen4_l1_cache_bytes(val: Option<&str>) -> usize {
-    const DEFAULT_L1_BYTES: usize = 512 * 1024 * 1024;
+fn single_cache(
+    guard: &MemoryGuard,
+    host: &HostMemInfo,
+    meta: Qwen4CacheMetadata,
+    override_gb: Option<&str>,
+) -> Result<Qwen4PrefixCache, String> {
+    let cache = Qwen4PrefixCache::for_paged_serving(
+        guard,
+        host,
+        DEFAULT_PREFIX_CACHE_RAM_PERCENT,
+        meta.clone(),
+        None,
+    )?;
+    let cap = parse_qwen4_l1_cache_bytes(override_gb, cache.capacity_bytes());
+    if cap < cache.capacity_bytes() {
+        Qwen4PrefixCache::new(cap, meta, None)
+    } else {
+        Ok(cache)
+    }
+}
+
+fn parse_qwen4_l1_cache_bytes(val: Option<&str>, default_bytes: usize) -> usize {
     const MIN_L1_BYTES: usize = 64 * 1024 * 1024;
     let Some(raw) = val.map(str::trim).filter(|s| !s.is_empty()) else {
-        return DEFAULT_L1_BYTES;
+        return default_bytes;
     };
     match raw.parse::<f64>() {
         Ok(gib) if gib.is_finite() && gib > 0.0 => {
             let bytes = (gib * (1024.0 * 1024.0 * 1024.0)).round() as usize;
             bytes.max(MIN_L1_BYTES)
         }
-        _ => DEFAULT_L1_BYTES,
+        _ => default_bytes,
     }
 }
 
@@ -2113,6 +2230,13 @@ fn prefill_dflash2_chunk(
     Ok(())
 }
 
+fn load_once<T>(slot: &mut Option<T>, load: impl FnOnce() -> Result<T, String>) -> Result<&T, String> {
+    if slot.is_none() {
+        *slot = Some(load()?);
+    }
+    Ok(slot.as_ref().unwrap())
+}
+
 impl Qwen4ServeBackend {
     pub fn load(
         model_dir: &Path,
@@ -2144,10 +2268,13 @@ impl Qwen4ServeBackend {
         let text = Qwen4Text::from_dir(model_dir, rt.cfg.vocab_size)?;
         let meta = cache_metadata(&rt)?;
         let v2 = SingleStore::open(&rt, &meta)?;
-        let l1_bytes = parse_qwen4_l1_cache_bytes(
+        let host = HostMemInfo::read_proc_meminfo().map_err(|e| e.to_string())?;
+        let mut cache = single_cache(
+            &rt.guard,
+            &host,
+            meta,
             std::env::var("BARE_QWEN4_L1_CACHE_GB").ok().as_deref(),
-        );
-        let mut cache = Qwen4PrefixCache::new(l1_bytes, meta, None)?;
+        )?;
         cache.set_active_adapter(rt.lora_fp, lora.default_name());
         Ok(Self {
             v2,
@@ -2156,6 +2283,7 @@ impl Qwen4ServeBackend {
             text,
             model_id,
             lora,
+            vocabulary: None,
             pending_checkpoint: false,
             tap: Tap::default(),
         })
@@ -2177,14 +2305,29 @@ impl Qwen4ServeBackend {
         if rt.engine.pos() == 0 {
             return false;
         }
-        let est_snap_bytes = 66 * 1024 * 1024 + rt.engine.pos() * 21_120;
         let cache = self.cache.get_mut().unwrap();
-        if est_snap_bytes <= cache.capacity_bytes() {
-            // Snapshot the loaded weights' identity even if the files have since changed.
-            let meta = cache.metadata().clone();
-            if let Ok(snap) = rt.engine.capture_snapshot(rt.drafter.as_ref(), meta) {
-                let _ = cache.put(snap);
-            }
+        let mut capture = || {
+            let view = rt.engine.state_view(rt.drafter.as_ref())?;
+            bare_model::qwen4_batch::prepare_snapshot(cache, &view)?;
+            // Explicit GiB caps use a fixed-size cache. Enforce the live host
+            // floor here too, including memory outside --max-mem-gb.
+            let host = HostMemInfo::read_proc_meminfo().map_err(|e| e.to_string())?;
+            let (_, total, reserve) = rt.guard.resolve_profile_and_limits(&host);
+            let floor = reserve.saturating_add(host.mem_total_bytes.saturating_sub(total));
+            rt.guard
+                .check_headroom_from_info(
+                    &host,
+                    floor,
+                    bare_model::qwen4_batch::snapshot_peak_bytes(&view) as u64,
+                )
+                .map_err(|e| e.to_string())?;
+            let snap = rt
+                .engine
+                .capture_snapshot(rt.drafter.as_ref(), cache.metadata().clone())?;
+            cache.put(snap)
+        };
+        if let Err(error) = capture() {
+            eprintln!("Qwen4 L1 snapshot skipped: {error}");
         }
         self.v2.as_mut().is_some_and(|v2| {
             v2.spill(&mut rt).unwrap_or_else(|e| {
@@ -2220,24 +2363,7 @@ impl Qwen4ServeBackend {
                 cache.set_active_adapter(fp, tag);
             })?;
         }
-        let prompt = if params.is_chat {
-            if let Qwen4Text::Real(tokenizer) = &self.text {
-                let (messages, tools) = parse_wire_messages_and_tools(params, wire)?;
-                Qwen4ChatEncoder::new(tokenizer).render_tokens(
-                    &messages,
-                    tools.as_deref(),
-                    ChatOptions {
-                        add_generation_prompt: true,
-                        reasoning_effort: Some(effort),
-                        ..ChatOptions::default()
-                    },
-                )?
-            } else {
-                self.text.encode(&params.prompt)?
-            }
-        } else {
-            self.text.encode(&params.prompt)?
-        };
+        let (prompt, tools, required) = single_prompt(&self.text, params, wire)?;
         if prompt.is_empty() {
             return Err(String::from("empty Qwen4 prompt"));
         }
@@ -2338,14 +2464,8 @@ impl Qwen4ServeBackend {
             return Ok(stats);
         }
 
-        let sampling = SamplingParams {
-            stop: Vec::new(),
-            ..crate::sampling_params(params)
-        };
-        // The parser only borrows the declarations for this generation; avoid
-        // cloning the complete tool list for every request.
-        let tools = params.tools.as_deref().unwrap_or_default();
-        let mut parser = Qwen4StreamParser::new(tools, serve_tool_call_prefix(), effort != "off");
+        let sampling = crate::sampling_params(params);
+        let mut parser = Qwen4StreamParser::new(&tools, serve_tool_call_prefix(), effort != "off");
         let mut hold = Utf8Hold::default();
         let mut reasoning = Qwen4ReasoningCounter::new(effort != "off");
         let decode = |ids: &[u32]| self.text.decode(ids).ok();
@@ -2353,16 +2473,34 @@ impl Qwen4ServeBackend {
             Some(_) => Tracer::new(&self.tap, decode),
             None => Tracer::plain(&self.tap, decode),
         };
-        let on_event: &mut dyn FnMut(StreamEvent) -> bool = &mut |ev| {
+        let mut stops = VisibleStops::default();
+        let mut invalid_call = None;
+        let mut saw_call = false;
+        let mut send = |ev| {
+            if let StreamEvent::ToolCall { ref name, .. } = ev {
+                saw_call = true;
+                if !bare_model::qwen4_batch::allows_call(params.tool_choice.as_ref(), &tools, name) {
+                    invalid_call = Some(format!("Qwen4 tool_choice disallows {name}"));
+                    return false;
+                }
+            }
             tracer.observe(&ev);
             on_event(ev)
         };
+        let on_event: &mut dyn FnMut(StreamEvent) -> bool =
+            &mut |ev| stops.emit(ev, &sampling.stop, &mut send);
         let schema = match &params.response_format {
             ResponseFormat::Text => None,
             ResponseFormat::JsonObject => Some(Schema::object()),
             ResponseFormat::JsonSchema(v) => Some(Schema::compile(v)?),
         };
-        let vocabulary = if schema.is_some() { Some(TokenVocabulary::from_dir(&rt.model_dir)?) } else { None };
+        let vocabulary = if schema.is_some() {
+            Some(load_once(&mut self.vocabulary, || {
+                TokenVocabulary::from_dir(&rt.model_dir)
+            })?)
+        } else {
+            None
+        };
         let mut out_ids = Vec::new();
         let mut first: Option<Instant> = None;
         let max_new = params
@@ -2421,7 +2559,7 @@ impl Qwen4ServeBackend {
                         &mut first,
                     )
                 };
-                if let (Some(schema), Some(vocab)) = (schema.as_ref(), vocabulary.as_ref()) {
+                if let (Some(schema), Some(vocab)) = (schema.as_ref(), vocabulary) {
                     let mut sampler = StructuredSampler::for_qwen4(schema, vocab, effort, sampling.seed)?;
                     let mut out = generate_dflash2_structured_stream(
                         engine, draft, &prompt, spec_opts, &sampling, &mut sampler,
@@ -2480,7 +2618,7 @@ impl Qwen4ServeBackend {
                     stats.accepted_per_round = out.accepted_per_round();
                     out.generation
                 }
-            } else if let (Some(schema), Some(vocab)) = (schema.as_ref(), vocabulary.as_ref()) {
+            } else if let (Some(schema), Some(vocab)) = (schema.as_ref(), vocabulary) {
                 let final_start = final_prefill_chunk_start(prompt.len(), reuse);
                 let (cancelled, pre_chunk_ms) = stream_prefill_chunks(
                     &prompt,
@@ -2599,7 +2737,17 @@ impl Qwen4ServeBackend {
                 }
             }
         }
-        tracer.finish(on_event);
+        stops.finish(&mut stats, &mut send);
+        tracer.finish(&mut send);
+        if let Some(error) = invalid_call {
+            return Err(error);
+        }
+        if saw_call && stats.finish_reason != "cancelled" {
+            stats.finish_reason = "tool_calls".into();
+        }
+        if required && !matches!(stats.finish_reason.as_str(), "tool_calls" | "cancelled") {
+            return Err("Qwen4 finished without the requested tool call".into());
+        }
         if let Some(t_first) = first {
             stats
                 .ttft_ms
@@ -2705,6 +2853,22 @@ impl InferenceBackend for Qwen4ServeBackend {
         Some(MULTIMODAL_REJECT_MESSAGE)
     }
 
+    fn request_validator(&self) -> bare_server::RequestValidator {
+        let has_chat = matches!(self.text, Qwen4Text::Real(_));
+        Arc::new(move |params| {
+            validate_qwen4_choice(params)?;
+            if !has_chat
+                && params
+                    .tool_choice
+                    .as_ref()
+                    .is_some_and(|c| c == "required" || c.is_object())
+            {
+                return Err("Qwen4 cannot enforce tool_choice without a chat tokenizer".into());
+            }
+            Ok(())
+        })
+    }
+
     fn uses_ordered_chat(&self) -> bool {
         true
     }
@@ -2714,18 +2878,7 @@ impl InferenceBackend for Qwen4ServeBackend {
         params: &GenerateParams,
         wire: Option<&WireChat>,
     ) -> Result<usize, String> {
-        if params.is_chat {
-            if let Qwen4Text::Real(tokenizer) = &self.text {
-                let (messages, tools) = parse_wire_messages_and_tools(params, wire)?;
-                Ok(Qwen4ChatEncoder::new(tokenizer)
-                    .render_tokens(&messages, tools.as_deref(), ChatOptions::default())?
-                    .len())
-            } else {
-                Ok(params.prompt.len())
-            }
-        } else {
-            Ok(self.text.encode(&params.prompt)?.len())
-        }
+        Ok(single_prompt(&self.text, params, wire)?.0.len())
     }
 
     fn count_tokens(&mut self, params: &GenerateParams) -> Result<usize, String> {
@@ -2886,7 +3039,7 @@ fn qwen4_stats(stats: Qwen4ServingStats) -> GenerateStats {
         ssd_restored: stats.ssd_restored,
         completion_tokens: stats.completion_tokens,
         finish_reason: stats.finish_reason.to_owned(),
-        stop_sequence: None,
+        stop_sequence: stats.stop_sequence,
         ttft_ms: stats.ttft_ms,
         decode_tok_s: stats.decode_tok_s,
         accept_rate_pct: stats.accept_rate_pct,
@@ -2978,12 +3131,11 @@ impl Qwen4MultiLaneServeBackend {
             tap_mode: 0,
         };
         let dir = config.as_ref().map(|cfg| cfg.dir.clone());
+        let id = identity(&meta, opts, drafter_dir.as_deref(), [0; 16])?;
         let v2 = config
-            .map(|cfg| -> Result<_, String> {
-                let id = identity(&meta, opts, drafter_dir.as_deref(), [0; 16])?;
-                Ok((V2Store::open_with_config(cfg).map_err(|e| e.to_string())?, id))
-            })
-            .transpose()?;
+            .map(V2Store::open_with_config)
+            .transpose()
+            .map_err(|e| e.to_string())?;
         let host = HostMemInfo::read_proc_meminfo().map_err(|error| error.to_string())?;
         let cache = Qwen4PrefixCache::for_paged_serving(
             &guard,
@@ -3004,7 +3156,8 @@ impl Qwen4MultiLaneServeBackend {
                 .next()
                 .ok_or_else(|| String::from("Qwen4 lane factory exhausted"))
         })?;
-        if let Some((store, id)) = v2 {
+        inner.enable_paged_boundaries(id.clone());
+        if let Some(store) = v2 {
             inner.enable_checkpoints(store, id);
         }
         Ok(Some(Self {
@@ -3046,6 +3199,10 @@ impl BatchInferenceBackend for Qwen4MultiLaneServeBackend {
         Self::heterogeneous()
     }
 
+    fn request_validator(&self) -> bare_server::RequestValidator {
+        Arc::new(|params| validate_qwen4_choice(params))
+    }
+
     fn uses_ordered_chat(&self) -> bool {
         true
     }
@@ -3071,197 +3228,142 @@ impl BatchInferenceBackend for Qwen4MultiLaneServeBackend {
     }
 
     fn run_batch(&mut self, jobs: Vec<BatchRequest>) {
-        struct OwnedRequest {
-            id: String,
-            messages_json: String,
-            tools_json: Option<String>,
-            tool_choice: Option<Value>,
-            effort: String,
-            adapter: Option<String>,
-            max_new_tokens: usize,
-            sampling: SamplingParams,
-            draft_steps: usize,
-        }
+        self.run_batch_joinable(jobs, &mut |_, _| None);
+    }
 
-        // Token counting is a cheap, single-token request; handle it up front.
-        for (job_idx, job) in jobs.iter().enumerate() {
-            if !job.count_only {
-                continue;
-            }
-            let parts = OwnedRequest {
-                id: format!("qwen4-count-{job_idx}"),
-                messages_json: qwen4_messages_json(&job.params, job.wire.as_ref()),
-                tools_json: None,
-                tool_choice: None,
-                effort: job.params.qwen4_reasoning_effort().to_owned(),
-                adapter: None,
-                max_new_tokens: 1,
-                sampling: SamplingParams::default(),
-                draft_steps: 1,
-            };
-            let request = Qwen4ServeRequest {
-                id: &parts.id,
-                messages_json: &parts.messages_json,
-                tools_json: parts.tools_json.as_deref(),
-                tool_choice: parts.tool_choice.as_ref(),
-                effort: &parts.effort,
-                schema: None,
-                max_new_tokens: parts.max_new_tokens,
-                sampling: parts.sampling.clone(),
-                draft_steps: parts.draft_steps,
-                suffix_lookup: false,
-                requested_adapter: None,
-            };
-            let counted = self.inner.count_tokens(&request);
-            job.finish_count(counted);
-        }
-
-        // `Box` keeps each request's owned strings at a stable address while the
-        // vectors grow, so the borrowed Qwen4ServeRequest fields stay valid.
-        let tokenizer = self.inner.tokenizer();
-        let mut owned: Vec<Box<OwnedRequest>> = Vec::new();
-        let mut schemas: Vec<Box<Option<Schema>>> = Vec::new();
-        let mut emitters: Vec<Box<dyn FnMut(Qwen4ServingEvent) -> bool + Send + '_>> = Vec::new();
-        let mut indices: Vec<(usize, usize)> = Vec::new();
-        for (job_idx, job) in jobs.iter().enumerate() {
+    fn run_batch_joinable(
+        &mut self,
+        jobs: Vec<BatchRequest>,
+        next: &mut dyn FnMut(&Self, std::time::Duration) -> Option<BatchRequest>,
+    ) {
+        let this = &*self;
+        let admit = |job: BatchRequest| {
             if job.count_only {
-                continue;
+                let chat = ChatRequest::new(&job.params, job.wire.as_ref());
+                job.finish_count(this.inner.count_tokens(&chat.request(&job.params)));
+                return Vec::new();
             }
-            let request_seq = next_serve_request();
-            for choice_idx in 0..job.choices {
-                if job.is_cancelled() {
-                    job.cancel_choice(choice_idx);
-                    continue;
-                }
-                let params = job.choice_params_cow(choice_idx);
-                if !params.image_urls.is_empty() {
-                    let _ = job.finish(choice_idx, Err(MULTIMODAL_REJECT_MESSAGE.to_string()));
-                    continue;
-                }
-                let (active_lora, _) = match resolve_lora_request(
-                    &self.model_id,
-                    params.requested_model.as_deref(),
-                    &self.lora,
-                ) {
-                    Ok(resolved) => resolved,
-                    Err(e) => {
-                        let _ = job.finish(choice_idx, Err(e));
-                        continue;
-                    }
-                };
-                let schema = match qwen4_schema(&params.response_format) {
-                    Ok(schema) => schema,
-                    Err(e) => {
-                        let _ = job.finish(choice_idx, Err(e));
-                        continue;
-                    }
-                };
-                owned.push(Box::new(OwnedRequest {
-                    id: format!("qwen4-{:x}-r{request_seq}-{choice_idx}", serve_boot_nonce()),
-                    messages_json: qwen4_messages_json(&params, job.wire.as_ref()),
-                    tools_json: job
-                        .wire
-                        .as_ref()
-                        .and_then(|wire| wire.tools_json.clone())
-                        .or_else(|| {
-                            params.tools.as_ref().map(|tools| {
-                                serde_json::to_string(tools)
-                                    .expect("serializing serde_json values cannot fail")
-                            })
-                        }),
-                    tool_choice: params.tool_choice.clone(),
-                    effort: params.qwen4_reasoning_effort().to_owned(),
-                    adapter: active_lora,
-                    max_new_tokens: params.max_tokens.max(1),
-                    sampling: crate::sampling_params(&params),
-                    draft_steps: self.draft_steps,
-                }));
-                schemas.push(Box::new(schema));
-                let choice = choice_idx;
-                let tokenizer = tokenizer.clone();
-                let tap = Tap::new(self.watchers.clone());
-                let tracer = Tracer::new(&tap, move |ids: &[u32]| tokenizer.decode(ids).ok());
-                emitters.push(Box::new(move |event| {
-                    let mut send = |ev: StreamEvent| {
-                        tracer.observe(&ev);
-                        job.event(choice, ev)
-                    };
-                    let mapped = match event {
-                        Qwen4ServingEvent::Proposal(proposal) => {
-                            tap.publish(|| proposal);
-                            tracer.poll(&mut send);
-                            return true;
-                        }
-                        Qwen4ServingEvent::Token { id, in_tool } => {
-                            tracer.token(id, in_tool, &mut send);
-                            return true;
-                        }
-                        Qwen4ServingEvent::Finished => {
-                            tracer.finish(&mut send);
-                            return true;
-                        }
-                        Qwen4ServingEvent::Start { prompt_tokens, cached_tokens } => {
-                            StreamEvent::Start { prompt_tokens, cached_tokens }
-                        }
-                        Qwen4ServingEvent::OutputTokens(tokens) => StreamEvent::OutputTokens(tokens),
-                        Qwen4ServingEvent::PrefillTokens(tokens) => StreamEvent::PrefillTokens(tokens),
-                        Qwen4ServingEvent::ReasoningTokens(tokens) => StreamEvent::ReasoningTokens(tokens),
-                        Qwen4ServingEvent::Reasoning(text) => StreamEvent::Reasoning(text),
-                        Qwen4ServingEvent::Content(text) => StreamEvent::Content(text),
-                        Qwen4ServingEvent::ToolCall { index, id, name, arguments } => {
-                            StreamEvent::ToolCall { index, id, name, arguments }
-                        }
-                    };
-                    send(mapped)
-                }));
-                indices.push((job_idx, choice_idx));
-            }
-        }
-        if owned.is_empty() {
-            return;
-        }
-        let requests: Vec<Qwen4ServeRequest<'_>> = owned
-            .iter()
-            .zip(schemas.iter())
-            .map(|(parts, schema)| Qwen4ServeRequest {
-                id: &parts.id,
-                messages_json: &parts.messages_json,
-                tools_json: parts.tools_json.as_deref(),
-                tool_choice: parts.tool_choice.as_ref(),
-                effort: &parts.effort,
-                schema: schema.as_ref().as_ref(),
-                max_new_tokens: parts.max_new_tokens,
-                sampling: parts.sampling.clone(),
-                draft_steps: parts.draft_steps,
-                suffix_lookup: true,
-                requested_adapter: parts.adapter.as_deref(),
-            })
-            .collect();
-        let mut serve_jobs = Vec::with_capacity(requests.len());
-        for (request, emitter) in requests.into_iter().zip(emitters.iter_mut()) {
-            serve_jobs.push(Qwen4ServeJob { request, on_event: emitter });
-        }
-        let results = match self.inner.serve_batch_with_cancellation(
-            serve_jobs,
-            |index| jobs[indices[index].0].is_cancelled(),
-            |index, result| {
-                let (job_idx, choice_idx) = indices[index];
-                let result = result.map(qwen4_stats);
-                jobs[job_idx].finish_telemetry(choice_idx, &result);
-                result
-            },
-        ) {
-            Ok(results) => results,
-            Err(e) => {
-                for &(job_idx, choice_idx) in &indices {
-                    let _ = jobs[job_idx].finish(choice_idx, Err(e.clone()));
-                }
-                return;
-            }
+            job.defer_choices();
+            let job = Arc::new(job);
+            (0..job.choices).map(|i| (job.clone(), i)).collect()
         };
-        for ((job_idx, choice_idx), result) in indices.into_iter().zip(results) {
-            let _ = jobs[job_idx].finish(choice_idx, result);
-        }
+        dispatch_qwen4(
+            this.max_lanes,
+            jobs.into_iter().flat_map(admit).collect(),
+            |wait| next(this, wait).map(admit),
+            |(job, index), idle| {
+                if !job.dispatch_choice(index) {
+                    job.cancel_choice(index);
+                    return None;
+                }
+                let params = job.choice_params_cow(index);
+                let prepared = (|| {
+                    if !params.image_urls.is_empty() {
+                        return Err(MULTIMODAL_REJECT_MESSAGE.to_owned());
+                    }
+                    validate_qwen4_choice(&params)?;
+                    let (adapter, _) =
+                        resolve_lora_request(&this.model_id, params.requested_model.as_deref(), &this.lora)?;
+                    let chat = ChatRequest::new(&params, job.wire.as_ref());
+                    let plan = this.inner.prepare(&chat.request(&params))?;
+                    let lane = this.inner.preferred_lane(idle, &plan, adapter.as_deref());
+                    Ok((lane, (job.clone(), index, chat, plan, adapter)))
+                })();
+                match prepared {
+                    Ok(work) => Some(work),
+                    Err(error) => {
+                        job.finish(index, Err(error));
+                        None
+                    }
+                }
+            },
+            |lane, (job, index, chat, plan, adapter)| {
+                let result = this.serve_choice(lane, &job, index, chat, plan, adapter.as_deref());
+                job.finish(index, result);
+            },
+        );
+    }
+}
+
+impl Qwen4MultiLaneServeBackend {
+    fn serve_choice(
+        &self,
+        lane: usize,
+        job: &BatchRequest,
+        choice: usize,
+        chat: ChatRequest,
+        plan: PromptPlan,
+        adapter: Option<&str>,
+    ) -> Result<GenerateStats, String> {
+        let params = job.choice_params_cow(choice);
+        let schema = qwen4_schema(&params.response_format)?;
+        let id = serve_tool_call_prefix();
+        let request = Qwen4ServeRequest {
+            id: &id,
+            schema: schema.as_ref(),
+            draft_steps: self.draft_steps,
+            requested_adapter: adapter,
+            ..chat.request(&params)
+        };
+        let tokenizer = self.inner.tokenizer();
+        let tap = Tap::new(self.watchers.clone());
+        let tracer = Tracer::new(&tap, move |ids: &[u32]| tokenizer.decode(ids).ok());
+        let mut emit = move |event| {
+            let mut send = |ev: StreamEvent| {
+                tracer.observe(&ev);
+                job.event(choice, ev)
+            };
+            let mapped = match event {
+                Qwen4ServingEvent::Proposal(proposal) => {
+                    tap.publish(|| proposal);
+                    tracer.poll(&mut send);
+                    return true;
+                }
+                Qwen4ServingEvent::Token { id, in_tool } => {
+                    tracer.token(id, in_tool, &mut send);
+                    return true;
+                }
+                Qwen4ServingEvent::Finished => {
+                    tracer.finish(&mut send);
+                    return true;
+                }
+                Qwen4ServingEvent::Start {
+                    prompt_tokens,
+                    cached_tokens,
+                } => StreamEvent::Start {
+                    prompt_tokens,
+                    cached_tokens,
+                },
+                Qwen4ServingEvent::OutputTokens(tokens) => StreamEvent::OutputTokens(tokens),
+                Qwen4ServingEvent::PrefillTokens(tokens) => StreamEvent::PrefillTokens(tokens),
+                Qwen4ServingEvent::ReasoningTokens(tokens) => StreamEvent::ReasoningTokens(tokens),
+                Qwen4ServingEvent::Reasoning(text) => StreamEvent::Reasoning(text),
+                Qwen4ServingEvent::Content(text) => StreamEvent::Content(text),
+                Qwen4ServingEvent::ToolCall {
+                    index,
+                    id,
+                    name,
+                    arguments,
+                } => StreamEvent::ToolCall {
+                    index,
+                    id,
+                    name,
+                    arguments,
+                },
+            };
+            send(mapped)
+        };
+        let result = self.inner.serve_prepared(
+            lane,
+            Qwen4ServeJob {
+                request,
+                on_event: &mut emit,
+            },
+            plan,
+            true,
+            &|| job.is_cancelled(),
+        )?;
+        Ok(qwen4_stats(result))
     }
 }
 
@@ -4096,12 +4198,116 @@ mod tests {
     fn qwen4_l1_cache_bytes_parses_env_override_and_defaults() {
         const MIB: usize = 1024 * 1024;
         const GIB: usize = 1024 * MIB;
-        assert_eq!(parse_qwen4_l1_cache_bytes(None), 512 * MIB);
-        assert_eq!(parse_qwen4_l1_cache_bytes(Some("8")), 8 * GIB);
-        assert_eq!(parse_qwen4_l1_cache_bytes(Some("0.5")), 512 * MIB);
-        assert_eq!(parse_qwen4_l1_cache_bytes(Some("0.01")), 64 * MIB);
-        assert_eq!(parse_qwen4_l1_cache_bytes(Some("0")), 512 * MIB);
-        assert_eq!(parse_qwen4_l1_cache_bytes(Some("-1")), 512 * MIB);
-        assert_eq!(parse_qwen4_l1_cache_bytes(Some("abc")), 512 * MIB);
+        assert_eq!(parse_qwen4_l1_cache_bytes(None, 4 * GIB), 4 * GIB);
+        assert_eq!(parse_qwen4_l1_cache_bytes(Some("8"), 4 * GIB), 8 * GIB);
+        assert_eq!(parse_qwen4_l1_cache_bytes(Some("0.5"), 4 * GIB), 512 * MIB);
+        assert_eq!(parse_qwen4_l1_cache_bytes(Some("0.01"), 4 * GIB), 64 * MIB);
+        assert_eq!(parse_qwen4_l1_cache_bytes(Some("0"), 4 * GIB), 4 * GIB);
+        assert_eq!(parse_qwen4_l1_cache_bytes(Some("-1"), 4 * GIB), 4 * GIB);
+        assert_eq!(parse_qwen4_l1_cache_bytes(Some("abc"), 4 * GIB), 4 * GIB);
+    }
+
+    #[test]
+    fn visible_stops_span_deltas_ignore_reasoning_and_flush_on_eos() {
+        for (tail, expected, matched) in [("Pafter", "ok", Some("STOP")), ("", "okSTO", None)] {
+            let mut output = String::new();
+            let mut thought = String::new();
+            let mut send = |ev| {
+                match ev {
+                    StreamEvent::Content(t) => output.push_str(&t),
+                    StreamEvent::Reasoning(t) => thought.push_str(&t),
+                    _ => {}
+                }
+                true
+            };
+            let mut stops = VisibleStops::default();
+            let delimiters = ["STOP".to_string()];
+            assert!(stops.emit(StreamEvent::Content("okST".into()), &delimiters, &mut send));
+            assert!(stops.emit(StreamEvent::Reasoning("STOP".into()), &delimiters, &mut send));
+            assert_eq!(
+                stops.emit(StreamEvent::Content(format!("O{tail}")), &delimiters, &mut send),
+                matched.is_none()
+            );
+            let mut stats = GenerateStats {
+                finish_reason: if matched.is_some() { "cancelled" } else { "length" }.into(),
+                ..Default::default()
+            };
+            stops.finish(&mut stats, &mut send);
+            assert_eq!(stats.stop_sequence.as_deref(), matched);
+            assert_eq!(output, expected);
+            assert_eq!(thought, "STOP");
+        }
+    }
+
+    #[test]
+    fn ordered_count_request_preserves_tools_effort_and_selection() {
+        let mut params = GenerateParams {
+            is_chat: true,
+            reasoning_effort: 0.8,
+            tool_choice: Some(serde_json::json!("required")),
+            ..Default::default()
+        };
+        assert!(validate_qwen4_choice(&params)
+            .unwrap_err()
+            .contains("needs tools"));
+        params.tools = Some(vec![
+            serde_json::json!({"type":"function","function":{"name":"lookup"}}),
+        ]);
+        let wire = WireChat {
+            messages_json: "[]".into(),
+            tools_json: Some(r#"[{"type":"function","function":{"name":"lookup"}}]"#.into()),
+        };
+        let chat = ChatRequest::new(&params, Some(&wire));
+        let req = chat.request(&params);
+        assert_eq!(req.tools_json, wire.tools_json.as_deref());
+        assert_eq!(req.effort, "xhigh");
+        assert_eq!(req.tool_choice, params.tool_choice.as_ref());
+        assert!(validate_qwen4_choice(&params).is_ok());
+        params.tool_choice = Some(serde_json::json!({"function":{"name":"absent"}}));
+        assert!(validate_qwen4_choice(&params).unwrap_err().contains("undeclared"));
+        params.tool_choice = Some(serde_json::json!({"function":{"name":"lookup"}}));
+        assert!(validate_qwen4_choice(&params).is_ok());
+        params.response_format = ResponseFormat::JsonObject;
+        assert!(validate_qwen4_choice(&params)
+            .unwrap_err()
+            .contains("cannot enforce"));
+    }
+
+    #[test]
+    fn structured_vocabulary_retries_failure_and_reuses_success() {
+        let mut slot = None;
+        assert!(load_once(&mut slot, || Err("unavailable".into())).is_err());
+        assert_eq!(*load_once(&mut slot, || Ok(42)).unwrap(), 42);
+        assert_eq!(*load_once(&mut slot, || panic!("reloaded")).unwrap(), 42);
+    }
+
+    #[test]
+    fn single_ram_budget_scales_and_respects_reserve_and_override() {
+        let meta = Qwen4CacheMetadata {
+            checkpoint_fingerprint: [0; 16],
+            fp8_dense: false,
+            w4a4_experts: true,
+            tap_layer_ids: vec![],
+            tap_mode: 0,
+        };
+        let guard = MemoryGuard::new(MemoryGuardConfig {
+            max_mem_bytes: None,
+            os_reserve_bytes: Some(12 * GIB),
+        });
+        let mut host = HostMemInfo {
+            mem_total_bytes: 128 * GIB,
+            mem_available_bytes: 32 * GIB,
+            swap_total_bytes: 0,
+            swap_free_bytes: 0,
+        };
+        let cap = |host: &HostMemInfo, value: Option<&str>| {
+            single_cache(&guard, host, meta.clone(), value)
+                .unwrap()
+                .capacity_bytes() as u64
+        };
+        assert_eq!(cap(&host, None), 20 * GIB);
+        assert_eq!(cap(&host, Some("2")), 2 * GIB);
+        host.mem_available_bytes = 13 * GIB;
+        assert_eq!(cap(&host, Some("8")), GIB);
     }
 }
