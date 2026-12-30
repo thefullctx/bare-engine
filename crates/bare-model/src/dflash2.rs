@@ -164,6 +164,12 @@ fn check_qwen_negative_cases(archive: &SafetensorsArchive) {
     std::fs::remove_dir(temp).unwrap();
 }
 
+/// Whether the drafter must match the NemoChonk DFlash-2 geometry. `is_causal`
+/// cannot decide this: Qwen4's drafter is causal too.
+fn is_nemochonk_target(model_type: &str, cfg: &DFlash2Config) -> bool {
+    model_type == "mistral_large5" || cfg.tap_mode.as_deref() == Some("readout")
+}
+
 impl DFlash2Config {
     pub(crate) fn validate_qwen(&self, archive: &SafetensorsArchive) -> Result<(), String> {
         if !self.bias_free_swiglu {
@@ -791,7 +797,7 @@ impl DFlash2Engine {
         let blk = cfg.block_size;
         let valid_vocab_size = match engine {
             DraftTarget::Spec(e) => {
-                if e.model_type() == "mistral_large5" || cfg.is_causal || cfg.tap_mode.as_deref() == Some("readout") {
+                if is_nemochonk_target(e.model_type(), &cfg) {
                     cfg.validate_nemochonk(&archive)?;
                     if e.vocab_size() != cfg.vocab_size {
                         return Err("NemoChonk target vocabulary mismatch".into());
@@ -3335,6 +3341,95 @@ mod nemochonk_tests {
   }
 }"#;
 
+    // RadixArk Qwen4-35B-A3B Dflash2/config.json: causal like NemoChonk, but not its geometry.
+    const QWEN4: &str = r#"{
+  "hidden_size": 2048,
+  "vocab_size": 248320,
+  "draft_vocab_size": 248320,
+  "max_position_embeddings": 1048576,
+  "initializer_range": 0.02,
+  "num_hidden_layers": 5,
+  "model_type": "qwen3",
+  "tie_word_embeddings": false,
+  "intermediate_size": 6144,
+  "hidden_act": "silu",
+  "rms_norm_eps": 1e-06,
+  "use_gemma_norm": false,
+  "num_attention_heads": 16,
+  "attention_bias": false,
+  "attention_dropout": 0.0,
+  "is_causal": true,
+  "layer_types": [
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention"
+  ],
+  "sliding_window": 2048,
+  "use_sliding_window": true,
+  "max_window_layers": 5,
+  "rope_theta": 10000000,
+  "partial_rotary_factor": 1.0,
+  "rope_scaling": {
+    "rope_theta": 10000000,
+    "partial_rotary_factor": 1.0,
+    "rope_type": "default",
+    "use_fope": false
+  },
+  "rope_parameters": {
+    "rope_theta": 10000000,
+    "partial_rotary_factor": 1.0,
+    "rope_type": "default",
+    "use_fope": false
+  },
+  "rope_is_neox_style": true,
+  "is_neox_style": true,
+  "attention_sink_bias": false,
+  "pad_token_id": null,
+  "bos_token_id": null,
+  "eos_token_id": null,
+  "num_key_value_heads": 2,
+  "head_dim": 128,
+  "block_size": 8,
+  "num_target_layers": null,
+  "has_embed_tokens": false,
+  "dflash_config": {
+    "block_size": 8,
+    "target_layer_ids": [
+      19,
+      23,
+      27,
+      31,
+      35
+    ],
+    "num_target_layers": null,
+    "mask_token_id": 248077,
+    "mask_token": "<|MASK|>",
+    "attention_mode": "gqa",
+    "conv_kernel_size": 2,
+    "conv_group_size": 16,
+    "selector_rank": 256,
+    "selector_top_k": 16,
+    "output_multiplier": 1.0,
+    "final_logit_softcapping": null,
+    "projector_type": null,
+    "attention_sink_bias": false,
+    "attention_value_scale": null
+  },
+  "architectures": [
+    "DFlash2DraftModel"
+  ],
+  "torch_dtype": "bfloat16",
+  "specforge_artifact": {
+    "format": "sglang",
+    "version": 1,
+    "converter_version": 1,
+    "sglang_commit": "c19e9c7d19a873498c4fee1d789596c1a2b6e6f0"
+  },
+  "dtype": "bfloat16"
+}"#;
+
     fn parse(text: &str) -> Result<DFlash2Config, String> {
         DFlash2Config::from_raw(serde_json::from_str(text).map_err(|e| e.to_string())?)
     }
@@ -3446,6 +3541,24 @@ mod nemochonk_tests {
         parse(&v.to_string()).unwrap().validate_nemochonk(&weights).unwrap();
         v.as_object_mut().unwrap().remove("rope_theta");
         assert!(parse(&v.to_string()).is_err());
+    }
+
+    #[test]
+    fn causal_qwen4_drafter_skips_nemochonk_validation() {
+        let qwen4 = parse(QWEN4).unwrap();
+        assert_eq!(
+            (qwen4.hidden_size, qwen4.vocab_size, qwen4.block_size, qwen4.tap_mode.as_deref()),
+            (2048, 248320, 8, None)
+        );
+        assert!(!is_nemochonk_target("qwen4_moe", &qwen4));
+        assert!(is_nemochonk_target("mistral_large5", &qwen4));
+
+        let nemo = parse(ANDGINJA).unwrap();
+        assert!(is_nemochonk_target("mistral_large5", &nemo));
+        assert!(is_nemochonk_target("qwen4_moe", &nemo), "a readout drafter is always NemoChonk");
+
+        // The attention kernel's causal_block follows the checkpoint for both targets.
+        assert!(qwen4.is_causal && nemo.is_causal);
     }
 
     #[test]
