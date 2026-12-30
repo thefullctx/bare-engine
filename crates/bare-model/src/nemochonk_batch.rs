@@ -23,8 +23,13 @@
 //! All lanes share one prefix cache, so what one lane saved can be restored into any other. A lane
 //! that owns the drafters is saved with the rows of the MTP drafter, and its restore can make the
 //! new lane their owner. Others are saved, and continue, without.
+//!
+//! [`NemoChonkMultiLaneEngine::persist_lane_async`] saves a lane while others go on. The store marks
+//! what it wrote in the page table of the lane it is given, so only one lane is saved at a time, its
+//! end is looked for with its own table, and it is waited for before that lane changes.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use bare_cuda::vmm::VmmSlabStats;
 use bare_cuda::DeviceBuffer;
@@ -47,11 +52,55 @@ pub const MAX_LANES: usize = 4;
 /// Captured batch graphs kept at once. The least recently used one makes room for a new one.
 const MAX_BATCH_GRAPHS: usize = 32;
 
+/// Shortest time between two looks for the end of a spill, each of which goes through the files of
+/// the store. Whoever needs the end waits for it instead.
+const SPILL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 pub struct NemoChonkMultiLaneOptions {
     /// `cuda.max_seq_len` holds for each lane. The lanes share the prefix cache and its store.
     pub engine: NemoChonkEngineOptions,
     /// `1..=4`.
     pub num_lanes: usize,
+}
+
+/// Why a batched decode did not happen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NemoChonkBatchError {
+    /// The lane that alone is to blame. Nothing ran, so the others can go on without it.
+    pub lane: Option<usize>,
+    pub message: String,
+}
+
+impl NemoChonkBatchError {
+    fn of_lane(lane: usize, error: String) -> Self {
+        Self {
+            lane: Some(lane),
+            message: format!("NemoChonk lane {lane}: {error}"),
+        }
+    }
+}
+
+impl std::fmt::Display for NemoChonkBatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for NemoChonkBatchError {}
+
+impl From<String> for NemoChonkBatchError {
+    fn from(message: String) -> Self {
+        Self {
+            lane: None,
+            message,
+        }
+    }
+}
+
+impl From<NemoChonkBatchError> for String {
+    fn from(error: NemoChonkBatchError) -> Self {
+        error.message
+    }
 }
 
 fn check_num_lanes(num_lanes: usize) -> Result<(), String> {
@@ -144,6 +193,61 @@ fn step_limit(max_steps: usize, pos: usize, max_seq_len: usize) -> usize {
     max_steps.min(max_seq_len.saturating_sub(pos + 1)).max(1)
 }
 
+/// The lane that the store is writing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LaneSpill {
+    lane: usize,
+    /// Its prompt boundary is to be written next.
+    boundary_due: bool,
+}
+
+/// The parts of an engine that [`drain_lane_spill`] works with.
+trait SpillLanes {
+    /// Gives the store the page table of `lane`, which is being written, and returns whether no
+    /// spill is pending any more. Waits until then if `wait`.
+    fn drain(&mut self, lane: usize, wait: bool) -> Result<bool, String>;
+    fn spill_pending(&self) -> bool;
+    /// Starts to write the prompt boundary of `lane`, and returns whether there is something to
+    /// write.
+    fn start_boundary(&mut self, lane: usize) -> Result<bool, String>;
+}
+
+/// Takes `spill` as far as it goes without waiting, or to its end if `wait`. Returns what is left.
+/// Failures are reported, and cost no more than what they kept from being saved.
+fn drain_lane_spill(
+    lanes: &mut impl SpillLanes,
+    mut spill: LaneSpill,
+    wait: bool,
+) -> Option<LaneSpill> {
+    let lane = spill.lane;
+    let failed = |e: String| eprintln!("NemoChonk lane {lane}: SSD spill failed: {e}");
+    loop {
+        match lanes.drain(lane, wait) {
+            Ok(true) => {}
+            Ok(false) => return Some(spill),
+            Err(e) => {
+                failed(e);
+                if lanes.spill_pending() {
+                    return Some(spill);
+                }
+            }
+        }
+        if !std::mem::take(&mut spill.boundary_due) {
+            return None;
+        }
+        let started = lanes.start_boundary(lane).unwrap_or_else(|e| {
+            failed(e);
+            false
+        });
+        if !started {
+            return None;
+        }
+        if !wait {
+            return Some(spill);
+        }
+    }
+}
+
 /// What a batch graph depends on: its lanes, and which of them run the sparse indexer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct GraphKey {
@@ -210,6 +314,9 @@ pub struct NemoChonkMultiLaneEngine {
     /// While there is no owner: the lane that a batch took the drafters from, and how many of its
     /// tokens they had seen. Their rows of those are still in place.
     detached_owner: Option<(usize, usize)>,
+    /// What [`Self::persist_lane_async`] started and nobody saw the end of.
+    pending_spill: Option<LaneSpill>,
+    last_spill_poll: Option<Instant>,
     /// State addresses of every lane.
     states: Vec<LanePtrs>,
 }
@@ -248,6 +355,8 @@ impl NemoChonkMultiLaneEngine {
             attached: false,
             drafter_owner: None,
             detached_owner: None,
+            pending_spill: None,
+            last_spill_poll: None,
             states,
         })
     }
@@ -274,6 +383,11 @@ impl NemoChonkMultiLaneEngine {
         let parked = self.parked.iter().flatten().map(EngineLane::vmm_stats);
         let engine = add_stats(self.engine.vmm_stats(), self.drafters.vmm_stats());
         parked.fold(engine, add_stats)
+    }
+
+    /// Cache growth that the memory budget, which all lanes share, denied so far.
+    pub fn vmm_denied_total(&self) -> u64 {
+        self.engine.vmm_denied_total()
     }
 
     pub fn tokenizer(&self) -> &TekkenTokenizer {
@@ -340,6 +454,15 @@ impl NemoChonkMultiLaneEngine {
             Some(Some(parked)) => parked.resident_tokens(),
             Some(None) => self.engine.resident_tokens(),
             None => &[],
+        }
+    }
+
+    /// Whether `lane` can go on, or be reused, without a reset.
+    pub fn lane_is_valid(&self, lane: usize) -> bool {
+        match self.parked.get(lane) {
+            Some(Some(parked)) => parked.is_valid(),
+            Some(None) => self.engine.is_valid(),
+            None => false,
         }
     }
 
@@ -425,6 +548,7 @@ impl NemoChonkMultiLaneEngine {
     /// lanes keep their state.
     pub fn reset_lane(&mut self, lane: usize) -> Result<(), String> {
         check_lane(lane, self.num_lanes())?;
+        self.finish_spill_of(&[lane]);
         let owned = self.drafter_owner == Some(lane);
         self.drafters_lose(lane);
         self.activate(lane)?;
@@ -438,6 +562,8 @@ impl NemoChonkMultiLaneEngine {
     /// Detaches the drafters from whichever idle lane last owned them without resetting any
     /// lane's target KV cache, so the next lane starting at position 0 can claim MTP / DFlash-2.
     pub fn release_drafters(&mut self) {
+        // A lane is saved with the rows of the drafter as long as it has them.
+        self.flush_pending_spills();
         self.drafter_owner = None;
         self.attach_drafters(false);
     }
@@ -448,6 +574,7 @@ impl NemoChonkMultiLaneEngine {
     /// chunk and before the first decode step.
     pub fn capture_lane_prompt_boundary(&mut self, lane: usize) -> Result<(), String> {
         check_lane(lane, self.num_lanes())?;
+        self.finish_spill_of(&[lane]);
         self.activate(lane)?;
         self.engine.capture_prompt_boundary()
     }
@@ -468,6 +595,7 @@ impl NemoChonkMultiLaneEngine {
         prompt: &[u32],
     ) -> Result<Option<usize>, String> {
         check_lane(lane, self.num_lanes())?;
+        self.finish_spill_of(&[lane]);
         self.activate(lane)?;
         let detached = self.detached_rows(lane);
         if detached.is_some() {
@@ -487,8 +615,10 @@ impl NemoChonkMultiLaneEngine {
     }
 
     /// What the prefix cache and its store have of `prompt`, for [`Self::restore_lane`]. Each
-    /// comes with its length, which is less than that of `prompt`.
-    pub fn stored_prefixes(&self, prompt: &[u32]) -> Vec<(usize, NemoChonkPrefixSource)> {
+    /// comes with its length, which is less than that of `prompt`. Waits for a pending spill, whose
+    /// prefix may be the best one.
+    pub fn stored_prefixes(&mut self, prompt: &[u32]) -> Vec<(usize, NemoChonkPrefixSource)> {
+        self.flush_pending_spills();
         self.engine.stored_prefixes(prompt)
     }
 
@@ -501,6 +631,7 @@ impl NemoChonkMultiLaneEngine {
         source: NemoChonkPrefixSource,
     ) -> Result<usize, String> {
         check_lane(lane, self.num_lanes())?;
+        self.flush_pending_spills();
         self.drafters_lose(lane);
         self.activate(lane)?;
         let claim = self.drafter_owner.is_none() && (self.has_mtp() || self.has_dflash2());
@@ -519,11 +650,64 @@ impl NemoChonkMultiLaneEngine {
         restored
     }
 
-    /// [`NemoChonkEngine::persist_prefix`] for `lane`.
+    /// [`NemoChonkEngine::persist_prefix`] for `lane`. All is on disk when this returns.
     pub fn persist_lane(&mut self, lane: usize, boundary: bool) -> Result<bool, String> {
         check_lane(lane, self.num_lanes())?;
+        self.flush_pending_spills();
         self.activate(lane)?;
         self.engine.persist_prefix(boundary)
+    }
+
+    /// [`Self::persist_lane`] that only copies the lane to the host and returns whether the store
+    /// has something to write, which its own thread does while other lanes decode. Call
+    /// [`Self::poll_pending_spills`] between steps, and [`Self::flush_pending_spills`] when there
+    /// are none. Waits for the lane that was saved before this one, if that is not finished.
+    pub fn persist_lane_async(&mut self, lane: usize, boundary: bool) -> Result<bool, String> {
+        check_lane(lane, self.num_lanes())?;
+        self.flush_pending_spills();
+        self.activate(lane)?;
+        let saved = self.engine.persist_prefix_async(boundary)?;
+        self.pending_spill = saved.spilled.then_some(LaneSpill {
+            lane,
+            boundary_due: saved.boundary_due,
+        });
+        self.last_spill_poll = Some(Instant::now());
+        Ok(saved.spilled)
+    }
+
+    /// The lane that [`Self::persist_lane_async`] is not known to have finished.
+    pub fn pending_spill_lane(&self) -> Option<usize> {
+        self.pending_spill.map(|spill| spill.lane)
+    }
+
+    /// Goes on with what [`Self::persist_lane_async`] started, without waiting for the disk. Cheap
+    /// enough to call after every step.
+    pub fn poll_pending_spills(&mut self) {
+        let recent = |at: Instant| at.elapsed() < SPILL_POLL_INTERVAL;
+        if self.pending_spill.is_none() || self.last_spill_poll.is_some_and(recent) {
+            return;
+        }
+        self.drain_pending_spill(false);
+        self.last_spill_poll = Some(Instant::now());
+    }
+
+    /// Waits until everything that [`Self::persist_lane_async`] started is on disk.
+    pub fn flush_pending_spills(&mut self) {
+        self.drain_pending_spill(true);
+    }
+
+    fn drain_pending_spill(&mut self, wait: bool) {
+        if let Some(spill) = self.pending_spill.take() {
+            self.pending_spill = drain_lane_spill(self, spill, wait);
+        }
+    }
+
+    /// Waits for the pending spill if it is of one of `lanes`, which are about to change.
+    fn finish_spill_of(&mut self, lanes: &[usize]) {
+        let pending = self.pending_spill_lane();
+        if pending.is_some_and(|lane| lanes.contains(&lane)) {
+            self.flush_pending_spills();
+        }
     }
 
     /// All zero without a prefix cache.
@@ -548,6 +732,7 @@ impl NemoChonkMultiLaneEngine {
         if tokens.is_empty() {
             return Err("a NemoChonk prompt chunk needs at least one token".into());
         }
+        self.finish_spill_of(&[lane]);
         self.activate_for(lane, tokens)?;
         // Without memory for the cache rows, the lane stays as it is.
         self.engine.target_mut().begin(tokens)?;
@@ -569,18 +754,22 @@ impl NemoChonkMultiLaneEngine {
     /// Feeds `tokens[i]` to `lanes[i]`, in one pass over the weights, and returns the logits
     /// after each. They equal those of decoding each lane alone bit for bit. Lanes must ascend.
     ///
-    /// A request that is refused, or for which cache memory runs out, changes no lane. If the
-    /// pass itself fails, all of `lanes` need a reset.
+    /// A request that is refused, or for which cache memory runs out, changes no lane, and the
+    /// error names the lane if it is only one's fault. If the pass itself fails, all of `lanes`
+    /// need a reset.
     ///
     /// The drafters stop following their owner if it is decoded together with other lanes.
     pub fn decode_lanes_batch(
         &mut self,
         lanes: &[usize],
         tokens: &[u32],
-    ) -> Result<Vec<Vec<f32>>, String> {
+    ) -> Result<Vec<Vec<f32>>, NemoChonkBatchError> {
         check_batch(lanes, tokens.len(), self.num_lanes())?;
+        self.finish_spill_of(lanes);
         for (&lane, token) in lanes.iter().zip(tokens) {
-            self.activate_for(lane, std::slice::from_ref(token))?;
+            self.activate(lane)?;
+            let checked = self.engine.check(std::slice::from_ref(token));
+            checked.map_err(|e| NemoChonkBatchError::of_lane(lane, e))?;
         }
         // Backing the cache rows can fail, but advances nothing.
         let mut positions = Vec::with_capacity(lanes.len());
@@ -588,7 +777,8 @@ impl NemoChonkMultiLaneEngine {
             self.activate(lane)?;
             positions.push(self.engine.pos());
             let target = self.engine.target_mut();
-            target.begin(std::slice::from_ref(token))?;
+            let begun = target.begin(std::slice::from_ref(token));
+            begun.map_err(|e| NemoChonkBatchError::of_lane(lane, e))?;
         }
         let drafters = self.has_mtp() || self.has_dflash2();
         let detached = (self.drafter_owner, self.detached_owner);
@@ -658,6 +848,7 @@ impl NemoChonkMultiLaneEngine {
         if max_steps == 0 {
             return Err("a NemoChonk speculative step needs max_steps of at least 1".into());
         }
+        self.finish_spill_of(&[lane]);
         self.activate_for(lane, &[anchor])?;
         let most = step_limit(max_steps, self.engine.pos(), self.max_seq_len());
         let round = self.step(|e| e.spec_round(anchor, most, sampling, history, rng))?;
@@ -677,22 +868,42 @@ impl NemoChonkMultiLaneEngine {
     }
 }
 
+impl SpillLanes for NemoChonkMultiLaneEngine {
+    fn drain(&mut self, lane: usize, wait: bool) -> Result<bool, String> {
+        self.engine.drain_spill(self.parked[lane].as_mut(), wait)
+    }
+
+    fn spill_pending(&self) -> bool {
+        self.engine.spill_pending()
+    }
+
+    fn start_boundary(&mut self, lane: usize) -> Result<bool, String> {
+        self.activate(lane)?;
+        self.engine.spill_boundary_async()
+    }
+}
+
 impl Drop for NemoChonkMultiLaneEngine {
     fn drop(&mut self) {
         // The fields free device memory, so finish its users first. Nothing to do on failure.
-        let target = self.engine.target();
-        let _ = target.ctx().set_current();
-        let _ = target.stream().synchronize();
+        let _ = self.engine.target().ctx().set_current();
+        self.flush_pending_spills();
+        let _ = self.engine.target().stream().synchronize();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nemochonk_cache::tests::{adapter, decode, device, fp, pages, TempStore};
+    use crate::nemochonk_cache::{stored_pages, NemoChonkPromptBoundary, PromptBoundaryDevice};
     use crate::nemochonk_codrafter::NemoChonkCoDrafterConfig;
     use crate::nemochonk_cuda::tests::{argmax, full_params, realdims_dir};
     use crate::nemochonk_cuda::{Config, NemoChonkCudaEngine, NemoChonkCudaOptions};
     use crate::nemochonk_engine::tests::synth_tokenizer;
+    use crate::nemochonk_kv::NEMOCHONK_PAGE_TOKENS;
+    use crate::nemochonk_v2::HybridPageSource;
+    use crate::prefix_cache::ssd_cache::page_state::{PageBackingState, PageMetaTable};
     use crate::prefix_cache::ssd_cache::v2_store::V2Store;
     use std::collections::HashSet;
 
@@ -803,6 +1014,14 @@ mod tests {
     }
 
     #[test]
+    fn nemochonk_batch_errors_name_the_lane_at_fault() {
+        let error = NemoChonkBatchError::of_lane(2, "no memory".into());
+        assert_eq!(error.lane, Some(2));
+        assert_eq!(String::from(error), "NemoChonk lane 2: no memory");
+        assert_eq!(NemoChonkBatchError::from("lost".to_string()).lane, None);
+    }
+
+    #[test]
     fn nemochonk_drafters_follow_one_lane_without_gaps() {
         // Free drafters go to a lane that starts, never to one that they have not seen start.
         assert!(drafters_follow(None, 2, 0));
@@ -887,6 +1106,145 @@ mod tests {
             }
             // As many as decoding token by token gives.
             assert_eq!(emitted, MAX - 5);
+        }
+    }
+
+    /// Two lanes with `TURN` tokens each on the CPU, and a real store.
+    struct CpuLanes {
+        cache: NemoChonkPrefixCache,
+        pages: [PageMetaTable; 2],
+        boundaries_started: usize,
+        fail_boundary: bool,
+    }
+
+    const TURN: usize = 200;
+    const PROMPT: usize = 150;
+
+    impl CpuLanes {
+        fn new(dir: &TempStore) -> Self {
+            Self {
+                cache: NemoChonkPrefixCache::new(1 << 24, fp(), Some(dir.open())).unwrap(),
+                pages: [pages(), pages()],
+                boundaries_started: 0,
+                fail_boundary: false,
+            }
+        }
+
+        fn tokens(lane: usize) -> Vec<u32> {
+            (0..TURN).map(|i| (1000 * lane + i) as u32).collect()
+        }
+
+        fn start(&mut self, lane: usize, boundary_due: bool) -> LaneSpill {
+            let mut live = device(fp(), PROMPT, lane as u8 + 1);
+            decode(&mut live, PROMPT, TURN);
+            let table = std::mem::replace(&mut self.pages[lane], pages());
+            let turn = adapter(live, &Self::tokens(lane), table);
+            assert!(self.cache.spill_l2_async(&turn).unwrap());
+            self.pages[lane] = turn.into_page_meta();
+            LaneSpill { lane, boundary_due }
+        }
+
+        fn stored(&self, lane: usize) -> usize {
+            let pages = stored_pages(&self.pages[lane], TURN);
+            let stored = |page: &&PageBackingState| **page != PageBackingState::Unbacked;
+            pages.iter().filter(stored).count()
+        }
+
+        /// The length of the longest prefix on disk that `lane` continues with another answer
+        /// after its first `shared` tokens.
+        fn found(&self, lane: usize, shared: usize) -> Option<usize> {
+            let compat = adapter(device(fp(), 0, 0), &[], pages()).compat_spec();
+            let prompt = [&Self::tokens(lane)[..shared], &[9, 9]].concat();
+            let hit = self.cache.best_l2_match(&prompt, &compat);
+            hit.map(|hit| hit.tokens)
+        }
+    }
+
+    impl SpillLanes for CpuLanes {
+        fn drain(&mut self, lane: usize, wait: bool) -> Result<bool, String> {
+            let pages = &mut self.pages[lane];
+            if wait {
+                self.cache.finish_spill(pages).map(|()| true)
+            } else {
+                self.cache.poll_spill(pages)
+            }
+        }
+
+        fn spill_pending(&self) -> bool {
+            self.cache.spill_pending()
+        }
+
+        fn start_boundary(&mut self, lane: usize) -> Result<bool, String> {
+            self.boundaries_started += 1;
+            if self.fail_boundary {
+                return Err("no boundary".into());
+            }
+            assert_eq!(self.stored(lane), TURN / NEMOCHONK_PAGE_TOKENS);
+            let prompt = &Self::tokens(lane)[..PROMPT];
+            let mut live = device(fp(), PROMPT, lane as u8 + 1);
+            let boundary = NemoChonkPromptBoundary::capture(&live, prompt).unwrap();
+            decode(&mut live, PROMPT, TURN);
+            let end = PromptBoundaryDevice::new(live, &boundary).unwrap();
+            let table = std::mem::replace(&mut self.pages[lane], pages());
+            let end = adapter(end, prompt, table);
+            let started = self.cache.spill_l2_async(&end);
+            self.pages[lane] = end.into_page_meta();
+            started
+        }
+    }
+
+    #[test]
+    fn nemochonk_async_spill_marks_the_pages_of_its_own_lane() {
+        let dir = TempStore::new("lane-spill");
+        let mut lanes = CpuLanes::new(&dir);
+        let segments = || std::fs::read_dir(dir.0.join("lru/seg")).unwrap().count();
+        // The second lane is saved, whatever else runs, and polled to the end.
+        let mut spill = Some(lanes.start(1, true));
+        assert_eq!((lanes.stored(1), lanes.found(1, TURN)), (0, None));
+        let mut written = 0;
+        while let Some(pending) = spill {
+            assert_eq!(pending.lane, 1);
+            spill = drain_lane_spill(&mut lanes, pending, false);
+            if lanes.stored(1) > 0 && written == 0 {
+                written = segments();
+            }
+            std::thread::yield_now();
+        }
+        assert!(!lanes.spill_pending());
+        assert_eq!(lanes.stored(1), TURN / NEMOCHONK_PAGE_TOKENS);
+        assert_eq!(lanes.stored(0), 0, "the pages of the other lane are not");
+        assert_eq!(lanes.found(1, TURN), Some(TURN));
+        assert_eq!(lanes.found(1, PROMPT), Some(PROMPT));
+        assert_eq!(lanes.boundaries_started, 1);
+        assert!(written > 0);
+        assert_eq!(segments(), written, "the pages of the prompt were on disk");
+    }
+
+    #[test]
+    fn nemochonk_flushed_spill_is_complete_and_makes_room_for_the_next_lane() {
+        let dir = TempStore::new("lane-flush");
+        let mut lanes = CpuLanes::new(&dir);
+        for lane in [0, 1] {
+            let spill = lanes.start(lane, true);
+            assert_eq!(drain_lane_spill(&mut lanes, spill, true), None);
+            assert!(!lanes.spill_pending());
+            assert_eq!(lanes.found(lane, TURN), Some(TURN));
+            assert_eq!(lanes.found(lane, PROMPT), Some(PROMPT));
+        }
+        assert_eq!(lanes.stored(0), TURN / NEMOCHONK_PAGE_TOKENS);
+
+        // Without a boundary there is one step. A boundary that fails ends it too.
+        for (due, wait) in [(false, true), (true, true), (true, false)] {
+            let dir = TempStore::new("lane-flush-more");
+            let mut lanes = CpuLanes::new(&dir);
+            lanes.fail_boundary = true;
+            let mut spill = Some(lanes.start(0, due));
+            while let Some(pending) = spill {
+                spill = drain_lane_spill(&mut lanes, pending, wait);
+            }
+            assert_eq!(lanes.boundaries_started, usize::from(due));
+            assert_eq!(lanes.found(0, TURN), Some(TURN));
+            assert_eq!(lanes.found(0, PROMPT), None);
         }
     }
 
@@ -1344,5 +1702,97 @@ mod tests {
         }
         assert_eq!(restarted.prefix_cache_stats().l2_restores, 2);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A lane that is saved while the other decodes disturbs neither, and what it saved is found
+    /// at once by whoever asks, after a restart, and after the engine was dropped without a flush.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_async_spill_beside_a_decoding_lane_is_bitexact_realdims() {
+        let dir = TempStore::new("lanes-async");
+        let load = |store: bool| {
+            let model = realdims_dir();
+            let engine = NemoChonkEngineOptions {
+                cuda: NemoChonkCudaOptions {
+                    max_seq_len: 512,
+                    ..Default::default()
+                },
+                prefix_store: store.then(|| dir.open()),
+                ..Default::default()
+            };
+            let opts = NemoChonkMultiLaneOptions {
+                engine,
+                num_lanes: 2,
+            };
+            let tokenizer = synth_tokenizer(&model);
+            NemoChonkMultiLaneEngine::load_with_tokenizer(&model, tokenizer, opts).unwrap()
+        };
+        let decode = |lanes: &mut NemoChonkMultiLaneEngine, lane: usize, steps: usize| {
+            let mut out = Vec::new();
+            for _ in 0..steps {
+                let token = argmax(lanes.lane_logits(lane));
+                out.extend(lanes.decode_lanes_batch(&[lane], &[token]).unwrap());
+            }
+            out
+        };
+        let prompts = [prompt(130, 5), prompt(70, 9)];
+        let next = [&prompts[0][..], &[11, 12, 13]].concat();
+        let mut cold = load(false);
+        cold.prefill_lane_chunk(1, &prompts[1], true).unwrap();
+        let busy = decode(&mut cold, 1, 60);
+        cold.prefill_lane_chunk(0, &prompts[0], true).unwrap();
+        cold.prefill_lane_chunk(0, &next[130..], true).unwrap();
+        let want = decode(&mut cold, 0, 8);
+        drop(cold);
+
+        let start = |lanes: &mut NemoChonkMultiLaneEngine| {
+            for lane in [0, 1] {
+                lanes
+                    .prefill_lane_chunk(lane, &prompts[lane], true)
+                    .unwrap();
+                lanes.capture_lane_prompt_boundary(lane).unwrap();
+            }
+            decode(lanes, 0, 70);
+            assert!(lanes.persist_lane_async(0, true).unwrap());
+            assert_eq!(lanes.pending_spill_lane(), Some(0));
+        };
+        let resume = |lanes: &mut NemoChonkMultiLaneEngine, lane: usize| {
+            let stored = lanes.stored_prefixes(&next);
+            assert_eq!(lanes.pending_spill_lane(), None);
+            let &[(130, source)] = &stored[..] else {
+                panic!("{stored:?}");
+            };
+            assert_eq!(lanes.restore_lane(lane, source).unwrap(), 130);
+            lanes.prefill_lane_chunk(lane, &next[130..], true).unwrap();
+            assert!(decode(lanes, lane, 8) == want, "restore into {lane}");
+        };
+        let mut warm = load(true);
+        start(&mut warm);
+        let mut got = Vec::new();
+        for _ in 0..60 {
+            got.extend(decode(&mut warm, 1, 1));
+            warm.poll_pending_spills();
+        }
+        assert!(got == busy, "the busy lane");
+        resume(&mut warm, 1);
+        assert_eq!(warm.prefix_cache_stats().l2_saves, 2);
+        drop(warm);
+        resume(&mut load(true), 0);
+
+        // Nobody polls: the next change of the lane waits, and so does the end of the engine.
+        std::fs::remove_dir_all(&dir.0).unwrap();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let mut warm = load(true);
+        start(&mut warm);
+        warm.reset_lane(0).unwrap();
+        assert_eq!(warm.pending_spill_lane(), None);
+        assert_eq!(warm.prefix_cache_stats().l2_saves, 2);
+        drop(warm);
+        std::fs::remove_dir_all(&dir.0).unwrap();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let mut warm = load(true);
+        start(&mut warm);
+        drop(warm);
+        resume(&mut load(true), 1);
     }
 }

@@ -8,8 +8,15 @@
 //! This module is pure, deterministic, CPU-testable planning logic. It does not
 //! map memory or talk to the CUDA driver.
 
+use bare_runtime::vmm_budget::VmmBudgetTracker;
+
 /// Default CUDA VMM allocation granule on GB10 (2 MiB).
 pub const DEFAULT_VMM_GRANULE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Denied VMM commits recorded by `budget`, or `0` when the engine has no tracker.
+pub fn vmm_denied_count(budget: Option<&VmmBudgetTracker>) -> u64 {
+    budget.map(|tracker| tracker.snapshot().denied_count).unwrap_or(0)
+}
 
 /// `.bssd` v2 page length in tokens, shared by the contiguous cache families.
 pub const BSSD_V2_PAGE_TOKENS: usize = 64;
@@ -1180,5 +1187,27 @@ mod tests {
         assert_eq!(at_zero.vmm_committed_bytes, 0);
         assert_eq!(at_zero.saved_bytes, at_zero.eager_bytes);
         assert_eq!(at_zero.saved_ratio, 1.0);
+    }
+
+    #[test]
+    fn vmm_denied_count_increments_when_budget_denies_commit() {
+        use bare_runtime::vmm_budget::VmmBudgetPolicy;
+
+        assert_eq!(vmm_denied_count(None), 0);
+
+        let tight = VmmBudgetPolicy {
+            max_mem_bytes: Some(1),
+            os_reserve_bytes: Some(0),
+            fixed_resident_bytes: 0,
+            max_virtual_bytes: None,
+            check_live_meminfo: false,
+        };
+        let tracker = VmmBudgetTracker::new(tight).unwrap();
+        assert_eq!(vmm_denied_count(Some(&tracker)), 0);
+        // Ceiling is 1 byte, so a 2-byte commit is denied (`projected > ceiling`).
+        assert!(tracker.try_reserve_commit(2).is_err());
+        assert_eq!(vmm_denied_count(Some(&tracker)), 1);
+        assert!(tracker.try_reserve_commit(2).is_err());
+        assert_eq!(vmm_denied_count(Some(&tracker)), 2);
     }
 }

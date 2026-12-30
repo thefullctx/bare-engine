@@ -29,8 +29,8 @@ licensing of your contribution.
 ## Path A: A recipe for an existing architecture
 
 Use this when a checkpoint or fine-tune already loads with a supported
-`model_type`: `inkling2_loop` (Inkling-2 looped MoE, optional DSpark/DFlash2
-drafters) or `qwen3_moe` (Qwen3 MoE, NVFP4).
+`model_type`: `qwen4_moe`, `inkling2_loop` (Inkling-2 looped MoE, optional DSpark/DFlash2
+drafters), `qwen3_moe` (Qwen3 MoE, NVFP4), `qwen3_5`, `muse_glimmer`, or `nemochonk`.
 
 1. Check it loads: `bare inspect <model>`. If `model_type` or tensor names
    differ, this is Path B instead.

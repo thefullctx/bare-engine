@@ -117,7 +117,7 @@ use StoreError::{Invalid, Source};
 
 use super::lock::{atomic_write_and_sync, DirHandle, LockError};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
     fs,
     sync::mpsc,
@@ -219,12 +219,36 @@ impl Snapshot {
         }
     }
 }
+/// What a prefix lookup needs from a manifest, kept in memory so that lookups read no files
+/// but the winner's header.
+struct PrefixMeta {
+    tokens: Vec<u32>,
+    compat: BareCompatSpec,
+    tier: GuaranteeTier,
+}
+impl PrefixMeta {
+    fn new(m: &CheckpointManifest) -> Self {
+        Self {
+            tokens: m.committed_tokens.clone(),
+            compat: m.compat.clone(),
+            tier: m.recorded_tier,
+        }
+    }
+}
+type PinnedPrefixes = BTreeMap<u64, PrefixMeta>;
+
 struct LruEntry {
     sha: [u8; 32],
+    prefix: PrefixMeta,
     uids: Vec<u128>,
     used: Cell<u64>,
     // Keep borrowed pinned segments alive even if the original checkpoint is unpinned.
     _guards: Vec<ReadPinGuard>,
+}
+/// A queued spill. Its files are on disk before the store accounts for them.
+struct Inflight {
+    borrowed: Vec<u128>,
+    fresh: Vec<u128>,
 }
 struct Job {
     snapshot: Snapshot,
@@ -377,10 +401,30 @@ fn links(m: &CheckpointManifest) -> Vec<u128> {
         .into_iter()
         .collect()
 }
-fn validator(id: u64, path: &Path, sha: &[u8; 32]) -> Result<Vec<u128>, String> {
-    read_manifest(path, id, sha)
-        .map(|(m, _)| links(&m))
-        .map_err(|e| e.to_string())
+/// Validates the manifest of every pinned checkpoint and keeps its prefix in `prefixes`.
+fn validator(
+    prefixes: &RefCell<PinnedPrefixes>,
+) -> impl Fn(u64, &Path, &[u8; 32]) -> Result<Vec<u128>, String> + '_ {
+    |id, path, sha| {
+        let (m, _) = read_manifest(path, id, sha).map_err(|e| e.to_string())?;
+        prefixes.borrow_mut().insert(id, PrefixMeta::new(&m));
+        Ok(links(&m))
+    }
+}
+/// Whether reading a stored entry failed because its files are damaged or gone, as opposed to
+/// a condition that may pass, such as too many open files.
+fn is_damage(e: &StoreError) -> bool {
+    match e {
+        StoreError::Format(FormatError::Io(e)) | StoreError::Io(e) => {
+            matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof
+            ) || e.raw_os_error() == Some(libc::EIO)
+        }
+        StoreError::Format(FormatError::Incompatible { .. }) => false,
+        StoreError::Format(_) | StoreError::Invalid(_) => true,
+        _ => false,
+    }
 }
 
 // Cache decoded metadata per operation without holding a descriptor for every segment.
@@ -548,9 +592,15 @@ fn mark_pages(
 pub struct V2Store {
     config: V2StoreConfig,
     lru_root: PathBuf,
-    lru: BTreeMap<u64, LruEntry>,
-    lru_segments: HashSet<u128>,
-    inflight: BTreeMap<u64, Vec<u128>>,
+    // Restores take `&self`, but have to drop entries that turn out to be damaged.
+    lru: RefCell<BTreeMap<u64, LruEntry>>,
+    lru_segments: RefCell<HashSet<u128>>,
+    pinned: PinnedPrefixes,
+    /// Bytes of all segment and manifest files, except those of queued spills.
+    disk_bytes: Cell<u64>,
+    /// Something changed files without telling how much. `evict` then counts them again.
+    recount: Cell<bool>,
+    inflight: BTreeMap<u64, Inflight>,
     writer: Writer,
     clock: Cell<u64>,
     next_lru: u64,
@@ -569,7 +619,8 @@ impl V2Store {
         })
     }
     pub fn open_with_config(config: V2StoreConfig) -> StoreResult<Self> {
-        let index = PinIndex::open_and_recover(&config.dir, validator)?;
+        let pinned = RefCell::default();
+        let index = PinIndex::open_and_recover(&config.dir, validator(&pinned))?;
         let root = config.dir.canonicalize()?;
         let lru_root = root.join("lru");
         let writer = Writer::start(lru_root.clone())?;
@@ -580,8 +631,11 @@ impl V2Store {
             needs_recovery: false,
             lru_root,
             writer,
-            lru: BTreeMap::new(),
-            lru_segments: HashSet::new(),
+            lru: RefCell::default(),
+            lru_segments: RefCell::default(),
+            pinned: pinned.into_inner(),
+            disk_bytes: Cell::new(0),
+            recount: Cell::new(true),
             inflight: BTreeMap::new(),
             clock: Cell::new(0),
             next_lru: 1,
@@ -594,9 +648,13 @@ impl V2Store {
     }
     pub fn recover_in_place(&mut self) -> StoreResult<()> {
         self.needs_recovery = true;
-        self.index.recover_in_place(validator)?;
+        let pinned = RefCell::default();
+        self.index.recover_in_place(validator(&pinned))?;
+        self.pinned = pinned.into_inner();
         self.needs_recovery = false;
-        Ok(())
+        // Recovery sweeps files that the log does not list.
+        self.recount.set(true);
+        self.count_disk_bytes()
     }
     fn ready(&self) -> StoreResult<()> {
         if self.needs_recovery {
@@ -632,8 +690,46 @@ impl V2Store {
     pub fn unbind_tag(&mut self, tag: &str) -> StoreResult<()> {
         self.mutate(|i| i.unbind_tag(tag))
     }
+    /// Unpins a checkpoint and deletes the segments that nothing else uses. LRU entries and
+    /// the segments they borrow stay.
     pub fn unpin_checkpoint(&mut self, id: CkptId) -> StoreResult<()> {
-        self.mutate(|i| i.unpin_checkpoint(id.0))
+        let path = self.root.join("ckpt").join(ckpt_filename(id.0));
+        let size = path.metadata().map_or(0, |m| m.len());
+        self.mutate(|i| i.unpin_checkpoint(id.0))?;
+        self.pinned.remove(&id.0);
+        if path.exists() {
+            self.recount.set(true);
+        } else {
+            self.shrink(size);
+        }
+        // The checkpoint is gone for good, so a failed collection must not fail the unpin.
+        // Other page tables keep stale hints, which every save checks before using them.
+        if let Err(e) = self.collect_segments() {
+            eprintln!(
+                "[bssd] segment collection after unpinning {} failed: {e}",
+                id.0
+            );
+            if self.needs_recovery {
+                self.recover_in_place()?;
+            }
+        }
+        Ok(())
+    }
+    fn collect_segments(&mut self) -> StoreResult<(u64, u64)> {
+        let result = self.mutate(PinIndex::gc_unreachable_segments);
+        match &result {
+            Ok((_, bytes)) => self.shrink(*bytes),
+            Err(_) => self.recount.set(true),
+        }
+        result
+    }
+    fn grow(&self, bytes: u64) {
+        self.disk_bytes
+            .set(self.disk_bytes.get().saturating_add(bytes));
+    }
+    fn shrink(&self, bytes: u64) {
+        self.disk_bytes
+            .set(self.disk_bytes.get().saturating_sub(bytes));
     }
     pub fn compact_log(&mut self) -> StoreResult<()> {
         self.mutate(PinIndex::compact_log)
@@ -649,12 +745,12 @@ impl V2Store {
         &mut self,
         table: &mut PageMetaTable,
     ) -> StoreResult<(u64, u64)> {
-        let result = self.mutate(PinIndex::gc_unreachable_segments)?;
+        let result = self.collect_segments()?;
         // Other tables may still have stale hints. Save always rechecks segment liveness.
         for slot in 0..table.len() {
             let id = table.current_id(slot as u32)?;
             if let PageBackingState::Backed { seg_uid, .. } = table.backing(id)? {
-                if !self.live(seg_uid) && !self.lru_segments.contains(&seg_uid) {
+                if !self.live(seg_uid) && !self.lru_segments.borrow().contains(&seg_uid) {
                     table.mark_unbacked(id)?;
                 }
             }
@@ -688,6 +784,7 @@ impl V2Store {
         let id = CkptId(self.mutate(PinIndex::allocate_ckpt_id)?);
         let snap = self.snapshot(source, id, parent, tier, false)?;
         let report = snap.report();
+        let size = snap.size();
         let Snapshot {
             manifest,
             bytes,
@@ -707,7 +804,10 @@ impl V2Store {
             .collect::<Vec<_>>();
         self.mutate(|i| {
             i.publish_pinned_checkpoint(checkpoint, tag, &bytes, &links(&manifest), &new_segments)
-        })?;
+        })
+        .inspect_err(|_| self.recount.set(true))?;
+        self.grow(size);
+        self.pinned.insert(id.0, PrefixMeta::new(&manifest));
         mark_pages(source.page_meta_table_mut(), &ids, &manifest)?;
         Ok(report)
     }
@@ -758,7 +858,7 @@ impl V2Store {
                 page_crc32c,
             } = source.page_meta_table().backing(page_id)?
             {
-                if self.live(seg_uid) || (lru && self.lru_segments.contains(&seg_uid)) {
+                if self.live(seg_uid) || (lru && self.lru_segments.borrow().contains(&seg_uid)) {
                     let r = ManifestPageRef {
                         seg_uid: SegUid(seg_uid),
                         slot_idx,
@@ -870,7 +970,7 @@ impl V2Store {
         }
     }
     fn segment_root(&self, uid: u128) -> &Path {
-        if self.lru_segments.contains(&uid) {
+        if self.lru_segments.borrow().contains(&uid) {
             &self.lru_root
         } else {
             &self.root
@@ -924,8 +1024,18 @@ impl V2Store {
         allow_context_fallback: bool,
     ) -> StoreResult<V2RestoreReport> {
         let (m, state) = self.load(self.select(selector)?)?;
-        self.apply(m, state, false, target, min_tier, allow_context_fallback)
+        self.apply(
+            m,
+            state,
+            false,
+            target,
+            min_tier,
+            allow_context_fallback,
+            &Cell::new(false),
+        )
     }
+    /// Restores an LRU entry. If its files are damaged, this drops the entry, so that the next
+    /// lookup finds another one.
     pub fn restore_lru(
         &self,
         lru_id: u64,
@@ -934,19 +1044,69 @@ impl V2Store {
         allow_context_fallback: bool,
     ) -> StoreResult<V2RestoreReport> {
         self.ready()?;
-        let entry = self
+        let sha = self
             .lru
+            .borrow()
             .get(&lru_id)
-            .ok_or(IndexError::CheckpointNotFound)?;
-        let (m, state) = read_manifest(
-            &self.lru_root.join("ckpt").join(ckpt_filename(lru_id)),
-            lru_id,
-            &entry.sha,
-        )?;
-        let out = self.apply(m, state, true, target, min_tier, allow_context_fallback)?;
-        entry.used.set(self.tick());
+            .ok_or(IndexError::CheckpointNotFound)?
+            .sha;
+        let path = self.lru_root.join("ckpt").join(ckpt_filename(lru_id));
+        let (m, state) = read_manifest(&path, lru_id, &sha).inspect_err(|e| {
+            if is_damage(e) {
+                self.drop_damaged(lru_id);
+            }
+        })?;
+        // Set only while reading the store. Errors of `target` say nothing about the entry.
+        let reading = Cell::new(false);
+        let out = self
+            .apply(
+                m,
+                state,
+                true,
+                target,
+                min_tier,
+                allow_context_fallback,
+                &reading,
+            )
+            .inspect_err(|e| {
+                if reading.get() && is_damage(e) {
+                    self.drop_damaged(lru_id);
+                }
+            })?;
+        if let Some(entry) = self.lru.borrow().get(&lru_id) {
+            entry.used.set(self.tick());
+        }
         Ok(out)
     }
+    /// Forgets a damaged LRU entry with its manifest and the segments that only it uses.
+    /// `evict` retries whatever cannot be deleted now.
+    fn drop_damaged(&self, id: u64) {
+        let Some(entry) = self.lru.borrow_mut().remove(&id) else {
+            return;
+        };
+        eprintln!("[bssd] dropped damaged LRU entry {id}");
+        let remove = |path: PathBuf| match remove(&path) {
+            Ok(Some(bytes)) => self.shrink(bytes),
+            Ok(None) => self.recount.set(true),
+            Err(e) => {
+                self.recount.set(true);
+                eprintln!("[bssd] cannot delete {}: {e}", path.display());
+            }
+        };
+        remove(self.lru_root.join("ckpt").join(ckpt_filename(id)));
+        let lru = self.lru.borrow();
+        for uid in &entry.uids {
+            let shared = lru.values().any(|e| e.uids.contains(uid))
+                || self.inflight.values().any(|job| job.borrowed.contains(uid));
+            if !shared
+                && !self.is_protected_from_lru(SegUid(*uid))
+                && self.lru_segments.borrow_mut().remove(uid)
+            {
+                remove(self.lru_root.join("seg").join(seg_filename(*uid)));
+            }
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
     fn apply(
         &self,
         m: CheckpointManifest,
@@ -955,6 +1115,8 @@ impl V2Store {
         target: &mut dyn HybridPageSource,
         min_tier: GuaranteeTier,
         allow_context_fallback: bool,
+        // Whether the store's own files are being read, so a failure is theirs.
+        reading: &Cell<bool>,
     ) -> StoreResult<V2RestoreReport> {
         let runtime = target.compat_spec();
         let tier = evaluate_compatibility(
@@ -966,7 +1128,9 @@ impl V2Store {
         )?;
         if tier != GuaranteeTier::ContextOnly {
             let _pins = self.guards(&m, lru)?;
+            reading.set(true);
             let cache = self.preflight(&m, lru)?;
+            reading.set(false);
             let result = (|| -> StoreResult<()> {
                 let ids = target
                     .begin_restore(
@@ -981,7 +1145,9 @@ impl V2Store {
                 let mut buffer = AlignedBuf::new_zeroed(m.compat.stored_page_bytes as usize);
                 for (logical, (r, &page_id)) in m.page_refs.iter().zip(&ids).enumerate() {
                     let page = buffer.as_mut_slice();
+                    reading.set(true);
                     cache[&r.seg_uid.0].load(&mut reader, r, page)?;
+                    reading.set(false);
                     target.page_meta_table().backing(page_id)?;
                     target
                         .scatter_full_page(logical, page_id, page)
@@ -1030,72 +1196,105 @@ impl V2Store {
         allow_context_fallback: bool,
     ) -> Option<V2PrefixHit> {
         self.ready().ok()?;
-        let mut best: Option<V2PrefixHit> = None;
-        let mut consider = |root: &Path, id: u64, sha: &[u8; 32], lru: bool| {
-            let Ok((m, ..)) = read_header(&root.join("ckpt").join(ckpt_filename(id)), id, sha)
-            else {
-                return;
+        let pinned = self.index.list_checkpoints();
+        // Damaged headers are rare, so check only the winner's and look again without it.
+        let mut skip = HashSet::new();
+        loop {
+            let mut best: Option<(V2PrefixHit, u64, [u8; 32])> = None;
+            let mut consider = |id: u64, sha: &[u8; 32], p: &PrefixMeta, lru: bool| {
+                let n = p.tokens.len();
+                if n >= prompt.len() || !prompt.starts_with(&p.tokens) || skip.contains(&(lru, id))
+                {
+                    return;
+                }
+                let Ok(tier) = evaluate_compatibility(
+                    &p.compat,
+                    p.tier,
+                    runtime,
+                    min_tier,
+                    allow_context_fallback,
+                ) else {
+                    return;
+                };
+                if best.as_ref().is_none_or(|(b, ..)| {
+                    (tier >= GuaranteeTier::KvRestore, n, tier)
+                        > (
+                            b.source_tier >= GuaranteeTier::KvRestore,
+                            b.matched_tokens,
+                            b.source_tier,
+                        )
+                }) {
+                    let hit = V2PrefixHit {
+                        ckpt_id: (!lru).then_some(CkptId(id)),
+                        lru_id: lru.then_some(id),
+                        matched_tokens: n,
+                        source_tier: tier,
+                    };
+                    best = Some((hit, id, *sha));
+                }
             };
-            let n = m.committed_tokens.len();
-            if n >= prompt.len() || !prompt.starts_with(&m.committed_tokens) {
-                return;
+            for c in &pinned {
+                if let Some(p) = self.pinned.get(&c.ckpt_id) {
+                    consider(c.ckpt_id, &c.manifest_sha256, p, false);
+                }
             }
-            let Ok(tier) = evaluate_compatibility(
-                &m.compat,
-                m.recorded_tier,
-                runtime,
-                min_tier,
-                allow_context_fallback,
-            ) else {
-                return;
-            };
-            if best.as_ref().is_none_or(|b| {
-                (tier >= GuaranteeTier::KvRestore, n, tier)
-                    > (
-                        b.source_tier >= GuaranteeTier::KvRestore,
-                        b.matched_tokens,
-                        b.source_tier,
-                    )
-            }) {
-                best = Some(V2PrefixHit {
-                    ckpt_id: (!lru).then_some(m.ckpt_id),
-                    lru_id: lru.then_some(id),
-                    matched_tokens: n,
-                    source_tier: tier,
-                });
+            for (&id, e) in &*self.lru.borrow() {
+                consider(id, &e.sha, &e.prefix, true);
             }
-        };
-        for c in self.index.list_checkpoints() {
-            consider(&self.root, c.ckpt_id, &c.manifest_sha256, false);
+            let (hit, id, sha) = best?;
+            let lru = hit.lru_id.is_some();
+            let root = if lru { &self.lru_root } else { &self.root };
+            match read_header(&root.join("ckpt").join(ckpt_filename(id)), id, &sha) {
+                Ok(_) => return Some(hit),
+                Err(e) if lru && is_damage(&e) => self.drop_damaged(id),
+                Err(_) => {}
+            }
+            skip.insert((lru, id));
         }
-        for (&id, e) in &self.lru {
-            consider(&self.lru_root, id, &e.sha, true);
-        }
-        best
     }
-    fn disk_bytes(&self) -> StoreResult<u64> {
+    /// Counts the files again if `recount` is set. Leaves out those of queued spills, which
+    /// `drain` adds when it learns that they were written.
+    fn count_disk_bytes(&self) -> StoreResult<()> {
+        if !self.recount.get() {
+            return Ok(());
+        }
+        let queued: HashSet<String> = self
+            .inflight
+            .iter()
+            .flat_map(|(&id, job)| {
+                let segments = job.fresh.iter().map(|&uid| seg_filename(uid));
+                segments.chain([ckpt_filename(id)])
+            })
+            .collect();
         let mut bytes = 0;
-        for root in [&self.root, &self.lru_root] {
+        for (root, lru) in [(&self.root, false), (&self.lru_root, true)] {
             for (dir, ext) in [("seg", "bseg"), ("ckpt", "bckpt")] {
                 for entry in fs::read_dir(root.join(dir))? {
                     let entry = entry?;
-                    if entry.path().extension().is_some_and(|s| s == ext) {
-                        match entry.metadata() {
-                            Ok(m) => bytes += m.len(),
-                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                            Err(e) => return Err(e.into()),
-                        }
+                    if entry.path().extension().is_none_or(|s| s != ext)
+                        || (lru && queued.contains(&*entry.file_name().to_string_lossy()))
+                    {
+                        continue;
+                    }
+                    match entry.metadata() {
+                        Ok(m) => bytes += m.len(),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e.into()),
                     }
                 }
             }
         }
-        Ok(bytes)
+        self.disk_bytes.set(bytes);
+        self.recount.set(false);
+        Ok(())
     }
     pub fn stats(&self) -> V2Stats {
         V2Stats {
             pinned_checkpoints: self.index.list_checkpoints().len(),
-            lru_entries: self.lru.len(),
-            total_disk_bytes: self.disk_bytes().unwrap_or(u64::MAX),
+            lru_entries: self.lru.borrow().len(),
+            total_disk_bytes: self
+                .count_disk_bytes()
+                .map_or(u64::MAX, |()| self.disk_bytes.get()),
             pending_spill_bytes: self.pending,
             spills_completed: self.completed,
             spills_dropped_stale: self.stale,
@@ -1132,6 +1331,7 @@ impl V2Store {
                 self.preflight(&m, true)?;
                 Ok(LruEntry {
                     sha,
+                    prefix: PrefixMeta::new(&m),
                     uids: links(&m),
                     used: Cell::new(id),
                     _guards: self.guards(&m, true)?,
@@ -1139,7 +1339,7 @@ impl V2Store {
             };
             match load() {
                 Ok(entry) => {
-                    self.lru_segments.extend(
+                    self.lru_segments.get_mut().extend(
                         entry
                             .uids
                             .iter()
@@ -1148,7 +1348,7 @@ impl V2Store {
                     );
                     self.clock.set(self.clock.get().max(id));
                     self.next_lru = self.next_lru.max(id.saturating_add(1));
-                    self.lru.insert(id, entry);
+                    self.lru.get_mut().insert(id, entry);
                 }
                 Err(StoreError::Io(e)) if e.kind() != io::ErrorKind::NotFound => {
                     return Err(e.into())
@@ -1168,13 +1368,16 @@ impl V2Store {
                     .and_then(|s| s.to_str())
                     .and_then(|s| u128::from_str_radix(s, 16).ok())
                 {
-                    if !self.lru_segments.contains(&uid) && !self.is_protected_from_lru(SegUid(uid))
+                    if !self.lru_segments.borrow().contains(&uid)
+                        && !self.is_protected_from_lru(SegUid(uid))
                     {
                         fs::remove_file(path)?;
                     }
                 }
             }
         }
+        self.recount.set(true);
+        self.count_disk_bytes()?;
         self.evict(None)
     }
 
@@ -1206,7 +1409,7 @@ impl V2Store {
             if let PageBackingState::Backed { seg_uid, .. } =
                 source.page_meta_table().backing(id)?
             {
-                if self.live(seg_uid) || self.lru_segments.contains(&seg_uid) {
+                if self.live(seg_uid) || self.lru_segments.borrow().contains(&seg_uid) {
                     continue;
                 }
             }
@@ -1225,25 +1428,30 @@ impl V2Store {
             return Ok(false);
         }
         let entry = LruEntry {
+            prefix: PrefixMeta::new(&snapshot.manifest),
             sha: snapshot.bytes[92..124].try_into().unwrap(),
             uids: links(&snapshot.manifest),
             used: Cell::new(0),
             _guards: self.guards(&snapshot.manifest, true)?,
         };
         let next = id.checked_add(1).ok_or(Invalid("LRU ID exhausted"))?;
-        let borrowed = entry
-            .uids
-            .iter()
-            .copied()
-            .filter(|uid| self.lru_segments.contains(uid))
-            .collect();
+        let lru_segments = self.lru_segments.get_mut();
+        let job = Inflight {
+            borrowed: entry
+                .uids
+                .iter()
+                .copied()
+                .filter(|uid| lru_segments.contains(uid))
+                .collect(),
+            fresh: snapshot.segments.iter().map(|s| s.uid.0).collect(),
+        };
         self.writer
             .tx
             .as_ref()
             .ok_or(Invalid("writer closed"))?
             .send(Job { snapshot, entry })
             .map_err(|_| Invalid("writer stopped"))?;
-        self.inflight.insert(id, borrowed);
+        self.inflight.insert(id, job);
         self.pending += size;
         self.next_lru = next;
         Ok(true)
@@ -1280,15 +1488,17 @@ impl V2Store {
                 .iter()
                 .map(|s| s.uid.0)
                 .collect::<HashSet<_>>();
-            self.lru_segments.extend(&fresh);
+            self.lru_segments.get_mut().extend(&fresh);
             if let Err(e) = done.result {
                 error.get_or_insert(e);
+                self.recount.set(true);
                 let _ =
                     fs::remove_file(self.lru_root.join("ckpt").join(ckpt_filename(m.ckpt_id.0)));
                 continue;
             }
             entry.used.set(self.tick());
-            self.lru.insert(m.ckpt_id.0, entry);
+            self.lru.get_mut().insert(m.ckpt_id.0, entry);
+            self.grow(snapshot.size());
             count += 1;
             self.completed += 1;
             let table = source.page_meta_table_mut();
@@ -1323,17 +1533,18 @@ impl V2Store {
     fn evict(&mut self, mut table: Option<&mut PageMetaTable>) -> StoreResult<()> {
         let ckpt = self.lru_root.join("ckpt");
         let seg = self.lru_root.join("seg");
-        if self.lru.is_empty() && self.lru_segments.is_empty() {
+        if self.lru.get_mut().is_empty() && self.lru_segments.get_mut().is_empty() {
             return Ok(());
         }
-        let mut bytes = self.disk_bytes()?;
+        self.count_disk_bytes()?;
         let mut refs = HashMap::<u128, usize>::new();
         // A queued job may outlive the installed entry it borrowed pages from.
         for uids in self
             .lru
+            .get_mut()
             .values()
             .map(|e| &e.uids)
-            .chain(self.inflight.values())
+            .chain(self.inflight.values().map(|job| &job.borrowed))
         {
             for &uid in uids {
                 *refs.entry(uid).or_default() += 1;
@@ -1341,29 +1552,30 @@ impl V2Store {
         }
         let mut order = self
             .lru
+            .get_mut()
             .iter()
             .map(|(&id, e)| (e.used.get(), id))
             .collect::<Vec<_>>();
         order.sort_unstable();
         let mut removed_segments = false;
         for (_, id) in order {
-            if bytes <= self.config.max_bytes {
+            if self.disk_bytes.get() <= self.config.max_bytes {
                 break;
             }
             let path = ckpt.join(ckpt_filename(id));
-            bytes = bytes.saturating_sub(remove(&path)?);
+            self.unlink(&path)?;
             DirHandle::open(&ckpt)?.fsync()?;
-            let entry = self.lru.remove(&id).unwrap();
+            let entry = self.lru.get_mut().remove(&id).unwrap();
             for uid in entry.uids {
                 let n = refs.get_mut(&uid).unwrap();
                 *n -= 1;
                 if *n == 0
-                    && self.lru_segments.contains(&uid)
+                    && self.lru_segments.get_mut().contains(&uid)
                     && !self.is_protected_from_lru(SegUid(uid))
                 {
-                    bytes = bytes.saturating_sub(remove(&seg.join(seg_filename(uid)))?);
+                    self.unlink(&seg.join(seg_filename(uid)))?;
                     removed_segments = true;
-                    self.lru_segments.remove(&uid);
+                    self.lru_segments.get_mut().remove(&uid);
                     if let Some(t) = table.as_deref_mut() {
                         t.invalidate_segment(uid);
                     }
@@ -1371,13 +1583,13 @@ impl V2Store {
             }
         }
         // Retry orphan cleanup after failed writes or interrupted evictions.
-        for uid in self.lru_segments.clone() {
+        for uid in self.lru_segments.get_mut().clone() {
             if refs.get(&uid).copied().unwrap_or_default() == 0
                 && !self.is_protected_from_lru(SegUid(uid))
             {
-                remove(&seg.join(seg_filename(uid)))?;
+                self.unlink(&seg.join(seg_filename(uid)))?;
                 removed_segments = true;
-                self.lru_segments.remove(&uid);
+                self.lru_segments.get_mut().remove(&uid);
                 if let Some(t) = table.as_deref_mut() {
                     t.invalidate_segment(uid);
                 }
@@ -1388,14 +1600,24 @@ impl V2Store {
         }
         Ok(())
     }
+    /// Deletes a counted file.
+    fn unlink(&self, path: &Path) -> io::Result<()> {
+        match remove(path)? {
+            Some(bytes) => self.shrink(bytes),
+            // Someone else deleted it, so the count is off by an unknown amount.
+            None => self.recount.set(true),
+        }
+        Ok(())
+    }
 }
-fn remove(path: &Path) -> io::Result<u64> {
+/// The size of the deleted file, or `None` if there was none.
+fn remove(path: &Path) -> io::Result<Option<u64>> {
     match path.metadata() {
         Ok(meta) => {
             fs::remove_file(path)?;
-            Ok(meta.len())
+            Ok(Some(meta.len()))
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -1641,9 +1863,11 @@ mod tests {
         assert_eq!(dst.backing(0), src.backing(0));
         let uid = new.page_refs[0].seg_uid;
         let guard = store.acquire_read_pin(uid).unwrap();
+        // Unpinning collects the free segment at once, but not the one being read.
         store.unpin_checkpoint(second).unwrap();
         assert!(store.is_protected_from_lru(uid));
-        assert_eq!(store.gc_unreachable_segments(&mut dst.table).unwrap().0, 1);
+        assert_eq!(store.gc_unreachable_segments(&mut dst.table).unwrap().0, 0);
+        assert_eq!(fs::read_dir(d.0.join("seg")).unwrap().count(), 1);
         drop(guard);
         assert_eq!(store.gc_unreachable_segments(&mut dst.table).unwrap().0, 1);
         assert_eq!(dst.backing(0), PageBackingState::Unbacked);
@@ -2063,23 +2287,176 @@ mod tests {
         assert_eq!(src.pages, dst.pages);
         store.config.max_bytes = store.stats().total_disk_bytes - 1;
         store.poll_lru_spills(&mut src).unwrap();
-        assert!(!store.lru.contains_key(&second));
+        assert!(!store.lru.borrow().contains_key(&second));
         let path =
             d.0.join("lru/seg")
-                .join(seg_filename(store.lru[&first].uids[0]));
+                .join(seg_filename(store.lru.borrow()[&first].uids[0]));
         let mut bytes = fs::read(&path).unwrap();
         bytes[SEG_PAYLOAD_OFFSET] ^= 1;
         fs::write(&path, &bytes).unwrap();
         assert!(store
             .restore_lru(first, &mut dst, KvRestore, false)
             .is_err());
-        assert_eq!(dst.aborts, 1);
-        bytes[0] ^= 1;
-        fs::write(&path, &bytes).unwrap();
-        assert!(store
-            .restore_lru(first, &mut dst, KvRestore, false)
-            .is_err());
         assert_eq!((dst.begins, dst.aborts), (2, 1));
+        // The damaged entry is gone with its files.
+        assert_eq!(store.stats().lru_entries, 0);
+        assert!(!path.exists());
+        assert!(matches!(
+            store.restore_lru(first, &mut dst, KvRestore, false),
+            Err(StoreError::Index(IndexError::CheckpointNotFound))
+        ));
+    }
+
+    /// Bytes of all segment and manifest files.
+    fn scan(d: &Temp) -> u64 {
+        ["seg", "ckpt", "lru/seg", "lru/ckpt"]
+            .iter()
+            .flat_map(|dir| fs::read_dir(d.0.join(dir)).unwrap())
+            .map(|file| file.unwrap().metadata().unwrap().len())
+            .sum()
+    }
+
+    #[test]
+    fn live_unpin_reclaims_segments_and_keeps_the_lru() {
+        let d = Temp::new();
+        let mut store = d.open();
+        let mut src = Cpu::new(2);
+        let id = store.save(&mut src, None, None, KvRestore).unwrap().ckpt_id;
+        let uid = links(&store.manifest(id).unwrap())[0];
+        let lru = spill(&mut store, &mut Cpu::new(1));
+        let before = store.stats();
+        store.unpin_checkpoint(id).unwrap();
+        assert!(!d.0.join("seg").join(seg_filename(uid)).exists());
+        assert!(!d.manifest(id).exists());
+        let after = store.stats();
+        assert_eq!((after.pinned_checkpoints, after.lru_entries), (0, 1));
+        assert!(after.total_disk_bytes < before.total_disk_bytes);
+        assert_eq!(after.total_disk_bytes, scan(&d));
+        let mut dst = Cpu::new(0);
+        store.restore_lru(lru, &mut dst, KvRestore, false).unwrap();
+        // The page table still names the deleted segment. Saving must gather the pages again.
+        assert!(matches!(src.backing(0), PageBackingState::Backed { .. }));
+        let id = store.save(&mut src, None, None, KvRestore).unwrap().ckpt_id;
+        assert_eq!(src.gathers.get(), 4);
+        store.verify(V2Selector::Id(id)).unwrap();
+    }
+
+    #[test]
+    fn damaged_lru_entries_stop_winning_lookups() {
+        for damage in [
+            "payload",
+            "segment",
+            "missing segment",
+            "state",
+            "header",
+            "missing manifest",
+        ] {
+            let d = Temp::new();
+            let mut store = d.open();
+            let short = spill(&mut store, &mut Cpu::new(1));
+            let long = spill(&mut store, &mut Cpu::new(2));
+            let prompt = Cpu::new(4).tokens;
+            let spec = Cpu::new(0).spec;
+            let best = |store: &V2Store| {
+                let hit = store.best_prefix_match(&prompt, &spec, KvRestore, false);
+                hit.unwrap().lru_id.unwrap()
+            };
+            assert_eq!(best(&store), long);
+            let segment = seg_filename(store.lru.borrow()[&long].uids[0]);
+            let segment = d.0.join("lru/seg").join(segment);
+            let manifest = d.0.join("lru/ckpt").join(ckpt_filename(long));
+            let flip = |path: &Path, at: usize| {
+                let mut bytes = fs::read(path).unwrap();
+                bytes[at] ^= 1;
+                fs::write(path, bytes).unwrap();
+            };
+            match damage {
+                "payload" => flip(&segment, SEG_PAYLOAD_OFFSET),
+                "segment" => flip(&segment, 0),
+                "missing segment" => fs::remove_file(&segment).unwrap(),
+                "state" => flip(&manifest, PAGE_ALIGN),
+                "header" => flip(&manifest, 0),
+                _ => fs::remove_file(&manifest).unwrap(),
+            }
+            // A lookup notices a bad header itself. The rest only shows during the restore.
+            if !matches!(damage, "header" | "missing manifest") {
+                assert_eq!(best(&store), long, "{damage}");
+                let mut dst = Cpu::new(0);
+                let result = store.restore_lru(long, &mut dst, KvRestore, false);
+                assert!(result.is_err(), "{damage}");
+            }
+            assert_eq!(best(&store), short, "{damage}");
+            assert_eq!(store.stats().lru_entries, 1, "{damage}");
+            assert!(!manifest.exists() && !segment.exists(), "{damage}");
+            assert_eq!(store.stats().total_disk_bytes, scan(&d), "{damage}");
+            let mut dst = Cpu::new(0);
+            store
+                .restore_lru(short, &mut dst, KvRestore, false)
+                .unwrap();
+            assert_eq!(dst.pages, [1]);
+        }
+    }
+
+    #[test]
+    fn failures_of_the_target_keep_the_lru_entry() {
+        let d = Temp::new();
+        let mut store = d.open();
+        let id = spill(&mut store, &mut Cpu::new(2));
+        for fail in ["begin", "stale", "duplicate", "page", "state", "finish"] {
+            let mut dst = Cpu::new(0);
+            dst.fail = fail;
+            assert!(store.restore_lru(id, &mut dst, KvRestore, false).is_err());
+        }
+        let mut dst = Cpu::new(0);
+        dst.spec.adapter_fp[0] = 1;
+        assert!(store.restore_lru(id, &mut dst, KvRestore, false).is_err());
+        let mut dst = Cpu::new(0);
+        store.restore_lru(id, &mut dst, KvRestore, false).unwrap();
+        assert_eq!(dst.pages, [1, 2]);
+    }
+
+    #[test]
+    fn cached_lookups_and_byte_counts_match_the_disk() {
+        let d = Temp::new();
+        let mut store = d.open();
+        let mut ids = vec![];
+        for pages in 1..4 {
+            let mut src = Cpu::new(pages);
+            ids.push(store.save(&mut src, None, None, KvRestore).unwrap().ckpt_id);
+            assert_eq!(store.stats().total_disk_bytes, scan(&d));
+            spill(&mut store, &mut Cpu::new(pages + 3));
+            assert_eq!(store.stats().total_disk_bytes, scan(&d));
+        }
+        store.unpin_checkpoint(ids[1]).unwrap();
+        let hits = |store: &V2Store| -> Vec<_> {
+            let prompt = Cpu::new(8).tokens;
+            (1..=prompt.len())
+                .map(|n| {
+                    let spec = Cpu::new(0).spec;
+                    let hit = store.best_prefix_match(&prompt[..n], &spec, KvRestore, false)?;
+                    Some((hit.ckpt_id, hit.lru_id, hit.matched_tokens, hit.source_tier))
+                })
+                .collect()
+        };
+        let cached = hits(&store);
+        assert_eq!(cached.iter().flatten().map(|hit| hit.2).max(), Some(26));
+        assert!(!cached.iter().flatten().any(|hit| hit.0 == Some(ids[1])));
+        store.recover_in_place().unwrap();
+        assert_eq!(hits(&store), cached);
+        drop(store);
+        let mut store = d.open();
+        assert_eq!(hits(&store), cached);
+        assert_eq!(store.stats().total_disk_bytes, scan(&d));
+        // A pinned checkpoint with a damaged header loses to the next best one.
+        fs::write(d.manifest(ids[2]), b"damaged").unwrap();
+        let hit = hits(&store)[14].unwrap();
+        assert_eq!((hit.0, hit.2), (Some(ids[0]), 6));
+        // Evicting to the budget keeps the count exact, too.
+        store.recount.set(true);
+        store.config.max_bytes = scan(&d) - 1;
+        store.poll_lru_spills(&mut Cpu::new(0)).unwrap();
+        assert_eq!(store.stats().lru_entries, 2);
+        assert_eq!(store.stats().total_disk_bytes, scan(&d));
     }
 
     #[test]
@@ -2096,7 +2473,7 @@ mod tests {
         drop(store);
         let store = d.open();
         assert_eq!(store.stats().lru_entries, 1);
-        let id = store.lru.keys().copied().next().unwrap();
+        let id = store.lru.borrow().keys().copied().next().unwrap();
         store.restore_lru(id, &mut src, KvRestore, false).unwrap();
         assert_eq!(src.pages, [1]);
     }

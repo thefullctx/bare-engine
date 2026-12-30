@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,7 +19,7 @@ use bare_model::tokenizer::{
     TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_END_SAMPLING, TOK_MSG_MODEL,
 };
 use bare_model::{
-    find_stop_suffix, format_chat_prompt, generate_speculative_sampled_stream,
+    format_chat_prompt, generate_speculative_sampled_stream,
     generate_speculative_structured_stream, generate_speculative_with_lookup_history,
     image_placeholder_token_id, is_qwen4_dir, load_image_source, parse_reasoning_effort_str,
     reject_multimodal_inputs, render_chat_prompt, BareModelEngine, BareTokenizer, DFlash2Engine,
@@ -108,6 +109,7 @@ Model and speed
     --fp8-dense  --shortlist-len <N>  --no-shortlist  --exact-prefill
     Draft shortlist default: 65536 Qwen4, 131072 Inkling. Muse Glimmer drafts from
     the full 202048-row head; --shortlist-len <N> opts in to a shortlist.
+    --shortlist-len 0 uses the full head on Inkling and NemoChonk. Qwen4 needs N >= 7.
     --max-seq-len <N|512K|1M>  --batch-lanes <1..=16>  --prefix-slots <auto|N>
     Batch lanes default: 2 Muse Glimmer, 1 others. Maximum: 16 Qwen4, 8 Inkling and
     Muse Glimmer, 4 NemoChonk. --batch-lanes 1 serves one Muse Glimmer request at a time.
@@ -129,7 +131,7 @@ Prefix cache
 KV memory (CUDA VMM, on by default where supported)
     --vmm-kv      Use demand-paged VMM KV, overriding BARE_DISABLE_VMM
     --no-vmm-kv   Allocate KV eagerly with cuMemAlloc instead (or BARE_DISABLE_VMM=1)
-    --vmm-shrink  Request shrink on reset. Accepted, but KV only grows for now.
+    --vmm-shrink  Release unused 2 MiB VMM KV granules back to the OS on reset
 
 Sampling defaults (only for requests that omit the field; explicit values always win)
     --default-temperature <0..=2> (default: BARE_DEFAULT_TEMPERATURE)
@@ -344,6 +346,20 @@ fn parse_draft_steps_flag(args: &[String], idx: &mut usize) -> Result<usize, Str
         Ok(k) if (1..=15).contains(&k) => Ok(k),
         _ => Err(format!("--draft-steps must be auto or 1..=7 (1..=15 for Muse Glimmer and NemoChonk DFlash-2), got {next}")),
     }
+}
+
+/// Qwen4 shortlists must cover the seven protocol tokens. Inkling and NemoChonk
+/// treat `--shortlist-len 0` as the full draft head.
+fn check_qwen4_shortlist(kind: ModelKind, len: Option<usize>, disabled: bool) -> Result<(), String> {
+    if disabled || kind != ModelKind::Qwen4Moe {
+        return Ok(());
+    }
+    if let Some(n) = len {
+        if n < 7 {
+            return Err(format!("--shortlist-len for Qwen4 must be at least 7, got {n}"));
+        }
+    }
+    Ok(())
 }
 
 fn check_model_flags(kind: ModelKind, steps: usize, adapter: Option<&Path>) -> Result<(), String> {
@@ -1718,6 +1734,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
         dump_flags.validate(prompt_given, prompt_file.as_deref())?;
     }
     check_model_flags(kind, draft_steps, adapter.as_deref())?;
+    check_qwen4_shortlist(kind, shortlist.len, shortlist.disabled)?;
     if fp8_trunk && kind != ModelKind::NemoChonk {
         return Err("--fp8-trunk requires NemoChonk".into());
     }
@@ -2509,6 +2526,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
     let model_spec = model_dir.expect("model path is set");
     let (dir, kind) = resolve_decode_model(&model_spec, &drafter_choice, use_spec, mtp)?;
     check_model_flags(kind, draft_steps, adapter.as_deref())?;
+    check_qwen4_shortlist(kind, shortlist.len, shortlist.disabled)?;
     if fp8_trunk && kind != ModelKind::NemoChonk {
         return Err("--fp8-trunk requires NemoChonk".into());
     }
@@ -2927,10 +2945,7 @@ fn decode_structured<E: BareModelEngine>(
     tracer: Option<&Tracer<'_>>,
     on_event: &mut dyn FnMut(StreamEvent) -> bool,
 ) -> Result<GenerateStats, String> {
-    let sampling = SamplingParams {
-        stop: Vec::new(),
-        ..sampling_params(params)
-    };
+    let sampling = sampling_params(params);
     let started = Instant::now();
     let mut stats = GenerateStats {
         prompt_tokens,
@@ -2939,8 +2954,12 @@ fn decode_structured<E: BareModelEngine>(
     };
     let vocab = engine.vocab_size();
     let mut logits = initial_logits.as_deref().unwrap_or_else(|| engine.logits());
+    let mut pending = crate::qwen35_cli::StopText::default();
+    let mut matched_stop = None;
+    let mut last_token = None;
     for step in 0..params.max_tokens {
         let token = sampler.next(logits, vocab, &sampling)?;
+        last_token = Some(token);
         stats.completion_tokens += 1;
         on_event(StreamEvent::OutputTokens(1));
         let event = match sampler.accept(token)? {
@@ -2948,7 +2967,19 @@ fn decode_structured<E: BareModelEngine>(
             StructuredEvent::Reasoning(text) if !text.is_empty() => {
                 Some(StreamEvent::Reasoning(text))
             }
-            StructuredEvent::Content(text) if !text.is_empty() => Some(StreamEvent::Content(text)),
+            StructuredEvent::Content(text) if !text.is_empty() => {
+                let (ready, stop) = pending.push(text, &params.stop);
+                if let Some(delimiter) = stop {
+                    matched_stop = Some(delimiter.to_owned());
+                    stats.finish_reason = "stop".into();
+                    if !ready.is_empty() {
+                        stats.ttft_ms.get_or_insert_with(|| t_request.elapsed().as_secs_f64() * 1000.0);
+                        let _ = on_event(StreamEvent::Content(ready));
+                    }
+                    break;
+                }
+                (!ready.is_empty()).then_some(StreamEvent::Content(ready))
+            }
             StructuredEvent::End => {
                 stats.finish_reason = "stop".into();
                 break;
@@ -2966,18 +2997,34 @@ fn decode_structured<E: BareModelEngine>(
         if let Some(tracer) = tracer {
             tracer.token(token, false, on_event);
         }
+        if matched_stop.is_some() {
+            break;
+        }
         if sampler.closed() {
             stats.finish_reason = "stop".into();
             break;
         }
         if step + 1 == params.max_tokens || engine.pos() >= engine.max_seq_len() {
-            if sampler.complete() {
+            if sampler.complete() || last_token.is_some_and(|id| engine.is_stop_token(id)) {
                 stats.finish_reason = "stop".into();
             }
             break;
         }
         logits = advance(engine, token)?;
     }
+    if matched_stop.is_none() {
+        let tail = std::mem::take(&mut pending.0);
+        if !tail.is_empty() {
+            stats
+                .ttft_ms
+                .get_or_insert_with(|| t_request.elapsed().as_secs_f64() * 1000.0);
+            let _ = on_event(StreamEvent::Content(tail));
+        }
+    }
+    if last_token.is_some_and(|id| engine.is_stop_token(id)) {
+        stats.finish_reason = "stop".into();
+    }
+    stats.stop_sequence = matched_stop;
     stats.decode_tok_s =
         Some(stats.completion_tokens.saturating_sub(1) as f64 / started.elapsed().as_secs_f64());
     Ok(stats)
@@ -2989,7 +3036,7 @@ struct BareBackend {
     vision: Option<VisionEngine>,
     dspark: Option<SpecDrafter>,
     engine: InklingEngine,
-    tokenizer: BareTokenizer,
+    tokenizer: Arc<BareTokenizer>,
     model_id: String,
     model_dir: PathBuf,
     guard: MemoryGuard,
@@ -3125,7 +3172,7 @@ struct MultiLaneBareBackend {
     max_lanes: usize,
 }
 
-struct ActiveHttpLane<'a> {
+struct ActiveHttpLane {
     slot: usize,
     job_idx: usize,
     choice_idx: usize,
@@ -3133,21 +3180,23 @@ struct ActiveHttpLane<'a> {
     max_tokens: usize,
     stops: Vec<String>,
     parser: InklingStreamParser,
-    content_tail: String,
+    pending: crate::qwen35_cli::StopText,
+    matched_stop: Option<String>,
+    last_eos: bool,
     t_req: Instant,
     t_dec: Instant,
     ttft_ms: Option<f64>,
     emitted: usize,
     stopped_by_seq: bool,
     /// Batched lanes don't draft.
-    tracer: Tracer<'a>,
+    tracer: Tracer<'static>,
 }
 
 impl MultiLaneBareBackend {
     /// `emit_lane_text`, with the token's part in the X-Ray.
     fn emit_lane_token(
         tokenizer: &BareTokenizer,
-        lane: &mut ActiveHttpLane<'_>,
+        lane: &mut ActiveHttpLane,
         job: &BatchRequest,
         tok: u32,
     ) -> bool {
@@ -3159,7 +3208,7 @@ impl MultiLaneBareBackend {
 
     fn emit_lane_text(
         tokenizer: &BareTokenizer,
-        lane: &mut ActiveHttpLane<'_>,
+        lane: &mut ActiveHttpLane,
         job: &BatchRequest,
         tok: u32,
     ) -> bool {
@@ -3176,31 +3225,19 @@ impl MultiLaneBareBackend {
             let mapped = match ev {
                 ParsedDelta::Reasoning(r) => StreamEvent::Reasoning(r),
                 ParsedDelta::Content(c) => {
-                    if !lane.stops.is_empty() {
-                        lane.content_tail.push_str(&c);
-                        if let Some(cut) = find_stop_suffix(&lane.content_tail, &lane.stops) {
-                            let keep_len = lane.content_tail.len() - cut;
-                            let emit_part = if c.len() > keep_len {
-                                c[..c.len() - keep_len].to_string()
-                            } else {
-                                String::new()
-                            };
-                            lane.stopped_by_seq = true;
-                            if !emit_part.is_empty()
-                                && !send(StreamEvent::Content(emit_part))
-                            {
-                                return false;
-                            }
+                    let (ready, stop) = lane.pending.push(c, &lane.stops);
+                    if let Some(delimiter) = stop {
+                        lane.matched_stop = Some(delimiter.to_owned());
+                        lane.stopped_by_seq = true;
+                        if !ready.is_empty() && !send(StreamEvent::Content(ready)) {
                             return false;
                         }
-                        if lane.content_tail.len() > 256 {
-                            let trim = lane.content_tail.len() - 256;
-                            if lane.content_tail.is_char_boundary(trim) {
-                                lane.content_tail.drain(..trim);
-                            }
-                        }
+                        return false;
                     }
-                    StreamEvent::Content(c)
+                    if ready.is_empty() {
+                        continue;
+                    }
+                    StreamEvent::Content(ready)
                 }
                 ParsedDelta::ToolCall {
                     index,
@@ -3221,11 +3258,26 @@ impl MultiLaneBareBackend {
         !lane.stopped_by_seq
     }
 
-    fn finish_lane(lane: ActiveHttpLane<'_>, job: &BatchRequest) {
+    fn flush_lane_text(lane: &mut ActiveHttpLane, job: &BatchRequest) {
+        if lane.matched_stop.is_some() {
+            return;
+        }
+        let tail = std::mem::take(&mut lane.pending.0);
+        if !tail.is_empty() {
+            let _ = job.event(lane.choice_idx, StreamEvent::Content(tail));
+        }
+    }
+
+    fn finish_lane(mut lane: ActiveHttpLane, job: &BatchRequest) {
+        Self::flush_lane_text(&mut lane, job);
         let dec_s = lane.t_dec.elapsed().as_secs_f64();
         let decode_tok_s =
             (dec_s > 0.0 && lane.emitted > 1).then_some((lane.emitted - 1) as f64 / dec_s);
-        let finish_reason = if lane.emitted >= lane.max_tokens && !lane.stopped_by_seq {
+        let finish_reason = if lane.parser.saw_tool_call {
+            "tool_calls"
+        } else if lane.stopped_by_seq || lane.last_eos {
+            "stop"
+        } else if lane.emitted >= lane.max_tokens {
             "length"
         } else {
             "stop"
@@ -3237,6 +3289,7 @@ impl MultiLaneBareBackend {
                 cached_tokens: 0,
                 completion_tokens: lane.emitted,
                 finish_reason: finish_reason.into(),
+                stop_sequence: lane.matched_stop,
                 ttft_ms: lane.ttft_ms,
                 decode_tok_s,
                 prefix_cache_hit: Some(false),
@@ -3287,137 +3340,67 @@ impl BatchInferenceBackend for MultiLaneBareBackend {
     }
 
     fn run_batch(&mut self, jobs: Vec<BatchRequest>) {
-        let mut batchable = Vec::new();
-        let mut solo = Vec::new();
-        for (job_idx, job) in jobs.iter().enumerate() {
-            if job.count_only {
-                job.finish_count(self.inner.count_tokens(&job.params));
-                continue;
+        self.run_batch_joinable(jobs, &mut |_, _| None);
+    }
+
+    fn run_batch_joinable(
+        &mut self,
+        jobs: Vec<BatchRequest>,
+        next: &mut dyn FnMut(&Self, Duration) -> Option<BatchRequest>,
+    ) {
+        let mut jobs = jobs;
+        let mut pending_batch = VecDeque::new();
+        let mut pending_solo = VecDeque::new();
+        let mut active: Vec<ActiveHttpLane> = Vec::new();
+        let mut used_lanes = false;
+        let eos = self.inner.engine.config().eos_token_id;
+
+        for job in std::mem::take(&mut jobs) {
+            self.ingest_http_job(job, &mut jobs, &mut pending_batch, &mut pending_solo);
+        }
+
+        loop {
+            // One text request keeps the solo path (prefix cache, drafter, SSD).
+            // A second request that is already waiting moves both onto lanes.
+            if !used_lanes && active.is_empty() && pending_batch.len() == 1 {
+                if pending_solo.is_empty() {
+                    if let Some(job) = next(self, Duration::ZERO) {
+                        self.ingest_http_job(job, &mut jobs, &mut pending_batch, &mut pending_solo);
+                        continue;
+                    }
+                }
+                if pending_batch.len() == 1 {
+                    pending_solo.push_front(pending_batch.pop_front().unwrap());
+                    continue;
+                }
             }
-            job.defer_choices();
-            for choice_idx in 0..job.choices {
-                if job.is_cancelled() {
+
+            while active.len() < self.max_lanes {
+                let Some((job_idx, choice_idx)) = pending_batch.pop_front() else {
                     break;
-                }
-                let params = job.choice_params_cow(choice_idx);
-                if !params.response_format.is_structured() && params.image_urls.is_empty() {
-                    batchable.push((job_idx, choice_idx, params));
-                } else {
-                    solo.push((job_idx, choice_idx, params));
-                }
-            }
-        }
-
-        if batchable.len() == 1 {
-            solo.insert(0, batchable.pop().unwrap());
-        }
-
-        for chunk in batchable.chunks(self.max_lanes) {
-            let mut active: Vec<ActiveHttpLane> = Vec::with_capacity(chunk.len());
-            for (job_idx, choice_idx, params) in chunk {
-                let job = &jobs[*job_idx];
-                if !job.dispatch_choice(*choice_idx) {
-                    continue;
-                }
-                let t_req = Instant::now();
-                let prompt_ids = match inkling_request_tokens(&self.inner.tokenizer, params) {
-                    Ok(ids) if !ids.is_empty() => ids,
-                    Ok(_) => {
-                        let _ = job.finish(*choice_idx, Err("prompt produced zero tokens".into()));
-                        continue;
-                    }
-                    Err(e) => {
-                        let _ = job.finish(*choice_idx, Err(e));
-                        continue;
-                    }
                 };
-                let prompt_tokens = prompt_ids.len();
-                if !job.event(
-                    *choice_idx,
-                    StreamEvent::Start {
-                        prompt_tokens,
-                        cached_tokens: 0,
-                    },
-                ) {
-                    job.cancel_choice(*choice_idx);
-                    continue;
-                }
-                let (active_lora, _) = match qwen4_cli::resolve_lora_request(
-                    &self.inner.model_id,
-                    params.requested_model.as_deref(),
-                    &self.inner.lora,
-                ) {
-                    Ok(resolved) => resolved,
-                    Err(e) => {
-                        let _ = job.finish(*choice_idx, Err(e));
-                        continue;
-                    }
-                };
-                let sampling = sampling_params(params);
-                let max_new = params
-                    .max_tokens
-                    .min(self.inner.engine.max_seq_len().saturating_sub(prompt_tokens));
-                if max_new == 0 {
-                    let _ = job.finish(
-                        *choice_idx,
-                        Err(format!(
-                            "prompt of {prompt_tokens} tokens leaves no room in max_seq_len {}",
-                            self.inner.engine.max_seq_len()
-                        )),
-                    );
-                    continue;
-                }
-                let slot = match self.batch.admit_sampled_with_lora(
-                    &mut self.inner.engine,
-                    &prompt_ids,
-                    max_new,
-                    sampling,
-                    active_lora.as_deref(),
-                ) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        let _ = job.finish(*choice_idx, Err(e));
-                        continue;
-                    }
-                };
-                let first_tok = self.batch.lane(slot).unwrap().generated[0];
-                let seq_done = self.batch.lane(slot).unwrap().done;
-                let mut lane = ActiveHttpLane {
-                    slot,
-                    job_idx: *job_idx,
-                    choice_idx: *choice_idx,
-                    prompt_tokens,
-                    max_tokens: max_new,
-                    stops: params.stop.clone(),
-                    parser: InklingStreamParser::for_prompt(params.is_chat, &prompt_ids),
-                    content_tail: String::new(),
-                    t_req,
-                    t_dec: Instant::now(),
-                    ttft_ms: None,
-                    emitted: 0,
-                    stopped_by_seq: false,
-                    tracer: Tracer::plain(&self.inner.tap, |ids| {
-                        self.inner.tokenizer.decode(ids, false).ok()
-                    }),
-                };
-                let keep_going =
-                    Self::emit_lane_token(&self.inner.tokenizer, &mut lane, job, first_tok);
-                if !keep_going || seq_done {
-                    let _ = self.batch.release(slot);
-                    if keep_going || lane.stopped_by_seq {
-                        Self::finish_lane(lane, job);
-                    } else {
-                        job.cancel_choice(lane.choice_idx);
-                    }
-                } else {
-                    lane.t_dec = Instant::now();
+                if let Some(lane) = self.admit_http_lane(&jobs, job_idx, choice_idx, eos) {
+                    used_lanes = true;
                     active.push(lane);
                 }
             }
 
-            while !active.is_empty() {
+            if active.len() < self.max_lanes || (active.is_empty() && pending_solo.is_empty()) {
+                let wait = if active.is_empty() && pending_batch.is_empty() && pending_solo.is_empty()
+                {
+                    Duration::from_millis(2)
+                } else {
+                    Duration::ZERO
+                };
+                if let Some(job) = next(self, wait) {
+                    self.ingest_http_job(job, &mut jobs, &mut pending_batch, &mut pending_solo);
+                    continue;
+                }
+            }
+
+            if !active.is_empty() {
                 let mut kept = Vec::with_capacity(active.len());
-                for lane in active {
+                for lane in active.drain(..) {
                     if jobs[lane.job_idx].is_cancelled() {
                         let _ = self.batch.release(lane.slot);
                         jobs[lane.job_idx].cancel_choice(lane.choice_idx);
@@ -3425,25 +3408,23 @@ impl BatchInferenceBackend for MultiLaneBareBackend {
                         kept.push(lane);
                     }
                 }
-                active = kept;
-                if active.is_empty() {
-                    break;
+                if kept.is_empty() {
+                    continue;
                 }
-
                 if let Err(e) = self.batch.step(&mut self.inner.engine) {
-                    for lane in active.drain(..) {
+                    for lane in kept {
                         let _ = self.batch.release(lane.slot);
                         let _ = jobs[lane.job_idx].finish(lane.choice_idx, Err(e.clone()));
                     }
-                    break;
+                    active.clear();
+                    continue;
                 }
-
-                let mut next_active = Vec::with_capacity(active.len());
-                for mut lane in active {
+                for mut lane in kept {
                     let job = &jobs[lane.job_idx];
                     let seq = self.batch.lane(lane.slot).unwrap();
                     let tok = *seq.generated.last().unwrap();
                     let seq_done = seq.done;
+                    lane.last_eos = tok == eos;
                     let keep_going =
                         Self::emit_lane_token(&self.inner.tokenizer, &mut lane, job, tok);
                     if !keep_going || seq_done {
@@ -3454,26 +3435,178 @@ impl BatchInferenceBackend for MultiLaneBareBackend {
                             job.cancel_choice(lane.choice_idx);
                         }
                     } else {
-                        next_active.push(lane);
+                        active.push(lane);
                     }
                 }
-                active = next_active;
-            }
-        }
-
-        for (job_idx, choice_idx, params) in solo {
-            let job = &jobs[job_idx];
-            if !job.dispatch_choice(choice_idx) {
                 continue;
             }
-            let result = self
-                .inner
-                .generate_stream(&params, &mut |ev| job.event(choice_idx, ev));
-            let failed = result.is_err();
-            let _ = job.finish(choice_idx, result);
-            if !failed {
-                job.record_post_turn_spill(self.inner.after_turn());
+
+            if let Some((job_idx, choice_idx)) = pending_solo.pop_front() {
+                let job = &jobs[job_idx];
+                if !job.dispatch_choice(choice_idx) {
+                    continue;
+                }
+                let params = job.choice_params_cow(choice_idx);
+                let result = self
+                    .inner
+                    .generate_stream(&params, &mut |ev| job.event(choice_idx, ev));
+                let failed = result.is_err();
+                let _ = job.finish(choice_idx, result);
+                if !failed {
+                    job.record_post_turn_spill(self.inner.after_turn());
+                }
+                continue;
             }
+
+            if pending_batch.is_empty() {
+                break;
+            }
+        }
+    }
+}
+
+impl MultiLaneBareBackend {
+    fn ingest_http_job(
+        &mut self,
+        job: BatchRequest,
+        jobs: &mut Vec<BatchRequest>,
+        pending_batch: &mut VecDeque<(usize, usize)>,
+        pending_solo: &mut VecDeque<(usize, usize)>,
+    ) {
+        if job.count_only {
+            job.finish_count(self.inner.count_tokens(&job.params));
+            return;
+        }
+        job.defer_choices();
+        let job_idx = jobs.len();
+        for choice_idx in 0..job.choices {
+            if job.is_cancelled() {
+                break;
+            }
+            let params = job.choice_params_cow(choice_idx);
+            if !params.response_format.is_structured() && params.image_urls.is_empty() {
+                pending_batch.push_back((job_idx, choice_idx));
+            } else {
+                pending_solo.push_back((job_idx, choice_idx));
+            }
+        }
+        jobs.push(job);
+    }
+
+    fn admit_http_lane(
+        &mut self,
+        jobs: &[BatchRequest],
+        job_idx: usize,
+        choice_idx: usize,
+        eos: u32,
+    ) -> Option<ActiveHttpLane> {
+        let job = &jobs[job_idx];
+        if !job.dispatch_choice(choice_idx) {
+            return None;
+        }
+        let params = job.choice_params_cow(choice_idx);
+        let t_req = Instant::now();
+        let prompt_ids = match inkling_request_tokens(&self.inner.tokenizer, &params) {
+            Ok(ids) if !ids.is_empty() => ids,
+            Ok(_) => {
+                let _ = job.finish(choice_idx, Err("prompt produced zero tokens".into()));
+                return None;
+            }
+            Err(e) => {
+                let _ = job.finish(choice_idx, Err(e));
+                return None;
+            }
+        };
+        let prompt_tokens = prompt_ids.len();
+        if !job.event(
+            choice_idx,
+            StreamEvent::Start {
+                prompt_tokens,
+                cached_tokens: 0,
+            },
+        ) {
+            job.cancel_choice(choice_idx);
+            return None;
+        }
+        let (active_lora, _) = match qwen4_cli::resolve_lora_request(
+            &self.inner.model_id,
+            params.requested_model.as_deref(),
+            &self.inner.lora,
+        ) {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                let _ = job.finish(choice_idx, Err(e));
+                return None;
+            }
+        };
+        let sampling = sampling_params(&params);
+        let max_new = params
+            .max_tokens
+            .min(self.inner.engine.max_seq_len().saturating_sub(prompt_tokens));
+        if max_new == 0 {
+            let _ = job.finish(
+                choice_idx,
+                Err(format!(
+                    "prompt of {prompt_tokens} tokens leaves no room in max_seq_len {}",
+                    self.inner.engine.max_seq_len()
+                )),
+            );
+            return None;
+        }
+        if job.is_cancelled() {
+            job.cancel_choice(choice_idx);
+            return None;
+        }
+        let slot = match self.batch.admit_sampled_with_lora(
+            &mut self.inner.engine,
+            &prompt_ids,
+            max_new,
+            sampling,
+            active_lora.as_deref(),
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = job.finish(choice_idx, Err(e));
+                return None;
+            }
+        };
+        let first_tok = self.batch.lane(slot).unwrap().generated[0];
+        let seq_done = self.batch.lane(slot).unwrap().done;
+        let mut lane = ActiveHttpLane {
+            slot,
+            job_idx,
+            choice_idx,
+            prompt_tokens,
+            max_tokens: max_new,
+            stops: params.stop.clone(),
+            parser: InklingStreamParser::for_prompt(params.is_chat, &prompt_ids),
+            pending: crate::qwen35_cli::StopText::default(),
+            matched_stop: None,
+            last_eos: first_tok == eos,
+            t_req,
+            t_dec: Instant::now(),
+            ttft_ms: None,
+            emitted: 0,
+            stopped_by_seq: false,
+            tracer: {
+                let tokenizer = Arc::clone(&self.inner.tokenizer);
+                Tracer::plain(&self.inner.tap, move |ids| {
+                    tokenizer.decode(ids, false).ok()
+                })
+            },
+        };
+        let keep_going = Self::emit_lane_token(&self.inner.tokenizer, &mut lane, job, first_tok);
+        if !keep_going || seq_done {
+            let _ = self.batch.release(slot);
+            if keep_going || lane.stopped_by_seq {
+                Self::finish_lane(lane, job);
+            } else {
+                job.cancel_choice(lane.choice_idx);
+            }
+            None
+        } else {
+            lane.t_dec = Instant::now();
+            Some(lane)
         }
     }
 }
@@ -3529,14 +3662,24 @@ fn prefill_inkling_prefix(
     drafter: &mut Option<SpecDrafter>,
     tokens: &[u32],
     visual_spans: &[(usize, u64, usize)],
-) -> Result<(), String> {
-    engine.prefill_chunked(tokens, visual_spans, |engine, pos, taps, count| {
+    mut progress: impl FnMut(usize) -> bool,
+) -> Result<bool, String> {
+    let mut cancelled = false;
+    let result = engine.prefill_chunked(tokens, visual_spans, |engine, pos, taps, count| {
         if let Some(drafter) = drafter.as_mut() {
             drafter.commit_context(engine, taps, pos, count)?;
         }
+        if !progress(count) {
+            cancelled = true;
+            return Err(String::from("request cancelled"));
+        }
         Ok(())
-    })?;
-    Ok(())
+    });
+    if cancelled {
+        return Ok(false);
+    }
+    result?;
+    Ok(true)
 }
 
 fn expand_request_images<T>(
@@ -3665,7 +3808,7 @@ impl InferenceBackend for BareBackend {
             reserved_virtual_bytes: s.reserved_bytes as u64,
             committed_physical_bytes: s.committed_bytes as u64,
             peak_committed_bytes: s.peak_committed_bytes as u64,
-            denied_total: 0,
+            denied_total: self.engine.vmm_denied_total(),
         })
     }
 
@@ -3800,12 +3943,22 @@ impl InferenceBackend for BareBackend {
                     };
                 if missing {
                     if prefilled < boundary {
-                        prefill_inkling_prefix(
+                        if !prefill_inkling_prefix(
                             &mut self.engine,
                             &mut self.dspark,
                             &prompt_ids[prefilled..boundary],
                             &[],
-                        )?;
+                            |n| on_event(StreamEvent::PrefillTokens(n)),
+                        )? {
+                            return Ok(GenerateStats {
+                                prompt_tokens,
+                                cached_tokens: reuse,
+                                ssd_spilled: pick.ssd_spilled,
+                                ssd_restored: pick.ssd_restored,
+                                finish_reason: "cancelled".into(),
+                                ..Default::default()
+                            });
+                        }
                         prefilled = boundary;
                     }
                     pick.ssd_spilled |= match &mut self.v2 {
@@ -3824,12 +3977,22 @@ impl InferenceBackend for BareBackend {
             || (!visual && params.retain_prompt && self.prefix.retains_prefixes());
         if params.choice_index == 0 && save_prompt && checkpoint > 0 {
             if checkpoint > prefilled {
-                prefill_inkling_prefix(
+                if !prefill_inkling_prefix(
                     &mut self.engine,
                     &mut self.dspark,
                     &prompt_ids[prefilled..checkpoint],
                     &vis_spans,
-                )?;
+                    |n| on_event(StreamEvent::PrefillTokens(n)),
+                )? {
+                    return Ok(GenerateStats {
+                        prompt_tokens,
+                        cached_tokens: reuse,
+                        ssd_spilled: pick.ssd_spilled,
+                        ssd_restored: pick.ssd_restored,
+                        finish_reason: "cancelled".into(),
+                        ..Default::default()
+                    });
+                }
                 prefilled = checkpoint;
             }
             let visual_tokens = visual.then_some(&prompt_ids[..checkpoint]);
@@ -3936,8 +4099,29 @@ impl InferenceBackend for BareBackend {
                 })
             } else {
                 (|| {
-                    self.engine
-                        .prefill_chunked(active_prompt, active_visual, |_, _, _, _| Ok(()))?;
+                    let mut cancelled = false;
+                    let prefill = self.engine.prefill_chunked(
+                        active_prompt,
+                        active_visual,
+                        |_, _, _, count| {
+                            if !on_event(StreamEvent::PrefillTokens(count)) {
+                                cancelled = true;
+                                return Err(String::from("request cancelled"));
+                            }
+                            Ok(())
+                        },
+                    );
+                    if cancelled {
+                        return Ok(GenerateStats {
+                            prompt_tokens,
+                            cached_tokens: reuse,
+                            ssd_spilled: pick.ssd_spilled,
+                            ssd_restored: pick.ssd_restored,
+                            finish_reason: "cancelled".into(),
+                            ..Default::default()
+                        });
+                    }
+                    prefill?;
                     let logits = self.engine.prefill_logits().to_vec();
                     decode_structured(
                         &mut self.engine,
@@ -3983,7 +4167,8 @@ impl InferenceBackend for BareBackend {
         let mut parser = InklingStreamParser::for_prompt(params.is_chat, &prompt_ids);
         let tokenizer = &self.tokenizer;
         let stops = &params.stop;
-        let mut content_tail = String::new();
+        let mut pending = crate::qwen35_cli::StopText::default();
+        let mut matched_stop = None;
         let mut stopped_by_seq = false;
         let mut ttft_ms: Option<f64> = None;
 
@@ -4002,31 +4187,19 @@ impl InferenceBackend for BareBackend {
                     let mapped = match ev {
                         ParsedDelta::Reasoning(r) => StreamEvent::Reasoning(r),
                         ParsedDelta::Content(c) => {
-                            if !stops.is_empty() {
-                                content_tail.push_str(&c);
-                                if let Some(cut) = find_stop_suffix(&content_tail, stops) {
-                                    let keep_len = content_tail.len() - cut;
-                                    let emit_part = if c.len() > keep_len {
-                                        c[..c.len() - keep_len].to_string()
-                                    } else {
-                                        String::new()
-                                    };
-                                    stopped_by_seq = true;
-                                    if !emit_part.is_empty()
-                                        && !on_event(StreamEvent::Content(emit_part))
-                                    {
-                                        return false;
-                                    }
+                            let (ready, stop) = pending.push(c, stops);
+                            if let Some(delimiter) = stop {
+                                matched_stop = Some(delimiter.to_owned());
+                                stopped_by_seq = true;
+                                if !ready.is_empty() && !on_event(StreamEvent::Content(ready)) {
                                     return false;
                                 }
-                                if content_tail.len() > 256 {
-                                    let trim = content_tail.len() - 256;
-                                    if content_tail.is_char_boundary(trim) {
-                                        content_tail.drain(..trim);
-                                    }
-                                }
+                                return false;
                             }
-                            StreamEvent::Content(c)
+                            if ready.is_empty() {
+                                continue;
+                            }
+                            StreamEvent::Content(ready)
                         }
                         ParsedDelta::ToolCall {
                             index,
@@ -4053,7 +4226,8 @@ impl InferenceBackend for BareBackend {
         };
 
         let mut sampler = None;
-        let (completion_tokens, decode_tok_s, accept_rate_pct, mean_k, accepted_per_round) =
+        let eos = self.engine.config().eos_token_id;
+        let (completion_tokens, decode_tok_s, accept_rate_pct, mean_k, accepted_per_round, last_eos) =
             if let Some(dspark) = self.dspark.as_mut() {
                 let gen = if sampling.is_greedy() {
                     generate_speculative_with_lookup_history(
@@ -4086,6 +4260,7 @@ impl InferenceBackend for BareBackend {
                     spec.then_some(gen.accept_rate_pct),
                     spec.then_some(gen.mean_draft_steps),
                     gen.accepted_per_round(),
+                    gen.token_ids.last() == Some(&eos),
                 )
             } else {
                 let gen = self.engine.generate_sampled_multimodal_stream(
@@ -4103,16 +4278,31 @@ impl InferenceBackend for BareBackend {
                         &sampling, &sampling, &prompt_ids, &gen.token_ids, false, self.engine.pos(),
                     );
                 }
-                (gen.token_ids.len(), gen.decode_tok_s, None, None, None)
+                (
+                    gen.token_ids.len(),
+                    gen.decode_tok_s,
+                    None,
+                    None,
+                    None,
+                    gen.token_ids.last() == Some(&eos),
+                )
             };
 
+        if matched_stop.is_none() {
+            let tail = std::mem::take(&mut pending.0);
+            if !tail.is_empty() {
+                let _ = on_event(StreamEvent::Content(tail));
+            }
+        }
         tracer.finish(on_event);
         if let Some(v2) = self.v2.as_mut().filter(|_| !visual) {
             v2.finish_turn(sampler);
         }
         let finish_reason = if parser.saw_tool_call {
             String::from("tool_calls")
-        } else if completion_tokens >= max_new && !stopped_by_seq {
+        } else if stopped_by_seq || last_eos {
+            String::from("stop")
+        } else if completion_tokens >= max_new {
             String::from("length")
         } else {
             String::from("stop")
@@ -4125,7 +4315,7 @@ impl InferenceBackend for BareBackend {
             ssd_restored: pick.ssd_restored,
             completion_tokens,
             finish_reason,
-            stop_sequence: None,
+            stop_sequence: matched_stop,
             ttft_ms,
             decode_tok_s: Some(decode_tok_s),
             accept_rate_pct,
@@ -4149,6 +4339,11 @@ struct QwenServingBackend {
 }
 
 impl InferenceBackend for QwenServingBackend {
+    /// Qwen3-MoE has no tool-call parser.
+    fn supports_tools() -> bool {
+        false
+    }
+
     fn after_turn(&mut self) -> bool {
         self.q.after_turn()
     }
@@ -4196,7 +4391,7 @@ impl InferenceBackend for QwenServingBackend {
             reserved_virtual_bytes: s.reserved_bytes as u64,
             committed_physical_bytes: s.committed_bytes as u64,
             peak_committed_bytes: s.peak_committed_bytes as u64,
-            denied_total: 0,
+            denied_total: self.q.engine.vmm_denied_total(),
         })
     }
 
@@ -4205,6 +4400,7 @@ impl InferenceBackend for QwenServingBackend {
     }
 
     fn count_tokens(&mut self, params: &GenerateParams) -> Result<usize, String> {
+        qwen_cli::reject_qwen3_tools(params)?;
         qwen_cli::request_tokens(&self.q, params).map(|tokens| tokens.len())
     }
 
@@ -4213,6 +4409,7 @@ impl InferenceBackend for QwenServingBackend {
         params: &GenerateParams,
         on_event: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<GenerateStats, String> {
+        qwen_cli::reject_qwen3_tools(params)?;
         let t_request = Instant::now();
         let prompt = qwen_cli::request_tokens(&self.q, params)?;
         let (pick, prefilled) =
@@ -4253,8 +4450,25 @@ impl InferenceBackend for QwenServingBackend {
             );
             sampler.set_history(sampling_params(params).history(&prompt));
             self.q.clear_v2_resume();
-            let result = self.q.engine.prefill(&prompt[prefilled..]).and_then(|_| {
-                decode_structured(
+            let prefill = qwen_cli::prefill_qwen_chunks(
+                &mut self.q.engine,
+                &prompt[prefilled..],
+                self.q.prefill_chunk,
+                |n| on_event(StreamEvent::PrefillTokens(n)),
+            );
+            let result = match prefill {
+                Ok(None) => {
+                    self.q.abandon_turn()?;
+                    return Ok(GenerateStats {
+                        prompt_tokens: prompt.len(),
+                        cached_tokens: reuse,
+                        ssd_spilled: pick.ssd_spilled,
+                        ssd_restored: pick.ssd_restored,
+                        finish_reason: "cancelled".into(),
+                        ..Default::default()
+                    });
+                }
+                Ok(Some(_)) => decode_structured(
                     &mut self.q.engine,
                     None,
                     |engine, token| {
@@ -4267,8 +4481,9 @@ impl InferenceBackend for QwenServingBackend {
                     t_request,
                     None, // the server shows its text
                     on_event,
-                )
-            });
+                ),
+                Err(e) => Err(e),
+            };
             let mut stats = match result {
                 Ok(stats) => stats,
                 Err(e) => {
@@ -4289,9 +4504,27 @@ impl InferenceBackend for QwenServingBackend {
         let mut read = 0;
         let mut prefix = 0;
         let mut ttft_ms = None;
-        let mut content = String::new();
+        let mut pending = crate::qwen35_cli::StopText::default();
+        let mut matched_stop = None;
         let mut content_started = false;
         let mut stopped = false;
+        let Some(first) = qwen_cli::prefill_qwen_chunks(
+            &mut self.q.engine,
+            &prompt[prefilled..],
+            self.q.prefill_chunk,
+            |n| on_event(StreamEvent::PrefillTokens(n)),
+        )?
+        else {
+            self.q.clear_v2_resume();
+            return Ok(GenerateStats {
+                prompt_tokens: prompt.len(),
+                cached_tokens: reuse,
+                ssd_spilled: pick.ssd_spilled,
+                ssd_restored: pick.ssd_restored,
+                finish_reason: "cancelled".into(),
+                ..Default::default()
+            });
+        };
         let generated = self.q.generate_cached_stream(
             &prompt,
             prefilled,
@@ -4347,26 +4580,37 @@ impl InferenceBackend for QwenServingBackend {
                         continue;
                     }
                     content_started = true;
-                    if !params.stop.is_empty() {
-                        content.push_str(delta);
-                        if let Some(cut) = find_stop_suffix(&content, &params.stop) {
-                            let emit = delta.len().saturating_sub(content.len() - cut);
-                            if emit > 0 {
-                                on_event(StreamEvent::Content(delta[..emit].into()));
-                            }
-                            stopped = true;
-                            return false;
+                    let (ready, stop) = pending.push(delta.to_string(), &params.stop);
+                    if let Some(delimiter) = stop {
+                        matched_stop = Some(delimiter.to_owned());
+                        stopped = true;
+                        if !ready.is_empty() {
+                            on_event(StreamEvent::Content(ready));
                         }
+                        return false;
                     }
-                    if !on_event(StreamEvent::Content(delta.into())) {
+                    if !ready.is_empty() && !on_event(StreamEvent::Content(ready)) {
                         return false;
                     }
                 }
                 true
             },
+            first,
         )?;
+        if matched_stop.is_none() {
+            let tail = std::mem::take(&mut pending.0);
+            if !tail.is_empty() {
+                on_event(StreamEvent::Content(tail));
+            }
+        }
         let completion_tokens = generated.token_ids.len();
-        let finish = if completion_tokens >= params.max_tokens && !stopped {
+        let eos = generated
+            .token_ids
+            .last()
+            .is_some_and(|tok| self.stop_ids.contains(tok));
+        let finish = if eos || stopped {
+            "stop"
+        } else if completion_tokens >= params.max_tokens {
             "length"
         } else {
             "stop"
@@ -4378,6 +4622,7 @@ impl InferenceBackend for QwenServingBackend {
             ssd_restored: pick.ssd_restored,
             completion_tokens,
             finish_reason: finish.into(),
+            stop_sequence: matched_stop,
             ttft_ms,
             decode_tok_s: Some(generated.decode_tok_s),
             prefix_cache_hit: Some(reuse > 0),
@@ -4715,7 +4960,7 @@ fn load_inkling_backend(
         vision: None,
         dspark,
         engine,
-        tokenizer,
+        tokenizer: Arc::new(tokenizer),
         model_id: String::from("thinkingmachines/Inkling-2-Mini"),
         model_dir: dir,
         guard,
@@ -4880,7 +5125,9 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             }
             "--api-key" => serve_config.api_key = Some(parse_str_flag(args, &mut i, "--api-key")?),
             "--cors-origin" => serve_config.cors_origin = Some(parse_str_flag(args, &mut i, "--cors-origin")?),
-            "--max-queue" => serve_config.max_queue = parse_u64_flag(args, &mut i, "--max-queue")? as usize,
+            "--max-queue" => {
+                serve_config.max_queue = parse_nonzero_usize_flag(args, &mut i, "--max-queue")?.get();
+            }
             "--max-connections" => {
                 serve_config.max_connections = parse_nonzero_usize_flag(args, &mut i, "--max-connections")?.get();
             }
@@ -4956,6 +5203,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         engine_options.draft_steps,
         engine_options.muse.adapter.as_deref(),
     )?;
+    check_qwen4_shortlist(kind, engine_options.shortlist_len, engine_options.no_shortlist)?;
     engine_options.muse.codrafter.check_model(kind)?;
     check_codrafter(engine_options.muse.use_codrafter, kind)?;
     engine_options.nemochonk.check_model(kind == ModelKind::NemoChonk)?;
@@ -6214,6 +6462,31 @@ mod inkling_cli_tests {
         }
         assert!(run_serve(&["--help".to_owned()]).is_ok());
         assert!(run_diag(&["--help".to_owned()]).is_ok());
+        assert!(SERVE_HELP.contains(
+            "Release unused 2 MiB VMM KV granules back to the OS on reset"
+        ));
+        assert!(SERVE_HELP.contains(
+            "--shortlist-len 0 uses the full head on Inkling and NemoChonk. Qwen4 needs N >= 7."
+        ));
+    }
+
+    #[test]
+    fn serve_rejects_max_queue_zero() {
+        let err = run_serve(&["--max-queue".into(), "0".into()]).unwrap_err();
+        assert!(
+            err.contains("--max-queue must be a positive integer"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn qwen4_shortlist_rejects_values_below_seven() {
+        assert!(check_qwen4_shortlist(ModelKind::Qwen4Moe, Some(0), false).is_err());
+        assert!(check_qwen4_shortlist(ModelKind::Qwen4Moe, Some(6), false).is_err());
+        assert!(check_qwen4_shortlist(ModelKind::Qwen4Moe, Some(7), false).is_ok());
+        assert!(check_qwen4_shortlist(ModelKind::Qwen4Moe, Some(0), true).is_ok());
+        assert!(check_qwen4_shortlist(ModelKind::Inkling, Some(0), false).is_ok());
+        assert!(check_qwen4_shortlist(ModelKind::NemoChonk, Some(0), false).is_ok());
     }
 
     // Only conflicts, `--vmm-shrink` and `--help` run here: anything else would

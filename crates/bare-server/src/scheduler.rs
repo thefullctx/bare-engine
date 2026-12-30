@@ -85,21 +85,39 @@ impl Control {
     }
 }
 
-// Keep generation inline as before: one FIFO, no extra allocation on its hot path.
-#[allow(clippy::large_enum_variant)]
 pub(crate) enum Work {
-    Generate(QueueSlot, BatchRequest),
+    Generate(Arc<QueuedJob>),
     Checkpoint(Control),
 }
 
-/// One pending queue entry, reserved before parsing and released on dequeue.
+/// A job waiting in the queue, with its slot. Whoever comes first takes both: the worker to run
+/// the job, or its connection to give up on it, which frees the slot and the request's memory
+/// even while the worker is busy with something else.
+pub(crate) struct QueuedJob(Mutex<Option<(QueueSlot, BatchRequest)>>);
+
+impl QueuedJob {
+    /// The job, unless its client left. This releases the slot.
+    pub(crate) fn take(&self) -> Option<BatchRequest> {
+        let queued = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        queued.map(|(_slot, job)| job)
+    }
+}
+
+/// One pending queue entry, reserved before parsing and released on dequeue or when the client
+/// disconnects.
 /// Running jobs (including every lane of an active batch) no longer occupy it.
 pub(crate) struct QueueSlot(Arc<RequestQueue>);
 
 impl QueueSlot {
     pub fn enqueue(self, job: BatchRequest) -> bool {
-        if let Err(mpsc::SendError(Work::Generate(_, job))) = self.0.sender.clone().send(Work::Generate(self, job)) {
-            job.reject();
+        let sender = self.0.sender.clone();
+        let place = job.queued.clone();
+        let queued = Arc::new(QueuedJob(Mutex::new(Some((self, job)))));
+        let _ = place.set(Arc::downgrade(&queued));
+        if sender.send(Work::Generate(queued.clone())).is_err() {
+            if let Some(job) = queued.take() {
+                job.reject();
+            }
             return false;
         }
         true
@@ -154,7 +172,8 @@ struct EnergyStart {
     stamp: OverlapStamp,
 }
 
-/// Shared per-request timing anchors. The worker writes each anchor at most once
+/// Shared per-request timing anchors. The worker writes each anchor at most once, `finished`
+/// when the last choice ends
 /// (`queued` is set when the job is created); the connection thread reads them
 /// once the response completes to build structured stage telemetry.
 #[derive(Default)]
@@ -237,6 +256,11 @@ pub struct BatchRequest {
     stamps: Arc<RequestStamps>,
     /// Dropped with the job, which ends its share of the activity metrics.
     alive: Arc<()>,
+    /// Choices that have not finished yet.
+    unfinished: AtomicUsize,
+    /// Where the job waits, so that its connection can take it off the queue. Weak, because the
+    /// job is stored in there.
+    queued: Arc<OnceLock<Weak<QueuedJob>>>,
 }
 
 impl BatchRequest {
@@ -254,6 +278,7 @@ impl BatchRequest {
         let cancelled = Arc::new(AtomicBool::new(false));
         let echo = Arc::new(OnceLock::new());
         let stamps = RequestStamps::queued_now();
+        let queued = Arc::new(OnceLock::new());
         let monitor = (!count_only)
             .then(|| Arc::new(metrics.monitor.request(choices, cancelled.clone())));
         let response = ConnectionEvents {
@@ -262,6 +287,7 @@ impl BatchRequest {
             cancelled: cancelled.clone(),
             echo: echo.clone(),
             stamps: stamps.clone(),
+            queued: queued.clone(),
         };
         (
             Self {
@@ -285,6 +311,8 @@ impl BatchRequest {
                 echo,
                 stamps,
                 alive: Arc::new(()),
+                unfinished: AtomicUsize::new(choices),
+                queued,
             },
             response,
         )
@@ -584,7 +612,10 @@ impl BatchRequest {
     }
 
     pub fn finish(&self, index: usize, result: Result<GenerateStats, String>) -> bool {
-        let _ = self.stamps.finished.set(Instant::now());
+        // An error ends the whole request.
+        if self.unfinished.fetch_sub(1, Ordering::Relaxed) == 1 || result.is_err() {
+            let _ = self.stamps.finished.set(Instant::now());
+        }
         self.metrics.record(&result);
         self.finish_telemetry(index, &result);
         let energy = self.decode_energy(index, &result);
@@ -644,6 +675,7 @@ pub(crate) struct ConnectionEvents {
     cancelled: Arc<AtomicBool>,
     echo: Arc<OnceLock<String>>,
     stamps: Arc<RequestStamps>,
+    queued: Arc<OnceLock<Weak<QueuedJob>>>,
 }
 
 impl ConnectionEvents {
@@ -680,6 +712,8 @@ impl Drop for ConnectionEvents {
         if let Some(monitor) = self.monitor.upgrade() {
             monitor.disconnect();
         }
+        // If the job is still waiting, drop it and free its queue slot now.
+        drop(self.queued.get().and_then(Weak::upgrade).and_then(|queued| queued.take()));
     }
 }
 
@@ -726,6 +760,8 @@ pub trait BatchInferenceBackend {
     fn solospec_loaded(&self) -> bool { false }
     fn max_seq_len(&self) -> Option<usize> { None }
     fn strict_text_api() -> bool where Self: Sized { false }
+    /// See `InferenceBackend::supports_tools`.
+    fn supports_tools() -> bool where Self: Sized { true }
     fn default_reasoning_effort() -> Option<f32> where Self: Sized { None }
     fn model_id(&self) -> &str;
     fn listed_models(&self) -> Vec<crate::ServedModelInfo> {
@@ -839,6 +875,7 @@ impl<B: InferenceBackend> BatchInferenceBackend for B {
     fn solospec_loaded(&self) -> bool { InferenceBackend::solospec_loaded(self) }
     fn max_seq_len(&self) -> Option<usize> { InferenceBackend::max_seq_len(self) }
     fn strict_text_api() -> bool { B::strict_text_api() }
+    fn supports_tools() -> bool { B::supports_tools() }
     fn default_reasoning_effort() -> Option<f32> { B::default_reasoning_effort() }
     fn request_validator(&self) -> crate::RequestValidator {
         InferenceBackend::request_validator(self)
@@ -961,9 +998,10 @@ struct Pending {
 }
 
 impl Pending {
-    fn generation(&mut self, work: Work) -> Option<BatchRequest> {
+    /// `None` for a checkpoint operation, `Some(None)` for a job whose client left.
+    fn generation(&mut self, work: Work) -> Option<Option<BatchRequest>> {
         match work {
-            Work::Generate(_slot, job) => Some(job),
+            Work::Generate(queued) => Some(queued.take()),
             Work::Checkpoint(control) => {
                 self.control = Some(control);
                 None
@@ -1005,7 +1043,7 @@ fn next_batch(
                 None => rx.recv().ok()?,
             };
             match work {
-                Work::Generate(_slot, job) => admit(backend, job),
+                Work::Generate(queued) => queued.take().and_then(|job| admit(backend, job)),
                 Work::Checkpoint(control) => {
                     control.execute(backend);
                     return Some(None);
@@ -1041,7 +1079,9 @@ fn next_batch(
             match rx.recv_timeout(rem) {
                 Ok(work) => {
                     let Some(next) = pending.generation(work) else { break };
-                    offer(next, &mut jobs, pending);
+                    if let Some(next) = next {
+                        offer(next, &mut jobs, pending);
+                    }
                 }
                 Err(_) => break,
             }
@@ -1049,7 +1089,9 @@ fn next_batch(
         while pending.control.is_none() && jobs.len() < capacity && pending.jobs.len() < capacity {
             let Ok(work) = rx.try_recv() else { break };
             let Some(next) = pending.generation(work) else { break };
-            offer(next, &mut jobs, pending);
+            if let Some(next) = next {
+                offer(next, &mut jobs, pending);
+            }
         }
     }
     Some(Some((model, jobs)))
@@ -1070,7 +1112,7 @@ fn next_joining<B: BatchInferenceBackend>(
     };
     match next {
         Ok(work) => {
-            let (m, job) = admit(backend, pending.generation(work)?)?;
+            let (m, job) = admit(backend, pending.generation(work)??)?;
             if backend.supports_heterogeneous_models() || m == model {
                 return Some(job);
             }
@@ -1271,6 +1313,54 @@ mod tests {
         assert!(rendered.contains("bare_vmm_committed_physical_bytes 400\n"), "{rendered}");
         assert!(rendered.contains("bare_vmm_peak_committed_bytes 400\n"), "{rendered}");
         assert!(rendered.contains("bare_vmm_denied_total 2\n"), "{rendered}");
+    }
+
+    #[test]
+    fn a_disconnect_releases_the_slot_of_a_queued_job() {
+        let (queue, rx) = RequestQueue::new(1);
+        let metrics = Arc::new(ServerMetrics::new());
+        let request = || BatchRequest::channel(GenerateParams::default(), 1, false, metrics.clone());
+        let (job, events) = request();
+        let alive = Arc::downgrade(&job.alive);
+        assert!(queue.try_reserve().unwrap().enqueue(job));
+        assert!(queue.try_reserve().is_none());
+        // Nobody reads the queue, as if the worker were busy.
+        drop(events);
+        assert_eq!(alive.strong_count(), 0, "the request itself must go, too");
+        assert_eq!(queue.available.load(Ordering::Relaxed), 1);
+        let snapshot = metrics.monitor.snapshot("test");
+        assert_eq!(snapshot.recent_requests[0].status, crate::monitor::RequestStatus::Cancelled);
+
+        // The worker skips it, and a dequeued job releases its slot only once.
+        let (job, events) = request();
+        assert!(queue.try_reserve().unwrap().enqueue(job));
+        let Ok(Work::Generate(gone)) = rx.try_recv() else { unreachable!() };
+        assert!(gone.take().is_none());
+        let Ok(Work::Generate(queued)) = rx.try_recv() else { unreachable!() };
+        let job = queued.take().unwrap();
+        assert_eq!(queue.available.load(Ordering::Relaxed), 1);
+        drop(events);
+        assert!(job.is_cancelled());
+        assert_eq!(queue.available.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn requests_finish_with_their_last_choice() {
+        let metrics = Arc::new(ServerMetrics::new());
+        let request = |choices| {
+            BatchRequest::channel(GenerateParams::default(), choices, false, metrics.clone())
+        };
+        let (job, events) = request(3);
+        for index in [2, 0] {
+            job.finish(index, Ok(GenerateStats::default()));
+            assert!(events.stamps.finished.get().is_none());
+        }
+        let last = Instant::now();
+        job.finish(1, Ok(GenerateStats::default()));
+        assert!(*events.stamps.finished.get().unwrap() >= last);
+        let (job, events) = request(2);
+        job.finish(0, Err("failed".into()));
+        assert!(events.stamps.finished.get().is_some());
     }
 
     #[test]

@@ -1462,6 +1462,10 @@ impl MuseGlimmerEngine {
     pub fn vmm_stats(&self) -> VmmSlabStats {
         self.prefill.global_kv.stats()
     }
+    /// Denied VMM commits for this engine's global KV budget.
+    pub fn vmm_denied_total(&self) -> u64 {
+        crate::kv_slab::vmm_denied_count(Some(self.prefill.global_kv.budget().as_ref()))
+    }
     pub fn ctx(&self) -> &CudaContext {
         &self.ctx
     }

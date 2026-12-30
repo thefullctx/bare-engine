@@ -26,6 +26,7 @@ CHAT_TEMP="1.0"
 CHAT_EFFORT="low"
 CHAT_SEED="42"
 CHAT_SYS_WORDS="8200"
+API_KEY="${BARE_API_KEY:-}"
 
 usage() {
   cat <<'EOF'
@@ -39,7 +40,7 @@ USAGE
                                      [--chat-effort <low|high|none>]
                                      [--chat-seed <42>]
                                      [--chat-sys-words <8200>]
-                                     [--json-out <path>] [--dry-run]
+                                     [--json-out <path>] [--api-key <key>] [--dry-run]
 
 FLAGS
   --url <http://host:port>
@@ -65,6 +66,10 @@ FLAGS
                         (default: 8200, about 14K tokens, matching
                         Hermes's live system prompt). Positive integer.
   --json-out <path>     Write a structured JSON report to this path.
+  --api-key <key>       Bearer token for /metrics and /v1/* requests.
+                        Default: $BARE_API_KEY. Empty means no
+                        Authorization header. GET /health stays
+                        unauthenticated.
   --dry-run             Print the full execution plan and exit 0 without
                         sending any HTTP request or taking any lock.
   -h, --help            Show this help, flags, and exit codes, then exit 0.
@@ -254,6 +259,15 @@ while [[ $# -gt 0 ]]; do
       JSON_OUT="${1#--json-out=}"
       [[ -n "$JSON_OUT" ]] || die "--json-out needs a non-empty value"
       ;;
+    --api-key)
+      need_value --api-key "${2-}"
+      API_KEY="$2"
+      shift
+      ;;
+    --api-key=*)
+      API_KEY="${1#--api-key=}"
+      [[ -n "$API_KEY" ]] || die "--api-key needs a non-empty value"
+      ;;
     -h|--help)
       usage
       exit 0
@@ -402,7 +416,7 @@ if [[ $run_chat_temp1 -eq 1 ]]; then
   echo "chat-sys-words: $CHAT_SYS_WORDS"
 fi
 
-python3 - "$URL" "$MODEL" "$LENGTHS" "$PROSE_TOKENS" "$SUITE" "$JSON_OUT" "$CHAT_TEMP" "$CHAT_EFFORT" "$CHAT_SEED" "$CHAT_SYS_WORDS" <<'PYEOF'
+python3 - "$URL" "$MODEL" "$LENGTHS" "$PROSE_TOKENS" "$SUITE" "$JSON_OUT" "$CHAT_TEMP" "$CHAT_EFFORT" "$CHAT_SEED" "$CHAT_SYS_WORDS" "$API_KEY" <<'PYEOF'
 import hashlib
 import json
 import os
@@ -442,6 +456,7 @@ CHAT_METRIC_NAMES = (
     "bare_last_mean_k",
 )
 TIMEOUT_S = 900
+API_KEY = ""
 
 
 def die(msg, code=1):
@@ -487,12 +502,20 @@ def chat_system_prompt(sys_words, nonce):
     return header + body
 
 
+def auth_headers(url, headers=None):
+    headers = dict(headers or {})
+    path = url.split("?", 1)[0].rstrip("/")
+    if API_KEY and not path.endswith("/health"):
+        headers["Authorization"] = "Bearer " + API_KEY
+    return headers
+
+
 def http_json(url, payload, timeout=TIMEOUT_S, with_headers=False):
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
         data=body,
-        headers={"Content-Type": "application/json"},
+        headers=auth_headers(url, {"Content-Type": "application/json"}),
         method="POST",
     )
     try:
@@ -517,7 +540,7 @@ def http_json(url, payload, timeout=TIMEOUT_S, with_headers=False):
 
 
 def http_get(url, timeout=30):
-    req = urllib.request.Request(url, method="GET")
+    req = urllib.request.Request(url, headers=auth_headers(url), method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.read().decode("utf-8", "replace")
@@ -735,7 +758,7 @@ def metric_delta(before, after, name):
 
 
 def main():
-    if len(sys.argv) < 11:
+    if len(sys.argv) < 12:
         die("internal: missing benchmark arguments", 2)
     base = sys.argv[1]
     model = sys.argv[2]
@@ -747,6 +770,8 @@ def main():
     chat_effort = sys.argv[8]
     chat_seed = int(sys.argv[9])
     chat_sys_words = int(sys.argv[10])
+    global API_KEY
+    API_KEY = sys.argv[11]
     nonce = uuid.uuid4().hex
     report = {
         "config": {

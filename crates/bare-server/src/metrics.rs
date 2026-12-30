@@ -538,6 +538,10 @@ impl<B: InferenceBackend> InferenceBackend for MetricsBackend<'_, B> {
         B::strict_text_api()
     }
 
+    fn supports_tools() -> bool {
+        B::supports_tools()
+    }
+
     fn default_reasoning_effort() -> Option<f32> {
         B::default_reasoning_effort()
     }
@@ -721,8 +725,34 @@ mod tests {
         );
     }
 
+    struct NoToolsBackend;
+
+    impl InferenceBackend for NoToolsBackend {
+        fn supports_tools() -> bool {
+            false
+        }
+
+        fn model_id(&self) -> &str {
+            "no-tools"
+        }
+
+        fn count_tokens(&mut self, _: &GenerateParams) -> Result<usize, String> {
+            Ok(0)
+        }
+
+        fn generate_stream(
+            &mut self,
+            _: &GenerateParams,
+            _: &mut dyn FnMut(StreamEvent) -> bool,
+        ) -> Result<GenerateStats, String> {
+            Ok(GenerateStats::default())
+        }
+    }
+
     #[test]
     fn sized_metrics_backend_forwards_associated_capabilities() {
+        assert!(!<MetricsBackend<'_, NoToolsBackend> as InferenceBackend>::supports_tools());
+        assert!(<MetricsBackend<'_, ParityBackend> as InferenceBackend>::supports_tools());
         assert!(<MetricsBackend<'_, ParityBackend> as InferenceBackend>::strict_text_api());
         assert_eq!(
             <MetricsBackend<'_, ParityBackend> as InferenceBackend>::default_reasoning_effort(),

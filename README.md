@@ -321,6 +321,7 @@ local `bare serve` instances on ports `8080–8089` and benchmarks them sequenti
 | `--default-temperature <0..=2>` | `BARE_DEFAULT_TEMPERATURE`, else unset | `serve` | Server-side `temperature` for requests that omit it (built-in: `0.0` OpenAI, `1.0` Anthropic). `/v1/messages` caps a default above `1.0` at `1.0`; explicit client values always win |
 | `--default-top-p <0..=1>` | `BARE_DEFAULT_TOP_P`, else unset | `serve` | Server-side `top_p` for requests that omit it (built-in `1.0`) |
 | `--default-top-k <N\|-1>` | `BARE_DEFAULT_TOP_K`, else unset | `serve` | Server-side `top_k` for requests that omit it (`0` or `-1` disables; built-in off). A client `top_k: 0` or `-1` still disables it |
+| `--default-min-p <0..=1>` | `BARE_DEFAULT_MIN_P`, else unset | `serve` | Server-side `min_p` for requests that omit it (built-in `0.0`) |
 | `--default-presence-penalty <-2..=2>` | `BARE_DEFAULT_PRESENCE_PENALTY`, else unset | `serve` | Server-side `presence_penalty` for requests that omit it (built-in `0.0`) |
 | `--default-repetition-penalty <(0,4]>` | `BARE_DEFAULT_REPETITION_PENALTY`, else unset | `serve` | Server-side `repetition_penalty` for requests that omit it (built-in `1.0`). Configured defaults appear as `default_sampling` on `GET /v1/models`; invalid values fail at startup before loading weights |
 | `--max-queue <N>` | `32` | `serve` | Max queued HTTP requests before returning `429 Too Many Requests` |
@@ -335,20 +336,20 @@ local `bare serve` instances on ports `8080–8089` and benchmarks them sequenti
 | `--lora-scale <f32>` | `1.0` | Qwen4, Inkling | Global multiplier applied on top of each adapter's `lora_alpha / r` (or `lora_alpha / sqrt(r)` for `use_rslora`) |
 | `--lora-merge` | off | Qwen4, Inkling | Fold a single dense-trunk `--lora` directly into weights at load (`0 µs` runtime overhead; disables unadapted `base` route) |
 | `--adapter <path>` | off | Muse Glimmer | Load one startup projection-edit `.safetensors` file (fused into post-norm, isolated by `.bssd` cache identity; incompatible with `--lora*`) |
-| `--drafter <dflash2\|dspark\|path>` | off | Inkling, Qwen4, Muse Glimmer | Enable speculative decoding with `DFlash2` (HF, local dir, or auto-discovered assistant) or bundled `DSpark` |
+| `--drafter <dflash2\|dspark\|path>` | off | Inkling, Qwen4, Muse Glimmer, NemoChonk | Enable speculative decoding with `DFlash2` (HF, local dir, or auto-discovered assistant) or bundled `DSpark`. NemoChonk: `--drafter mtp\|dflash2` (default `mtp`; `dflash2` replaces MTP) |
 | `--spec` | off | Qwen4, Inkling | Enable bundled `Dflash2/` (Qwen4) or bundled `DSpark` (Inkling) |
 | `--draft-steps <auto\|1..=7>` | `auto` | Qwen4, Inkling, Muse Glimmer | Adaptive draft length controller (`auto`) or fixed draft length `K` (Muse Glimmer: `1..=15`) |
-| `--shortlist-len <N>` / `--no-shortlist` | `65536` (Qwen4) / `131072` (Inkling) / full `202048` head (Muse Glimmer) | Qwen4, Inkling, Muse Glimmer | Lossless `DFlash2` draft-head vocabulary shortlist cap (opt-in on Muse Glimmer), or disable shortlist |
-| `--mode <exact\|fast>` | `exact` | Qwen4, Muse Glimmer | `EXACT` (default): bit-identical output; `FAST`: opt-in same-precision kernels with reordered sums |
+| `--shortlist-len <N>` / `--no-shortlist` | `65536` (Qwen4) / `131072` (Inkling) / full `202048` head (Muse Glimmer) | Qwen4, Inkling, Muse Glimmer, NemoChonk | Lossless `DFlash2` draft-head vocabulary shortlist cap (opt-in on Muse Glimmer), or disable shortlist. NemoChonk supports `--shortlist-len` for its DFlash-2 drafter |
+| `--mode <exact\|fast>` | `exact` | Qwen4, Muse Glimmer, NemoChonk | `EXACT` (default): bit-identical output; `FAST`: opt-in same-precision kernels with reordered sums. NemoChonk: `--mode exact\|fast` |
 | `--nvfp4-kv` | off | Muse Glimmer | Opt-in NVFP4 global KV history (`-299 MiB` at 32K; not lossless vs BF16 KV reference pins) |
 | `--verify-width <16\|32\|48\|64>` | `auto` (`64` BF16 / `32` NVFP4) | Muse Glimmer | Override `FAST` DFlash-2 verification tile width (`BARE_MUSE_VERIFY_WIDTH`); `EXACT` stays at `16` |
 | `--codrafter` / `--no-codrafter` | off | Muse Glimmer | Opt in to the Grace-CPU co-drafter (`--no-codrafter` ignores `BARE_WORKSPACE_INDEX` and rejects sibling co-drafter flags) |
 | `--codrafter-calib` | off | Muse Glimmer | Enable session calibrator for the opt-in co-drafter (also turns on `--codrafter`) |
 | `--workspace-index <path[,path]>` | `BARE_WORKSPACE_INDEX` | Muse Glimmer | Index local source files with the parallel suffix index for the opt-in co-drafter (repeatable; turns on `--codrafter`) |
 | `--fp8-dense` | off | All (except Muse Glimmer) | Quantize dense trunk projections & LM head to E4M3 FP8 at load |
-| `--batch-lanes <N>` | `2` (Muse Glimmer) / `1` (others) | `serve` | Concurrent requests. Qwen4 supports 1–16 lanes, Inkling and Muse Glimmer 1–8. Qwen4 shares immutable DFlash2 weights and reserves full BF16 KV capacity per lane; Muse Glimmer shares one weight pass across active lanes with isolated KV/assistant rings (`+~0.5 GiB`/lane at 16K BF16); `--batch-lanes 1` serves one Muse Glimmer request at a time. |
+| `--batch-lanes <N>` | `2` (Muse Glimmer) / `1` (others) | `serve` | Concurrent requests. Qwen4 supports 1–16 lanes, Inkling and Muse Glimmer 1–8, NemoChonk 1–4 (`--batch-lanes 1..=4`). Qwen4 shares immutable DFlash2 weights and reserves full BF16 KV capacity per lane; Muse Glimmer shares one weight pass across active lanes with isolated KV/assistant rings (`+~0.5 GiB`/lane at 16K BF16); `--batch-lanes 1` serves one Muse Glimmer request at a time. Inkling multi-lane prefills full prompts (`cached_tokens: 0`). |
 | `--max-seq-len <N>` | `auto` | Both | Qwen4 defaults to 262,144 tokens. Request 524,288 or 1,048,576 with `--max-seq-len 512K` or `--max-seq-len 1M`. Model and memory limits apply. |
-| `--prefix-slots <auto\|0..N>` | `auto` (`2` on 128G, `1` on 64G for cache-capable backends) | `serve` | Retained conversations, including the live one (`0` disables reuse). Qwen3.5 accepts only `auto` or `0`; both disable reuse. |
+| `--prefix-slots <auto\|0..N>` | `auto` (`2` on 128G, `1` on 64G for cache-capable backends) | `serve` | Retained conversations, including the live one (`0` disables reuse). Qwen3.5: `auto` keeps up to four checkpoints, `N` is an explicit count, and `0` disables reuse. |
 | `--ssd-cache-dir <path>` | `BARE_SSD_CACHE_DIR` | `serve` | Directory for zero-copy `O_DIRECT` NVMe SSD prefix cache tier |
 | `--ssd-cache-gb <float>` | `32.0` | `serve` | Disk cap in GiB for LRU eviction in `--ssd-cache-dir` |
 | `--prefill-chunk <1..=4096>` | `4096` (128G) / `2048` (64G) | `run`, `bench` | Max tokens per batched prefill chunk (`1024` when `--exact-prefill` is set) |
@@ -372,6 +373,7 @@ local `bare serve` instances on ports `8080–8089` and benchmarks them sequenti
 | `BARE_DEFAULT_TEMPERATURE` | unset | Default `--default-temperature`; empty is unset |
 | `BARE_DEFAULT_TOP_P` | unset | Default `--default-top-p`; empty is unset |
 | `BARE_DEFAULT_TOP_K` | unset | Default `--default-top-k` (`-1` disables); empty is unset |
+| `BARE_DEFAULT_MIN_P` | unset | Default `--default-min-p`; empty is unset |
 | `BARE_DEFAULT_PRESENCE_PENALTY` | unset | Default `--default-presence-penalty`; empty is unset |
 | `BARE_DEFAULT_REPETITION_PENALTY` | unset | Default `--default-repetition-penalty`; empty is unset |
 | `BARE_SSD_CACHE_DIR` | unset | Default NVMe SSD prefix-cache directory |
@@ -388,7 +390,9 @@ local `bare serve` instances on ports `8080–8089` and benchmarks them sequenti
 
 ### Per-Request HTTP API Parameters
 
-Parameters vary by backend. **Qwen3.5 is text-only**: it supports neither tool calling nor structured output. It runs multiple sampled choices (`n > 1`, positive temperature, non-streaming) serially and resets the sequence before each choice; cached input tokens are always zero. Its chat template accepts `none`, `low`, `medium`, `high`, and `xhigh` effort levels (or their numeric equivalents), rather than arbitrary numeric efforts.
+Parameters vary by backend. **Qwen3.5 supports tool calling and prefix reuse, but still rejects structured output**. It runs multiple sampled choices (`n > 1`, positive temperature, non-streaming) serially and resets the sequence before each choice. Its chat template accepts `none`, `low`, `medium`, `high`, and `xhigh` effort levels (or their numeric equivalents), rather than arbitrary numeric efforts.
+
+Request options that BARE does not implement return `400 Bad Request` and are named in the error, instead of being ignored. This includes `top_k` on `/v1/messages`. Options set to `null`, OpenAI options set to their default, and client metadata such as `metadata`, `user`, `store`, `service_tier`, `cache_control`, `context_management` and `inference_geo` are still accepted on the APIs that define them.
 
 | Parameter | Endpoints | Description |
 | :--- | :--- | :--- |
@@ -402,11 +406,11 @@ Parameters vary by backend. **Qwen3.5 is text-only**: it supports neither tool c
 | `temperature`, `top_p`, `seed` | All generation routes | Greedy (`temperature: 0`) or exact sampled decoding |
 | `n` (`1..=8`) | `/v1/chat/completions`, `/v1/completions` | Multiple non-streaming sampled completions; parallelism and prompt reuse depend on the backend |
 | `stop` / `stop_sequences` | All generation routes | Custom string stop sequences |
-| `reasoning_effort` | `/v1/chat/completions`, `/v1/responses` (also as `reasoning.effort`) | Default `0.9`. `"none"` (`0.0`, skips thinking completely), `"minimal"` (`0.1`), `"low"` (`0.2`), `"medium"` (`0.7`), `"high"` (`0.9`), `"xhigh"`/`"max"` (`0.99`), or a number `0.0..=0.99` |
+| `reasoning_effort` | `/v1/chat/completions`, `/v1/responses` (also as `reasoning.effort`) | Default `0.9`. `"none"` (`0.0`, skips thinking completely), `"minimal"` (`0.1`), `"low"` (`0.2`), `"medium"` (`0.7`), `"high"` (`0.9`), `"xhigh"`/`"max"` (`0.99`), or a number `0.0..=0.99`. String numbers like `"0.5"` are accepted alongside JSON numbers. NemoChonk: `"high"` and `0.9` map to High; `"xhigh"`/`"max"` and numbers above `0.92` map to Max |
 | `thinking` | `/v1/messages`, `/v1/messages/count_tokens` | `disabled`, `adaptive`, or `enabled` with a positive `budget_tokens`. On Qwen3.5, enabled budgets select a template effort: low through 2,048, medium through 8,192, then high. Adaptive selects medium. These tiers do not impose a separate reasoning-token limit. |
 | `response_format` | `/v1/chat/completions` | `{"type": "text"}`, `{"type": "json_object"}`, or strict `{"type": "json_schema", ...}` |
 | `text.format` | `/v1/responses` | Same formats, with `name`, `schema` and `strict` directly under `text.format`. Cannot be combined with stop sequences or active tools |
-| `tools`, `tool_choice` | `/v1/chat/completions`, `/v1/responses`, `/v1/messages` | Function/tool definitions (`auto`, `none`, `required` / Anthropic `any`, or specific tool). `/v1/responses` takes flat function tools; hosted tools such as `web_search_preview` return `400` |
+| `tools`, `tool_choice` | `/v1/chat/completions`, `/v1/responses`, `/v1/messages` | Function/tool definitions (`auto`, `none`, `required` / Anthropic `any`, or specific tool). `/v1/responses` takes flat function tools; hosted tools such as `web_search_preview` return `400`. Qwen3-MoE rejects `tools` / non-`none` `tool_choice`. NemoChonk cannot force a call: `required` / `any` return `400` |
 | `refusal_guard` | `/v1/chat/completions`, `/v1/responses`, `/v1/messages` | Default `true` (3× nudge / 8× stop on repeated identical tool-permission denials); `false` disables |
 
 ---

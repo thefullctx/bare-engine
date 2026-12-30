@@ -1,6 +1,6 @@
 //! Detects repeated permission refusals in the current user turn.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 
 pub(crate) enum Action {
@@ -126,10 +126,28 @@ pub(crate) fn evaluate(messages: &[Value]) -> Action {
     }
 }
 
+/// Adds `reminder` to the last user or tool message, for templates that take system messages
+/// only at the start. Text there would change the prompt from its first tokens on, and with it
+/// every cached prefix. The refusals that lead to a reminder are at the end anyway.
+pub(crate) fn insert_reminder(messages: &mut Vec<Value>, reminder: &str) {
+    let last = messages
+        .iter_mut()
+        .rfind(|m| matches!(m["role"].as_str(), Some("user" | "tool")));
+    match last.map(|m| &mut m["content"]) {
+        Some(Value::String(text)) => {
+            text.push_str("\n\n");
+            text.push_str(reminder);
+        }
+        Some(Value::Array(parts)) => {
+            parts.push(json!({"type":"text","text":format!("\n\n{reminder}")}));
+        }
+        _ => messages.push(json!({"role":"user","content":reminder})),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn history(n: usize) -> Vec<Value> {
         let mut messages = vec![json!({"role":"user","content":"Run the check"})];
@@ -160,6 +178,30 @@ mod tests {
             json!({"role":"user","content":[{"type":"text","text":"Please try another way"}]}),
         );
         assert!(matches!(evaluate(&messages), Action::Continue));
+    }
+
+    #[test]
+    fn reminder_changes_only_the_last_user_or_tool_message() {
+        for content in [json!("denied"), json!([{"type":"text","text":"denied"}])] {
+            let mut messages = history(3);
+            messages.last_mut().unwrap()["content"] = content;
+            messages.push(json!({"role":"assistant","content":"Hm."}));
+            let before = messages.clone();
+            insert_reminder(&mut messages, "Stop.");
+            assert_eq!(messages.len(), before.len());
+            let changed: Vec<_> = (0..before.len())
+                .filter(|&i| messages[i] != before[i])
+                .collect();
+            assert_eq!(changed, [6]);
+            let text = plain_text(&messages[6]["content"]);
+            assert!(
+                text.starts_with("denied") && text.ends_with("\n\nStop."),
+                "{text}"
+            );
+        }
+        let mut messages = vec![json!({"role":"system","content":"Be brief."})];
+        insert_reminder(&mut messages, "Stop.");
+        assert_eq!(messages[1], json!({"role":"user","content":"Stop."}));
     }
 
     #[test]

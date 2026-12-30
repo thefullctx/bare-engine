@@ -560,6 +560,20 @@ pub struct InklingStreamParser {
     pub saw_tool_call: bool,
 }
 
+/// A tool-call ID that no other turn uses, not even one before a restart. Clients replay the
+/// calls of many turns in one history and match results to them by ID.
+fn next_call_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STARTED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let started = STARTED.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos() as u64)
+    });
+    format!("call_bare_{started:016x}{:08x}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 impl InklingStreamParser {
     pub fn new(is_chat: bool) -> Self {
         Self::for_prompt(is_chat, &[])
@@ -659,7 +673,7 @@ impl InklingStreamParser {
                                 self.saw_tool_call = true;
                                 out.push(ParsedDelta::ToolCall {
                                     index: idx,
-                                    id: format!("call_bare_{idx}"),
+                                    id: next_call_id(),
                                     name,
                                     arguments,
                                 });
@@ -876,6 +890,29 @@ mod tests {
             let ms = start.elapsed().as_secs_f64() * 1000.0;
             assert_eq!(emitted, expected);
             println!("{n} tokens: {ms:.3} ms");
+        }
+    }
+
+    #[test]
+    fn tool_call_ids_differ_across_turns() {
+        let call = r#"{"name":"lookup","args":{}}"#;
+        let vocab = [(call.into(), 0)].into_iter().collect();
+        let model = tokenizers::models::wordlevel::WordLevel::builder().vocab(vocab).build().unwrap();
+        let tok = BareTokenizer { inner: Tokenizer::new(model) };
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..3 {
+            let mut parser = InklingStreamParser::new(true);
+            for expected in 0..2 {
+                parser.push_token(TOK_CONTENT_TOOL_JSON, &tok);
+                parser.push_token(0, &tok);
+                let events = parser.push_token(TOK_END_MESSAGE, &tok);
+                let [ParsedDelta::ToolCall { index, id, .. }] = &events[..] else {
+                    panic!("{events:?}");
+                };
+                assert_eq!(*index, expected);
+                assert!(id.starts_with("call_bare_"), "{id}");
+                assert!(ids.insert(id.clone()), "repeated {id}");
+            }
         }
     }
 

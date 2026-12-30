@@ -469,6 +469,7 @@ fn release_all_tokens(
 /// The QSA K, V and block-key arrays of a backend that owns its sequence state.
 struct SingleLaneKv {
     slabs: BudgetedKvSlabs,
+    budget: Arc<VmmBudgetTracker>,
     watermark: KvCommitWatermark,
 }
 
@@ -495,7 +496,8 @@ impl SingleLaneKv {
         budget: VmmBudgetTracker,
     ) -> Result<Self, String> {
         let sizes = qsa_slab_bytes(max_seq_len, max_blocks)?.repeat(qsa_layers);
-        let slabs = BudgetedKvSlabs::new(sizes, Arc::new(budget))?;
+        let budget = Arc::new(budget);
+        let slabs = BudgetedKvSlabs::new(sizes, Arc::clone(&budget))?;
         let layout = KvSlabLayout::qwen4_single_lane(
             qsa_layers,
             QSA_KV_HEADS,
@@ -507,6 +509,7 @@ impl SingleLaneKv {
         )?;
         Ok(Self {
             slabs,
+            budget,
             watermark: KvCommitWatermark::new(layout),
         })
     }
@@ -1280,6 +1283,14 @@ impl CudaQwen4Backend {
 
     pub fn weights(&self) -> &Qwen4Weights {
         &self.net.w
+    }
+
+    /// Denied VMM commits for owned QSA slabs, or `0` when this backend has no KV budget.
+    pub fn vmm_denied_total(&self) -> u64 {
+        match &self.kv {
+            Some(kv) => crate::kv_slab::vmm_denied_count(Some(kv.borrow().budget.as_ref())),
+            None => 0,
+        }
     }
 
     /// Backs owned QSA state for a sequence of `tokens` tokens, before anything writes it.
@@ -3530,6 +3541,10 @@ impl Qwen4Backend for CudaQwen4Backend {
 
     fn vmm_stats(&self) -> Option<VmmSlabStats> {
         self.kv.as_ref().map(|kv| kv.borrow().slabs.stats())
+    }
+
+    fn vmm_denied_total(&self) -> u64 {
+        CudaQwen4Backend::vmm_denied_total(self)
     }
 
     fn restored(&mut self, pos: usize) -> Result<(), String> {

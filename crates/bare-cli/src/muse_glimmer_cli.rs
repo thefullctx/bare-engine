@@ -2008,7 +2008,7 @@ impl InferenceBackend for Backend {
             reserved_virtual_bytes: stats.reserved_bytes as u64,
             committed_physical_bytes: stats.committed_bytes as u64,
             peak_committed_bytes: stats.peak_committed_bytes as u64,
-            denied_total: 0,
+            denied_total: self.engine.vmm_denied_total(),
         })
     }
     fn max_seq_len(&self) -> Option<usize> {

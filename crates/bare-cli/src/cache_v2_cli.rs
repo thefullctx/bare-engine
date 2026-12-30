@@ -548,14 +548,12 @@ mod tests {
 
         let mut out = Vec::new();
         run_v2_cache_command("unpin", &args(&["id:1"]), &dir, &mut out).expect("unpin");
-        assert!(seg_path.exists(), "unpin leaves the segment file for gc/reopen");
+        assert!(!seg_path.exists(), "unpin deletes the orphaned segment file");
 
         let mut out = Vec::new();
         run_v2_cache_command("gc", &args(&[]), &dir, &mut out).expect("gc after unpin");
         let text = String::from_utf8(out).unwrap();
-        // `V2Store::open` runs `PinIndex::open_and_recover`, which sweeps unreachable `.bseg`
-        // files before `gc_unreachable_segments` runs, so the segment is gone even when
-        // `gc_unreachable_segments` itself reports 0.
+        // `unpin` already deleted the segment, so gc has nothing left to reclaim here.
         assert!(text.starts_with("gc removed "), "{text}");
         assert!(!seg_path.exists(), "gc must reclaim the unpinned segment");
 

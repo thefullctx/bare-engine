@@ -12,7 +12,7 @@ quantization), which upstream it derives from, and who it is for.
 | Field | Value |
 | :--- | :--- |
 | Hugging Face repo | `<org>/<checkpoint>` |
-| `model_type` (config.json) | `inkling2_loop` or `qwen3_moe` |
+| `model_type` (config.json) | `qwen4_moe`, `inkling2_loop`, `qwen3_moe`, `qwen3_5`, `muse_glimmer`, or `nemochonk` |
 | Quantization (`hf_quant_config.json`) | e.g. NVFP4 experts + MXFP8 / BF16 dense |
 | Drafter (optional) | e.g. `incoai/Inkling-2-Mini-DFlash2`, bundled DSpark, or none |
 | Verified on | BARE `<commit sha>`, CUDA `<version>`, driver `<version>`, 128 GB / 64 GB |

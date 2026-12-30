@@ -1182,6 +1182,11 @@ impl Qwen3MoeEngine {
         self.kv.stats()
     }
 
+    /// Denied VMM commits for this engine's KV budget.
+    pub fn vmm_denied_total(&self) -> u64 {
+        self.kv.vmm_denied_total()
+    }
+
     pub(crate) fn ensure_kv(&mut self, tokens: usize) -> Result<(), String> {
         self.kv.ensure(tokens, &self.stream)
     }

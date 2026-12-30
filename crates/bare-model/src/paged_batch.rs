@@ -17,6 +17,7 @@
 //! other rows, so every lane's tokens are bit-identical to running it alone.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use bare_cuda::kernels::{ConvCommitEntry, KV_PAGE_TOKENS};
@@ -25,6 +26,7 @@ use bare_cuda::vmm::{VmmBackingMode, VmmSlabStats};
 use crate::qwen4_batch::BudgetedKvSlabs;
 use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
 use bare_runtime::mem_guard::MemoryGuard;
+use bare_runtime::vmm_budget::VmmBudgetTracker;
 
 use super::{InklingEngine, LaneView, MAX_VERIFY_B};
 use crate::sampling::{Rng, SamplingParams, TokenHistory};
@@ -70,6 +72,8 @@ fn reserve_pages(
 /// Global-attention KV for all lanes in fixed-size pages.
 pub struct PagedKvPool {
     slabs: BudgetedKvSlabs,
+    /// Shared with the live Inkling prefix so denials stay on one counter.
+    budget: Option<Arc<VmmBudgetTracker>>,
     high_water_pages: usize,
     plane_page_bytes: usize,
     /// Per effective layer: pool bases (0 for sliding-window layers).
@@ -134,6 +138,7 @@ impl PagedKvPool {
         let page_tables = DeviceBuffer::alloc_managed(table_bytes).map_err(|e| e.to_string())?;
         Ok(Self {
             slabs,
+            budget: Some(budget.clone()),
             high_water_pages: 0,
             plane_page_bytes,
             k_pool,
@@ -160,6 +165,11 @@ impl PagedKvPool {
 
     pub fn vmm_stats(&self) -> VmmSlabStats {
         self.slabs.stats()
+    }
+
+    /// Denied VMM commits for this pool's shared KV budget.
+    pub fn vmm_denied_total(&self) -> u64 {
+        crate::kv_slab::vmm_denied_count(self.budget.as_deref())
     }
 
     /// Logical capacity in bytes, excluding granule padding.
