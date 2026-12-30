@@ -332,9 +332,9 @@ pub struct CudaEvent {
     event: CUevent,
 }
 
-// SAFETY: a `CUevent` is an opaque driver handle; `cuEventRecord`, `cuEventSynchronize`
-// and `cuEventElapsedTime` are thread-safe driver calls and hold no Rust-side state.
-// The handle is destroyed once, in `Drop`.
+// SAFETY: a `CUevent` is an opaque driver handle; `cuEventRecord`, `cuEventQuery`,
+// `cuEventSynchronize` and `cuEventElapsedTime` are thread-safe driver calls and hold
+// no Rust-side state. The handle is destroyed once, in `Drop`.
 unsafe impl Send for CudaEvent {}
 unsafe impl Sync for CudaEvent {}
 
@@ -369,6 +369,16 @@ impl CudaEvent {
             unsafe { cuEventSynchronize(self.event) },
             "cuEventSynchronize",
         )
+    }
+
+    /// Nonblocking completion check. `CUDA_ERROR_NOT_READY` means the event is still pending.
+    pub fn is_complete(&self) -> Result<bool, CudaError> {
+        let code = unsafe { cuEventQuery(self.event) };
+        if code == CUDA_ERROR_NOT_READY {
+            Ok(false)
+        } else {
+            check(code, "cuEventQuery").map(|()| true)
+        }
     }
 
     pub fn elapsed_ms(&self, start: &CudaEvent) -> Result<f32, CudaError> {

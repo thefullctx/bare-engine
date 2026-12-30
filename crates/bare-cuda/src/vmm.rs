@@ -188,6 +188,42 @@ pub struct CudaVmmOps {
     pending: Vec<CudaEvent>,
 }
 
+/// Drop completed pending items and keep not-ready ones in order. On error, the
+/// failing item and every later item stay, along with earlier not-ready items.
+fn retire_pending<T, E>(
+    pending: &mut Vec<T>,
+    mut is_complete: impl FnMut(&T) -> Result<bool, E>,
+) -> Result<(), E> {
+    let len = pending.len();
+    let mut keep = vec![false; len];
+    let mut error = None;
+    for i in 0..len {
+        match is_complete(&pending[i]) {
+            Ok(true) => {}
+            Ok(false) => keep[i] = true,
+            Err(e) => {
+                error = Some(e);
+                keep[i..].fill(true);
+                break;
+            }
+        }
+    }
+    if keep.iter().all(|&kept| kept) {
+        return error.map_or(Ok(()), Err);
+    }
+    let mut write = 0;
+    for (read, &kept) in keep.iter().enumerate() {
+        if kept {
+            if write != read {
+                pending.swap(write, read);
+            }
+            write += 1;
+        }
+    }
+    pending.truncate(write);
+    error.map_or(Ok(()), Err)
+}
+
 impl CudaVmmOps {
     fn finish_zeroes(&mut self) -> DriverResult<()> {
         while let Some(event) = self.pending.last() {
@@ -195,6 +231,10 @@ impl CudaVmmOps {
             self.pending.pop();
         }
         Ok(())
+    }
+
+    fn retire_completed_zeroes(&mut self) -> DriverResult<()> {
+        retire_pending(&mut self.pending, CudaEvent::is_complete)
     }
 }
 impl VmmOps for CudaVmmOps {
@@ -240,6 +280,9 @@ impl VmmOps for CudaVmmOps {
         n: usize,
         stream: Option<&CudaStream>,
     ) -> DriverResult<()> {
+        if !self.pending.is_empty() {
+            self.retire_completed_zeroes()?;
+        }
         let event = stream.map(|_| CudaEvent::new()).transpose()?;
         check(
             unsafe { cuMemsetD8Async(p, 0, n, stream.map_or(ptr::null_mut(), CudaStream::raw)) },
@@ -1339,5 +1382,53 @@ mod tests {
             assert!(output == input);
             s.shrink_to(G).unwrap();
         }
+    }
+
+    #[test]
+    fn retire_pending_drops_completed() {
+        let mut pending = vec![1, 2, 3, 4];
+        retire_pending(&mut pending, |n| Ok::<_, &str>(*n % 2 == 0)).unwrap();
+        assert_eq!(pending, vec![1, 3]);
+    }
+
+    #[test]
+    fn retire_pending_keeps_not_ready_in_order() {
+        let mut pending = vec![1, 2, 3, 4];
+        let ready = Cell::new(false);
+        retire_pending(&mut pending, |_| Ok::<_, ()>(ready.get())).unwrap();
+        assert_eq!(pending, vec![1, 2, 3, 4]);
+        ready.set(true);
+        retire_pending(&mut pending, |n| Ok::<_, ()>(*n >= 3)).unwrap();
+        assert_eq!(pending, vec![1, 2]);
+        retire_pending(&mut pending, |_| Ok::<_, ()>(true)).unwrap();
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn retire_pending_propagates_errors_without_dropping_unretired() {
+        let mut pending = vec![1, 2, 3, 4];
+        let err = retire_pending(&mut pending, |n| match *n {
+            1 => Ok(true),
+            3 => Err("boom"),
+            _ => Ok(false),
+        });
+        assert_eq!(err, Err("boom"));
+        assert_eq!(pending, vec![2, 3, 4]);
+    }
+
+    #[test]
+    fn retire_pending_bounds_grow_only_workload() {
+        let mut pending: Vec<u32> = Vec::new();
+        let mut peak = 0usize;
+        let mut ready_before = 0u32;
+        for step in 0..64u32 {
+            ready_before = step.saturating_sub(2);
+            retire_pending(&mut pending, |id| Ok::<_, ()>(*id < ready_before)).unwrap();
+            pending.push(step);
+            peak = peak.max(pending.len());
+        }
+        assert!(peak <= 3, "peak pending {peak}");
+        assert!(pending.iter().all(|&id| id >= ready_before));
+        assert!(pending.len() <= 3);
     }
 }

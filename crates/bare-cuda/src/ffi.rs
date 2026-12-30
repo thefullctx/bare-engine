@@ -32,6 +32,7 @@ pub const CU_TENSOR_MAP_L2_PROMOTION_NONE: c_int = 0;
 pub const CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE: c_int = 0;
 
 pub const CUDA_SUCCESS: CUresult = 0;
+pub const CUDA_ERROR_NOT_READY: CUresult = 600;
 
 pub const CU_MEM_ATTACH_GLOBAL: c_uint = 1;
 pub const CU_MEMHOSTREGISTER_DEVICEMAP: c_uint = 0x02;
@@ -251,6 +252,7 @@ extern "C" {
     pub fn cuEventCreate(phEvent: *mut CUevent, flags: c_uint) -> CUresult;
     pub fn cuEventDestroy_v2(hEvent: CUevent) -> CUresult;
     pub fn cuEventRecord(hEvent: CUevent, hStream: CUstream) -> CUresult;
+    pub fn cuEventQuery(hEvent: CUevent) -> CUresult;
     pub fn cuEventSynchronize(hEvent: CUevent) -> CUresult;
     pub fn cuEventElapsedTime(pMilliseconds: *mut f32, hStart: CUevent, hEnd: CUevent) -> CUresult;
     pub fn cuStreamWaitEvent(hStream: CUstream, hEvent: CUevent, Flags: c_uint) -> CUresult;
