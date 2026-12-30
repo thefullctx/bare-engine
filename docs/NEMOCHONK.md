@@ -314,6 +314,54 @@ throughput pulls clearly ahead of solo MTP-3 (`+37.6%` BF16 / `+36.8%` FP8 at
 `C=4`). GB10 GPU verification also passed `nemochonk_batch::tests` (`2/2`,
 bitwise parity + lossless spec) and single-lane regression (`17/17`).
 
+### Wave 4: Long-Context TTFT, Prompt-Boundary Rewind & Tiled Indexer
+
+Wave 4 targets cold long-context TTFT and Hermes-style multi-turn reuse:
+
+1. **Tiled FP8 Tensor-Core DSA indexer + bank-free top-k.** The 8 DSA mixers
+   score cached keys with a 4-head FP8 lightning indexer (`topk = 2048`).
+   Wave 4 replaces the warp-FMA indexer (`nemochonk_indexer_score`) with a
+   tiled FP8 tensor-core path and a bank-conflict-free top-k so 16K–64K
+   scoring no longer dominates prefill.
+2. **Prompt-boundary GDP rewind + multi-lane L1/`.bssd` v2 auto-restore/spill.**
+   GDP recurrent state cannot rewind, so Wave 3 prefix reuse is exact-append
+   only. Wave 4 snapshots GDP (and KV) at the prompt boundary. A later turn
+   that strips reasoning, as Hermes does, rewinds to that boundary, restores
+   from L1 or `.bssd` v2, and skips a full re-prefill. Multi-lane serving
+   auto-spills and auto-restores those snapshots.
+3. **Adaptive 2048 solo / 512 interleaved prefill chunks.** A solo request
+   prefills in 2048-token chunks (`PREFILL_ROWS`). When 2–4 lanes interleave,
+   chunks drop to 512 so decode stays responsive while the long prompt fills.
+
+`scripts/bench_nemochonk_longctx.sh` is the operator HTTP client for these
+paths. It talks to an already-running `bare serve`, never takes
+`/tmp/bare-gpu.lock`, and uses only bash plus python3 stdlib. Suites: `cold`
+(unique-nonce 4K/16K/32K/64K TTFT), `strip` (Hermes reasoning-strip turn-2
+TTFT, `cached_tokens`, and `/metrics` SSD spill/restore deltas), and `prose`
+(short and ~32K-context decode tok/s). The server `max_seq_len` must cover
+the longest prompt plus generation.
+
+```sh
+scripts/bench_nemochonk_longctx.sh --dry-run
+scripts/bench_nemochonk_longctx.sh --url http://127.0.0.1:8080 --suite all
+scripts/bench_nemochonk_longctx.sh --suite cold --lengths 4096,16384,32768,65536 --json-out /tmp/nemochonk-longctx.json
+scripts/bench_nemochonk_longctx.sh --suite strip
+scripts/bench_nemochonk_longctx.sh --suite prose --prose-tokens 256
+```
+
+Placeholder results, pending `d381` GB10 measurements:
+
+| Suite | Case | TTFT (ms) | Cached Tok | Decode (tok/s) | Notes |
+|---|---|---|---:|---:|---|
+| `cold` | 4K | pending `d381` GB10 measurements | — | — | unique-nonce, `max_tokens=32`, `temp=0` |
+| `cold` | 16K | pending `d381` GB10 measurements | — | — | unique-nonce, `max_tokens=32`, `temp=0` |
+| `cold` | 32K | pending `d381` GB10 measurements | — | — | unique-nonce, `max_tokens=32`, `temp=0` |
+| `cold` | 64K | pending `d381` GB10 measurements | — | — | unique-nonce, `max_tokens=32`, `temp=0` |
+| `strip` | Turn 1 ~16K | pending `d381` GB10 measurements | — | — | reasoning on |
+| `strip` | Turn 2 strip + follow-up | pending `d381` GB10 measurements | — | — | `/metrics` spill/restore deltas pending |
+| `prose` | short | pending `d381` GB10 measurements | — | — | hydrothermal-vent prompt, `--prose-tokens 256` |
+| `prose` | ~32K context | pending `d381` GB10 measurements | — | — | same prose prompt after 32K context |
+
 ## Invariants
 
 - CPU-only builds/tests: `CUDA_VISIBLE_DEVICES=""` and
