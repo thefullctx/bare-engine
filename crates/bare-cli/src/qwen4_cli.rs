@@ -2737,6 +2737,9 @@ impl Qwen4ServeBackend {
                 }
             }
         }
+        // A stop string ends the turn like a cancellation, but `finish` reports it as "stop".
+        // The engine may then hold accepted draft tokens that were never emitted.
+        let interrupted = stats.finish_reason == "cancelled";
         stops.finish(&mut stats, &mut send);
         tracer.finish(&mut send);
         if let Some(error) = invalid_call {
@@ -2759,7 +2762,7 @@ impl Qwen4ServeBackend {
         stats.prefix_cache_hit = Some(cached > 0);
         stats.ssd_spilled = false;
         if let Some(v2) = &mut self.v2 {
-            if stats.finish_reason != "cancelled" {
+            if !interrupted && stats.finish_reason != "cancelled" {
                 commit_output(&mut rt, &prompt, &gen.token_ids)?;
                 v2.sampler = if sampling.is_greedy() && schema.is_none() {
                     Some(greedy_sampler(&sampling, &prompt)?)
