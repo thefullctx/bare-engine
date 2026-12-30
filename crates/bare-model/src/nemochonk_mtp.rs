@@ -30,15 +30,22 @@
 //! Drafts never decide a token. [`accepted_drafts`] keeps the drafts that the target would have
 //! chosen greedily; [`verify_row`] samples exactly from the target's distribution. Whatever the
 //! drafter's state, a wrong draft costs only time.
+//!
+//! When the target samples, so does the drafter: [`sample_topk_proposal`] draws each draft from
+//! the drafter's 16 best tokens under the target's sampling parameters, and the engine accepts it
+//! by speculative rejection sampling against that proposal. The drawing is on the host, so such
+//! a chain runs one step at a time.
 
 use std::path::Path;
 use std::sync::Arc;
 
-use bare_cuda::nemochonk_kernels::{q4_head_bytes, DenseOut, ARGMAX_SCRATCH_BYTES};
+use bare_cuda::nemochonk_kernels::{
+    q4_head_bytes, DenseOut, ARGMAX_SCRATCH_BYTES, TOPK16_OUT_BYTES, TOPK16_SCRATCH_BYTES,
+};
 use bare_cuda::vmm::VmmSlabStats;
 use bare_cuda::{
     copy_device_async, copy_from_device_on_stream, copy_to_device_sync, CudaContext, CudaDevice,
-    CudaStream, DeviceBuffer,
+    CudaError, CudaStream, DeviceBuffer,
 };
 use bare_runtime::mem_guard::{HostMemInfo, MemoryGuard, MemoryGuardConfig};
 use bare_runtime::vmm_budget::plan_vmm_startup;
@@ -49,10 +56,13 @@ use crate::nemochonk_cuda::{
     NemoChonkCudaEngine, Pass, QuantizeJob, Readout, Scratch, Store, EXACT_VERIFY_ROWS,
     PREFILL_ROWS,
 };
-use crate::sampling::{Rng, TargetProbs};
+use crate::sampling::{Rng, SamplingParams, TargetProbs, TokenHistory};
 
 /// Most tokens per draft: a verify pass that equals decoding bit for bit also holds the anchor.
 pub const MAX_DRAFT_DEPTH: usize = EXACT_VERIFY_ROWS - 1;
+
+/// The distribution a draft was drawn from: distinct tokens and their probabilities.
+pub type Proposal = Vec<(u32, f32)>;
 
 /// How many leading drafts the target agrees with. `greedy[i]` is its choice after the anchor
 /// and `drafts[..i]`, so `greedy[accepted]` is its own next token.
@@ -66,7 +76,7 @@ pub fn accepted_drafts(drafts: &[u32], greedy: &[u32]) -> usize {
 
 /// The token after one verified row, distributed exactly as the target's `p`.
 ///
-/// Drafts are the drafter's argmax, a proposal with all its mass on one token. Speculative
+/// For drafts that were chosen, not sampled: a proposal with all its mass on one token. Speculative
 /// rejection sampling (Leviathan et al., Chen et al.) then accepts the draft with probability
 /// `p(draft)` and otherwise samples `p` without it. The caller goes on to the next row only if
 /// this returns the draft.
@@ -75,6 +85,84 @@ pub fn verify_row(p: TargetProbs<'_>, draft: Option<u32>, rng: &mut Rng) -> u32 
         Some(draft) => p.sample_fixed(draft, rng),
         None => p.sample(rng),
     }
+}
+
+/// Samples a draft from `candidates`, the drafter's best `(token, logit)` pairs, and returns it
+/// with the distribution it was drawn from: `params` applied to the candidates alone, as
+/// [`SamplingParams::probs`] applies them to a vocabulary. `pending` are the tokens after
+/// `history`, here the drafts before this one.
+///
+/// The distribution lists distinct tokens, most likely first, with positive probabilities that
+/// sum to one, and always holds the draft. If no candidate has a finite logit, all its mass is on
+/// the first one, or on token 0 without candidates.
+pub fn sample_topk_proposal(
+    candidates: &[(u32, f32)],
+    params: &SamplingParams,
+    history: &TokenHistory,
+    pending: &[u32],
+    rng: &mut Rng,
+) -> (u32, Proposal) {
+    let penalized = |&(token, logit): &(u32, f32)| {
+        if !params.has_penalties() {
+            return (token, logit);
+        }
+        let (state, pending) = (history.state(token), pending.contains(&token));
+        let mut v = logit;
+        if (state > 0 || pending) && params.repetition_penalty != 1.0 {
+            let by = params.repetition_penalty;
+            v = if v > 0.0 { v / by } else { v * by };
+        }
+        if state == 2 || pending {
+            v -= params.presence_penalty;
+        }
+        (token, v)
+    };
+    let finite = candidates.iter().filter(|c| c.1.is_finite());
+    let mut kept: Vec<(u32, f32)> = finite.map(penalized).filter(|c| c.1.is_finite()).collect();
+    // In token order, so that ties resolve as they do over the vocabulary.
+    kept.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
+    kept.dedup_by_key(|c| c.0);
+    let Some(best) = kept
+        .iter()
+        .copied()
+        .reduce(|a, b| if b.1 > a.1 { b } else { a })
+    else {
+        let draft = candidates.first().map_or(0, |c| c.0);
+        return (draft, vec![(draft, 1.0)]);
+    };
+
+    let logits: Vec<f32> = kept.iter().map(|c| c.1).collect();
+    // The penalties are applied already.
+    let rest = SamplingParams {
+        temperature: params.temperature,
+        top_p: params.top_p,
+        top_k: params.top_k,
+        min_p: params.min_p,
+        ..Default::default()
+    };
+    let probs = rest.probs(&logits, logits.len(), &TokenHistory::default(), &[]);
+    let sum: f64 = probs.iter().map(|&p| f64::from(p)).sum();
+    let mut q: Vec<(u32, f32)> = kept
+        .iter()
+        .zip(probs)
+        .map(|(c, p)| (c.0, (f64::from(p) / sum) as f32))
+        .filter(|e| e.1.is_finite() && e.1 > 0.0)
+        .collect();
+    if q.is_empty() {
+        q.push((best.0, 1.0));
+    }
+    q.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+
+    let mut left = f64::from(rng.next_f32());
+    let mut draft = q[0].0;
+    for &(token, p) in &q {
+        draft = token;
+        left -= f64::from(p);
+        if left < 0.0 {
+            break;
+        }
+    }
+    (draft, q)
 }
 
 /// The drafter's own tensors.
@@ -134,6 +222,9 @@ struct Io {
     /// `[dim]`: the target's hidden state after the last synced token; zero if unknown.
     carry: u64,
     argmax_scratch: u64,
+    topk16_scratch: u64,
+    /// `[16]` of `{ u32 id, f32 logit }`: the best tokens of the last sampled step.
+    topk16_out: u64,
 }
 
 struct Parts {
@@ -174,6 +265,8 @@ impl Parts {
                 index_k: a.alloc(rows * c.index_dim * 2)?,
                 hidden_in: a.alloc(c.dim * 2)?,
                 drafts: a.alloc(MAX_DRAFT_DEPTH * 8)?,
+                topk16_scratch: a.alloc(TOPK16_SCRATCH_BYTES)?,
+                topk16_out: a.alloc(TOPK16_OUT_BYTES)?,
                 carry: state.alloc(c.dim * 2)?,
                 argmax_scratch: state.alloc(ARGMAX_SCRATCH_BYTES)?,
             },
@@ -265,6 +358,10 @@ fn empty_graphs() -> Vec<[GraphSlot; 2]> {
         .collect()
 }
 
+fn empty_step_graphs() -> [[GraphSlot; 2]; 2] {
+    std::array::from_fn(|_| [GraphSlot::Empty, GraphSlot::Empty])
+}
+
 /// The launches of the drafter, apart from its sequence state so that graphs can borrow both.
 struct Net {
     layers: Layers,
@@ -313,53 +410,83 @@ impl Net {
         )
     }
 
-    /// `depth` chained steps. Depends only on its arguments, so it can be captured.
-    fn draft(&self, depth: usize, keys: usize, sparse: bool, head: DraftHeadKey) -> Launch {
+    /// One draft step after the pair `(token, hidden)`, whose position is at `pos`: leaves the
+    /// next hidden state in `s.hidden` and the logits in `s.logits`. Returns the ids of the
+    /// logits' tokens, 0 for the whole vocabulary, and their number.
+    fn step(
+        &self,
+        (token, hidden): (u64, u64),
+        pos: u64,
+        (keys, sparse): (usize, bool),
+        head: DraftHeadKey,
+    ) -> Result<(u64, usize), CudaError> {
         let (l, w, io) = (&self.layers, &self.w, &self.io);
         let (k, st, c, s) = (&l.kernels, &l.stream, &l.cfg, &l.s);
         let add = |update, norm, out| {
             k.mtp_single_add_rmsnorm(st, io.residual, update, norm, out, 1, c.dim, c.eps)
         };
+        self.fuse((0, 1), token, hidden)?;
+        self.project(1)?;
+        self.norm(1, w.shortcut_norm, s.shortcut_in)?;
+        self.norm(1, w.attention_norm, s.mixer_in)?;
+        let pass = Pass {
+            rows: 1,
+            pos,
+            keys,
+            sparse,
+            readout: Readout::Nothing,
+        };
+        l.dsa(&w.dsa, pass)?;
+        add((s.mixer_out, 0), w.ffn_norm, s.ffn_in)?;
+        l.routed(&w.moe, 1)?;
+        l.mlp(&w.moe.shared, 1)?;
+        add((s.routed, s.ffn_out), w.norm, s.hidden)?;
+        Ok(match head {
+            DraftHeadKey::Shortlist(ids, n) => {
+                k.lm_head_shortlist(st, s.hidden, self.output, ids, s.logits, n, c.dim)?;
+                (ids, n)
+            }
+            DraftHeadKey::Q4(packed, scales) => {
+                k.lm_head_q4(st, s.hidden, packed, scales, s.logits, c.vocab, c.dim)?;
+                (0, c.vocab)
+            }
+            DraftHeadKey::Full => {
+                let shape = (c.vocab, c.dim);
+                l.dense(1, s.hidden, self.output, shape, s.logits, DenseOut::F32)?;
+                (0, c.vocab)
+            }
+        })
+    }
+
+    /// `depth` chained steps. Depends only on its arguments, so it can be captured.
+    fn draft(&self, depth: usize, keys: usize, sparse: bool, head: DraftHeadKey) -> Launch {
+        let (l, io) = (&self.layers, &self.io);
         let draft = |step: usize| io.drafts + 8 * step as u64;
         for step in 0..depth {
-            let (token, hidden) = match step {
+            let from = match step {
                 0 => (io.tokens, io.hidden_in),
-                _ => (draft(step - 1), s.hidden),
+                _ => (draft(step - 1), l.s.hidden),
             };
-            self.fuse((0, 1), token, hidden)?;
-            self.project(1)?;
-            self.norm(1, w.shortcut_norm, s.shortcut_in)?;
-            self.norm(1, w.attention_norm, s.mixer_in)?;
-            let pass = Pass {
-                rows: 1,
-                pos: io.pos + 4 * step as u64,
-                keys,
-                sparse,
-                readout: Readout::Nothing,
-            };
-            l.dsa(&w.dsa, pass)?;
-            add((s.mixer_out, 0), w.ffn_norm, s.ffn_in)?;
-            l.routed(&w.moe, 1)?;
-            l.mlp(&w.moe.shared, 1)?;
-            add((s.routed, s.ffn_out), w.norm, s.hidden)?;
-            let (ids, n) = match head {
-                DraftHeadKey::Shortlist(ids, n) => {
-                    k.lm_head_shortlist(st, s.hidden, self.output, ids, s.logits, n, c.dim)?;
-                    (ids, n)
-                }
-                DraftHeadKey::Q4(packed, scales) => {
-                    k.lm_head_q4(st, s.hidden, packed, scales, s.logits, c.vocab, c.dim)?;
-                    (0, c.vocab)
-                }
-                DraftHeadKey::Full => {
-                    let shape = (c.vocab, c.dim);
-                    l.dense(1, s.hidden, self.output, shape, s.logits, DenseOut::F32)?;
-                    (0, c.vocab)
-                }
-            };
-            k.argmax_mapped(st, s.logits, n, ids, io.argmax_scratch, draft(step))?;
+            let pos = io.pos + 4 * step as u64;
+            let (ids, n) = self.step(from, pos, (keys, sparse), head)?;
+            let (logits, scratch) = (l.s.logits, io.argmax_scratch);
+            l.kernels
+                .argmax_mapped(&l.stream, logits, n, ids, scratch, draft(step))?;
         }
         Ok(())
+    }
+
+    /// One step of a sampled chain, from the token and the position that the host wrote to the
+    /// start of `io.tokens` and `io.pos`, to `io.topk16_out`. The first step of a chain reads
+    /// `io.hidden_in`, the others the hidden state of the step before. Can be captured like
+    /// [`Self::draft`].
+    fn sampled_step(&self, first: bool, keys: usize, sparse: bool, head: DraftHeadKey) -> Launch {
+        let (l, io) = (&self.layers, &self.io);
+        let hidden = if first { io.hidden_in } else { l.s.hidden };
+        let (ids, n) = self.step((io.tokens, hidden), io.pos, (keys, sparse), head)?;
+        let (logits, scratch) = (l.s.logits, io.topk16_scratch);
+        l.kernels
+            .topk16_mapped(&l.stream, logits, n, ids, scratch, io.topk16_out)
     }
 
     /// Writes the cache rows of `rows` pairs whose fusion inputs are ready.
@@ -400,6 +527,11 @@ pub struct NemoChonkMtpDrafter {
     graphs: Vec<[GraphSlot; 2]>,
     /// The head the graphs were captured with.
     graph_head: DraftHeadKey,
+    /// Single steps of sampled chains: `[later, first][dense, sparse]`.
+    step_graphs: [[GraphSlot; 2]; 2],
+    /// The head the step graphs were captured with. Kept apart from `graph_head`, so that
+    /// neither kind of draft leaves the other with graphs of an older head.
+    step_graph_head: DraftHeadKey,
     net: Net,
     planes: CachePlanes,
     state: Arena,
@@ -468,6 +600,8 @@ impl NemoChonkMtpDrafter {
         Ok(Self {
             graphs: empty_graphs(),
             graph_head: DraftHeadKey::Full,
+            step_graphs: empty_step_graphs(),
+            step_graph_head: DraftHeadKey::Full,
             net: Net {
                 layers: Layers {
                     kernels: share.kernels,
@@ -648,6 +782,92 @@ impl NemoChonkMtpDrafter {
         let pass = || net.draft(depth, keys, sparse, head);
         if self.use_graph {
             self.graphs[depth - 1][usize::from(sparse)].run(st, pass)
+        } else {
+            pass()
+        }
+        .map_err(cuda)
+    }
+
+    /// [`Self::draft_chain_with_head`] for a target that samples with `params`: draws each draft
+    /// from the drafter's own 16 best tokens with [`sample_topk_proposal`]. Returns the drafts
+    /// and the distribution each was drawn from. `history` must hold `anchor_token` already.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_chain_sampled_with_head(
+        &mut self,
+        anchor_token: u32,
+        target_hidden_ptr: u64,
+        depth: usize,
+        head: DraftHeadRef<'_>,
+        params: &SamplingParams,
+        history: &TokenHistory,
+        rng: &mut Rng,
+    ) -> Result<(Vec<u32>, Vec<Proposal>), String> {
+        self.check(&[anchor_token])?;
+        if let DraftHeadRef::Q4(q4) = head {
+            let c = &self.net.layers.cfg;
+            if (q4.vocab, q4.dim) != (c.vocab, c.dim) {
+                return Err("the Q4 draft head is from a different model".into());
+            }
+        }
+        if depth == 0 || depth > MAX_DRAFT_DEPTH {
+            return Err(format!(
+                "a draft has 1..={MAX_DRAFT_DEPTH} tokens, not {depth}"
+            ));
+        }
+        self.map_rows(self.pos + depth)?;
+        let head = DraftHeadKey::from(head);
+        if head != self.step_graph_head {
+            self.step_graphs = empty_step_graphs();
+            self.step_graph_head = head;
+        }
+        self.broken = true;
+        let end = self.pos + depth;
+        let (mut drafts, mut proposals) = (Vec::with_capacity(depth), Vec::with_capacity(depth));
+        let mut token = anchor_token;
+        for step in 0..depth {
+            let hidden = (step == 0).then_some(target_hidden_ptr);
+            let enqueued = self.enqueue_sampled_step(token, self.pos + step, hidden, head);
+            let (stream, best) = (&self.net.layers.stream, self.net.io.topk16_out);
+            stream.synchronize().map_err(cuda).and(enqueued)?;
+            let mut bytes = [0u8; TOPK16_OUT_BYTES];
+            copy_from_device_on_stream(&mut bytes, best, stream).map_err(cuda)?;
+            let candidates = topk16_entries(&bytes);
+            let proposal;
+            (token, proposal) = sample_topk_proposal(&candidates, params, history, &drafts, rng);
+            drafts.push(token);
+            proposals.push(proposal);
+        }
+        self.broken = false;
+        self.pos = end;
+        Ok((drafts, proposals))
+    }
+
+    /// The step at position `pos` of a sampled chain. The first one brings the target's hidden
+    /// state. Expects an idle stream, since the inputs are overwritten.
+    fn enqueue_sampled_step(
+        &mut self,
+        token: u32,
+        pos: usize,
+        hidden: Option<u64>,
+        head: DraftHeadKey,
+    ) -> Result<(), String> {
+        let net = &self.net;
+        let (st, c) = (&net.layers.stream, &net.layers.cfg);
+        copy_to_device_sync(net.io.tokens, &token.to_le_bytes()).map_err(cuda)?;
+        copy_to_device_sync(net.io.pos, &(pos as i32).to_le_bytes()).map_err(cuda)?;
+        if let Some(hidden) = hidden {
+            copy_device_async(net.io.hidden_in, hidden, c.dim * 2, st).map_err(cuda)?;
+        }
+        let (first, sparse) = (hidden.is_some(), pos + 1 > c.topk);
+        // A graph's grid must cover every later position too.
+        let keys = if self.use_graph {
+            self.max_seq_len
+        } else {
+            pos + 1
+        };
+        let pass = || net.sampled_step(first, keys, sparse, head);
+        if self.use_graph {
+            self.step_graphs[usize::from(first)][usize::from(sparse)].run(st, pass)
         } else {
             pass()
         }
@@ -840,6 +1060,15 @@ impl Drop for NemoChonkMtpDrafter {
     }
 }
 
+/// The `(token, logit)` pairs of `topk16_mapped`'s output.
+fn topk16_entries(bytes: &[u8; TOPK16_OUT_BYTES]) -> Vec<(u32, f32)> {
+    let word = |b: &[u8; 4]| u32::from_le_bytes(*b);
+    let words = bytes.as_chunks::<4>().0.as_chunks::<2>().0.iter();
+    words
+        .map(|[id, logit]| (word(id), f32::from_bits(word(logit))))
+        .collect()
+}
+
 /// Refuses to allocate `bytes` that do not fit the host's memory.
 fn check_budget(bytes: u64, what: &str) -> Result<(), String> {
     let host = HostMemInfo::read_proc_meminfo().map_err(|e| e.to_string())?;
@@ -872,8 +1101,9 @@ mod tests {
     use crate::nemochonk_cuda::tests::{argmax, compare, full_params, realdims_dir};
     use crate::nemochonk_cuda::NemoChonkCudaOptions;
     use crate::nemochonk_engine::tests::synth_tokenizer;
-    use crate::nemochonk_engine::{NemoChonkEngine, NemoChonkEngineOptions};
+    use crate::nemochonk_engine::{verify_sampled, NemoChonkEngine, NemoChonkEngineOptions};
     use crate::nemochonk_ref::{bf16_round, NemoChonkRefEngine, RefOptions};
+    use crate::sampling::SamplingScratch;
     use serde_json::json;
 
     #[test]
@@ -906,6 +1136,306 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `sample_topk_proposal` for one draw, with what must hold for every proposal checked.
+    fn propose(
+        candidates: &[(u32, f32)],
+        params: &SamplingParams,
+        history: &TokenHistory,
+        pending: &[u32],
+        rng: &mut Rng,
+    ) -> (u32, Proposal) {
+        let (draft, q) = sample_topk_proposal(candidates, params, history, pending, rng);
+        let label = format!("{candidates:?} {params:?}: {draft} from {q:?}");
+        let sum: f64 = q.iter().map(|e| f64::from(e.1)).sum();
+        assert!((sum - 1.0).abs() < 1e-6, "{label}");
+        assert!(q.iter().all(|e| e.1 > 0.0 && e.1 <= 1.0), "{label}");
+        assert!(q.is_sorted_by(|a, b| a.1 >= b.1), "{label}");
+        assert_eq!(q.iter().filter(|e| e.0 == draft).count(), 1, "{label}");
+        let mut ids: Vec<u32> = q.iter().map(|e| e.0).collect();
+        ids.sort_unstable();
+        assert!(ids.is_sorted_by(|a, b| a < b), "{label}");
+        (draft, q)
+    }
+
+    fn sampled(temperature: f32) -> SamplingParams {
+        SamplingParams {
+            temperature,
+            ..Default::default()
+        }
+    }
+
+    /// The proposal is what the target would make of a vocabulary of just the candidates, for
+    /// every parameter alone and all together, with ties and penalties.
+    #[test]
+    fn nemochonk_proposals_apply_the_sampling_parameters() {
+        let candidates = [
+            (9, 4.0),
+            (2, 3.0),
+            (5, 3.0),
+            (11, 3.0),
+            (7, 1.0),
+            (0, -2.0),
+            (4, -6.0),
+        ];
+        let mut logits = [f32::NEG_INFINITY; 12];
+        candidates.iter().for_each(|&(t, v)| logits[t as usize] = v);
+        let hermes = SamplingParams {
+            min_p: 0.005,
+            ..sampled(1.0)
+        };
+        let penalized = SamplingParams {
+            repetition_penalty: 1.3,
+            presence_penalty: 0.7,
+            ..hermes.clone()
+        };
+        let all = [
+            (sampled(1.0), 7),
+            (sampled(0.3), 7),
+            // exp(-10) is below 0.005 of the best, and so is exp(-6).
+            (hermes.clone(), 5),
+            (
+                SamplingParams {
+                    top_p: 0.6,
+                    ..sampled(1.0)
+                },
+                2,
+            ),
+            (
+                SamplingParams {
+                    top_p: 0.0,
+                    ..sampled(1.0)
+                },
+                1,
+            ),
+            // The cut goes through the tie of 2, 5 and 11.
+            (
+                SamplingParams {
+                    top_k: 3,
+                    ..sampled(1.0)
+                },
+                3,
+            ),
+            (
+                SamplingParams {
+                    top_k: 1,
+                    ..hermes.clone()
+                },
+                1,
+            ),
+            (
+                SamplingParams {
+                    temperature: 0.0,
+                    ..penalized.clone()
+                },
+                1,
+            ),
+            (penalized.clone(), 5),
+            (
+                SamplingParams {
+                    top_k: 4,
+                    top_p: 0.9,
+                    temperature: 0.8,
+                    ..penalized
+                },
+                4,
+            ),
+        ];
+        let mut rng = Rng::from_seed(Some(1));
+        for (params, support) in all {
+            let mut history = params.history(&[9, 0]);
+            history.push(2);
+            for pending in [&[][..], &[9], &[7, 5, 7]] {
+                let (_, q) = propose(&candidates, &params, &history, pending, &mut rng);
+                let want = params.probs(&logits, logits.len(), &history, pending);
+                for (token, want) in (0..).zip(&want) {
+                    let got = q.iter().find(|e| e.0 == token).map_or(0.0, |e| e.1);
+                    assert!(
+                        (got - want).abs() < 1e-6,
+                        "{params:?} {pending:?} {token}: {got} for {want}"
+                    );
+                }
+                if pending.is_empty() && !params.has_penalties() {
+                    assert_eq!(q.len(), support, "{params:?}: {q:?}");
+                }
+            }
+        }
+        // The kept side of a tie is that of the lowest tokens.
+        let top3 = SamplingParams {
+            top_k: 3,
+            ..sampled(1.0)
+        };
+        let (_, q) = propose(&candidates, &top3, &TokenHistory::default(), &[], &mut rng);
+        assert_eq!(q.iter().map(|e| e.0).collect::<Vec<_>>(), [9, 2, 5]);
+    }
+
+    /// A penalty moves mass off the earlier drafts of the same chain.
+    #[test]
+    fn nemochonk_proposals_penalize_pending_drafts() {
+        let params = SamplingParams {
+            presence_penalty: 50.0,
+            ..sampled(1.0)
+        };
+        let (candidates, history) = ([(3, 5.0), (8, 4.0)], params.history(&[]));
+        let mut rng = Rng::from_seed(Some(2));
+        let (_, q) = propose(&candidates, &params, &history, &[], &mut rng);
+        assert_eq!(q[0].0, 3);
+        let (draft, _) = propose(&candidates, &params, &history, &[3], &mut rng);
+        assert_eq!(draft, 8);
+        // Without penalties they do not matter.
+        let (_, free) = propose(&candidates, &sampled(1.0), &history, &[3], &mut rng);
+        assert_eq!(free, q);
+    }
+
+    #[test]
+    fn nemochonk_proposals_are_valid_whatever_the_input() {
+        const NONE: f32 = f32::NEG_INFINITY;
+        let history = TokenHistory::default();
+        let mut rng = Rng::from_seed(Some(3));
+        let certain = [
+            // Nothing to choose from: the first candidate, or token 0.
+            (vec![], 0),
+            (vec![(6, NONE), (1, NONE)], 6),
+            (vec![(6, f32::NAN), (1, f32::INFINITY)], 6),
+            // The padding of a short shortlist never wins.
+            (vec![(6, -3.0), (0, NONE), (0, NONE)], 6),
+            (vec![(6, -1e38)], 6),
+            // The rest underflows.
+            (vec![(6, 3e38), (1, -3e38)], 6),
+            (vec![(6, 1000.0), (1, 0.0)], 6),
+            // A repeated token counts once.
+            (vec![(6, 1.0), (6, 1.0)], 6),
+        ];
+        for (candidates, want) in &certain {
+            for temperature in [1.0, 0.0, -1.0] {
+                let (draft, q) =
+                    propose(candidates, &sampled(temperature), &history, &[], &mut rng);
+                assert_eq!((draft, q), (*want, vec![(*want, 1.0)]), "{candidates:?}");
+            }
+        }
+        let odd = [f32::NAN, f32::INFINITY, 1e-30, 1e30];
+        let odd = odd.into_iter().flat_map(|x| {
+            [
+                sampled(x),
+                SamplingParams {
+                    min_p: x,
+                    ..sampled(1.0)
+                },
+                SamplingParams {
+                    top_p: x,
+                    ..sampled(1.0)
+                },
+                SamplingParams {
+                    presence_penalty: x,
+                    ..sampled(1.0)
+                },
+                SamplingParams {
+                    repetition_penalty: x,
+                    ..sampled(1.0)
+                },
+            ]
+        });
+        for params in odd.chain([SamplingParams {
+            repetition_penalty: 0.0,
+            ..sampled(1.0)
+        }]) {
+            for candidates in [&[(6, 2.0), (1, 2.0), (3, -1.0)][..], &[(6, 0.0)]] {
+                propose(
+                    candidates,
+                    &params,
+                    &params.history(&[6]),
+                    &[1, 3],
+                    &mut rng,
+                );
+            }
+        }
+        // Ties at temperature zero go to the lowest token.
+        let tied = [(8, 2.0), (3, 2.0)];
+        assert_eq!(propose(&tied, &sampled(0.0), &history, &[], &mut rng).0, 3);
+    }
+
+    /// Drafts follow their proposal, and what the target makes of them follows the target. The
+    /// drafter disagrees with the target, proposes a token the target rules out, and misses
+    /// others that it does not.
+    #[test]
+    fn nemochonk_sampled_proposals_are_lossless() {
+        const RUNS: usize = 100_000;
+        let target = [2.0f32, 1.0, 0.5, -9.0, 1.5, 0.0, 1.9, -0.5];
+        let candidates = [(4, 3.0), (3, 2.0), (0, 1.8), (1, 0.4), (2, -8.0)];
+        let penalized = SamplingParams {
+            repetition_penalty: 1.2,
+            presence_penalty: 0.4,
+            min_p: 0.005,
+            ..sampled(1.0)
+        };
+        let mut scratch = SamplingScratch::default();
+        for params in [
+            SamplingParams {
+                min_p: 0.005,
+                ..sampled(1.0)
+            },
+            SamplingParams {
+                top_p: 0.8,
+                ..sampled(0.7)
+            },
+            // A sparse target.
+            SamplingParams {
+                top_k: 3,
+                ..sampled(1.0)
+            },
+            SamplingParams {
+                temperature: 0.0,
+                ..penalized.clone()
+            },
+            penalized,
+        ] {
+            let mut history = params.history(&[0, 5]);
+            history.push(4);
+            let p = scratch.target_probs(&params, &target, 8, &history, &[]);
+            let mut rng = Rng::from_seed(Some(9));
+            let (mut drafts, mut tokens, mut accepted) = ([0usize; 8], [0usize; 8], 0);
+            let mut proposal = Vec::new();
+            for _ in 0..RUNS {
+                let draft;
+                (draft, proposal) =
+                    sample_topk_proposal(&candidates, &params, &history, &[], &mut rng);
+                let token = verify_sampled(p, draft, &proposal, &mut rng);
+                drafts[draft as usize] += 1;
+                tokens[token as usize] += 1;
+                accepted += usize::from(token == draft);
+            }
+            let follows = |counts: &[usize; 8], want: &dyn Fn(u32) -> f32, what: &str| {
+                for (token, &count) in (0..).zip(counts) {
+                    let (got, want) = (count as f64 / RUNS as f64, f64::from(want(token)));
+                    let sigma = (want * (1.0 - want) / RUNS as f64).max(0.0).sqrt();
+                    let label = format!("{params:?}, {what} {token}: {got} for {want}");
+                    assert!((got - want).abs() <= 5.0 * sigma + 1e-6, "{label}");
+                }
+            };
+            let q = |token: u32| proposal.iter().find(|e| e.0 == token).map_or(0.0, |e| e.1);
+            follows(&drafts, &q, "draft");
+            follows(&tokens, &|token| p.prob(token), "token");
+            // The overlap of the two, which is the most that any scheme can accept.
+            let overlap: f64 = (0..8).map(|t| f64::from(q(t).min(p.prob(t)))).sum();
+            let rate = accepted as f64 / RUNS as f64;
+            assert!(
+                (rate - overlap).abs() < 0.01,
+                "{params:?}: {rate} for {overlap}"
+            );
+        }
+    }
+
+    #[test]
+    fn nemochonk_topk16_entries_are_read_in_order() {
+        let mut bytes = [0u8; TOPK16_OUT_BYTES];
+        for (i, entry) in bytes.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            entry[..4].copy_from_slice(&(100 + i as u32).to_le_bytes());
+            entry[4..].copy_from_slice(&(-(i as f32)).to_le_bytes());
+        }
+        let entries = topk16_entries(&bytes);
+        assert_eq!(entries.len(), 16);
+        assert_eq!((entries[0], entries[15]), ((100, 0.0), (115, -15.0)));
     }
 
     #[test]

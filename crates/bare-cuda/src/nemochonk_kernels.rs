@@ -35,6 +35,13 @@ pub const GDP_CONV: usize = 4;
 pub const GEMV_ROWS: usize = 8;
 /// Bytes of [`NemoChonkKernels::argmax`]'s scratch, which must start zeroed.
 pub const ARGMAX_SCRATCH_BYTES: usize = 16;
+/// Entries of [`NemoChonkKernels::topk16_mapped`]'s output, and its bytes.
+pub const TOPK16: usize = 16;
+pub const TOPK16_OUT_BYTES: usize = TOPK16 * 8;
+/// Most logits [`NemoChonkKernels::topk16_mapped`] takes.
+pub const TOPK16_MAX_LOGITS: usize = TOPK16_MAX_BLOCKS * TOPK16_CHUNK;
+/// Bytes of its scratch, which need not be initialized: 16 u64 keys per block of stage 1.
+pub const TOPK16_SCRATCH_BYTES: usize = TOPK16_MAX_BLOCKS * TOPK16 * 8;
 /// Bytes of [`MoeJobs::jobs`] per job.
 pub const MOE_JOB_BYTES: usize = 16;
 
@@ -47,6 +54,10 @@ const GDP_CHUNK_ROWS: usize = 16;
 const GDP_CHUNK_SMEM: usize = 72_448;
 /// State rows of one recurrence block.
 const GDP_BLOCK_V: usize = 32;
+/// Logits per block of the top 16's stage 1, and the most blocks its stage 2 merges
+/// (`NC_TOPK16_*` in `nemochonk_mtp.cuh`).
+const TOPK16_CHUNK: usize = 4096;
+const TOPK16_MAX_BLOCKS: usize = 256;
 /// Columns that share a scale in the Q4 LM head.
 const Q4_GROUP: usize = 32;
 /// Columns that share a UE8M0 scale in an MXFP8 matrix.
@@ -370,6 +381,12 @@ fn check_mxfp8_columns(what: &str, k: usize) -> Result<(), CudaError> {
     })
 }
 
+fn check_topk16(n: usize) -> Result<(), CudaError> {
+    ensure((1..=TOPK16_MAX_LOGITS).contains(&n), || {
+        format!("topk16_mapped: {n} logits, not 1..={TOPK16_MAX_LOGITS}")
+    })
+}
+
 fn check_q4_head(what: &str, vocab: usize, dim: usize) -> Result<(), CudaError> {
     ensure(vocab > 0 && dim > 0 && dim.is_multiple_of(Q4_GROUP), || {
         format!("{what}: needs a vocabulary ({vocab}) and a dim ({dim}) in steps of {Q4_GROUP}")
@@ -401,6 +418,7 @@ pub struct NemoChonkKernels {
     quantize_mxfp8_scaled: *mut c_void,
     quantize_mxfp8_dynamic: *mut c_void,
     argmax: *mut c_void,
+    topk16: [*mut c_void; 2],
     gdp_conv: *mut c_void,
     gdp_conv_snap: *mut c_void,
     gdp_recurrence: *mut c_void,
@@ -468,6 +486,7 @@ impl NemoChonkKernels {
             quantize_mxfp8_scaled: get("quantize_bf16_to_mxfp8_scaled")?,
             quantize_mxfp8_dynamic: get("quantize_bf16_to_mxfp8_dynamic")?,
             argmax: get("argmax_f32")?,
+            topk16: [get("topk16_mapped_stage1")?, get("topk16_mapped_stage2")?],
             gdp_conv: get("gdp_conv1d_silu_bf16")?,
             gdp_conv_snap: get("gdp_conv1d_silu_snap_bf16")?,
             gdp_recurrence: get("gdp_recurrence_f32")?,
@@ -891,6 +910,30 @@ impl NemoChonkKernels {
                 Arg::P(ids),
             ],
         )
+    }
+
+    /// Writes the 16 largest of `logits [n]` FP32 to `out` as `{ u32 id, f32 logit }`, best
+    /// first. Token `i` is `ids[i]` (u32, distinct), or `i` if `ids` is 0; the lowest token wins
+    /// ties, and NaN ranks and reads as `-inf`. With `n < 16` the rest is `{ 0, -inf }`.
+    ///
+    /// `scratch` takes [`TOPK16_SCRATCH_BYTES`], `out` [`TOPK16_OUT_BYTES`]. Two launches, which
+    /// a graph may capture.
+    pub fn topk16_mapped(
+        &self,
+        stream: &CudaStream,
+        logits: u64,
+        n: usize,
+        ids: u64,
+        scratch: u64,
+        out: u64,
+    ) -> Result<(), CudaError> {
+        check_topk16(n)?;
+        let [stage1, stage2] = self.topk16;
+        let blocks = blocks(n, TOPK16_CHUNK);
+        let args = [Arg::P(logits), int(n), Arg::P(ids), Arg::P(scratch)];
+        self.launch(stream, stage1, (blocks, 1), 256, 0, args)?;
+        let args = [Arg::P(scratch), Arg::I(blocks as i32), Arg::P(out)];
+        self.launch(stream, stage2, (1, 1), 256, 0, args)
     }
 
     // --------------------------------------------------------------- Gated DeltaProduct
@@ -1925,6 +1968,18 @@ mod tests {
         assert_eq!(indexer_grid(65, 1025, true), (2, 2));
     }
 
+    #[test]
+    fn nemochonk_topk16_takes_what_its_scratch_holds() {
+        for n in [1, 7, 65_536, 262_144, TOPK16_MAX_LOGITS] {
+            assert!(check_topk16(n).is_ok(), "{n}");
+            let winners = blocks(n, TOPK16_CHUNK) as usize * TOPK16;
+            assert!(winners * 8 <= TOPK16_SCRATCH_BYTES, "{n}");
+        }
+        assert!(check_topk16(0).is_err());
+        assert!(check_topk16(TOPK16_MAX_LOGITS + 1).is_err());
+        assert_eq!(TOPK16_OUT_BYTES, 128);
+    }
+
     // --- GPU ---
 
     struct Gpu {
@@ -2015,6 +2070,110 @@ mod tests {
             assert_eq!(u32::from_le_bytes(got[0]) as usize, want);
             assert_eq!(f32::from_le_bytes(got[1]), max);
         }
+    }
+
+    /// The 16 best as [`NemoChonkKernels::topk16_mapped`] defines them, by a full sort.
+    fn topk16_reference(logits: &[f32], ids: Option<&[u32]>) -> Vec<(u32, f32)> {
+        let id = |i: usize| ids.map_or(i as u32, |ids| ids[i]);
+        // Adding zero turns -0 into +0.
+        let rank = |v: f32| {
+            if v.is_nan() {
+                f32::NEG_INFINITY
+            } else {
+                v + 0.0
+            }
+        };
+        let mut all: Vec<(u32, f32)> = (0..)
+            .map(id)
+            .zip(logits.iter().copied().map(rank))
+            .collect();
+        all.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        all.resize(all.len().max(TOPK16), (0, f32::NEG_INFINITY));
+        all.truncate(TOPK16);
+        all
+    }
+
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_topk16_mapped_matches_cpu() {
+        let g = Gpu::new();
+        let ptr = DeviceBuffer::as_device_ptr;
+        // Garbage in the scratch, which is then reused, must not matter.
+        let scratch = g.upload([[0xFFu8; TOPK16_SCRATCH_BYTES]].into_iter());
+        let out = DeviceBuffer::alloc(TOPK16_OUT_BYTES).unwrap();
+        let check = |label: &str, logits: &[f32], ids: Option<&[u32]>| {
+            let x = g.upload(logits.iter().map(|v| v.to_le_bytes()));
+            let d_ids = ids.map(|ids| g.upload(ids.iter().map(|i| i.to_le_bytes())));
+            let (n, ids_at) = (logits.len(), d_ids.as_ref().map_or(0, ptr));
+            g.k.topk16_mapped(&g.st, ptr(&x), n, ids_at, ptr(&scratch), ptr(&out))
+                .unwrap();
+            let got: Vec<u32> = g
+                .download(&out)
+                .into_iter()
+                .map(u32::from_le_bytes)
+                .collect();
+            let want = topk16_reference(logits, ids).into_iter();
+            let want: Vec<u32> = want.flat_map(|(id, v)| [id, v.to_bits()]).collect();
+            assert_eq!(got, want, "{label}, n = {n}");
+        };
+        let mut next = random(12);
+        let mut noise = |n: usize, steps: u64| -> Vec<f32> {
+            let unit = (0..n).map(|_| (next() % steps) as f32 / steps as f32);
+            unit.map(|u| 40.0 * u - 20.0).collect()
+        };
+        for n in [
+            1,
+            7,
+            15,
+            16,
+            17,
+            4095,
+            4096,
+            4097,
+            65_536,
+            262_143,
+            262_144,
+            TOPK16_MAX_LOGITS,
+        ] {
+            let ids: Vec<u32> = (0..n as u32).map(|i| 3 * i + 2).collect();
+            let backwards: Vec<u32> = ids.iter().rev().copied().collect();
+            // Mostly distinct logits, many exact ties, and nothing but ties.
+            for steps in [1 << 24, 50, 1] {
+                let mut logits = noise(n, steps);
+                for ids in [None, Some(&ids[..]), Some(&backwards[..])] {
+                    check(&format!("{steps} steps"), &logits, ids);
+                }
+                // NaN, both infinities, and zeros of both signs among them.
+                for (i, v) in logits.iter_mut().enumerate() {
+                    match i % 11 {
+                        0 => *v = f32::NAN,
+                        3 => *v = f32::NEG_INFINITY,
+                        5 => *v = -0.0,
+                        6 => *v = 0.0,
+                        _ => *v = -v.abs(),
+                    }
+                }
+                check("specials", &logits, None);
+                logits[n / 2] = f32::INFINITY;
+                check("+inf", &logits, Some(&ids));
+            }
+            check("all -inf", &vec![f32::NEG_INFINITY; n], None);
+            check("all NaN", &vec![f32::NAN; n], Some(&ids));
+            // Fewer finite logits than entries, spread over the blocks.
+            let few = |i: usize| {
+                if i.is_multiple_of(n.div_ceil(5)) {
+                    i as f32
+                } else {
+                    f32::NEG_INFINITY
+                }
+            };
+            check("few finite", &(0..n).map(few).collect::<Vec<_>>(), None);
+        }
+        // All 16 winners in one block, at its edges.
+        let mut logits = vec![-5.0f32; 262_144];
+        (0..8).for_each(|i| logits[8192 + i] = i as f32);
+        (0..8).for_each(|i| logits[12_287 - i] = i as f32);
+        check("one block", &logits, None);
     }
 
     #[test]
