@@ -839,6 +839,14 @@ pub(crate) fn effort_from_params(params: &GenerateParams) -> NemoChonkReasoningE
     }
 }
 
+/// Structured JSON may open `[THINK]` only on a chat request that still allows reasoning.
+pub(crate) fn structured_allow_thinking(
+    is_chat: bool,
+    effort: NemoChonkReasoningEffort,
+) -> bool {
+    is_chat && effort != NemoChonkReasoningEffort::None
+}
+
 fn field_str<'a>(value: &'a ChatValue, key: &str) -> Option<&'a str> {
     chat_field(value, key).and_then(chat_str)
 }
@@ -1664,7 +1672,7 @@ pub fn run_nemochonk(dir: &Path, opts: &NemoChonkCliOptions, req: &RunRequest<'_
         req.max_tokens,
         req.sampling,
         schema,
-        opts.reasoning_effort != NemoChonkReasoningEffort::None && !req.raw,
+        structured_allow_thinking(!req.raw, opts.reasoning_effort),
         |_| Ok(true),
     )?;
     print_split_output(&result.text);
@@ -2045,7 +2053,7 @@ impl NemoChonkBackend {
         }
         let sampling = sampling_from_params(params);
         let effort = effort_from_params(params);
-        let allow_thinking = params.is_chat && effort != NemoChonkReasoningEffort::None;
+        let allow_thinking = structured_allow_thinking(params.is_chat, effort);
         // A client that leaves during a long prompt is noticed after each pass.
         let mut connected = true;
         let ran = self.loaded.engine.prefill_ahead(&prompt[reuse..], &mut |tokens| {
@@ -2684,6 +2692,17 @@ pub(crate) mod tests {
             };
             assert_eq!(effort_from_params(&params), want, "{raw}");
         }
+    }
+
+    #[test]
+    fn structured_allow_thinking_is_false_only_for_none() {
+        use NemoChonkReasoningEffort::{High, Low, Max, None as EffortNone};
+        assert!(!structured_allow_thinking(true, EffortNone));
+        assert!(structured_allow_thinking(true, Low));
+        assert!(structured_allow_thinking(true, High));
+        assert!(structured_allow_thinking(true, Max));
+        assert!(!structured_allow_thinking(false, High));
+        assert!(!structured_allow_thinking(false, EffortNone));
     }
 
     #[test]
