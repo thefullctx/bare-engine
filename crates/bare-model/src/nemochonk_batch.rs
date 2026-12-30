@@ -1,0 +1,890 @@
+//! Up to [`MAX_LANES`] NemoChonk sequences on one set of weights.
+//!
+//! Every lane has its own recurrent state, attention caches, and position; weights, activations
+//! and drafters exist once. The engine inside is the single-sequence [`NemoChonkEngine`], which
+//! is turned from lane to lane by exchanging host-side handles, so prompts, single-lane steps
+//! and speculation run the very code that serves one sequence. Only
+//! [`NemoChonkMultiLaneEngine::decode_lanes_batch`] is new: it feeds a token to several lanes in
+//! one pass, reading the weights once, and gives each lane the bits it would get alone.
+//!
+//! The MTP and DFlash-2 drafters follow one sequence, that of the *drafter owner*. A lane
+//! becomes it when its first prompt chunk runs while there is no owner, and stops being it when
+//! it is reset, a step of it fails, or any decode step advances another lane. After that only
+//! the co-drafter, which each lane has on the host, drafts for it until its next reset.
+//!
+//! The recurrent state only moves forward. There is no way to shorten a lane but
+//! [`NemoChonkMultiLaneEngine::reset_lane`].
+
+use std::path::Path;
+
+use bare_cuda::vmm::VmmSlabStats;
+use bare_cuda::DeviceBuffer;
+
+use crate::model_engine::BareModelEngine;
+use crate::nemochonk_batch_sched::LaneSpecStep;
+use crate::nemochonk_config::NemoChonkConfig;
+use crate::nemochonk_cuda::{GraphSlot, LanePtrs};
+use crate::nemochonk_engine::{
+    add_stats, Drafters, EngineLane, NemoChonkEngine, NemoChonkEngineOptions,
+};
+use crate::nemochonk_mtp::verify_row;
+use crate::qwen4_shortlist::DraftShortlist;
+use crate::sampling::{Rng, SamplingParams, SamplingScratch, TokenHistory};
+use crate::tekken::TekkenTokenizer;
+
+/// Most lanes of one engine.
+pub const MAX_LANES: usize = 4;
+/// Captured batch graphs kept at once. The least recently used one makes room for a new one.
+const MAX_BATCH_GRAPHS: usize = 32;
+
+pub struct NemoChonkMultiLaneOptions {
+    /// `cuda.max_seq_len` holds for each lane. The prefix cache and its store are not used.
+    pub engine: NemoChonkEngineOptions,
+    /// `1..=4`.
+    pub num_lanes: usize,
+}
+
+fn check_num_lanes(num_lanes: usize) -> Result<(), String> {
+    if (1..=MAX_LANES).contains(&num_lanes) {
+        Ok(())
+    } else {
+        Err(format!(
+            "NemoChonk num_lanes {num_lanes} is outside 1..={MAX_LANES}"
+        ))
+    }
+}
+
+/// Checks the shape of a batched decode request.
+fn check_batch(lanes: &[usize], tokens: usize, num_lanes: usize) -> Result<(), String> {
+    if lanes.is_empty() || lanes.len() > num_lanes {
+        return Err(format!(
+            "a NemoChonk batch has 1..={num_lanes} lanes, not {}",
+            lanes.len()
+        ));
+    }
+    if lanes.len() != tokens {
+        return Err(format!(
+            "a NemoChonk batch of {} lanes got {tokens} tokens",
+            lanes.len()
+        ));
+    }
+    if !lanes.is_sorted_by(|a, b| a < b) {
+        return Err(format!("NemoChonk batch lanes {lanes:?} must ascend"));
+    }
+    // The last is the largest.
+    check_lane(lanes[lanes.len() - 1], num_lanes)
+}
+
+fn check_lane(lane: usize, num_lanes: usize) -> Result<(), String> {
+    if lane < num_lanes {
+        Ok(())
+    } else {
+        Err(format!(
+            "NemoChonk lane {lane} is out of range for {num_lanes} lanes"
+        ))
+    }
+}
+
+/// The drafter owner after `lanes` were decoded: the drafters see the tokens of their owner
+/// alone, and only when it is decoded alone.
+fn owner_after_decode(owner: Option<usize>, lanes: &[usize]) -> Option<usize> {
+    owner.filter(|&owner| lanes == [owner])
+}
+
+/// Whether a prompt chunk of `lane`, which holds `pos` tokens, goes to the drafters too.
+fn drafters_follow(owner: Option<usize>, lane: usize, pos: usize) -> bool {
+    match owner {
+        Some(owner) => owner == lane,
+        None => pos == 0,
+    }
+}
+
+/// How many tokens a speculative step may return. The last one is not fed yet and still needs
+/// a position, except that a lane with a single position left predicts one last token.
+fn step_limit(max_steps: usize, pos: usize, max_seq_len: usize) -> usize {
+    max_steps.min(max_seq_len.saturating_sub(pos + 1)).max(1)
+}
+
+/// What a batch graph depends on: its lanes, and which of them run the sparse indexer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct GraphKey {
+    lane_mask: u8,
+    sparse_mask: u8,
+}
+
+impl GraphKey {
+    fn new(lanes: impl IntoIterator<Item = (usize, bool)>) -> Self {
+        let mut key = Self {
+            lane_mask: 0,
+            sparse_mask: 0,
+        };
+        for (lane, sparse) in lanes {
+            key.lane_mask |= 1 << lane;
+            key.sparse_mask |= u8::from(sparse) << lane;
+        }
+        key
+    }
+}
+
+/// Values by [`GraphKey`], least recently used first.
+struct GraphCache<T> {
+    slots: Vec<(GraphKey, T)>,
+}
+
+impl<T> GraphCache<T> {
+    fn new() -> Self {
+        Self { slots: Vec::new() }
+    }
+
+    /// The value of `key`, made by `empty` if there is none.
+    fn slot(&mut self, key: GraphKey, empty: impl FnOnce() -> T) -> &mut T {
+        let entry = match self.slots.iter().position(|(k, _)| *k == key) {
+            Some(at) => self.slots.remove(at),
+            None => {
+                if self.slots.len() == MAX_BATCH_GRAPHS {
+                    self.slots.remove(0);
+                }
+                (key, empty())
+            }
+        };
+        self.slots.push(entry);
+        &mut self.slots.last_mut().expect("just pushed").1
+    }
+}
+
+/// `1..=4` NemoChonk sequences that share weights. See the [module documentation](self).
+pub struct NemoChonkMultiLaneEngine {
+    // Fields drop in this order: what lives in the engine's context goes before the engine.
+    graphs: GraphCache<GraphSlot>,
+    /// Every lane but the active one, whose place is empty.
+    parked: Vec<Option<EngineLane>>,
+    /// The drafters, or the empty place they left while the engine has them.
+    drafters: Drafters,
+    /// `[num_lanes, vocab]` FP32: the logits of a batched step.
+    logits: DeviceBuffer,
+    /// Turned to lane `active`. Has the drafters if `attached`.
+    engine: NemoChonkEngine,
+    active: usize,
+    attached: bool,
+    /// The lane whose sequence the drafters have followed without a gap.
+    drafter_owner: Option<usize>,
+    /// State addresses of every lane.
+    states: Vec<LanePtrs>,
+}
+
+impl NemoChonkMultiLaneEngine {
+    /// Loads the weights once and `num_lanes` empty lanes. The startup budget covers the fixed
+    /// state of every lane, the first cache pages of each, and the drafters, before anything is
+    /// allocated.
+    pub fn load(model_dir: &Path, opts: NemoChonkMultiLaneOptions) -> Result<Self, String> {
+        check_num_lanes(opts.num_lanes)?;
+        Self::load_with_tokenizer(model_dir, TekkenTokenizer::from_dir(model_dir)?, opts)
+    }
+
+    /// [`Self::load`] with a tokenizer that does not come from `model_dir`.
+    pub fn load_with_tokenizer(
+        model_dir: &Path,
+        tokenizer: TekkenTokenizer,
+        opts: NemoChonkMultiLaneOptions,
+    ) -> Result<Self, String> {
+        check_num_lanes(opts.num_lanes)?;
+        let (mut engine, others, logits) =
+            NemoChonkEngine::load_lanes(model_dir, tokenizer, opts.engine, opts.num_lanes)?;
+        let mut states = vec![engine.target().lane_ptrs()];
+        states.extend(others.iter().map(EngineLane::ptrs));
+        let mut drafters = Drafters::default();
+        engine.swap_drafters(&mut drafters);
+        Ok(Self {
+            graphs: GraphCache::new(),
+            parked: std::iter::once(None)
+                .chain(others.into_iter().map(Some))
+                .collect(),
+            drafters,
+            logits,
+            engine,
+            active: 0,
+            attached: false,
+            drafter_owner: None,
+            states,
+        })
+    }
+
+    pub fn num_lanes(&self) -> usize {
+        self.states.len()
+    }
+
+    /// Most tokens per lane.
+    pub fn max_seq_len(&self) -> usize {
+        self.engine.max_seq_len()
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        self.engine.vocab_size()
+    }
+
+    pub fn eos_token_id(&self) -> u32 {
+        self.engine.eos_token_id()
+    }
+
+    /// Attention cache memory of all lanes and the MTP drafter.
+    pub fn vmm_stats(&self) -> VmmSlabStats {
+        let parked = self.parked.iter().flatten().map(EngineLane::vmm_stats);
+        let engine = add_stats(self.engine.vmm_stats(), self.drafters.vmm_stats());
+        parked.fold(engine, add_stats)
+    }
+
+    pub fn tokenizer(&self) -> &TekkenTokenizer {
+        self.engine.tokenizer()
+    }
+
+    pub fn config(&self) -> &NemoChonkConfig {
+        self.engine.config()
+    }
+
+    /// Whether the MTP drafter is loaded.
+    pub fn has_mtp(&self) -> bool {
+        self.engine.has_mtp() || self.drafters.has_mtp()
+    }
+
+    /// Whether the DFlash-2 drafter is loaded.
+    pub fn has_dflash2(&self) -> bool {
+        self.engine.has_dflash2() || self.drafters.has_dflash2()
+    }
+
+    /// Whether the suffix co-drafter is on. Every lane has its own.
+    pub fn has_codrafter(&self) -> bool {
+        self.engine.has_codrafter()
+    }
+
+    pub fn fp8_trunk(&self) -> bool {
+        self.engine.fp8_trunk()
+    }
+
+    pub fn fp8_gdp(&self) -> bool {
+        self.engine.fp8_gdp()
+    }
+
+    /// [`NemoChonkEngine::set_shortlist`]. Never changes the output.
+    pub fn set_shortlist(&mut self, shortlist: Option<DraftShortlist>) -> Result<(), String> {
+        let ids = shortlist.as_ref().map(DraftShortlist::token_ids);
+        self.with_drafters(|engine| engine.set_shortlist(ids))
+    }
+
+    /// [`NemoChonkEngine::set_q4_draft_head`]. Never changes the output.
+    pub fn set_q4_draft_head(&mut self, enabled: bool) -> Result<(), String> {
+        self.with_drafters(|engine| engine.set_q4_draft_head(enabled))
+    }
+
+    /// Tokens `lane` holds; none if there is no such lane.
+    pub fn lane_resident_tokens(&self, lane: usize) -> &[u32] {
+        match self.parked.get(lane) {
+            Some(Some(parked)) => parked.resident_tokens(),
+            Some(None) => self.engine.resident_tokens(),
+            None => &[],
+        }
+    }
+
+    /// Logits after the last token of `lane`. Empty for an empty lane, after a prompt chunk
+    /// without `predict`, and if there is no such lane.
+    ///
+    /// # Panics
+    /// If a copy from the device fails, which means that the device is lost.
+    pub fn lane_logits(&self, lane: usize) -> &[f32] {
+        match self.parked.get(lane) {
+            Some(Some(parked)) => parked.logits(),
+            Some(None) => self.engine.logits(),
+            None => &[],
+        }
+    }
+
+    // ------------------------------------------------------------------------ lanes
+
+    /// Turns the engine to `lane`, with the drafters if they follow it.
+    fn activate(&mut self, lane: usize) -> Result<(), String> {
+        if let Some(mut next) = self.parked[lane].take() {
+            let swapped = self.engine.swap_lane(&mut next);
+            // Without the swap, `next` still is `lane`.
+            let place = if swapped.is_ok() { self.active } else { lane };
+            self.parked[place] = Some(next);
+            swapped?;
+            self.active = lane;
+        }
+        self.attach_drafters(self.drafter_owner == Some(lane));
+        Ok(())
+    }
+
+    fn attach_drafters(&mut self, attached: bool) {
+        if self.attached != attached {
+            self.engine.swap_drafters(&mut self.drafters);
+            self.attached = attached;
+        }
+    }
+
+    /// Runs `f`, which does not step the engine, while the engine has the drafters.
+    fn with_drafters<T>(&mut self, f: impl FnOnce(&mut NemoChonkEngine) -> T) -> T {
+        let attached = self.attached;
+        self.attach_drafters(true);
+        let result = f(&mut self.engine);
+        self.attach_drafters(attached);
+        result
+    }
+
+    /// Turns the engine to `lane` and checks that it can take `tokens`.
+    fn activate_for(&mut self, lane: usize, tokens: &[u32]) -> Result<(), String> {
+        self.activate(lane)?;
+        self.engine
+            .check(tokens)
+            .map_err(|e| format!("NemoChonk lane {lane}: {e}"))
+    }
+
+    /// Runs `f`, a step of the active lane. The drafters are not in step with a lane that failed.
+    fn step<T>(
+        &mut self,
+        f: impl FnOnce(&mut NemoChonkEngine) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let result = f(&mut self.engine);
+        if result.is_err() && self.drafter_owner == Some(self.active) {
+            self.drafter_owner = None;
+        }
+        result
+    }
+
+    /// Empties `lane`: zeroes its recurrent state, forgets its tokens and logits, returns its
+    /// cache pages if shrinking is on, and frees the drafters if they followed it. The other
+    /// lanes keep their state.
+    pub fn reset_lane(&mut self, lane: usize) -> Result<(), String> {
+        check_lane(lane, self.num_lanes())?;
+        let owned = self.drafter_owner == Some(lane);
+        if owned {
+            self.drafter_owner = None;
+        }
+        self.activate(lane)?;
+        self.engine.reset_caches()?;
+        if owned {
+            self.drafters.reset()?;
+        }
+        Ok(())
+    }
+
+    /// Appends prompt tokens to `lane`, in passes of up to 2048. [`Self::lane_logits`] then
+    /// describes the last one if `predict`, and is empty otherwise.
+    ///
+    /// The first chunk of a lane makes it the drafter owner if there is none.
+    pub fn prefill_lane_chunk(
+        &mut self,
+        lane: usize,
+        tokens: &[u32],
+        predict: bool,
+    ) -> Result<(), String> {
+        check_lane(lane, self.num_lanes())?;
+        if tokens.is_empty() {
+            return Err("a NemoChonk prompt chunk needs at least one token".into());
+        }
+        self.activate_for(lane, tokens)?;
+        // Without memory for the cache rows, the lane stays as it is.
+        self.engine.target_mut().begin(tokens)?;
+        let pos = self.engine.pos();
+        let drafters = self.has_mtp() || self.has_dflash2();
+        if drafters && drafters_follow(self.drafter_owner, lane, pos) {
+            if pos == 0 {
+                self.drafter_owner = None;
+                self.attach_drafters(false);
+                self.drafters.reset()?;
+            }
+            self.drafter_owner = Some(lane);
+            self.attach_drafters(true);
+        }
+        self.step(|engine| engine.prefill_tokens(tokens, predict))?;
+        Ok(())
+    }
+
+    /// Feeds `tokens[i]` to `lanes[i]`, in one pass over the weights, and returns the logits
+    /// after each. They equal those of decoding each lane alone bit for bit. Lanes must ascend.
+    ///
+    /// A request that is refused, or for which cache memory runs out, changes no lane. If the
+    /// pass itself fails, all of `lanes` need a reset.
+    ///
+    /// The drafters keep following their owner only if it is the one lane decoded.
+    pub fn decode_lanes_batch(
+        &mut self,
+        lanes: &[usize],
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>, String> {
+        check_batch(lanes, tokens.len(), self.num_lanes())?;
+        for (&lane, token) in lanes.iter().zip(tokens) {
+            self.activate_for(lane, std::slice::from_ref(token))?;
+        }
+        // Backing the cache rows can fail, but advances nothing.
+        let mut positions = Vec::with_capacity(lanes.len());
+        for (&lane, token) in lanes.iter().zip(tokens) {
+            self.activate(lane)?;
+            positions.push(self.engine.pos());
+            let target = self.engine.target_mut();
+            target.begin(std::slice::from_ref(token))?;
+        }
+        self.drafter_owner = owner_after_decode(self.drafter_owner, lanes);
+        if let (&[lane], &[token]) = (lanes, tokens) {
+            // The lane's own decode graph, which also shows the token to the drafters.
+            self.activate(lane)?;
+            self.step(|engine| engine.plain_step(token))?;
+            return Ok(vec![self.engine.logits().to_vec()]);
+        }
+
+        // Until the pass is known to have succeeded.
+        for &lane in lanes {
+            match &mut self.parked[lane] {
+                Some(parked) => parked.invalidate(),
+                None => self.engine.invalidate(),
+            }
+        }
+        let target = self.engine.target_mut();
+        let slot = target.uses_graphs().then(|| {
+            let sparse = positions.iter().map(|&pos| target.is_sparse(pos));
+            let key = GraphKey::new(lanes.iter().copied().zip(sparse));
+            self.graphs.slot(key, || GraphSlot::Empty)
+        });
+        let rows: Vec<_> = lanes
+            .iter()
+            .zip(&positions)
+            .map(|(&lane, &pos)| target.lane_row(&self.states[lane], pos))
+            .collect();
+        let logits = target.run_lanes(&rows, (tokens, &positions), &self.logits, slot)?;
+        for ((&lane, &token), logits) in lanes.iter().zip(tokens).zip(&logits) {
+            self.activate(lane)?;
+            self.engine.record_lane_step(token, logits.clone());
+        }
+        Ok(logits)
+    }
+
+    /// Continues `lane` alone after `anchor`, the token chosen last and not fed yet, and returns
+    /// `1..=max_steps` tokens that follow it.
+    ///
+    /// Of `anchor` and the returned tokens, the lane then holds all but the last returned one,
+    /// which is the caller's next `anchor`; this is also so if that token is `</s>` or the
+    /// `max_steps`th. A step ends early at `</s>`, where the drafts end or are rejected, and at
+    /// the context limit.
+    ///
+    /// If the drafters follow this lane, it runs one speculative round of the co-drafter,
+    /// DFlash-2, or the MTP drafter, whichever is ready first in this order. Otherwise only the
+    /// co-drafter drafts. Without a draft it decodes one token, as
+    /// [`Self::decode_lanes_batch`] does. Greedy output is that of plain decoding, and sampled
+    /// tokens follow the target's distribution exactly.
+    ///
+    /// `history` must hold the prompt and every token chosen so far, `anchor` included. This
+    /// call pushes the tokens it returns, so the caller must not.
+    pub fn single_lane_spec_step(
+        &mut self,
+        lane: usize,
+        anchor: u32,
+        max_steps: usize,
+        sampling: &SamplingParams,
+        history: &mut TokenHistory,
+        rng: &mut Rng,
+    ) -> Result<LaneSpecStep, String> {
+        check_lane(lane, self.num_lanes())?;
+        if max_steps == 0 {
+            return Err("a NemoChonk speculative step needs max_steps of at least 1".into());
+        }
+        self.activate_for(lane, &[anchor])?;
+        let most = step_limit(max_steps, self.engine.pos(), self.max_seq_len());
+        let round = self.step(|e| e.spec_round(anchor, most, sampling, history, rng))?;
+        if let Some(round) = round {
+            self.drafter_owner = owner_after_decode(self.drafter_owner, &[lane]);
+            return Ok(round);
+        }
+        let rows = self.decode_lanes_batch(&[lane], &[anchor])?;
+        let mut scratch = SamplingScratch::default();
+        let probs = scratch.target_probs(sampling, &rows[0], self.vocab_size(), history, &[]);
+        let next = verify_row(probs, None, rng);
+        history.push(next);
+        Ok(LaneSpecStep {
+            tokens: vec![next],
+            ..Default::default()
+        })
+    }
+}
+
+impl Drop for NemoChonkMultiLaneEngine {
+    fn drop(&mut self) {
+        // The fields free device memory, so finish its users first. Nothing to do on failure.
+        let target = self.engine.target();
+        let _ = target.ctx().set_current();
+        let _ = target.stream().synchronize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nemochonk_codrafter::NemoChonkCoDrafterConfig;
+    use crate::nemochonk_cuda::tests::{argmax, full_params, realdims_dir};
+    use crate::nemochonk_cuda::{Config, NemoChonkCudaEngine, NemoChonkCudaOptions};
+    use crate::nemochonk_engine::tests::synth_tokenizer;
+    use std::collections::HashSet;
+
+    #[test]
+    fn nemochonk_lanes_are_one_to_four() {
+        for lanes in 1..=MAX_LANES {
+            assert!(check_num_lanes(lanes).is_ok());
+        }
+        for num_lanes in [0, 5] {
+            let opts = NemoChonkMultiLaneOptions {
+                engine: NemoChonkEngineOptions::default(),
+                num_lanes,
+            };
+            // Refused before the directory is looked at.
+            let error = NemoChonkMultiLaneEngine::load(Path::new("/nonexistent"), opts).err();
+            assert!(error.unwrap().contains("num_lanes"), "{num_lanes}");
+        }
+    }
+
+    /// The startup budget grows by exactly one lane's state, logits row and first cache pages.
+    #[test]
+    fn nemochonk_lane_budget_is_linear_in_the_lanes() {
+        const GRANULE: usize = 2 << 20;
+        let cfg = Config::parse(&full_params()).unwrap();
+        let budget = |lanes| cfg.lane_budget(lanes, 32768, GRANULE).unwrap();
+        // 32 recurrent layers: BF16 `[16896, 3]` and FP32 `[24, 64, 128]`.
+        let recurrent: u64 = 32 * (16896 * 3 * 2 + 24 * 64 * 128 * 4);
+        let (hidden, pos, logits) = (3072 * 2, 4, 262144 * 4);
+        // 8 attention layers with rows of 528 and 132 bytes.
+        let (planes, full) = (16, 8 * (528 + 132) * 32768);
+        // The engine itself counts the first lane's state.
+        assert_eq!(budget(1).fixed, logits);
+        for lanes in 1..=MAX_LANES as u64 {
+            let now = budget(lanes as usize);
+            assert_eq!(now.initial_kv, lanes * planes * GRANULE as u64);
+            assert_eq!(now.max_kv, lanes * full);
+            if lanes > 1 {
+                let delta = now.fixed - budget(lanes as usize - 1).fixed;
+                assert_eq!(delta, recurrent + hidden + pos + logits);
+            }
+        }
+        // Without demand paging nothing is committed later.
+        assert_eq!(cfg.lane_budget(4, 32768, 0).unwrap().initial_kv, 0);
+    }
+
+    fn all_keys() -> Vec<GraphKey> {
+        let mut keys = Vec::new();
+        for lanes in 1u8..1 << MAX_LANES {
+            for sparse in (0..=lanes).filter(|sparse| sparse & !lanes == 0) {
+                let set = (0..MAX_LANES).filter(|l| lanes >> l & 1 == 1);
+                keys.push(GraphKey::new(set.map(|l| (l, sparse >> l & 1 == 1))));
+                let want = GraphKey {
+                    lane_mask: lanes,
+                    sparse_mask: sparse,
+                };
+                assert_eq!(keys.last(), Some(&want));
+            }
+        }
+        keys
+    }
+
+    #[test]
+    fn nemochonk_batch_graph_keys_tell_every_regime_apart() {
+        let keys = all_keys();
+        // Every lane is absent, dense or sparse, but not all are absent.
+        assert_eq!(keys.len(), 3usize.pow(MAX_LANES as u32) - 1);
+        assert_eq!(keys.iter().collect::<HashSet<_>>().len(), keys.len());
+    }
+
+    #[test]
+    fn nemochonk_batch_graph_cache_keeps_the_32_latest() {
+        let keys = all_keys();
+        assert!(keys.len() > MAX_BATCH_GRAPHS + 1);
+        let mut cache = GraphCache::new();
+        for (i, &key) in keys[..MAX_BATCH_GRAPHS].iter().enumerate() {
+            assert_eq!(*cache.slot(key, || i), i);
+        }
+        // Using the oldest one keeps it; the next oldest goes.
+        assert_eq!(*cache.slot(keys[0], || 99), 0);
+        cache.slot(keys[MAX_BATCH_GRAPHS], || 100);
+        assert_eq!(cache.slots.len(), MAX_BATCH_GRAPHS);
+        assert_eq!(*cache.slot(keys[0], || 99), 0);
+        assert_eq!(*cache.slot(keys[2], || 99), 2);
+        assert_eq!(*cache.slot(keys[1], || 99), 99);
+        for &key in &keys {
+            cache.slot(key, || 0);
+            assert!(cache.slots.len() <= MAX_BATCH_GRAPHS);
+        }
+    }
+
+    #[test]
+    fn nemochonk_batch_requests_are_checked() {
+        for lanes in [&[0][..], &[3], &[0, 2], &[0, 1, 2, 3]] {
+            assert!(check_batch(lanes, lanes.len(), 4).is_ok(), "{lanes:?}");
+        }
+        for (lanes, tokens, num_lanes) in [
+            (&[][..], 0, 4),
+            (&[0, 1], 1, 4),
+            (&[0], 2, 4),
+            (&[1, 0], 2, 4),
+            (&[1, 1], 2, 4),
+            (&[4], 1, 4),
+            (&[0, 2], 2, 2),
+            (&[0, 1, 2], 3, 2),
+        ] {
+            assert!(check_batch(lanes, tokens, num_lanes).is_err(), "{lanes:?}");
+        }
+    }
+
+    #[test]
+    fn nemochonk_drafters_follow_one_lane_without_gaps() {
+        // Free drafters go to a lane that starts, never to one that they have not seen start.
+        assert!(drafters_follow(None, 2, 0));
+        assert!(!drafters_follow(None, 2, 7));
+        assert!(drafters_follow(Some(2), 2, 7));
+        assert!(!drafters_follow(Some(1), 2, 0));
+        // Only decoding the owner alone keeps them in step.
+        assert_eq!(owner_after_decode(Some(1), &[1]), Some(1));
+        for lanes in [&[0][..], &[0, 1], &[1, 2], &[2, 3]] {
+            assert_eq!(owner_after_decode(Some(1), lanes), None, "{lanes:?}");
+        }
+        assert_eq!(owner_after_decode(None, &[1]), None);
+    }
+
+    /// Steps of any length bring a lane to its limit, with one unfed token at any time.
+    #[test]
+    fn nemochonk_spec_steps_leave_one_pending_token() {
+        const MAX: usize = 40;
+        for max_steps in 1..12 {
+            let (mut pos, mut emitted) = (5, 0);
+            while pos < MAX {
+                let limit = step_limit(max_steps, pos, MAX);
+                assert!((1..=max_steps).contains(&limit));
+                // The anchor and all returned tokens but the last are fed.
+                pos += limit;
+                emitted += limit;
+                assert!(pos <= MAX);
+                // The pending token has a position, unless the lane is full.
+                assert!(pos < MAX || limit == 1);
+            }
+            // As many as decoding token by token gives.
+            assert_eq!(emitted, MAX - 5);
+        }
+    }
+
+    // --- GPU ---
+
+    enum Op {
+        Reset(usize),
+        /// Appends a prompt of this many tokens, and whether to predict after it.
+        Prefill(usize, usize, bool),
+        /// Greedy steps of these lanes together.
+        Decode(&'static [usize], usize),
+    }
+
+    /// What one lane was fed and gave: `None` for a reset, otherwise the tokens, whether they
+    /// were a prompt, and the logits after them.
+    type Step = Option<(Vec<u32>, bool, Vec<f32>)>;
+
+    fn prompt(n: usize, seed: usize) -> Vec<u32> {
+        (0..n).map(|i| ((i * 37 + seed) % 512) as u32).collect()
+    }
+
+    fn load(cuda: NemoChonkCudaOptions, load_mtp: bool, codraft: bool) -> NemoChonkMultiLaneEngine {
+        let dir = realdims_dir();
+        let engine = NemoChonkEngineOptions {
+            cuda,
+            load_mtp,
+            codrafter: codraft.then(|| NemoChonkCoDrafterConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let opts = NemoChonkMultiLaneOptions {
+            engine,
+            num_lanes: MAX_LANES,
+        };
+        NemoChonkMultiLaneEngine::load_with_tokenizer(&dir, synth_tokenizer(&dir), opts).unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_batch_matches_single_lane_bitwise_realdims() {
+        // The attention top-k is 8 here. Lanes cross it at different steps of the same batch.
+        let ops = [
+            Op::Prefill(0, 3, true),
+            Op::Prefill(1, 6, true),
+            Op::Decode(&[0, 1], 1),
+            Op::Prefill(2, 9, false),
+            Op::Prefill(3, 1, true),
+            Op::Prefill(2, 20, true),
+            Op::Decode(&[0, 1, 2, 3], 9),
+            Op::Decode(&[0, 2, 3], 3),
+            Op::Decode(&[1], 2),
+            Op::Decode(&[1, 3], 3),
+            Op::Reset(2),
+            Op::Decode(&[0, 1, 3], 2),
+            Op::Prefill(2, 5, true),
+            Op::Decode(&[0, 1, 2, 3], 6),
+            Op::Prefill(0, 40, true),
+            Op::Reset(3),
+            Op::Prefill(3, 130, true),
+            Op::Decode(&[0, 3], 2),
+            Op::Decode(&[3], 2),
+            Op::Decode(&[0, 1, 2, 3], 4),
+        ];
+        for fp8 in [false, true] {
+            for use_cuda_graph in [false, true] {
+                let mode = format!("fp8={fp8} graph={use_cuda_graph}");
+                let cuda = NemoChonkCudaOptions {
+                    max_seq_len: 1024,
+                    use_cuda_graph,
+                    fp8_trunk: fp8,
+                    fp8_gdp: fp8,
+                    ..Default::default()
+                };
+                let mut batch = load(cuda.clone(), false, false);
+                let mut steps: Vec<Vec<Step>> = (0..MAX_LANES).map(|_| Vec::new()).collect();
+                for (i, op) in ops.iter().enumerate() {
+                    match *op {
+                        Op::Reset(lane) => {
+                            batch.reset_lane(lane).unwrap();
+                            assert!(batch.lane_resident_tokens(lane).is_empty());
+                            assert!(batch.lane_logits(lane).is_empty());
+                            steps[lane].push(None);
+                        }
+                        Op::Prefill(lane, n, predict) => {
+                            let tokens = prompt(n, 100 * lane + i);
+                            batch.prefill_lane_chunk(lane, &tokens, predict).unwrap();
+                            let logits = batch.lane_logits(lane).to_vec();
+                            assert_eq!(logits.is_empty(), !predict);
+                            steps[lane].push(Some((tokens, true, logits)));
+                        }
+                        Op::Decode(lanes, n) => {
+                            for _ in 0..n {
+                                let next = |&l: &usize| argmax(batch.lane_logits(l));
+                                let tokens: Vec<u32> = lanes.iter().map(next).collect();
+                                let rows = batch.decode_lanes_batch(lanes, &tokens).unwrap();
+                                for ((&lane, &token), row) in lanes.iter().zip(&tokens).zip(rows) {
+                                    assert!(batch.lane_logits(lane) == row, "{mode}");
+                                    steps[lane].push(Some((vec![token], false, row)));
+                                }
+                            }
+                        }
+                    }
+                }
+                if use_cuda_graph {
+                    let ready = |(_, g): &(GraphKey, GraphSlot)| matches!(g, GraphSlot::Ready(_));
+                    assert!(
+                        batch.graphs.slots.iter().all(ready),
+                        "{mode}: graph fallback"
+                    );
+                }
+
+                let mut single = NemoChonkCudaEngine::load(&realdims_dir(), cuda).unwrap();
+                for (lane, steps) in steps.iter().enumerate() {
+                    single.reset_caches().unwrap();
+                    let mut resident: Vec<u32> = Vec::new();
+                    for (i, step) in steps.iter().enumerate() {
+                        let label = format!("{mode} lane {lane} step {i}");
+                        let Some((tokens, prefill, got)) = step else {
+                            single.reset_caches().unwrap();
+                            resident.clear();
+                            continue;
+                        };
+                        let next = if *prefill {
+                            single.prefill(tokens)
+                        } else {
+                            single.decode_step(tokens[0])
+                        };
+                        resident.extend(tokens);
+                        if !got.is_empty() {
+                            assert!(single.logits() == got, "{label}: logits");
+                            assert_eq!(next.unwrap(), argmax(got), "{label}: greedy token");
+                        }
+                    }
+                    assert_eq!(
+                        batch.lane_resident_tokens(lane),
+                        resident,
+                        "{mode} lane {lane}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Speculative steps give the tokens of plain decoding, with the drafters in step, after a
+    /// batch took them away, and after a reset brought them back.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_batch_spec_steps_are_lossless_realdims() {
+        const NEW: usize = 40;
+        let cuda = NemoChonkCudaOptions {
+            max_seq_len: 256,
+            ..Default::default()
+        };
+        let mut single = NemoChonkCudaEngine::load(&realdims_dir(), cuda.clone()).unwrap();
+        let mut plain = |prompt: &[u32]| {
+            single.reset_caches().unwrap();
+            let mut out = vec![single.prefill(prompt).unwrap()];
+            while out.len() < NEW {
+                out.push(single.decode_step(out[out.len() - 1]).unwrap());
+            }
+            out
+        };
+        let greedy = SamplingParams::default();
+        let top1 = SamplingParams {
+            temperature: 1.0,
+            top_k: 1,
+            seed: Some(3),
+            ..Default::default()
+        };
+        for codraft in [false, true] {
+            let mut lanes = load(cuda.clone(), true, codraft);
+            assert!(lanes.has_mtp() && lanes.has_codrafter() == codraft);
+            for sampling in [&greedy, &top1] {
+                let prompts = [prompt(12, 5), prompt(30, 9)];
+                let want = prompts.each_ref().map(|p| plain(p));
+                for lane in 0..MAX_LANES {
+                    lanes.reset_lane(lane).unwrap();
+                }
+                for (lane, prompt) in prompts.iter().enumerate() {
+                    lanes.prefill_lane_chunk(lane, prompt, true).unwrap();
+                }
+                assert_eq!(lanes.drafter_owner, Some(0));
+                let mut out = [0, 1].map(|lane| vec![argmax(lanes.lane_logits(lane))]);
+                let mut rng = Rng::from_seed(Some(1));
+                let mut rounds = 0;
+                let mut advance = |lanes: &mut NemoChonkMultiLaneEngine,
+                                   lane: usize,
+                                   out: &mut Vec<u32>,
+                                   until: usize| {
+                    let mut history = sampling.history(&prompts[lane]);
+                    while out.len() < until {
+                        let (anchor, most) = (out[out.len() - 1], until - out.len());
+                        let step = lanes
+                            .single_lane_spec_step(
+                                lane,
+                                anchor,
+                                most,
+                                sampling,
+                                &mut history,
+                                &mut rng,
+                            )
+                            .unwrap();
+                        assert!((1..=most).contains(&step.tokens.len()));
+                        rounds += step.rounds;
+                        out.extend(step.tokens);
+                        let fed = [&prompts[lane][..], &out[..out.len() - 1]].concat();
+                        assert_eq!(lanes.lane_resident_tokens(lane), fed);
+                        assert_eq!(argmax(lanes.lane_logits(lane)), out[out.len() - 1]);
+                    }
+                };
+                advance(&mut lanes, 0, &mut out[0], 16);
+                assert_eq!(lanes.drafter_owner, Some(0));
+                let anchors = [0, 1].map(|lane| out[lane][out[lane].len() - 1]);
+                lanes.decode_lanes_batch(&[0, 1], &anchors).unwrap();
+                assert_eq!(lanes.drafter_owner, None);
+                for lane in [0, 1] {
+                    out[lane].push(argmax(lanes.lane_logits(lane)));
+                    advance(&mut lanes, lane, &mut out[lane], NEW);
+                }
+                assert!(rounds > 0, "nothing was drafted");
+                assert_eq!(out, want, "codraft={codraft}");
+            }
+        }
+    }
+}

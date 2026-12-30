@@ -11,6 +11,7 @@ pub mod lookup;
 pub mod lora;
 pub mod model_engine;
 pub mod muse_glimmer;
+pub mod nemochonk_batch;
 pub mod nemochonk_batch_sched;
 pub mod nemochonk_cache;
 pub mod nemochonk_codrafter;
@@ -77,6 +78,7 @@ pub use muse_glimmer::{
     render_muse_glimmer_chat, MuseGlimmerBinding, MuseGlimmerChatOptions, MuseGlimmerConfig, MuseGlimmerEngine,
     MuseGlimmerLayerNames,
 };
+pub use nemochonk_batch::{NemoChonkMultiLaneEngine, NemoChonkMultiLaneOptions};
 pub use nemochonk_batch_sched::{
     estimate_multilane_state_bytes, BatchPolicy, BatchStep, LaneGeometry, LaneId, LaneSpecStep,
     LaneState, NemoChonkBatchScheduler,
