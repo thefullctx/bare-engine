@@ -5,7 +5,7 @@
 //! Buffers are raw device addresses (`u64`); `0` stands for an omitted optional buffer. Strides
 //! (`ld*`) count elements. `rows` is the number of tokens in a launch. Position-dependent
 //! kernels read the position of their first token from the device (`pos`, `*const i32`), so one
-//! captured CUDA graph works at every position.
+//! captured CUDA graph works at every position covered by its indexer grid.
 //!
 //! `[..]` shapes are BF16 unless they say otherwise. Norm weights, convolution taps, gate
 //! logits and router biases are FP32.
@@ -1408,6 +1408,8 @@ impl NemoChonkKernels {
     /// Selects experts by `sigmoid(logits) + biases` and weighs them by `sigmoid(logits)`,
     /// scaled to sum to `routed_scale`. `logits [rows, experts]`, `biases [experts]` and
     /// `weights [rows, topk]` are FP32, `ids [rows, topk]` i32, best expert first.
+    /// Optional error_flag points at one stream-cleared i32. An invalid row sets
+    /// it to one and emits zero weights. Successful rows never clear the flag.
     pub fn router(
         &self,
         stream: &CudaStream,
@@ -1418,9 +1420,10 @@ impl NemoChonkKernels {
         rows: usize,
         shape: MoeShape,
         routed_scale: f32,
+        error_flag: u64,
     ) -> Result<(), CudaError> {
         ensure(
-            shape.experts <= MAX_EXPERTS && shape.topk <= shape.experts,
+            shape.experts <= MAX_EXPERTS && shape.topk <= shape.experts && shape.topk > 0,
             || format!("router: {shape:?}"),
         )?;
         self.launch(
@@ -1438,6 +1441,7 @@ impl NemoChonkKernels {
                 int(shape.experts),
                 int(shape.topk),
                 Arg::F(routed_scale),
+                Arg::P(error_flag),
             ],
         )
     }
@@ -1980,7 +1984,51 @@ mod tests {
         assert_eq!(TOPK16_OUT_BYTES, 128);
     }
 
+    #[test]
+    fn nemochonk_bucket_grids_drop_only_invisible_tiles() {
+        for tc in [false, true] {
+            let tile = if tc { INDEX_TC_BLOCK_KEYS } else { INDEX_BLOCK_KEYS };
+            for end in [4095_usize, 4096, 4097, 8192, 32768, 65537, 262144] {
+                let bound = end.next_power_of_two().max(4096);
+                let grid = indexer_grid(16, bound, tc);
+                let full = indexer_grid(16, 262144, tc);
+                assert_eq!(grid.1, full.1);
+                assert!(grid.0 <= full.0);
+                assert!(grid.0 as usize * tile >= end);
+            }
+        }
+    }
+
     // --- GPU ---
+
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_router_sticky_invalid_mass_and_ties() {
+        let g = Gpu::new();
+        let shape = MoeShape { experts: 4, topk: 2, latent: 32, hidden: 32 };
+        let bias = g.upload([0.0_f32; 4].into_iter().map(f32::to_le_bytes));
+        let ids = DeviceBuffer::alloc(8).unwrap();
+        let weights = DeviceBuffer::alloc(8).unwrap();
+        let mut flag = DeviceBuffer::alloc(4).unwrap();
+        let run = |values: [f32; 4], flag: &DeviceBuffer, want_flag, want_ids: [i32; 2], want: [f32; 2]| {
+            let logits = g.upload(values.into_iter().map(f32::to_le_bytes));
+            g.k.router(
+                &g.st, logits.as_device_ptr(), bias.as_device_ptr(), ids.as_device_ptr(),
+                weights.as_device_ptr(), 1, shape, 2.0, flag.as_device_ptr(),
+            ).unwrap();
+            assert_eq!(g.download(flag), [i32::to_le_bytes(want_flag)]);
+            assert_eq!(g.download(&ids), want_ids.map(i32::to_le_bytes));
+            assert_eq!(g.download(&weights), want.map(f32::to_le_bytes));
+        };
+        flag.memset_zero(&g.st).unwrap();
+        run([0.0; 4], &flag, 0, [0, 1], [1.0; 2]);
+        run([-100.0; 4], &flag, 1, [0, 1], [0.0; 2]);
+        run([0.0; 4], &flag, 1, [0, 1], [1.0; 2]);
+        flag.memset_zero(&g.st).unwrap();
+        // sigmoid(100) rounds to 1, sigmoid(0) is exactly 0.5.
+        run([-2.0, 0.0, 100.0, -1.0], &flag, 0, [2, 1], [4.0 / 3.0, 2.0 / 3.0]);
+        run([f32::NAN; 4], &flag, 1, [0, 1], [0.0; 2]);
+    }
 
     struct Gpu {
         k: NemoChonkKernels,

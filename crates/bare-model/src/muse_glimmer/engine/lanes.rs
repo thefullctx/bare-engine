@@ -22,6 +22,18 @@ pub const MAX_LANES: usize = 8;
 
 /// Shared graphs to keep. Every set of active lanes needs its own.
 const SHARED_GRAPHS: usize = 64;
+/// Cold shared graphs dropped together once the cache is full.
+const SHARED_GRAPH_EVICT: usize = SHARED_GRAPHS / 4;
+
+/// Least-recently-used keys, oldest first, up to `count`.
+fn cold_shared_graph_keys<K>(
+    entries: impl IntoIterator<Item = (K, u64)>,
+    count: usize,
+) -> Vec<K> {
+    let mut ranked: Vec<(K, u64)> = entries.into_iter().collect();
+    ranked.sort_by_key(|&(_, used)| used);
+    ranked.into_iter().take(count).map(|(key, _)| key).collect()
+}
 
 /// The state of a sequence while the engine works on another one.
 pub(super) struct Lane {
@@ -192,8 +204,8 @@ pub struct MuseLanes {
     caches: Vec<MusePrefixCache>,
     /// Lent to the cache of the lane in use.
     ssd: Option<SsdPrefixTier>,
-    /// Captured work for a set of lanes and a number of rows per lane.
-    shared: HashMap<(Work, u32, usize), CudaGraphExec>,
+    /// Captured work for a set of lanes and a number of rows per lane, with last-use stamps.
+    shared: HashMap<(Work, u32, usize), (CudaGraphExec, u64)>,
     /// Target features of a prompt tile, and the start of each lane's own. A round first uses
     /// the former to settle, then for the prompt chunk that it runs.
     prompt_taps: u64,
@@ -201,6 +213,8 @@ pub struct MuseLanes {
     rounds: LaneRounds,
     /// Counts uses of lanes.
     clock: u64,
+    /// Counts uses of shared graphs.
+    graph_clock: u64,
     engine: MuseGlimmerEngine,
 }
 
@@ -372,6 +386,7 @@ impl MuseLanes {
             lane_taps,
             rounds: LaneRounds::default(),
             clock: 0,
+            graph_clock: 0,
             engine,
         };
         let mut ssd = ssd;
@@ -570,11 +585,20 @@ impl MuseLanes {
         let mask = lanes.iter().fold(0, |mask, lane| mask | 1 << lane);
         let key = (work, mask, rows);
         let e = &self.engine;
-        if !self.shared.contains_key(&key) {
+        if let Some((_, used)) = self.shared.get_mut(&key) {
+            self.graph_clock = self.graph_clock.saturating_add(1);
+            *used = self.graph_clock;
+        } else {
             if self.shared.len() >= SHARED_GRAPHS {
                 // A queued launch may still run.
                 e.stream.synchronize()?;
-                self.shared.clear();
+                let victims = cold_shared_graph_keys(
+                    self.shared.iter().map(|(&key, &(_, used))| (key, used)),
+                    SHARED_GRAPH_EVICT,
+                );
+                for victim in victims {
+                    self.shared.remove(&victim);
+                }
             }
             let views: Vec<&Lane> = lanes.iter().map(|&i| &self.lanes[i]).collect();
             let graph = CudaGraphExec::capture(&e.stream, || match work {
@@ -586,9 +610,10 @@ impl MuseLanes {
                 }
                 Work::Verify => e.verify_lanes(&views, rows),
             })?;
-            self.shared.insert(key, graph);
+            self.graph_clock = self.graph_clock.saturating_add(1);
+            self.shared.insert(key, (graph, self.graph_clock));
         }
-        self.shared[&key].launch(&e.stream)
+        self.shared[&key].0.launch(&e.stream)
     }
 
     /// One tile per request in a single pass over the weights, which also runs `chunk`.
@@ -1181,5 +1206,78 @@ mod tests {
         for lanes in [0, MAX_LANES + 1] {
             assert!(plan(lanes, 4096, false, 1).check(&cfg, u64::MAX).is_err());
         }
+    }
+
+    fn touch_graph(cache: &mut HashMap<u32, u64>, clock: &mut u64, key: u32) {
+        *clock += 1;
+        cache.insert(key, *clock);
+    }
+
+    fn insert_graph(cache: &mut HashMap<u32, u64>, clock: &mut u64, key: u32) {
+        if cache.contains_key(&key) {
+            touch_graph(cache, clock, key);
+            return;
+        }
+        if cache.len() >= SHARED_GRAPHS {
+            for victim in cold_shared_graph_keys(
+                cache.iter().map(|(&key, &used)| (key, used)),
+                SHARED_GRAPH_EVICT,
+            ) {
+                cache.remove(&victim);
+            }
+        }
+        touch_graph(cache, clock, key);
+    }
+
+    #[test]
+    fn shared_graph_lru_evicts_oldest_first() {
+        let mut cache = HashMap::new();
+        let mut clock = 0u64;
+        for key in 0..SHARED_GRAPHS as u32 {
+            insert_graph(&mut cache, &mut clock, key);
+        }
+        insert_graph(&mut cache, &mut clock, SHARED_GRAPHS as u32);
+        let mut remaining: Vec<_> = cache.keys().copied().collect();
+        remaining.sort_unstable();
+        let expected: Vec<_> = (SHARED_GRAPH_EVICT as u32..=SHARED_GRAPHS as u32).collect();
+        assert_eq!(remaining, expected);
+        assert_eq!(
+            cold_shared_graph_keys([(10, 3), (11, 1), (12, 2)], 2),
+            vec![11, 12]
+        );
+    }
+
+    #[test]
+    fn shared_graph_lru_keeps_hot_entries_past_capacity() {
+        let mut cache = HashMap::new();
+        let mut clock = 0u64;
+        for key in 0..SHARED_GRAPHS as u32 {
+            insert_graph(&mut cache, &mut clock, key);
+        }
+        let hot = [0u32, 1, 2, 3];
+        for extra in 0..SHARED_GRAPHS as u32 {
+            for &key in &hot {
+                assert!(cache.contains_key(&key));
+                touch_graph(&mut cache, &mut clock, key);
+            }
+            insert_graph(&mut cache, &mut clock, SHARED_GRAPHS as u32 + extra);
+        }
+        for &key in &hot {
+            assert!(cache.contains_key(&key), "hot key {key} was evicted");
+        }
+        assert!(cache.len() <= SHARED_GRAPHS);
+    }
+
+    #[test]
+    fn shared_graph_full_clear_drops_every_entry() {
+        let mut cache = HashMap::new();
+        let mut clock = 0u64;
+        for key in 0..SHARED_GRAPHS as u32 {
+            insert_graph(&mut cache, &mut clock, key);
+        }
+        cache.clear();
+        assert!(cache.is_empty());
+        insert_graph(&mut cache, &mut clock, 0);
+        assert_eq!(cache.len(), 1);
     }
 }

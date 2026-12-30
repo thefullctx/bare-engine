@@ -6,9 +6,8 @@
 //! MXFP4, as stored, so nothing is requantized. [`NemoChonkCudaOptions::fp8_trunk`] and
 //! [`NemoChonkCudaOptions::fp8_gdp`] trade that for MXFP8 trunk matrices, quantized at load.
 //!
-//! - **Decode** replays a captured CUDA graph. The position is a device scalar, so there is one
-//!   graph per attention regime, not per position: while a layer still attends every key
-//!   (`pos + 1 <= topk`) the indexer query is skipped, and past that it runs.
+//! - **Decode** replays a captured CUDA graph. Dense attention skips the query indexer.
+//!   Sparse graphs cover power-of-two key ranges, selected anew from the live position.
 //! - **Prefill** runs chunks of up to [`PREFILL_ROWS`] tokens on tensor cores and sorts routed
 //!   pairs by expert, so each expert is read once per chunk instead of once per token.
 //! - **Load** reads the shards in large windows, copies each window's tensors to their final
@@ -1488,6 +1487,8 @@ struct Net {
     /// `[PREFILL_ROWS]` u32 and one i32.
     d_tokens: DeviceBuffer,
     d_pos: DeviceBuffer,
+    // Shared by all target graphs on this stream, including swapped and batched lanes.
+    router_error: DeviceBuffer,
     argmax_scratch: u64,
     /// [`NemoChonkCudaOptions::tap_layers`], and what they gave:
     /// `[PREFILL_ROWS, taps, dim]` BF16.
@@ -1523,6 +1524,13 @@ impl Net {
         )
     }
 
+    /// Called only after the pass stream has synchronized successfully.
+    fn check_router(&self) -> Result<(), String> {
+        // SAFETY: managed i32 zeroed on this stream before the pass. All writers
+        // have completed, and no other stream uses this engine-owned buffer.
+        router_status(unsafe { self.router_error.as_host_slice::<i32>()[0] })
+    }
+
     /// Enqueues one pass. Every launch depends only on `pass`, so it can be captured.
     fn forward(&self, pass: Pass) -> Launch {
         let l = &self.layers;
@@ -1536,7 +1544,7 @@ impl Net {
     /// their logits in `logits [lanes, vocab]`. Everything without sequence state runs once
     /// over all rows; on up to [`GEMV_ROWS`] of them, no row depends on the others. Each lane's
     /// recurrence and attention run alone on its own state. Depends only on its arguments.
-    fn forward_lanes(&self, lanes: &[LaneRow<'_>], logits: u64) -> Launch {
+    fn forward_lanes(&self, lanes: &[LaneRow<'_>], logits: u64, capture: bool) -> Launch {
         let (l, rows) = (&self.layers, lanes.len());
         let pass = |rows, pos, keys, sparse| Pass {
             rows,
@@ -1558,7 +1566,8 @@ impl Net {
             Mixer::Dsa(dsa) => {
                 l.dsa_project(dsa, rows)?;
                 for (r, lane) in lanes.iter().enumerate() {
-                    let pass = pass(1, lane.state.pos, lane.keys, lane.sparse);
+                    let keys = if capture { lane.keys } else { lane.live };
+                    let pass = pass(1, lane.state.pos, keys, lane.sparse);
                     l.dsa_attend(dsa, r, pass, lane.state.caches[dsa.cache])?;
                 }
                 l.dsa_finish(dsa, rows)
@@ -1618,7 +1627,7 @@ impl Net {
                 }
                 Ffn::Moe(connection, _, moe) => {
                     wide(pending, connection.read.to(s.ffn_in), None)?;
-                    l.routed(moe, rows)?;
+                    l.routed_checked(moe, rows, self.router_error.as_device_ptr())?;
                     l.mlp(&moe.shared, rows)?;
                     pending = write(connection, s.routed, s.ffn_out);
                 }
@@ -1991,6 +2000,11 @@ impl Layers {
 
     /// Routed experts: `s.shortcut_in` to `s.routed`.
     pub(crate) fn routed(&self, w: &Moe, rows: usize) -> Launch {
+        // The separate MTP drafter has no target pass status buffer.
+        self.routed_checked(w, rows, 0)
+    }
+
+    fn routed_checked(&self, w: &Moe, rows: usize, error_flag: u64) -> Launch {
         let (k, st, c, s, m) = (
             &self.kernels,
             &self.stream,
@@ -2016,6 +2030,7 @@ impl Layers {
             rows,
             m,
             c.routed_scale,
+            error_flag,
         )?;
         self.dense(
             rows,
@@ -2270,8 +2285,14 @@ impl GraphSlot {
     /// Enqueues `pass` through its graph, which the first call captures, or directly once
     /// that has failed.
     pub(crate) fn run(&mut self, stream: &CudaStream, pass: impl Fn() -> Launch) -> Launch {
+        self.run_grid(stream, |_| pass())
+    }
+
+    /// The closure receives true only during capture. A failed slot uses live
+    /// bounds just like a pass with graphs disabled.
+    fn run_grid(&mut self, stream: &CudaStream, pass: impl Fn(bool) -> Launch) -> Launch {
         if matches!(self, Self::Empty) {
-            *self = match CudaGraphExec::capture(stream, &pass) {
+            *self = match CudaGraphExec::capture(stream, || pass(true)) {
                 Ok(exec) => Self::Ready(exec),
                 Err(e) => {
                     eprintln!("NemoChonk: CUDA graph capture failed, running eagerly: {e}");
@@ -2289,7 +2310,7 @@ impl GraphSlot {
                 }
             }
         }
-        pass()
+        pass(false)
     }
 }
 
@@ -2307,10 +2328,11 @@ pub(crate) struct LanePtrs {
 /// One row of a batched decode step.
 pub(crate) struct LaneRow<'a> {
     state: &'a LanePtrs,
+    live: usize,
     /// Bound on the positions the row sees.
-    keys: usize,
-    /// The row sees more than `topk` positions.
-    sparse: bool,
+    pub(crate) keys: usize,
+    /// Whether this row runs the indexer.
+    pub(crate) sparse: bool,
 }
 
 /// The lane-owned part of the fixed device state, apart from the position.
@@ -2371,8 +2393,8 @@ impl Config {
 /// along.
 pub(crate) struct CudaLane {
     // Graphs drop before the memory they use.
-    graphs: [GraphSlot; 2],
-    verify_graphs: Vec<[GraphSlot; 2]>,
+    graphs: Graphs,
+    verify_graphs: Vec<Graphs>,
     planes: CachePlanes,
     state: Arena,
     d_pos: DeviceBuffer,
@@ -2399,8 +2421,8 @@ impl CudaLane {
         let LaneState { gdp, hidden } = LaneState::build(&mut state, c)?;
         state.zero(stream)?;
         Ok(Self {
-            graphs: empty_graph_pair(),
-            verify_graphs: (0..verify_rows).map(|_| empty_graph_pair()).collect(),
+            graphs: Graphs::new(),
+            verify_graphs: (0..verify_rows).map(|_| Graphs::new()).collect(),
             caches: planes.ptrs().as_chunks().0.to_vec(),
             planes,
             state,
@@ -2434,8 +2456,29 @@ impl CudaLane {
     }
 }
 
-fn empty_graph_pair() -> [GraphSlot; 2] {
-    [GraphSlot::Empty, GraphSlot::Empty]
+// One dense entry plus at most one sparse entry per power of two and the final
+// (possibly non-power-of-two) cap. Verify widths and lane addresses have separate maps.
+type Graphs = HashMap<(bool, usize), GraphSlot>;
+
+fn grid_keys(end: usize, topk: usize, cap: usize, graph: bool) -> usize {
+    debug_assert!(end <= cap);
+    if !graph {
+        return end;
+    }
+    if end <= topk {
+        return topk.min(cap);
+    }
+    // Only the score launch grid uses this bound. Both scalar and TC tiles
+    // starting at or beyond end return before scoring. Top-k and MQA still
+    // read the device position, with identical score strides and reductions.
+    end.checked_next_power_of_two().unwrap_or(cap).max(4096).min(cap)
+}
+
+fn router_status(flag: i32) -> Result<(), String> {
+    if flag != 0 {
+        return Err("NemoChonk MoE router: nonpositive or nonfinite selected sigmoid sum; reset required".into());
+    }
+    Ok(())
 }
 
 /// What [`NemoChonkCudaEngine::load_lanes`] allocates next to the engine, which holds lane 0.
@@ -2465,9 +2508,9 @@ pub(crate) struct TargetShare {
 pub struct NemoChonkCudaEngine {
     // Fields drop in this order: graphs, then the memory they use, then the context.
     /// Decode graphs: every key attended, and top-k selected.
-    graphs: [GraphSlot; 2],
+    graphs: Graphs,
     /// Verify graphs by row count, minus one, and then as above.
-    verify_graphs: Vec<[GraphSlot; 2]>,
+    verify_graphs: Vec<Graphs>,
     net: Net,
     planes: CachePlanes,
     state: Arena,
@@ -2477,6 +2520,8 @@ pub struct NemoChonkCudaEngine {
     max_seq_len: usize,
     shrink: bool,
     use_graph: bool,
+    #[cfg(test)]
+    full_grid: bool,
     tracker: Option<Arc<VmmBudgetTracker>>,
     model: NemoChonkConfig,
     layout: NemoChonkKvLayout,
@@ -2574,7 +2619,7 @@ impl NemoChonkCudaEngine {
                 cfg.lane_budget(lanes, max_seq_len, granule)?
             }
         };
-        let planned = planned + budget.fixed;
+        let planned = planned + budget.fixed + size_of::<i32>() as u64; // router status
         let (fixed, virtual_kv) = if paged {
             (planned, budget.max_kv)
         } else {
@@ -2623,8 +2668,8 @@ impl NemoChonkCudaEngine {
         let planes = CachePlanes::new(planes, tracker.clone())?;
         let caches = planes.ptrs().as_chunks().0.to_vec();
         let engine = Self {
-            graphs: empty_graph_pair(),
-            verify_graphs: (0..verify_rows).map(|_| empty_graph_pair()).collect(),
+            graphs: Graphs::new(),
+            verify_graphs: (0..verify_rows).map(|_| Graphs::new()).collect(),
             net: Net {
                 layers: Layers {
                     kernels,
@@ -2641,6 +2686,7 @@ impl NemoChonkCudaEngine {
                 verify: parts.verify,
                 d_tokens: DeviceBuffer::alloc(PREFILL_ROWS * 4).map_err(cuda)?,
                 d_pos: DeviceBuffer::alloc(POS_BYTES).map_err(cuda)?,
+                router_error: DeviceBuffer::alloc_managed(size_of::<i32>()).map_err(cuda)?,
                 argmax_scratch: parts.argmax_scratch,
                 tap_layers: opts.tap_layers,
                 taps: parts.taps,
@@ -2654,6 +2700,8 @@ impl NemoChonkCudaEngine {
             max_seq_len,
             shrink: opts.vmm_shrink || vmm_shrink_enabled_by_env(),
             use_graph: opts.use_cuda_graph,
+            #[cfg(test)]
+            full_grid: false,
             tracker,
             fingerprint: checkpoint_fingerprint(
                 &model,
@@ -2724,17 +2772,13 @@ impl NemoChonkCudaEngine {
 
     /// The batch row of a lane that holds `pos` tokens.
     pub(crate) fn lane_row<'a>(&self, state: &'a LanePtrs, pos: usize) -> LaneRow<'a> {
+        let topk = self.net.layers.cfg.topk;
         LaneRow {
             state,
-            // A graph's grid must cover every later position too.
-            keys: if self.use_graph { self.max_seq_len } else { pos + 1 },
-            sparse: self.is_sparse(pos),
+            live: pos + 1,
+            keys: grid_keys(pos + 1, topk, self.max_seq_len, self.use_graph),
+            sparse: pos + 1 > topk,
         }
-    }
-
-    /// Whether the token at `pos` sees more positions than attention selects.
-    pub(crate) fn is_sparse(&self, pos: usize) -> bool {
-        pos + 1 > self.net.layers.cfg.topk
     }
 
     /// Feeds `tokens[i]` at `positions[i]` to `rows[i]` and returns the logits after each,
@@ -2762,20 +2806,22 @@ impl NemoChonkCudaEngine {
         let logits = logits.as_device_ptr();
         let enqueue = || -> Launch {
             let stream = &self.net.layers.stream;
+            self.net.router_error.memset_zero(stream)?;
             self.net.d_tokens.copy_from_host(&ids, stream)?;
             for (row, pos) in rows.iter().zip(&positions) {
                 copy_to_device_async(row.state.pos, pos, stream)?;
             }
-            let forward = || self.net.forward_lanes(rows, logits);
+            let forward = |capture| self.net.forward_lanes(rows, logits, capture);
             match slot {
-                Some(slot) => slot.run(stream, forward),
-                None => forward(),
+                Some(slot) => slot.run_grid(stream, forward),
+                None => forward(false),
             }
         };
         let enqueued = enqueue();
         // `ids` and `positions` must outlive the copies, so wait even after an error.
         let stream = &self.net.layers.stream;
         stream.synchronize().and(enqueued).map_err(cuda)?;
+        self.net.check_router()?;
         let all = download_f32(logits, rows.len() * vocab, stream)?;
         Ok(all.chunks(vocab).map(<[f32]>::to_vec).collect())
     }
@@ -2880,6 +2926,7 @@ impl NemoChonkCudaEngine {
         // Until the zeroing below is known to have been enqueued.
         self.broken = true;
         // Cache rows need no clearing: nothing reads past the position.
+        self.net.router_error.memset_zero(&self.net.layers.stream).map_err(cuda)?;
         self.state.zero(&self.net.layers.stream)?;
         if self.shrink {
             self.planes.release(&self.net.layers.stream)?;
@@ -3159,11 +3206,13 @@ impl NemoChonkCudaEngine {
         let end = self.pos + rows;
         // Prefill chunks vary too much in size to be worth a graph.
         let graph = self.use_graph && (verify || (rows == 1 && readout == Readout::Last));
+        let keys = grid_keys(end, self.net.layers.cfg.topk, self.max_seq_len, graph);
+        #[cfg(test)]
+        let keys = if graph && self.full_grid { self.max_seq_len } else { keys };
         let pass = Pass {
             rows,
             pos: self.net.d_pos.as_device_ptr(),
-            // A graph's grid must cover every later position too.
-            keys: if graph { self.max_seq_len } else { end },
+            keys,
             sparse: end > self.net.layers.cfg.topk,
             readout,
         };
@@ -3178,6 +3227,7 @@ impl NemoChonkCudaEngine {
             .synchronize()
             .and(enqueued)
             .map_err(cuda)?;
+        self.net.check_router()?;
         self.broken = false;
         if verify {
             self.unverified = Some(rows);
@@ -3191,6 +3241,7 @@ impl NemoChonkCudaEngine {
 
     fn enqueue(&mut self, ids: &[u8], pos: &[u8], pass: Pass, graph: bool) -> Launch {
         let net = &mut self.net;
+        net.router_error.memset_zero(&net.layers.stream)?;
         net.d_tokens.copy_from_host(ids, &net.layers.stream)?;
         net.d_pos.copy_from_host(pos, &net.layers.stream)?;
         let net = &self.net;
@@ -3201,7 +3252,14 @@ impl NemoChonkCudaEngine {
             Readout::Verify => &mut self.verify_graphs[pass.rows - 1],
             _ => &mut self.graphs,
         };
-        slots[usize::from(pass.sparse)].run(&net.layers.stream, || net.forward(pass))
+        let live = self.pos + pass.rows;
+        slots
+            .entry((pass.sparse, pass.keys))
+            .or_insert(GraphSlot::Empty)
+            .run_grid(&net.layers.stream, |capture| {
+                let keys = if capture { pass.keys } else { live };
+                net.forward(Pass { keys, ..pass })
+            })
     }
 
     fn download_argmax(&self) -> Result<u32, String> {
@@ -3410,6 +3468,54 @@ pub(crate) mod tests {
             "residual": { "wide_residual": { "num_residuals": 3, "wide_embedding": false,
                                              "retention": { "max_forget": 0.1 } } }
         })
+    }
+
+    #[test]
+    fn nemochonk_graph_buckets_cover_dense_sparse_and_rewind() {
+        let cap = 262_144;
+        for (end, expected) in [
+            (1, 2048), (2048, 2048), (2049, 4096), (4095, 4096),
+            (4096, 4096), (4097, 8192), (8192, 8192), (8193, 16384),
+            (32768, 32768), (cap, cap), (4096, 4096), (1, 2048),
+        ] {
+            assert_eq!(grid_keys(end, 2048, cap, true), expected);
+            assert_eq!(grid_keys(end, 2048, cap, false), end);
+        }
+        assert_eq!(grid_keys(128, 2048, 128, true), 128);
+        for end in 1..=10001 {
+            let keys = grid_keys(end, 8, 10001, true);
+            assert!((end..=10001).contains(&keys));
+            if end > 8192 {
+                assert_eq!(keys, 10001);
+            }
+        }
+        // A verify block straddling a bucket uses the end of its final row.
+        assert_eq!(grid_keys(4094 + 4, 8, cap, true), 8192);
+    }
+
+    #[test]
+    fn nemochonk_graph_slots_separate_regimes_buckets_and_verify_widths() {
+        let mut decode = Graphs::new();
+        let mut verify = [Graphs::new(), Graphs::new()];
+        for end in 1..=262_144 {
+            let key = (end > 2048, grid_keys(end, 2048, 262_144, true));
+            decode.entry(key).or_insert(GraphSlot::Empty);
+        }
+        assert_eq!(decode.len(), 8);
+        let key = (true, 8192);
+        verify[0].insert(key, GraphSlot::Unavailable);
+        assert!(matches!(decode[&key], GraphSlot::Empty));
+        assert!(!verify[1].contains_key(&key));
+        assert!(decode.contains_key(&(false, 2048)));
+        assert!(decode.contains_key(&(true, 4096)));
+    }
+
+    #[test]
+    fn nemochonk_router_flag_rejects_failed_pass_until_cleared() {
+        assert!(router_status(0).is_ok());
+        assert!(router_status(1).unwrap_err().contains("MoE router"));
+        assert!(router_status(1).is_err());
+        assert!(router_status(0).is_ok());
     }
 
     #[test]
@@ -3887,7 +3993,7 @@ pub(crate) mod tests {
             }
             if use_cuda_graph {
                 let captured = |g: &GraphSlot| matches!(g, GraphSlot::Ready(_));
-                assert!(engine.graphs.iter().all(captured), "{mode}: graph fallback");
+                assert!(engine.graphs.len() == 2 && engine.graphs.values().all(captured), "{mode}: graph fallback");
             }
             logits_by_mode.push(all);
         }
@@ -4001,6 +4107,77 @@ pub(crate) mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_sparse_graph_bucket_parity_and_abba_realdims() {
+        use std::time::Instant;
+
+        const CAP: usize = 262_144;
+        let opts = NemoChonkCudaOptions {
+            max_seq_len: CAP,
+            use_cuda_graph: true,
+            verify_rows: 4,
+            ..Default::default()
+        };
+        let mut engine = NemoChonkCudaEngine::load(&realdims_dir(), opts).unwrap();
+        for end in [8192, 32768] {
+            engine.reset_caches().unwrap();
+            let vocab = engine.vocab_size();
+            let prompt: Vec<_> = (0..end - 1).map(|i| ((i * 29 + 3) % vocab) as u32).collect();
+            engine.prefill(&prompt).unwrap();
+            assert!(end > engine.net.layers.cfg.topk);
+            let before = engine.snapshot_gdp().unwrap();
+            let mut reference = None;
+            let mut times = [Vec::new(), Vec::new()];
+            // Keep the append-only prefix in place. Restore the recurrent state and
+            // position outside the timed decode. A = legacy full grid, B = bucket.
+            for round in 0..26 {
+                for mode in [0, 1, 1, 0] {
+                    engine.commit_through(end - 1).unwrap();
+                    engine.restore_gdp(&before).unwrap();
+                    engine.full_grid = mode == 0;
+                    let start = Instant::now();
+                    let id = engine.decode_step(7).unwrap();
+                    let elapsed = start.elapsed().as_secs_f64() * 1e6;
+                    if round > 0 {
+                        times[mode].push(elapsed);
+                    }
+                    let keys = if engine.full_grid { CAP } else { end };
+                    assert!(matches!(engine.graphs.get(&(true, keys)), Some(GraphSlot::Ready(_))));
+                    let bits = engine.logits().iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                    let want = reference.get_or_insert_with(|| (id, bits.clone()));
+                    assert_eq!(id, want.0);
+                    assert!(bits == want.1, "decode logits differ at {end} keys");
+                }
+            }
+            let median = times.map(|mut samples| {
+                samples.sort_by(f64::total_cmp);
+                let mid = samples.len() / 2;
+                (samples[mid - 1] + samples[mid]) * 0.5
+            });
+            eprintln!("NemoChonk {end} keys, warmed ABBA median decode us: full {:.3}, bucket {:.3}",
+                median[0], median[1]);
+
+            // The same prefix plus four verify rows crosses into the next bucket.
+            let mut first = None;
+            for full in [true, false, false, true] {
+                engine.commit_through(end - 1).unwrap();
+                engine.restore_gdp(&before).unwrap();
+                engine.full_grid = full;
+                let ids = engine.forward_verify_greedy(&[7, 3, 1, 5]).unwrap();
+                let keys = if full { CAP } else { end * 2 };
+                assert!(matches!(engine.verify_graphs[3].get(&(true, keys)), Some(GraphSlot::Ready(_))));
+                let bits: Vec<_> = (0..4).flat_map(|r| engine.verify_logits(r).unwrap())
+                    .map(f32::to_bits).collect();
+                let want = first.get_or_insert_with(|| (ids.clone(), bits.clone()));
+                assert_eq!(ids, want.0);
+                assert!(bits == want.1, "verify logits differ at {end} keys");
+                engine.commit_verified(0).unwrap();
+            }
+            engine.full_grid = false;
         }
     }
 

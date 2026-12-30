@@ -29,6 +29,63 @@ pub enum Schema {
     Constraints(Box<Constraints>),
 }
 
+// serde_json represents integral literals as i64 or u64. Never round those
+// through f64, including when the other operand is a decimal or exponent.
+#[derive(Clone, Copy, Debug)]
+enum Numeric {
+    Integer(i128),
+    Float(f64),
+}
+
+impl Numeric {
+    fn from_number(n: &serde_json::Number) -> Self {
+        if let Some(i) = n.as_i64() {
+            Self::Integer(i.into())
+        } else if let Some(i) = n.as_u64() {
+            Self::Integer(i.into())
+        } else {
+            Self::Float(n.as_f64().expect("finite JSON number"))
+        }
+    }
+
+    fn compare(self, other: Self) -> std::cmp::Ordering {
+        use Numeric::{Float, Integer};
+        match (self, other) {
+            (Integer(a), Integer(b)) => a.cmp(&b),
+            (Float(a), Float(b)) => a.partial_cmp(&b).expect("finite JSON numbers"),
+            // Saturation beyond i128 is harmless relative to i64/u64 operands.
+            (Integer(a), Float(b)) => a.cmp(&(b as i128)).then_with(|| {
+                0.0_f64.partial_cmp(&b.fract()).expect("finite fraction")
+            }),
+            (Float(_), Integer(_)) => other.compare(self).reverse(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Bound {
+    value: Numeric,
+    exclusive: bool,
+}
+
+impl Bound {
+    fn allows(self, n: Numeric, lower: bool) -> bool {
+        let cmp = n.compare(self.value);
+        if cmp.is_eq() { !self.exclusive } else { cmp.is_gt() == lower }
+    }
+
+    fn integer_limit(self, lower: bool) -> i128 {
+        let i = match self.value {
+            Numeric::Integer(i) => i,
+            Numeric::Float(f) if f.fract() != 0.0 => {
+                return if lower { f.ceil() } else { f.floor() } as i128;
+            }
+            Numeric::Float(f) => f as i128,
+        };
+        if !self.exclusive { i } else if lower { i.saturating_add(1) } else { i.saturating_sub(1) }
+    }
+}
+
 #[derive(Debug)]
 pub struct Constraints {
     types: u8,
@@ -41,8 +98,8 @@ pub struct Constraints {
     constant: Option<Value>,
     any_of: Vec<Schema>,
     one_of: Vec<Schema>,
-    minimum: Option<f64>,
-    maximum: Option<f64>,
+    minimum: Option<Bound>,
+    maximum: Option<Bound>,
     min_length: usize,
     max_length: Option<usize>,
 }
@@ -172,15 +229,19 @@ impl Schema {
                         rules.one_of = compiled;
                     }
                 }
-                "minimum" | "maximum" => {
-                    let bound = value
-                        .as_f64()
-                        .filter(|n| n.is_finite())
-                        .ok_or_else(|| format!("{key} must be a finite number"))?;
-                    if key == "minimum" {
-                        rules.minimum = Some(bound);
-                    } else {
-                        rules.maximum = Some(bound);
+                "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => {
+                    let Value::Number(n) = value else {
+                        return Err(format!("{key} must be a finite number"));
+                    };
+                    let bound = Bound {
+                        value: Numeric::from_number(n),
+                        exclusive: key.starts_with("exclusive"),
+                    };
+                    let lower = matches!(key.as_str(), "minimum" | "exclusiveMinimum");
+                    let slot = if lower { &mut rules.minimum } else { &mut rules.maximum };
+                    // Intersect inclusive and exclusive constraints in either key order.
+                    if slot.is_none_or(|old| old.allows(bound.value, lower)) {
+                        *slot = Some(bound);
                     }
                 }
                 "minLength" | "maxLength" => {
@@ -200,7 +261,7 @@ impl Schema {
                 _ => return Err(format!("unsupported or malformed schema keyword {key:?}")),
             }
         }
-        if matches!((rules.minimum, rules.maximum), (Some(min), Some(max)) if min > max) {
+        if matches!((rules.minimum, rules.maximum), (Some(min), Some(max)) if min.value.compare(max.value).is_gt()) {
             return Err("minimum exceeds maximum".into());
         }
         if rules.max_length.is_some_and(|max| rules.min_length > max) {
@@ -264,9 +325,11 @@ impl Schema {
                 let len = s.chars().count();
                 len >= rules.min_length && rules.max_length.is_none_or(|max| len <= max)
             }
-            Value::Number(n) => n.as_f64().is_some_and(|n| {
-                rules.minimum.is_none_or(|min| n >= min) && rules.maximum.is_none_or(|max| n <= max)
-            }),
+            Value::Number(n) => {
+                let n = Numeric::from_number(n);
+                rules.minimum.is_none_or(|min| min.allows(n, true))
+                    && rules.maximum.is_none_or(|max| max.allows(n, false))
+            }
             _ => true,
         };
         local
@@ -380,8 +443,8 @@ impl Schema {
                 Lex::Number(text, _) => {
                     let negative = text.starts_with('-');
                     rules.types & (INTEGER | NUMBER) != 0
-                        && !rules.maximum.is_some_and(|max| max < 0.0 && !negative)
-                        && !rules.minimum.is_some_and(|min| min > 0.0 && negative)
+                        && !rules.maximum.is_some_and(|max| !negative && !max.allows(Numeric::Integer(0), false))
+                        && !rules.minimum.is_some_and(|min| negative && !min.allows(Numeric::Integer(0), true))
                         && (rules.types & NUMBER != 0
                             || bounded_integer_prefix(text, rules.minimum, rules.maximum))
                 }
@@ -396,17 +459,13 @@ impl Schema {
 
 // For bounded integer schemas prefer decimal whole-number spellings. The
 // interval test admits a prefix only when some append-only digit sequence
-// intersects the schema's integer range. Extreme bounds are checked on close.
-fn bounded_integer_prefix(text: &str, min: Option<f64>, max: Option<f64>) -> bool {
-    const LIMIT: f64 = 9_007_199_254_740_991.0;
-    if min.is_none() && max.is_none()
-        || min.is_some_and(|n| n.abs() > LIMIT)
-        || max.is_some_and(|n| n.abs() > LIMIT)
-    {
+// intersects the schema's integer range.
+fn bounded_integer_prefix(text: &str, min: Option<Bound>, max: Option<Bound>) -> bool {
+    if min.is_none() && max.is_none() {
         return true;
     }
-    let lower = min.map_or(i64::MIN.into(), |v| v.ceil() as i128);
-    let upper = max.map_or(u64::MAX.into(), |v| v.floor() as i128);
+    let lower = min.map_or(i128::MIN, |v| v.integer_limit(true)).max(i64::MIN.into());
+    let upper = max.map_or(i128::MAX, |v| v.integer_limit(false)).min(u64::MAX.into());
     if lower > upper {
         return false;
     }
@@ -453,8 +512,8 @@ impl Constraints {
 
 fn json_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Number(a), Value::Number(b)) if a.is_f64() || b.is_f64() => {
-            a.as_f64() == b.as_f64()
+        (Value::Number(a), Value::Number(b)) => {
+            Numeric::from_number(a).compare(Numeric::from_number(b)).is_eq()
         }
         (Value::Array(a), Value::Array(b)) => {
             a.len() == b.len() && a.iter().zip(b).all(|(x, y)| json_equal(x, y))
@@ -1607,7 +1666,16 @@ impl<'a> StructuredSampler<'a> {
                 }
             }
         }
-        if !self.masked.iter().any(|score| score.is_finite()) {
+        // Filter after all grammar, boundary and stop overrides, before top-k.
+        let mut any = false;
+        for score in &mut self.masked {
+            if score.is_finite() {
+                any = true;
+            } else {
+                *score = f32::NEG_INFINITY;
+            }
+        }
+        if !any {
             return Err("no finite logits satisfy the structured output grammar".into());
         }
         Ok(())
@@ -1691,6 +1759,53 @@ mod tests {
         pieces
             .iter()
             .try_fold(JsonState::new(schema), |state, piece| state.advance(piece))
+    }
+
+    #[test]
+    fn exact_integer_bounds_prefix_completion_and_choices() {
+        for sign in [1_i64, -1] {
+            let a = sign * (1_i64 << 53);
+            let b = a + sign;
+            for (want, other) in [(a, b), (b, a)] {
+                for schema in [
+                    json!({"type":"integer","minimum":want,"maximum":want}),
+                    json!({"type":"integer","exclusiveMinimum":want-1,"exclusiveMaximum":want+1}),
+                    json!({"const":want}),
+                    json!({"enum":[want]}),
+                ] {
+                    let schema = Schema::compile(&schema).unwrap();
+                    let text = want.to_string();
+                    let (prefix, tail) = text.as_bytes().split_at(text.len() - 1);
+                    let state = feed(&schema, &[prefix]).unwrap();
+                    assert!(!state.can_finish());
+                    assert!(state.advance(tail).unwrap().can_finish());
+                    assert!(feed(&schema, &[other.to_string().as_bytes()]).is_none());
+                    assert!(!schema.matches(&json!(other)));
+                    assert_eq!(schema.matches(&json!(other as f64)), want == a);
+                }
+            }
+            assert!(json_equal(&json!(a), &json!(a as f64)));
+            assert!(!json_equal(&json!(b), &json!(a as f64)));
+        }
+        let max = u64::MAX;
+        let schema = Schema::compile(&json!({"type":"integer","minimum":max})).unwrap();
+        assert!(feed(&schema, &[max.to_string().as_bytes()]).unwrap().can_finish());
+        assert!(!schema.matches(&json!(max - 1)));
+    }
+
+    #[test]
+    fn finite_support_before_structured_top_k() {
+        let vocab = vocabulary(&[b"x", b"1", b"2", b"3"]);
+        let schema = Schema::compile(&json!({"type":"integer"})).unwrap();
+        let mut sampler = StructuredSampler::new(&schema, &vocab, None, &[], &[], None);
+        let params = SamplingParams { temperature: 0.7, top_k: 1, ..Default::default() };
+        let scores = [100.0, f32::INFINITY, 2.0, f32::NAN];
+        assert_eq!(sampler.next(&scores, 4, &params).unwrap(), 2);
+        let mut masked = scores;
+        sampler.mask(&mut masked).unwrap();
+        assert_eq!(masked, [f32::NEG_INFINITY, f32::NEG_INFINITY, 2.0, f32::NEG_INFINITY]);
+        masked[2] = f32::NEG_INFINITY;
+        assert!(sampler.probabilities(&masked, 4, &params).unwrap_err().contains("no finite logits"));
     }
 
     #[test]

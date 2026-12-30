@@ -546,11 +546,51 @@ pub(crate) struct DraftWeights {
     succ_codebook: u64,
 }
 
+#[derive(Clone, Copy)]
+enum DraftMode {
+    Greedy,
+    Sampled,
+}
+
+struct DraftGraphs<T> {
+    greedy: [Option<T>; 17],
+    sampled: [Option<T>; 17],
+}
+
+impl<T> DraftGraphs<T> {
+    fn new() -> Self {
+        Self {
+            greedy: std::array::from_fn(|_| None),
+            sampled: std::array::from_fn(|_| None),
+        }
+    }
+
+    fn slots(&mut self, mode: DraftMode) -> &mut [Option<T>; 17] {
+        match mode {
+            DraftMode::Greedy => &mut self.greedy,
+            DraftMode::Sampled => &mut self.sampled,
+        }
+    }
+}
+
+#[test]
+fn draft_graph_modes_and_widths_are_independent() {
+    let mut graphs = DraftGraphs::new();
+    for blk in [2, 8, 16] {
+        graphs.slots(DraftMode::Greedy)[blk] = Some(blk);
+        assert!(graphs.slots(DraftMode::Sampled)[blk].is_none());
+        graphs.slots(DraftMode::Sampled)[blk] = Some(blk + 20);
+        assert_eq!(graphs.greedy[blk], Some(blk));
+    }
+    graphs = DraftGraphs::new();
+    assert!(graphs.greedy.iter().chain(&graphs.sampled).all(Option::is_none));
+}
+
 pub struct DFlash2Engine {
     /// Where the decode loops leave each verified proposal for `bare xray`.
     pub tap: crate::xray::Tap,
     // Destroy executable graphs before releasing their modules and buffers.
-    draft_graphs: [Option<CudaGraphExec>; 17],
+    draft_graphs: DraftGraphs<CudaGraphExec>,
     /// Draft graphs ending in the tree selector (`draft_tree`), by block size.
     tree_draft_graphs: [Option<CudaGraphExec>; 9],
     pub cfg: DFlash2Config,
@@ -1094,7 +1134,7 @@ impl DFlash2Engine {
         Ok(Self {
             tap: Default::default(),
             active_block_size: blk,
-            draft_graphs: std::array::from_fn(|_| None),
+            draft_graphs: DraftGraphs::new(),
             tree_draft_graphs: std::array::from_fn(|_| None),
             tree_out_buf,
             sampled_io,
@@ -1230,7 +1270,7 @@ impl DFlash2Engine {
 
     pub fn clear_shortlist(&mut self) {
         // Graphs contain the shortlist pointers and projection dimensions.
-        self.draft_graphs.fill_with(|| None);
+        self.draft_graphs = DraftGraphs::new();
         self.tree_draft_graphs.fill_with(|| None);
         self.shortlist = None;
     }
@@ -1268,7 +1308,7 @@ impl DFlash2Engine {
         }
         let block = steps.clamp(1, self.draft_len()) + 1;
         self.launch_draft_graph(DraftTarget::Spec(target), anchor, pos, block)?;
-        let graph = self.draft_graphs[block].as_ref().ok_or("draft graph is unavailable")?;
+        let graph = self.draft_graphs.greedy[block].as_ref().ok_or("draft graph is unavailable")?;
         let stream = target.stream();
         let start = bare_cuda::CudaEvent::new().map_err(|e| e.to_string())?;
         let stop = bare_cuda::CudaEvent::new().map_err(|e| e.to_string())?;
@@ -1921,10 +1961,14 @@ impl DFlash2Engine {
     }
 
     fn ensure_draft_graph(&mut self, engine: DraftTarget<'_>, blk: usize) -> Result<(), String> {
+        self.ensure_graph(engine, blk, DraftMode::Greedy)
+    }
+
+    fn ensure_graph(&mut self, engine: DraftTarget<'_>, blk: usize, mode: DraftMode) -> Result<(), String> {
         if let DraftTarget::Spec(e) = engine {
             self.check_shortlist_source(e)?;
         }
-        if self.draft_graphs[blk].is_some() {
+        if self.draft_graphs.slots(mode)[blk].is_some() {
             return Ok(());
         }
         let stream = engine.stream();
@@ -1938,6 +1982,11 @@ impl DFlash2Engine {
                     message: "DFlash2 draft capture failed".into(),
                     op: "run_draft_block_backbone",
                 });
+            }
+            // Sampled selection reads the anchor, projected hidden states and remapped
+            // top-k IDs/values. It scores its own chain and never reads sel_scores_f32.
+            if matches!(mode, DraftMode::Sampled) {
+                return Ok(());
             }
             self.d2k.select_step_with_options(
                 stream,
@@ -1954,7 +2003,7 @@ impl DFlash2Engine {
                 self.cfg.selector_top_k,
             )
         }).map_err(|e| launch_error.unwrap_or_else(|| e.to_string()))?;
-        self.draft_graphs[blk] = Some(graph);
+        self.draft_graphs.slots(mode)[blk] = Some(graph);
         Ok(())
     }
 
@@ -1976,7 +2025,7 @@ impl DFlash2Engine {
             self.pos_buf.as_host_slice_mut::<i32>()[0] = start_pos as i32;
         }
         let stream = engine.stream();
-        self.draft_graphs[blk].as_ref().unwrap().launch(stream).map_err(|e| e.to_string())?;
+        self.draft_graphs.greedy[blk].as_ref().unwrap().launch(stream).map_err(|e| e.to_string())?;
         stream.synchronize().map_err(|e| e.to_string())
     }
 
@@ -2204,9 +2253,7 @@ impl DFlash2Engine {
         let width = self.cfg.selector_top_k;
         let (flags_offset, q_offset, _) = self.cfg.sampled_layout();
         let blk = k_steps + 1;
-        // The greedy draft graph computes the backbone, the candidates per step and a
-        // greedy chain; the sampled selector below replaces that chain.
-        self.ensure_draft_graph(DraftTarget::Spec(engine), blk)?;
+        self.ensure_graph(DraftTarget::Spec(engine), blk, DraftMode::Sampled)?;
         // The previous draft was synchronized before its outputs were read.
         unsafe {
             self.draft_toks_buf.as_host_slice_mut::<i32>()[0] = anchor_tok as i32;
@@ -2218,7 +2265,7 @@ impl DFlash2Engine {
             io[flags_offset..flags_offset + k_steps * width].fill(0.0);
         }
         let stream = engine.stream();
-        self.draft_graphs[blk].as_ref().unwrap().launch(stream).map_err(|e| e.to_string())?;
+        self.draft_graphs.sampled[blk].as_ref().unwrap().launch(stream).map_err(|e| e.to_string())?;
         let mut ids = [0i32; 15 * 32];
         let ids = &mut ids[..k_steps * width];
         let read_ids = |ids: &mut [i32]| {
@@ -2410,6 +2457,20 @@ impl SpecDrafter {
         if let Self::Dflash2(draft) = self {
             draft.clear_shortlist();
         }
+    }
+
+    pub(crate) fn prewarm_sampled_graphs(
+        &mut self,
+        engine: &InklingEngine,
+        steps: impl IntoIterator<Item = usize>,
+    ) -> Result<(), String> {
+        if let Self::Dflash2(d) = self {
+            for k in steps {
+                let blk = k.clamp(1, d.draft_len()) + 1;
+                d.ensure_graph(DraftTarget::Spec(engine), blk, DraftMode::Sampled)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn prewarm_draft_graphs(
@@ -2653,6 +2714,36 @@ pub struct TreeGenStats {
     pub mean_nodes: f64,
 }
 
+impl TreeDraftPolicy {
+    pub(crate) fn build_capped(&self, draft: &DraftTree, recent: f64, rows: usize) -> (Vec<u32>, Vec<i32>) {
+        // Forks can add nodes beyond K+1. Parents precede children, so
+        // dropping trailing nodes leaves all retained parent indices valid.
+        let (mut tokens, mut parents) = self.build(draft, recent);
+        tokens.truncate(rows);
+        parents.truncate(rows);
+        (tokens, parents)
+    }
+}
+
+#[test]
+fn tree_capacity_keeps_only_connected_nodes() {
+    let draft = DraftTree {
+        chain: (0..6).collect(),
+        alt: vec![10; 5],
+        alt_next: vec![Some(11); 5],
+        margin: vec![0.0; 5],
+    };
+    let policy = TreeDraftPolicy::default();
+    let full = policy.build(&draft, 0.5);
+    assert_eq!(full.0.len(), 8);
+    for rows in 1..=8 {
+        let (tokens, parents) = policy.build_capped(&draft, 0.5, rows);
+        assert_eq!(tokens, full.0[..rows]);
+        assert_eq!(parents, full.1[..rows]);
+        assert!(parents.iter().enumerate().all(|(i, &parent)| parent < i as i32));
+    }
+}
+
 /// Greedy speculative decoding with depth-1 branching draft trees (DFlash2 only). Every
 /// emitted token is the target's argmax at an exactly verified position (each tree node
 /// is bit-identical to the sequential forward of its root path, see
@@ -2669,6 +2760,9 @@ pub fn generate_speculative_tree_greedy(
     use crate::dspark::{DraftLenController, SpecGenOutput, DRAFT_STEPS_AUTO};
     use std::time::Instant;
 
+    if let Some(empty) = crate::dspark::empty_generation(max_new_tokens, draft_steps) {
+        return Ok((empty, TreeGenStats::default()));
+    }
     if prompt_ids.is_empty() {
         return Err(String::from("prompt_ids cannot be empty"));
     }
@@ -2742,17 +2836,23 @@ pub fn generate_speculative_tree_greedy(
     while generated.len() < max_new_tokens {
         let base_pos = engine.pos();
         let t_step = Instant::now();
-        let k_steps = kctl.current();
+        let Some(k_steps) = crate::dspark::draft_capacity(base_pos, engine.max_seq_len(), kctl.current()) else {
+            break;
+        };
 
         let t0 = Instant::now();
-        let dt = drafter.draft_tree(engine, cur_tok, base_pos, k_steps)?;
         let recent_accept = if recent.is_empty() {
             0.0
         } else {
             let (a, e) = recent.iter().fold((0, 0), |(a, e), &(x, y)| (a + x, e + y));
             if e == 0 { 1.0 } else { a as f64 / e as f64 }
         };
-        let (toks, parents) = policy.build(&dt, recent_accept);
+        let (toks, parents) = if k_steps == 0 {
+            (vec![cur_tok], vec![-1])
+        } else {
+            let dt = drafter.draft_tree(engine, cur_tok, base_pos, k_steps)?;
+            policy.build_capped(&dt, recent_accept, engine.max_seq_len() - base_pos)
+        };
         draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
         let is_tree = parents.iter().enumerate().any(|(j, &p)| p != j as i32 - 1);
 
@@ -3078,6 +3178,47 @@ mod tree_bench {
                         &mut Rng::from_seed(Some(42)),
                     )
                     .unwrap();
+                // Swap in the original backbone + greedy graph for the exact same
+                // sampled replay. Compare even masked candidate IDs and signed zero bits.
+                for k in [1, STEPS] {
+                    let blk = k + 1;
+                    draft.ensure_draft_graph(super::DraftTarget::Spec(&engine), blk).unwrap();
+                    for penalty in [0.0, 0.5] {
+                        let params = SamplingParams { presence_penalty: penalty, ..sampling.clone() };
+                        let history = params.history(&prompt_ids);
+                        let replay = |d: &mut super::DFlash2Engine| {
+                            let mut rng = Rng::from_seed(Some(42));
+                            let result = d.sample_rows(&engine, anchor, pos, k, &params, &history, &mut rng,
+                                |ids, q, _| Ok((ids.to_vec(), q.iter().map(|p| p.to_bits()).collect::<Vec<_>>())))
+                                .unwrap();
+                            (result, rng.next_u64())
+                        };
+                        let actual = replay(&mut draft);
+                        let graphs = &mut draft.draft_graphs;
+                        std::mem::swap(&mut graphs.greedy[blk], &mut graphs.sampled[blk]);
+                        let reference = replay(&mut draft);
+                        let graphs = &mut draft.draft_graphs;
+                        std::mem::swap(&mut graphs.greedy[blk], &mut graphs.sampled[blk]);
+                        assert_eq!(actual, reference);
+                        // Warmed end-to-end sampled wall time, including selector and readback.
+                        if k == STEPS && penalty == 0.0 {
+                            for legacy in [true, false, false, true] {
+                                let swap = |d: &mut DFlash2Engine| {
+                                    let g = &mut d.draft_graphs;
+                                    std::mem::swap(&mut g.greedy[blk], &mut g.sampled[blk]);
+                                };
+                                if legacy { swap(&mut draft); }
+                                let start = std::time::Instant::now();
+                                for _ in 0..REPLAYS {
+                                    std::hint::black_box(replay(&mut draft));
+                                }
+                                let ms = start.elapsed().as_secs_f64() * 1000.0 / f64::from(REPLAYS);
+                                if legacy { swap(&mut draft); }
+                                eprintln!("Inkling sampled k={k} legacy={legacy} {ms:.6} ms");
+                            }
+                        }
+                    }
+                }
                 assert_eq!(probs.len(), STEPS);
                 assert!(sampled[1..].iter().copied().all(in_shortlist));
 

@@ -23,7 +23,7 @@
 extern "C" __global__ void nemochonk_router_topk_sigmoid_bias(const float* __restrict__ logits,
                                                               const float* __restrict__ biases, int* __restrict__ ids,
                                                               float* __restrict__ weights, int B, int E, int topk,
-                                                              float routed_scale) {
+                                                              float routed_scale, int* error_flag) {
     __shared__ uint32_t keys[NC_MAX_EXPERTS];
     __shared__ float picked[NC_MAX_EXPERTS];
     const int t = blockIdx.x;
@@ -44,6 +44,13 @@ extern "C" __global__ void nemochonk_router_topk_sigmoid_bias(const float* __res
     __syncthreads();
     float total = 0.0f;
     for (int i = 0; i < topk; ++i) total += picked[i];
+    if (total <= 0.0f || !isfinite(total)) {
+        // Sticky across all rows and MoE layers in this pass.
+        if (threadIdx.x == 0 && error_flag != nullptr) atomicExch(error_flag, 1);
+        for (int i = threadIdx.x; i < topk; i += blockDim.x)
+            weights[(long long)t * topk + i] = 0.0f;
+        return;
+    }
     for (int i = threadIdx.x; i < topk; i += blockDim.x)
         weights[(long long)t * topk + i] = picked[i] / total * routed_scale;
 }

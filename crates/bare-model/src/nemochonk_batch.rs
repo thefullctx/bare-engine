@@ -248,20 +248,23 @@ fn drain_lane_spill(
     }
 }
 
-/// What a batch graph depends on: its lanes, and which of them run the sparse indexer.
+/// Captures bind lane addresses and each lane’s attention regime and score grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct GraphKey {
     lane_mask: u8,
     sparse_mask: u8,
+    keys: [usize; MAX_LANES],
 }
 
 impl GraphKey {
-    fn new(lanes: impl IntoIterator<Item = (usize, bool)>) -> Self {
+    fn new(lanes: impl IntoIterator<Item = (usize, bool, usize)>) -> Self {
         let mut key = Self {
             lane_mask: 0,
             sparse_mask: 0,
+            keys: [0; MAX_LANES],
         };
-        for (lane, sparse) in lanes {
+        for (lane, sparse, keys) in lanes {
+            key.keys[lane] = keys;
             key.lane_mask |= 1 << lane;
             key.sparse_mask |= u8::from(sparse) << lane;
         }
@@ -800,16 +803,15 @@ impl NemoChonkMultiLaneEngine {
             }
         }
         let target = self.engine.target_mut();
-        let slot = target.uses_graphs().then(|| {
-            let sparse = positions.iter().map(|&pos| target.is_sparse(pos));
-            let key = GraphKey::new(lanes.iter().copied().zip(sparse));
-            self.graphs.slot(key, || GraphSlot::Empty)
-        });
         let rows: Vec<_> = lanes
             .iter()
             .zip(&positions)
             .map(|(&lane, &pos)| target.lane_row(&self.states[lane], pos))
             .collect();
+        let slot = target.uses_graphs().then(|| {
+            let key = GraphKey::new(lanes.iter().zip(&rows).map(|(&id, row)| (id, row.sparse, row.keys)));
+            self.graphs.slot(key, || GraphSlot::Empty)
+        });
         let logits = target.run_lanes(&rows, (tokens, &positions), &self.logits, slot)?;
         for ((&lane, &token), logits) in lanes.iter().zip(tokens).zip(&logits) {
             self.activate(lane)?;
@@ -954,15 +956,23 @@ mod tests {
         for lanes in 1u8..1 << MAX_LANES {
             for sparse in (0..=lanes).filter(|sparse| sparse & !lanes == 0) {
                 let set = (0..MAX_LANES).filter(|l| lanes >> l & 1 == 1);
-                keys.push(GraphKey::new(set.map(|l| (l, sparse >> l & 1 == 1))));
+                keys.push(GraphKey::new(set.map(|l| (l, sparse >> l & 1 == 1, 4096))));
                 let want = GraphKey {
                     lane_mask: lanes,
                     sparse_mask: sparse,
+                    keys: std::array::from_fn(|l| if lanes >> l & 1 == 1 { 4096 } else { 0 }),
                 };
                 assert_eq!(keys.last(), Some(&want));
             }
         }
         keys
+    }
+
+    #[test]
+    fn nemochonk_batch_graph_keys_include_each_grid() {
+        let key = |a, b| GraphKey::new([(0, true, a), (2, true, b)]);
+        assert_ne!(key(4096, 8192), key(8192, 4096));
+        assert_ne!(key(4096, 8192), key(4096, 16384));
     }
 
     #[test]
