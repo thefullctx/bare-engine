@@ -53,6 +53,7 @@ fn sampling_rows(d: &SamplingDefaults) -> Vec<(&'static str, String)> {
             d.temperature.map(|t| format!("T {t}")),
             d.top_p.map(|p| format!("top-p {p}")),
             d.top_k.map(|k| format!("top-k {}", if k == 0 { "off".into() } else { k.to_string() })),
+            d.min_p.map(|p| format!("min-p {p}")),
         ]
         .into_iter()
         .flatten()
@@ -1612,6 +1613,13 @@ mod tests {
         let text = plain(&s, 93);
         assert!(text.contains("   sampling   T 0.2 · top-p 0.8 · top-k 8"), "{text}");
         assert!(text.contains("   penalties  presence 0 · repetition 1.05"), "{text}");
+        s.sampling.min_p = Some(0.05);
+        let text = plain(&s, 93);
+        assert!(
+            text.contains("   sampling   T 0.2 · top-p 0.8 · top-k 8 · min-p 0.05"),
+            "{text}"
+        );
+        s.sampling.min_p = None;
         for width in [60, 84, 93] {
             assert!(s.details(width, "⠋", false).iter().all(|r| r.width() <= width));
         }

@@ -7,9 +7,10 @@ use std::time::Instant;
 
 use bare_cuda::{CudaContext, CudaDevice};
 use bare_model::{
-    find_stop_suffix, generate_stream, render_qwen_chat, BareTokenizer, PrefixPick, Qwen3MoeConfig,
-    Qwen3MoeEngine, QwenPrefixCache, SamplingParams, ShardedSafetensors,
+    generate_stream, render_qwen_chat, BareTokenizer, PrefixPick, Qwen3MoeConfig,
+    Qwen3MoeEngine, QwenPrefixCache, SamplingParams, ShardedSafetensors, DEFAULT_PREFILL_B,
 };
+use bare_model::model_engine::generate_prefilled_stream;
 use bare_runtime::mem_guard::{MemoryBudget, MemoryGuard, MemoryGuardConfig, GIB, MIB};
 use bare_server::{
     serve_http_with_config, GenerateParams, GenerateStats, InferenceBackend, ServeConfig, StreamEvent,
@@ -55,6 +56,9 @@ pub struct LoadedQwen {
     pub engine: Qwen3MoeEngine,
     pub tokenizer: BareTokenizer,
     pub load_ms: f64,
+    /// Engine prefill chunk after `--prefill-chunk` clamping. Serving keeps these
+    /// boundaries so cancellation checks stay bit-exact with unchunked prefill.
+    pub(crate) prefill_chunk: usize,
 }
 
 fn weights_bytes(dir: &Path) -> Result<u64, String> {
@@ -178,8 +182,10 @@ fn load_inner(
     startup::report(LoadEvent::Context(max_seq_len));
     startup::step(Step::Weights);
     let mut engine = Qwen3MoeEngine::load(dir, ctx, &guard, max_seq_len)?;
+    let mut prefill_chunk = DEFAULT_PREFILL_B;
     if let Some(n) = opts.prefill_chunk {
         engine.set_prefill_chunk(n);
+        prefill_chunk = n.clamp(1, DEFAULT_PREFILL_B);
     }
     engine.set_exact_prefill(opts.exact_prefill);
     if opts.fp8_lm_head {
@@ -191,6 +197,7 @@ fn load_inner(
         engine,
         tokenizer,
         load_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        prefill_chunk,
     };
     Ok((q, guard, total_slots))
 }
@@ -800,14 +807,14 @@ fn generate_cached(
     engine: &mut Qwen3MoeEngine,
     cache: &mut Checkpoints,
     ids: &[u32],
-    prefilled: usize,
     params: &SamplingParams,
     max: usize,
     on_tokens: &mut dyn FnMut(&[u32]) -> bool,
+    first: u32,
 ) -> Result<bare_model::GenOutput, String> {
     let started = Instant::now();
     let mut state = initial_sampler(params, ids, cache.resume_pos.take(), cache.sampler.take())?;
-    let mut greedy = engine.prefill(&ids[prefilled..])?;
+    let mut greedy = first;
     let limit = max.min(engine.remaining_output_tokens());
     let mut token_ids = Vec::new();
     let mut decode = Instant::now();
@@ -1025,7 +1032,43 @@ impl QwenBackend {
     }
 }
 
+/// Qwen3-MoE has no tool-call parser. Fail closed before tokenizing.
+pub(crate) fn reject_qwen3_tools(params: &GenerateParams) -> Result<(), String> {
+    let tools_nonempty = params.tools.as_ref().is_some_and(|tools| !tools.is_empty());
+    let choice_requires_tools = match &params.tool_choice {
+        None => false,
+        Some(choice) if choice.as_str() == Some("none") => false,
+        Some(_) => true,
+    };
+    if tools_nonempty || choice_requires_tools {
+        return Err(String::from("qwen3_moe does not support tool calling"));
+    }
+    Ok(())
+}
+
+/// Prefill `tokens` on the engine's existing chunk size. `progress` runs after
+/// each chunk and returns false to cancel. Chunk size is never changed here.
+pub(crate) fn prefill_qwen_chunks(
+    engine: &mut Qwen3MoeEngine,
+    tokens: &[u32],
+    chunk: usize,
+    mut progress: impl FnMut(usize) -> bool,
+) -> Result<Option<u32>, String> {
+    if tokens.is_empty() {
+        return Err(String::from("prefill: empty tokens"));
+    }
+    let mut first = 0;
+    for piece in tokens.chunks(chunk.max(1)) {
+        first = engine.prefill(piece)?;
+        if !progress(piece.len()) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(first))
+}
+
 pub fn request_tokens(q: &LoadedQwen, params: &GenerateParams) -> Result<Vec<u32>, String> {
+    reject_qwen3_tools(params)?;
     if !params.image_urls.is_empty() {
         return Err(String::from("qwen3_moe is text-only"));
     }
@@ -1110,23 +1153,34 @@ impl LoadedQwen {
     pub(crate) fn generate_cached_stream(
         &mut self,
         ids: &[u32],
-        prefilled: usize,
+        _prefilled: usize,
         params: &SamplingParams,
         max: usize,
         on_tokens: &mut dyn FnMut(&[u32], &BareTokenizer) -> bool,
+        first: u32,
     ) -> Result<bare_model::GenOutput, String> {
         let Self { engine, v2, tokenizer, .. } = self;
         let mut on_tokens = |new: &[u32]| on_tokens(new, tokenizer);
         match v2 {
-            Some(v2) => generate_cached(engine, v2, ids, prefilled, params, max, &mut on_tokens),
-            None => bare_model::generate_stream_after(
-                engine,
-                &ids[..prefilled],
-                &ids[prefilled..],
-                max,
-                params,
-                &mut on_tokens,
-            ),
+            Some(v2) => generate_cached(engine, v2, ids, params, max, &mut on_tokens, first),
+            None => {
+                let started = Instant::now();
+                engine.prepare_generation(params.is_greedy());
+                let history = if params.has_penalties() {
+                    params.history(ids)
+                } else {
+                    bare_model::sampling::TokenHistory::default()
+                };
+                generate_prefilled_stream(
+                    engine,
+                    history,
+                    first,
+                    max,
+                    params,
+                    &mut on_tokens,
+                    started,
+                )
+            }
         }
     }
 }
@@ -1206,12 +1260,30 @@ impl InferenceBackend for QwenBackend {
         let mut in_think = params.is_chat && params.reasoning_effort > 0.0;
         let mut detok = Detok::new();
         let mut ttft_ms = None;
-        let mut content_tail = String::new();
+        let mut pending = crate::qwen35_cli::StopText::default();
+        let mut matched_stop = None;
         let mut content_started = false;
         let mut stopped = false;
         let (think_start, think_end) = (self.think_start, self.think_end);
         let stop_ids = self.stop_ids.clone();
         let stops = &params.stop;
+        let Some(first) = prefill_qwen_chunks(
+            &mut self.q.engine,
+            &ids[prefilled..],
+            self.q.prefill_chunk,
+            |n| on_event(StreamEvent::PrefillTokens(n)),
+        )?
+        else {
+            self.q.clear_v2_resume();
+            return Ok(GenerateStats {
+                prompt_tokens,
+                cached_tokens: reuse,
+                ssd_spilled: pick.ssd_spilled,
+                ssd_restored: pick.ssd_restored,
+                finish_reason: "cancelled".into(),
+                ..Default::default()
+            });
+        };
         let mut on_tokens = |new: &[u32], tokenizer: &BareTokenizer| -> bool {
             on_event(StreamEvent::OutputTokens(new.len()));
             if ttft_ms.is_none() {
@@ -1248,28 +1320,41 @@ impl InferenceBackend for QwenBackend {
                     }
                     content_started = true;
                 }
-                if !stops.is_empty() {
-                    content_tail.push_str(&delta);
-                    if let Some(cut) = find_stop_suffix(&content_tail, stops) {
-                        let keep = content_tail.len() - cut;
-                        let emit = if delta.len() > keep { delta[..delta.len() - keep].to_string() } else { String::new() };
-                        stopped = true;
-                        if !emit.is_empty() {
-                            on_event(StreamEvent::Content(emit));
-                        }
-                        return false;
+                let (ready, stop) = pending.push(delta, stops);
+                if let Some(delimiter) = stop {
+                    matched_stop = Some(delimiter.to_owned());
+                    stopped = true;
+                    if !ready.is_empty() {
+                        on_event(StreamEvent::Content(ready));
                     }
+                    return false;
                 }
-                if !on_event(StreamEvent::Content(delta)) {
+                if !ready.is_empty() && !on_event(StreamEvent::Content(ready)) {
                     return false;
                 }
             }
             true
         };
-        let gen =
-            self.q.generate_cached_stream(&ids, prefilled, &sampling, params.max_tokens, &mut on_tokens)?;
+        let gen = self.q.generate_cached_stream(
+            &ids,
+            prefilled,
+            &sampling,
+            params.max_tokens,
+            &mut on_tokens,
+            first,
+        )?;
+        if matched_stop.is_none() {
+            let tail = std::mem::take(&mut pending.0);
+            if !tail.is_empty() {
+                on_event(StreamEvent::Content(tail));
+            }
+        }
         let completion_tokens = gen.token_ids.len();
-        let finish_reason = if completion_tokens >= params.max_tokens && !stopped { "length" } else { "stop" };
+        let eos = gen
+            .token_ids
+            .last()
+            .is_some_and(|tok| stop_ids.contains(tok));
+        let finish_reason = if eos || stopped { "stop" } else if completion_tokens >= params.max_tokens { "length" } else { "stop" };
         Ok(GenerateStats {
             prompt_tokens,
             cached_tokens: reuse,
@@ -1277,7 +1362,7 @@ impl InferenceBackend for QwenBackend {
             ssd_restored: pick.ssd_restored,
             completion_tokens,
             finish_reason: finish_reason.to_string(),
-            stop_sequence: None,
+            stop_sequence: matched_stop,
             ttft_ms,
             decode_tok_s: Some(gen.decode_tok_s),
             accept_rate_pct: None,
@@ -1934,5 +2019,24 @@ mod tests {
         budget.kv_arena_bytes = 2 * GIB + 768 * MIB;
         assert_eq!(plan_prefix_cache(&cfg, &budget, None, None).unwrap(), (2048, 1));
         assert!(plan_prefix_cache(&cfg, &budget, None, Some(2)).is_err());
+    }
+
+    #[test]
+    fn qwen3_rejects_tools_and_non_none_tool_choice() {
+        let mut params = GenerateParams::default();
+        assert!(reject_qwen3_tools(&params).is_ok());
+        params.tool_choice = Some(serde_json::json!("none"));
+        assert!(reject_qwen3_tools(&params).is_ok());
+        params.tools = Some(Vec::new());
+        assert!(reject_qwen3_tools(&params).is_ok());
+
+        params.tools = Some(vec![serde_json::json!({"type": "function", "function": {"name": "lookup"}})]);
+        let err = reject_qwen3_tools(&params).unwrap_err();
+        assert_eq!(err, "qwen3_moe does not support tool calling");
+
+        params.tools = None;
+        params.tool_choice = Some(serde_json::json!("required"));
+        let err = reject_qwen3_tools(&params).unwrap_err();
+        assert_eq!(err, "qwen3_moe does not support tool calling");
     }
 }

@@ -247,6 +247,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             Path::new(model), &engine.drafter_choice, engine.use_spec, options.mtp,
         )?;
         crate::check_model_flags(kind, engine.draft_steps, engine.muse.adapter.as_deref())?;
+        crate::check_qwen4_shortlist(kind, engine.shortlist_len, engine.no_shortlist)?;
         if engine.fp8_trunk && kind != ModelKind::NemoChonk {
             return Err("--fp8-trunk requires NemoChonk".into());
         }
@@ -966,7 +967,7 @@ fn command(
                 pair("/model [id|url]", "list or switch served model"),
                 pair("/save /load", "checkpoints (/help checkpoints)"),
                 pair("/think [mode]", "expand or toggle"),
-                pair("/effort [lvl]", "off, low, med, high"),
+                pair("/effort [lvl]", "off, minimal, low, medium, high, xhigh, max"),
                 pair("/temp <n>", "sampling temperature"),
                 pair("/max-tokens", "max output tokens"),
                 pair("/system <txt>", "set or clear system"),
