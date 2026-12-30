@@ -12,8 +12,12 @@
 //! it is reset, a step of it fails, or any decode step advances another lane. After that only
 //! the co-drafter, which each lane has on the host, drafts for it until its next reset.
 //!
-//! The recurrent state only moves forward. There is no way to shorten a lane but
-//! [`NemoChonkMultiLaneEngine::reset_lane`].
+//! The recurrent state only moves forward. A lane can return to the end of its last prompt, whose
+//! recurrent state it keeps on the host; to any other point only a reset or a restore leads.
+//!
+//! All lanes share one prefix cache, so what one lane saved can be restored into any other. A lane
+//! that owns the drafters is saved with the rows of the MTP drafter, and its restore can make the
+//! new lane their owner. Others are saved, and continue, without.
 
 use std::path::Path;
 
@@ -22,6 +26,7 @@ use bare_cuda::DeviceBuffer;
 
 use crate::model_engine::BareModelEngine;
 use crate::nemochonk_batch_sched::LaneSpecStep;
+use crate::nemochonk_cache::{NemoChonkCacheStats, NemoChonkPrefixCache, NemoChonkPrefixSource};
 use crate::nemochonk_config::NemoChonkConfig;
 use crate::nemochonk_cuda::{GraphSlot, LanePtrs};
 use crate::nemochonk_engine::{
@@ -38,7 +43,7 @@ pub const MAX_LANES: usize = 4;
 const MAX_BATCH_GRAPHS: usize = 32;
 
 pub struct NemoChonkMultiLaneOptions {
-    /// `cuda.max_seq_len` holds for each lane. The prefix cache and its store are not used.
+    /// `cuda.max_seq_len` holds for each lane. The lanes share the prefix cache and its store.
     pub engine: NemoChonkEngineOptions,
     /// `1..=4`.
     pub num_lanes: usize,
@@ -373,6 +378,86 @@ impl NemoChonkMultiLaneEngine {
         self.attach_drafters(false);
     }
 
+    // ----------------------------------------------------------------- prefix reuse
+
+    /// Remembers the state of `lane` as the end of its prompt. Call it after the last prompt
+    /// chunk and before the first decode step.
+    pub fn capture_lane_prompt_boundary(&mut self, lane: usize) -> Result<(), String> {
+        check_lane(lane, self.num_lanes())?;
+        self.activate(lane)?;
+        self.engine.capture_prompt_boundary()
+    }
+
+    /// The last prompt of `lane`, if the lane can return to its end.
+    pub fn lane_prompt_boundary_tokens(&self, lane: usize) -> Option<&[u32]> {
+        match self.parked.get(lane)? {
+            Some(parked) => parked.prompt_boundary_tokens(),
+            None => self.engine.prompt_boundary_tokens(),
+        }
+    }
+
+    /// [`NemoChonkEngine::rewind_to_prompt_boundary`] for `lane`. The drafters stay with it if
+    /// they followed it.
+    pub fn rewind_lane_to_prompt_boundary(
+        &mut self,
+        lane: usize,
+        prompt: &[u32],
+    ) -> Result<Option<usize>, String> {
+        check_lane(lane, self.num_lanes())?;
+        self.activate(lane)?;
+        self.step(|engine| engine.rewind_to_prompt_boundary(prompt))
+    }
+
+    /// What the prefix cache and its store have of `prompt`, for [`Self::restore_lane`]. Each
+    /// comes with its length, which is less than that of `prompt`.
+    pub fn stored_prefixes(&self, prompt: &[u32]) -> Vec<(usize, NemoChonkPrefixSource)> {
+        self.engine.stored_prefixes(prompt)
+    }
+
+    /// Replaces the state of `lane` with a stored one and returns its length. The lane becomes
+    /// the drafter owner if there is no other and the stored state has the drafter's rows. If
+    /// this fails, the lane is empty.
+    pub fn restore_lane(
+        &mut self,
+        lane: usize,
+        source: NemoChonkPrefixSource,
+    ) -> Result<usize, String> {
+        check_lane(lane, self.num_lanes())?;
+        if self.drafter_owner == Some(lane) {
+            self.drafter_owner = None;
+        }
+        self.activate(lane)?;
+        let claim = self.drafter_owner.is_none() && (self.has_mtp() || self.has_dflash2());
+        if claim {
+            self.drafters.reset()?;
+            self.attach_drafters(true);
+        }
+        let restored = self.engine.restore_stored(source);
+        if claim {
+            if restored.is_ok() && self.engine.restored_drafter_state() {
+                self.drafter_owner = Some(lane);
+            } else {
+                self.attach_drafters(false);
+            }
+        }
+        restored
+    }
+
+    /// [`NemoChonkEngine::persist_prefix`] for `lane`.
+    pub fn persist_lane(&mut self, lane: usize, boundary: bool) -> Result<bool, String> {
+        check_lane(lane, self.num_lanes())?;
+        self.activate(lane)?;
+        self.engine.persist_prefix(boundary)
+    }
+
+    /// All zero without a prefix cache.
+    pub fn prefix_cache_stats(&self) -> NemoChonkCacheStats {
+        let cache = self.engine.prefix_cache();
+        cache.map_or_else(Default::default, NemoChonkPrefixCache::stats)
+    }
+
+    // ------------------------------------------------------------------------ steps
+
     /// Appends prompt tokens to `lane`, in passes of up to 2048. [`Self::lane_logits`] then
     /// describes the last one if `predict`, and is empty otherwise.
     ///
@@ -527,6 +612,7 @@ mod tests {
     use crate::nemochonk_cuda::tests::{argmax, full_params, realdims_dir};
     use crate::nemochonk_cuda::{Config, NemoChonkCudaEngine, NemoChonkCudaOptions};
     use crate::nemochonk_engine::tests::synth_tokenizer;
+    use crate::prefix_cache::ssd_cache::v2_store::V2Store;
     use std::collections::HashSet;
 
     #[test]
@@ -893,5 +979,103 @@ mod tests {
                 assert_eq!(out, want, "codraft={codraft}");
             }
         }
+    }
+
+    /// Lanes that decoded an answer, one alone with the drafters and one in a batch, continue
+    /// their prompts as lanes that did not: rewound, and restored into the other lane.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_lane_prompt_boundary_rewind_is_bitexact_realdims() {
+        let dir = std::env::temp_dir().join(format!("nemochonk-lanes-v2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = |store: bool| {
+            let model = realdims_dir();
+            let engine = NemoChonkEngineOptions {
+                cuda: NemoChonkCudaOptions {
+                    max_seq_len: 512,
+                    ..Default::default()
+                },
+                prefix_store: store.then(|| V2Store::open(&dir).unwrap()),
+                ..Default::default()
+            };
+            let opts = NemoChonkMultiLaneOptions {
+                engine,
+                num_lanes: 2,
+            };
+            let tokenizer = synth_tokenizer(&model);
+            NemoChonkMultiLaneEngine::load_with_tokenizer(&model, tokenizer, opts).unwrap()
+        };
+        let more = [11, 12, 13];
+        let prompts = [prompt(70, 5), prompt(130, 9)];
+        let next = prompts.each_ref().map(|p| [&p[..], &more].concat());
+        let run = |lanes: &mut NemoChonkMultiLaneEngine, lane: usize| {
+            lanes.prefill_lane_chunk(lane, &more, true).unwrap();
+            let mut out = vec![lanes.lane_logits(lane).to_vec()];
+            for _ in 0..8 {
+                let token = argmax(&out[out.len() - 1]);
+                out.extend(lanes.decode_lanes_batch(&[lane], &[token]).unwrap());
+            }
+            out
+        };
+        let mut cold = load(false);
+        let want = [0, 1].map(|lane| {
+            cold.prefill_lane_chunk(lane, &prompts[lane], true).unwrap();
+            run(&mut cold, lane)
+        });
+        drop(cold);
+
+        let mut warm = load(true);
+        for lane in [0, 1] {
+            let prompt = &prompts[lane];
+            warm.prefill_lane_chunk(lane, prompt, true).unwrap();
+            warm.capture_lane_prompt_boundary(lane).unwrap();
+        }
+        let (sampling, mut rng) = (SamplingParams::default(), Rng::from_seed(None));
+        let mut history = sampling.history(&prompts[0]);
+        let mut token = argmax(warm.lane_logits(0));
+        for _ in 0..4 {
+            let step = warm.single_lane_spec_step(0, token, 8, &sampling, &mut history, &mut rng);
+            token = *step.unwrap().tokens.last().unwrap();
+        }
+        // The first is saved with the rows of the drafter, the second without.
+        assert_eq!(warm.drafter_owner, Some(0));
+        assert!(warm.persist_lane(0, true).unwrap());
+        assert_eq!(
+            warm.rewind_lane_to_prompt_boundary(0, &next[0]).unwrap(),
+            Some(70)
+        );
+        assert_eq!(warm.drafter_owner, Some(0));
+        assert!(run(&mut warm, 0) == want[0], "rewind of the owner");
+        for _ in 0..5 {
+            let tokens = [0, 1].map(|lane| argmax(warm.lane_logits(lane)));
+            warm.decode_lanes_batch(&[0, 1], &tokens).unwrap();
+        }
+        assert!(warm.persist_lane(1, true).unwrap());
+        assert_eq!(
+            warm.rewind_lane_to_prompt_boundary(1, &next[1]).unwrap(),
+            Some(130)
+        );
+        assert!(run(&mut warm, 1) == want[1], "rewind after a batch");
+        warm.reset_lane(1).unwrap();
+        assert_eq!(warm.lane_prompt_boundary_tokens(1), None);
+        assert!(warm.lane_prompt_boundary_tokens(0).is_some());
+        drop(warm);
+
+        let mut restarted = load(true);
+        for (lane, from) in [(1, 0), (0, 1)] {
+            let stored = restarted.stored_prefixes(&next[from]);
+            let &[(tokens, source)] = &stored[..] else {
+                panic!("{stored:?}");
+            };
+            assert_eq!(tokens, prompts[from].len());
+            assert_eq!(restarted.restore_lane(lane, source).unwrap(), tokens);
+            // Only the first was saved with the rows of the drafter.
+            assert_eq!(restarted.drafter_owner, (from == 0).then_some(lane));
+            assert!(run(&mut restarted, lane) == want[from], "restore of {from}");
+            restarted.release_drafters();
+        }
+        assert_eq!(restarted.prefix_cache_stats().l2_restores, 2);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

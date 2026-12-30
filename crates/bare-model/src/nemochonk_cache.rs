@@ -1,9 +1,14 @@
-//! NemoChonk L1 host-RAM prefix slots and optional `.bssd` v2 SSD restore.
+//! NemoChonk L1 host-RAM prefix slots, the `.bssd` v2 SSD tier behind them, and prompt boundaries.
 //!
 //! Each slot holds the token prefix, every live DSA KV/indexer row, GDP conv/SSM
 //! snapshots, and optional MTP planes. Fingerprints cover geometry plus
 //! `fp8_trunk`, `fp8_gdp` and MTP so a mode change cannot reuse foreign state.
+//!
+//! A [`NemoChonkPromptBoundary`] is what it takes to return a live sequence to the end of its last
+//! prompt. Attention rows are append-only, so the recurrent state alone is enough. Clients that
+//! leave the reasoning out of the next prompt continue from there.
 
+use std::cmp::Reverse;
 use std::collections::VecDeque;
 
 use sha2::{Digest, Sha256};
@@ -11,8 +16,11 @@ use sha2::{Digest, Sha256};
 use crate::nemochonk_config::NemoChonkConfig;
 use crate::nemochonk_kv::{NemoChonkGdpSnapshot, NemoChonkKvLayout};
 use crate::nemochonk_v2::{HybridPageSource, NemoChonkHybridAdapter, NemoChonkStateDevice};
-use crate::prefix_cache::ssd_cache::format::GuaranteeTier;
-use crate::prefix_cache::ssd_cache::v2_store::{V2RestoreReport, V2SaveReport, V2Selector, V2Store};
+use crate::prefix_cache::ssd_cache::format::{BareCompatSpec, CkptId, GuaranteeTier};
+use crate::prefix_cache::ssd_cache::page_state::PageBackingState;
+use crate::prefix_cache::ssd_cache::v2_store::{
+    V2RestoreReport, V2SaveReport, V2Selector, V2Store,
+};
 
 const FINGERPRINT_DOMAIN: &[u8] = b"BARE-NEMOCHONK-CHECKPOINT-V1\0";
 
@@ -148,6 +156,142 @@ impl NemoChonkSnapshot {
     }
 }
 
+/// The end of the last prompt of a live sequence, before decoding moved the recurrent state on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NemoChonkPromptBoundary {
+    pub tokens: Vec<u32>,
+    pub gdp: NemoChonkGdpSnapshot,
+}
+
+impl NemoChonkPromptBoundary {
+    /// Copies the recurrent state of `device`, which holds exactly `tokens`.
+    pub fn capture<D: NemoChonkStateDevice>(device: &D, tokens: &[u32]) -> Result<Self, String> {
+        if tokens.is_empty() {
+            return Err("a NemoChonk prompt boundary needs at least one token".into());
+        }
+        Ok(Self {
+            tokens: tokens.to_vec(),
+            gdp: device.snapshot_gdp()?,
+        })
+    }
+
+    /// Whether `prompt` strictly extends the boundary, and `resident`, the live sequence, still
+    /// has its rows.
+    pub fn continues(&self, prompt: &[u32], resident: &[u32]) -> bool {
+        self.tokens.len() < prompt.len()
+            && prompt.starts_with(&self.tokens)
+            && resident.starts_with(&self.tokens)
+    }
+
+    /// Returns `device` to the boundary and gives its position. Copies no attention rows: those
+    /// before it are still in place, and later ones are overwritten as the sequence grows again.
+    pub fn rewind<D: NemoChonkStateDevice>(&self, device: &mut D) -> Result<usize, String> {
+        device.commit_through(self.tokens.len())?;
+        device.restore_gdp(&self.gdp)?;
+        Ok(self.tokens.len())
+    }
+}
+
+/// A live sequence as it was at its prompt boundary, for saving only: the attention rows of
+/// `device`, which has moved on, with the recurrent state of `boundary`.
+pub struct PromptBoundaryDevice<'a, D> {
+    device: D,
+    boundary: &'a NemoChonkPromptBoundary,
+}
+
+impl<'a, D: NemoChonkStateDevice> PromptBoundaryDevice<'a, D> {
+    pub fn new(device: D, boundary: &'a NemoChonkPromptBoundary) -> Result<Self, String> {
+        if device.mapped_tokens() < boundary.tokens.len() {
+            return Err("the NemoChonk prompt boundary has unmapped KV rows".into());
+        }
+        Ok(Self { device, boundary })
+    }
+}
+
+const BOUNDARY_READ_ONLY: &str = "a NemoChonk prompt boundary can only be saved";
+
+impl<D: NemoChonkStateDevice> NemoChonkStateDevice for PromptBoundaryDevice<'_, D> {
+    fn layout(&self) -> &NemoChonkKvLayout {
+        self.device.layout()
+    }
+
+    fn fingerprint(&self) -> [u8; 32] {
+        self.device.fingerprint()
+    }
+
+    fn commit_through(&mut self, _: usize) -> Result<(), String> {
+        Err(BOUNDARY_READ_ONLY.into())
+    }
+
+    fn mapped_tokens(&self) -> usize {
+        self.boundary.tokens.len()
+    }
+
+    fn read_plane(
+        &self,
+        plane: usize,
+        start_token: usize,
+        tokens: usize,
+        dst: &mut [u8],
+    ) -> Result<(), String> {
+        let (end, last) = (start_token + tokens, self.boundary.tokens.len() - 1);
+        if end > last + 1 {
+            return Err(format!(
+                "NemoChonk row {end} is past the prompt boundary at {}",
+                last + 1
+            ));
+        }
+        self.device.read_plane(plane, start_token, tokens, dst)?;
+        // Row `i` of an MTP plane needs token `i + 1`. The last one was made from a token after
+        // the boundary, so a placeholder takes its place, as in any other snapshot.
+        if plane >= 2 * self.layout().num_dsa && start_token <= last && last < end {
+            let row = dst.len() / tokens;
+            dst[(last - start_token) * row..].fill(0);
+        }
+        Ok(())
+    }
+
+    fn write_plane(&mut self, _: usize, _: usize, _: usize, _: &[u8]) -> Result<(), String> {
+        Err(BOUNDARY_READ_ONLY.into())
+    }
+
+    fn snapshot_gdp(&self) -> Result<NemoChonkGdpSnapshot, String> {
+        Ok(self.boundary.gdp.clone())
+    }
+
+    fn restore_gdp(&mut self, _: &NemoChonkGdpSnapshot) -> Result<(), String> {
+        Err(BOUNDARY_READ_ONLY.into())
+    }
+}
+
+/// A checkpoint of the SSD store that a prompt extends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NemoChonkL2Hit {
+    pub tokens: usize,
+    pub ckpt_id: Option<CkptId>,
+    pub lru_id: Option<u64>,
+}
+
+/// Where the resident part of a prompt can come from. On a tie the earlier one is cheaper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NemoChonkPrefixSource {
+    /// The live sequence as it is.
+    Resident,
+    /// The live sequence, returned to its prompt boundary.
+    Boundary,
+    /// A host snapshot, by its index in the [`NemoChonkPrefixCache`].
+    L1(usize),
+    L2(NemoChonkL2Hit),
+}
+
+/// Sorts `(tokens, source)` by length, longest first, and drops the empty ones. Sources of the
+/// same length keep their order.
+pub fn longest_first<S>(mut candidates: Vec<(usize, S)>) -> Vec<(usize, S)> {
+    candidates.retain(|&(tokens, _)| tokens > 0);
+    candidates.sort_by_key(|&(tokens, _)| Reverse(tokens));
+    candidates
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NemoChonkCacheStats {
     pub stores: u64,
@@ -158,9 +302,16 @@ pub struct NemoChonkCacheStats {
     pub rejected: u64,
 }
 
+struct L1Entry {
+    snapshot: NemoChonkSnapshot,
+    /// Where the SSD store had the full pages, from the first on, when this was taken. The store
+    /// checks each before it relies on it, so an outdated one costs a rewrite and nothing else.
+    pages: Vec<PageBackingState>,
+}
+
 /// L1 LRU prefix slots plus an optional `.bssd` v2 store.
 pub struct NemoChonkPrefixCache {
-    entries: VecDeque<NemoChonkSnapshot>,
+    entries: VecDeque<L1Entry>,
     max_bytes: usize,
     used_bytes: usize,
     fingerprint: [u8; 32],
@@ -204,7 +355,22 @@ impl NemoChonkPrefixCache {
         self.max_bytes
     }
 
+    /// Whether a snapshot of `tokens` tokens fits at all.
+    pub(crate) fn has_room(&self, layout: &NemoChonkKvLayout, tokens: usize) -> bool {
+        snapshot_bytes_for(layout, tokens) <= self.max_bytes
+    }
+
+    /// Keeps `snapshot`, in place of one of the same tokens if there is one.
     pub fn put(&mut self, snapshot: NemoChonkSnapshot) -> Result<(), String> {
+        self.put_with_pages(snapshot, Vec::new())
+    }
+
+    /// [`Self::put`] with what [`Self::pages`] shall return.
+    pub(crate) fn put_with_pages(
+        &mut self,
+        snapshot: NemoChonkSnapshot,
+        pages: Vec<PageBackingState>,
+    ) -> Result<(), String> {
         if snapshot.fingerprint != self.fingerprint {
             self.stats.rejected += 1;
             return Err("NemoChonk snapshot fingerprint mismatch".into());
@@ -221,16 +387,21 @@ impl NemoChonkPrefixCache {
                 self.max_bytes
             ));
         }
+        let same = |e: &L1Entry| e.snapshot.tokens == snapshot.tokens;
+        if let Some(old) = self.entries.iter().position(same) {
+            let old = self.entries.remove(old).expect("just found");
+            self.used_bytes -= old.snapshot.host_bytes();
+        }
         self.evict_to_fit(bytes);
         self.used_bytes += bytes;
-        self.entries.push_back(snapshot);
+        self.entries.push_back(L1Entry { snapshot, pages });
         self.stats.stores += 1;
         Ok(())
     }
 
     fn evict_oldest(&mut self) {
         let old = self.entries.pop_front().expect("non-empty LRU");
-        self.used_bytes -= old.host_bytes();
+        self.used_bytes -= old.snapshot.host_bytes();
         self.stats.l1_evictions += 1;
     }
 
@@ -243,7 +414,13 @@ impl NemoChonkPrefixCache {
     /// Longest stored prefix that `prompt` strictly extends.
     pub fn best(&self, prompt: &[u32]) -> Option<(usize, usize)> {
         let mut best: Option<(usize, usize)> = None;
-        for (i, entry) in self.entries.iter().enumerate() {
+        for (
+            i,
+            L1Entry {
+                snapshot: entry, ..
+            },
+        ) in self.entries.iter().enumerate()
+        {
             if entry.fingerprint != self.fingerprint
                 || entry.tokens.is_empty()
                 || prompt.len() <= entry.tokens.len()
@@ -264,22 +441,27 @@ impl NemoChonkPrefixCache {
         index: usize,
         device: &mut D,
     ) -> Result<(Vec<u32>, usize), String> {
-        let Some(snapshot) = self.entries.get(index).cloned() else {
+        let Some(entry) = self.entries.get(index) else {
             self.stats.rejected += 1;
             return Err(format!("no L1 NemoChonk snapshot at index {index}"));
         };
-        if snapshot.fingerprint != self.fingerprint {
+        if entry.snapshot.fingerprint != self.fingerprint {
             self.stats.rejected += 1;
             return Err("L1 NemoChonk snapshot fingerprint mismatch".into());
         }
-        snapshot.restore(device)?;
+        entry.snapshot.restore(device)?;
+        let tokens = entry.snapshot.tokens.clone();
         if let Some(hit) = self.entries.remove(index) {
-            self.used_bytes = self.used_bytes.saturating_sub(hit.host_bytes());
-            self.used_bytes += hit.host_bytes();
             self.entries.push_back(hit);
         }
         self.stats.l1_restores += 1;
-        Ok((snapshot.tokens.clone(), snapshot.tokens.len()))
+        let restored = tokens.len();
+        Ok((tokens, restored))
+    }
+
+    /// Where the SSD store had the full pages of the snapshot at `index`.
+    pub(crate) fn pages(&self, index: usize) -> &[PageBackingState] {
+        self.entries.get(index).map_or(&[], |entry| &entry.pages)
     }
 
     pub fn save_l2<D: NemoChonkStateDevice>(
@@ -320,12 +502,95 @@ impl NemoChonkPrefixCache {
         Ok(report)
     }
 
+    /// The longest stored checkpoint that `prompt` strictly extends and that restores into state
+    /// described by `compat`.
+    pub fn best_l2_match(&self, prompt: &[u32], compat: &BareCompatSpec) -> Option<NemoChonkL2Hit> {
+        let store = self.l2.as_ref()?;
+        let hit = store.best_prefix_match(prompt, compat, GuaranteeTier::KvRestore, false)?;
+        Some(NemoChonkL2Hit {
+            tokens: hit.matched_tokens,
+            ckpt_id: hit.ckpt_id,
+            lru_id: hit.lru_id,
+        })
+    }
+
+    /// Every stored prefix that `prompt` strictly extends, the best of each tier.
+    pub fn stored_prefixes(
+        &self,
+        prompt: &[u32],
+        compat: &BareCompatSpec,
+    ) -> Vec<(usize, NemoChonkPrefixSource)> {
+        let l1 = self.best(prompt);
+        let l1 = l1.map(|(index, tokens)| (tokens, NemoChonkPrefixSource::L1(index)));
+        let l2 = self.best_l2_match(prompt, compat);
+        let l2 = l2.map(|hit| (hit.tokens, NemoChonkPrefixSource::L2(hit)));
+        l1.into_iter().chain(l2).collect()
+    }
+
+    /// Restores what [`Self::best_l2_match`] found.
+    pub fn restore_l2_hit<D: NemoChonkStateDevice>(
+        &mut self,
+        adapter: &mut NemoChonkHybridAdapter<D>,
+        hit: NemoChonkL2Hit,
+    ) -> Result<V2RestoreReport, String> {
+        let store = self.l2.as_ref();
+        let store = store.ok_or("NemoChonk L2 store is not configured")?;
+        let tier = GuaranteeTier::KvRestore;
+        let report = match (hit.lru_id, hit.ckpt_id) {
+            (Some(id), _) => store.restore_lru(id, adapter, tier, false),
+            (None, Some(id)) => store.restore_by_selector(V2Selector::Id(id), adapter, tier, false),
+            (None, None) => return Err("the NemoChonk L2 hit names no checkpoint".into()),
+        };
+        let report = report.map_err(|e| e.to_string())?;
+        self.stats.l2_restores += 1;
+        Ok(report)
+    }
+
+    /// Writes the state of `adapter` to the evictable part of the store, except for the pages it
+    /// already has, and waits until it is on disk. Returns whether anything was written: not
+    /// without a store, nor if it has this very prefix, nor if the state is too large for it.
+    pub fn spill_l2<D: NemoChonkStateDevice>(
+        &mut self,
+        adapter: &mut NemoChonkHybridAdapter<D>,
+    ) -> Result<bool, String> {
+        let compat = adapter.compat_spec();
+        if compat.model_fingerprint != self.fingerprint[..16] {
+            return Err("NemoChonk L2 spill fingerprint mismatch".into());
+        }
+        // A match is always shorter than the prompt, so ask for one token more.
+        let tokens = adapter.committed_tokens();
+        let longer = [tokens, &[0]].concat();
+        let held = self.best_l2_match(&longer, &compat);
+        if held.is_some_and(|hit| hit.tokens == tokens.len()) {
+            return Ok(false);
+        }
+        let Some(store) = self.l2.as_mut() else {
+            return Ok(false);
+        };
+        if !store
+            .enqueue_lru_spill(adapter)
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(false);
+        }
+        // The store marks the written pages in the table it is given, so it has to be this one.
+        store
+            .finish_lru_spills(adapter)
+            .map_err(|e| e.to_string())?;
+        self.stats.l2_saves += 1;
+        Ok(true)
+    }
+
     pub fn l2(&self) -> Option<&V2Store> {
         self.l2.as_ref()
     }
+
+    pub(crate) fn l2_slot(&mut self) -> &mut Option<V2Store> {
+        &mut self.l2
+    }
 }
 
-/// Layout helper used by tests that size L1 budgets from geometry.
+/// Host memory of a snapshot of `tokens` tokens.
 pub fn snapshot_bytes_for(layout: &NemoChonkKvLayout, tokens: usize) -> usize {
     tokens * 4 + tokens * layout.bytes_per_token() + layout.gdp_state_bytes
 }
@@ -334,7 +599,9 @@ pub fn snapshot_bytes_for(layout: &NemoChonkKvLayout, tokens: usize) -> usize {
 mod tests {
     use super::*;
     use crate::nemochonk_kv::{tiny_nemochonk_json, NemoChonkKvLayout, NEMOCHONK_PAGE_TOKENS};
-    use crate::nemochonk_v2::{CpuNemoChonkDevice, NemoChonkCompatIdentity, NemoChonkHybridAdapter};
+    use crate::nemochonk_v2::{
+        CpuDeviceEvent, CpuNemoChonkDevice, NemoChonkCompatIdentity, NemoChonkHybridAdapter,
+    };
     use crate::prefix_cache::ssd_cache::page_state::PageMetaTable;
     use crate::prefix_cache::ssd_cache::v2_store::V2StoreConfig;
 
@@ -497,5 +764,251 @@ mod tests {
             adapter.device().plane_bytes(0, 70)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct TempStore(std::path::PathBuf);
+
+    impl TempStore {
+        fn new(name: &str) -> Self {
+            let pid = std::process::id();
+            let dir = std::env::temp_dir().join(format!("bare-nemochonk-{name}-{pid}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn open(&self) -> V2Store {
+            V2Store::open(&self.0).unwrap()
+        }
+    }
+
+    impl Drop for TempStore {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn pages() -> PageMetaTable {
+        PageMetaTable::new(layout().max_seq_len.div_ceil(NEMOCHONK_PAGE_TOKENS))
+    }
+
+    fn adapter<D: NemoChonkStateDevice>(
+        device: D,
+        tokens: &[u32],
+        pages: PageMetaTable,
+    ) -> NemoChonkHybridAdapter<D> {
+        let identity = NemoChonkCompatIdentity::cpu_exact(false);
+        NemoChonkHybridAdapter::new(device, &cfg(), &identity, tokens.to_vec(), pages).unwrap()
+    }
+
+    /// Moves `device` from `from` to `to` tokens as decoding does: new rows, and another
+    /// recurrent state.
+    fn decode(device: &mut CpuNemoChonkDevice, from: usize, to: usize) {
+        device.commit_through(to).unwrap();
+        for (plane, row) in layout().plane_row_bytes().into_iter().enumerate() {
+            let rows = vec![0xd0 + plane as u8; (to - from) * row];
+            device.write_plane(plane, from, to - from, &rows).unwrap();
+        }
+        let mut gdp = device.snapshot_gdp().unwrap();
+        for state in gdp.conv.iter_mut().chain(&mut gdp.ssm) {
+            state.iter_mut().for_each(|b| *b = b.wrapping_mul(3) ^ 0x55);
+        }
+        device.restore_gdp(&gdp).unwrap();
+        device.log.clear();
+    }
+
+    fn fp() -> [u8; 32] {
+        checkpoint_fingerprint(&cfg(), false, false, true)
+    }
+
+    #[test]
+    fn nemochonk_boundary_rewind_restores_the_state_without_copying_rows() {
+        let tokens: Vec<u32> = (1..=150).collect();
+        let (at_prompt, prompt) = (device(fp(), 100, 5), &tokens[..100]);
+        let mut live = device(fp(), 100, 5);
+        let boundary = NemoChonkPromptBoundary::capture(&live, prompt).unwrap();
+        // The recurrent state is all it holds.
+        assert_eq!(boundary.gdp.host_bytes(), layout().gdp_state_bytes);
+        decode(&mut live, 100, 150);
+        assert_ne!(live.snapshot_gdp().unwrap(), boundary.gdp);
+
+        assert_eq!(boundary.rewind(&mut live).unwrap(), 100);
+        assert_eq!(
+            live.log,
+            [CpuDeviceEvent::Commit(100)],
+            "no row was written"
+        );
+        assert_eq!(live.snapshot_gdp(), at_prompt.snapshot_gdp());
+        for plane in 0..layout().plane_count() {
+            assert_eq!(
+                live.plane_bytes(plane, 100),
+                at_prompt.plane_bytes(plane, 100)
+            );
+        }
+        assert!(NemoChonkPromptBoundary::capture(&live, &[]).is_err());
+    }
+
+    #[test]
+    fn nemochonk_boundary_continues_only_prompts_that_extend_it() {
+        let boundary = NemoChonkPromptBoundary {
+            tokens: vec![1, 2, 3],
+            gdp: NemoChonkGdpSnapshot::zeroed(&layout()),
+        };
+        // The answer was a thought, 7 and 8, then 9. The next prompt has the 9 only.
+        let resident = [1, 2, 3, 7, 8, 9];
+        assert!(boundary.continues(&[1, 2, 3, 9, 4], &resident));
+        assert!(boundary.continues(&[1, 2, 3, 9], &resident[..3]));
+        assert!(
+            !boundary.continues(&[1, 2, 3], &resident),
+            "nothing left to run"
+        );
+        assert!(!boundary.continues(&[1, 2], &resident));
+        assert!(!boundary.continues(&[1, 2, 4, 9], &resident));
+        assert!(
+            !boundary.continues(&[1, 2, 3, 9], &[1, 2, 4, 9]),
+            "rows are gone"
+        );
+        assert!(!boundary.continues(&[1, 2, 3, 9], &[]));
+    }
+
+    /// The prompt is saved from the live sequence, reuses its pages, and comes back as it was.
+    #[test]
+    fn nemochonk_boundary_spill_writes_no_page_twice() {
+        let dir = TempStore::new("boundary-spill");
+        let tokens: Vec<u32> = (1..=200).collect();
+        let prompt = &tokens[..150];
+        let mut live = device(fp(), 150, 5);
+        let boundary = NemoChonkPromptBoundary::capture(&live, prompt).unwrap();
+        decode(&mut live, 150, 200);
+
+        let mut cache = NemoChonkPrefixCache::new(1 << 24, fp(), Some(dir.open())).unwrap();
+        let segments = || std::fs::read_dir(dir.0.join("lru/seg")).unwrap().count();
+        let mut turn = adapter(live, &tokens, pages());
+        assert!(cache.spill_l2(&mut turn).unwrap());
+        let written = segments();
+        assert!(written > 0);
+        assert!(!cache.spill_l2(&mut turn).unwrap(), "it is there already");
+        let table = turn.page_meta_table().clone();
+        let live = turn.into_device();
+
+        let end = PromptBoundaryDevice::new(live, &boundary).unwrap();
+        let snapshot = NemoChonkSnapshot::capture(&end, prompt, fp()).unwrap();
+        let mut end = adapter(end, prompt, table);
+        assert!(cache.spill_l2(&mut end).unwrap());
+        assert_eq!(segments(), written, "the pages of the prompt were on disk");
+        assert_eq!(cache.stats().l2_saves, 2);
+        drop(cache);
+
+        // As after a restart.
+        let mut cache = NemoChonkPrefixCache::new(1 << 24, fp(), Some(dir.open())).unwrap();
+        let mut restored = adapter(device(fp(), 0, 0), &[], pages());
+        let stripped = [prompt, &[7, 7]].concat();
+        let hit = cache.best_l2_match(&stripped, &restored.compat_spec());
+        let hit = hit.unwrap();
+        assert_eq!(hit.tokens, 150);
+        let report = cache.restore_l2_hit(&mut restored, hit).unwrap();
+        assert_eq!(report.committed_tokens, prompt);
+        assert_eq!(cache.stats().l2_restores, 1);
+        let from_disk = restored.into_device();
+        let mut from_ram = device(fp(), 0, 0);
+        snapshot.restore(&mut from_ram).unwrap();
+        let want = device(fp(), 150, 5);
+        for got in [&from_disk, &from_ram] {
+            assert_eq!(got.snapshot_gdp(), want.snapshot_gdp());
+            for (plane, row) in layout().plane_row_bytes().into_iter().enumerate() {
+                let mut rows = want.plane_bytes(plane, 150);
+                if plane >= 2 * layout().num_dsa {
+                    // The last MTP row waits for the token after the prompt.
+                    rows[149 * row..].fill(0);
+                }
+                assert_eq!(got.plane_bytes(plane, 150), rows, "plane {plane}");
+            }
+        }
+    }
+
+    #[test]
+    fn nemochonk_boundary_device_is_read_only_and_ends_at_the_prompt() {
+        let live = device(fp(), 20, 5);
+        let boundary = NemoChonkPromptBoundary::capture(&live, &[1; 10]).unwrap();
+        let mut end = PromptBoundaryDevice::new(live, &boundary).unwrap();
+        let row = layout().plane_row_bytes()[0];
+        assert!(end.read_plane(0, 0, 10, &mut vec![0; 10 * row]).is_ok());
+        assert!(end.read_plane(0, 5, 6, &mut vec![0; 6 * row]).is_err());
+        assert!(end.write_plane(0, 0, 1, &vec![0; row]).is_err());
+        assert!(end.commit_through(5).is_err());
+        assert!(end.restore_gdp(&boundary.gdp).is_err());
+        let short = NemoChonkPromptBoundary {
+            tokens: vec![1; 30],
+            ..boundary.clone()
+        };
+        assert!(PromptBoundaryDevice::new(device(fp(), 20, 5), &short).is_err());
+    }
+
+    #[test]
+    fn nemochonk_longest_prefix_wins_across_live_state_and_tiers() {
+        use NemoChonkPrefixSource::{Boundary, Resident, L1};
+        let dir = TempStore::new("arbitration");
+        let tokens: Vec<u32> = (1..=100).collect();
+        let mut cache = NemoChonkPrefixCache::new(1 << 24, fp(), Some(dir.open())).unwrap();
+        let in_ram = |cache: &mut NemoChonkPrefixCache, n: usize| {
+            let snap = NemoChonkSnapshot::capture(&device(fp(), n, 1), &tokens[..n], fp());
+            cache.put(snap.unwrap()).unwrap();
+        };
+        let on_disk = |cache: &mut NemoChonkPrefixCache, n: usize| {
+            let mut state = adapter(device(fp(), n, 1), &tokens[..n], pages());
+            assert!(cache.spill_l2(&mut state).unwrap());
+        };
+        let compat = adapter(device(fp(), 0, 0), &[], pages()).compat_spec();
+        let first = |cache: &NemoChonkPrefixCache, resident, boundary, prompt: &[u32]| {
+            let mut all = vec![(resident, Resident), (boundary, Boundary)];
+            all.extend(cache.stored_prefixes(prompt, &compat));
+            longest_first(all).first().copied()
+        };
+        assert_eq!(first(&cache, 0, 0, &tokens), None);
+        in_ram(&mut cache, 40);
+        on_disk(&mut cache, 70);
+        assert_eq!(first(&cache, 80, 30, &tokens), Some((80, Resident)));
+        assert_eq!(first(&cache, 0, 75, &tokens), Some((75, Boundary)));
+        let (n, source) = first(&cache, 0, 60, &tokens).unwrap();
+        assert!(n == 70 && matches!(source, NemoChonkPrefixSource::L2(hit) if hit.tokens == 70));
+        in_ram(&mut cache, 90);
+        assert_eq!(first(&cache, 80, 30, &tokens), Some((90, L1(1))));
+        // Equal lengths go to the cheaper source.
+        in_ram(&mut cache, 70);
+        assert_eq!(first(&cache, 0, 0, &tokens[..80]), Some((70, L1(2))));
+        assert_eq!(first(&cache, 0, 70, &tokens[..80]), Some((70, Boundary)));
+        assert_eq!(first(&cache, 70, 70, &tokens[..80]), Some((70, Resident)));
+        // A stored prefix must leave a token to run, and must match.
+        assert_eq!(first(&cache, 0, 0, &tokens[..70]), Some((40, L1(0))));
+        assert_eq!(first(&cache, 0, 0, &[9; 80]), None);
+        // Another mode sees none of it on disk.
+        let identity = NemoChonkCompatIdentity::cpu_exact(true);
+        let other = crate::nemochonk_v2::nemochonk_compat_spec(&cfg(), &layout(), &identity);
+        assert_eq!(cache.best_l2_match(&tokens, &other.unwrap()), None);
+    }
+
+    #[test]
+    fn nemochonk_l1_keeps_one_snapshot_per_prefix_and_its_pages() {
+        let tokens: Vec<u32> = (1..=8).collect();
+        let snap = |seed| NemoChonkSnapshot::capture(&device(fp(), 8, seed), &tokens, fp());
+        let bytes = snap(1).unwrap().host_bytes();
+        let mut cache = NemoChonkPrefixCache::new(2 * bytes, fp(), None).unwrap();
+        assert!(cache.has_room(&layout(), 8));
+        assert!(!cache.has_room(&layout(), 200));
+        let page = PageBackingState::Backed {
+            seg_uid: 3,
+            slot_idx: 1,
+            page_crc32c: 9,
+        };
+        cache.put(snap(1).unwrap()).unwrap();
+        cache.put_with_pages(snap(2).unwrap(), vec![page]).unwrap();
+        assert_eq!((cache.stored_slots(), cache.used_bytes()), (1, bytes));
+        assert_eq!(cache.stats().l1_evictions, 0);
+        assert_eq!(cache.pages(0), [page]);
+        assert!(cache.pages(1).is_empty());
+        let mut target = device(fp(), 0, 0);
+        cache.restore(0, &mut target).unwrap();
+        assert_eq!(target.snapshot_gdp(), device(fp(), 8, 2).snapshot_gdp());
+        assert_eq!(cache.used_bytes(), bytes);
     }
 }

@@ -5,13 +5,14 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bare_cuda::vmm::VmmSlabStats;
 use bare_model::model_engine::BareModelEngine;
 use bare_model::nemochonk_batch::{NemoChonkMultiLaneEngine, NemoChonkMultiLaneOptions};
 use bare_model::nemochonk_batch_sched::LaneSpecStep;
+use bare_model::nemochonk_cache::NemoChonkPrefixSource;
 use bare_model::nemochonk_cuda::NemoChonkCudaOptions;
 use bare_model::prefix_cache::ssd_cache::{
     format::{CkptId, FormatError, GuaranteeTier},
@@ -532,6 +533,15 @@ struct Loaded {
 
 impl Loaded {
     fn load(dir: &Path, opts: &NemoChonkCliOptions) -> Result<Self, String> {
+        Self::load_with_store(dir, opts, None)
+    }
+
+    /// [`Self::load`] with an SSD store behind the prefix cache.
+    fn load_with_store(
+        dir: &Path,
+        opts: &NemoChonkCliOptions,
+        store: Option<V2Store>,
+    ) -> Result<Self, String> {
         let t0 = Instant::now();
         let cfg = NemoChonkConfig::from_dir(dir)?;
         let tokenizer = TekkenTokenizer::from_dir(dir)?;
@@ -542,7 +552,9 @@ impl Loaded {
         if max_seq_len == 0 {
             return Err("--max-seq-len must be > 0".into());
         }
-        let mut engine = NemoChonkEngine::load(dir, opts.engine_options(max_seq_len))?;
+        let mut engine_options = opts.engine_options(max_seq_len);
+        engine_options.prefix_store = store;
+        let mut engine = NemoChonkEngine::load(dir, engine_options)?;
         attach_shortlist(&mut engine, dir, opts)?;
         Ok(Self {
             engine,
@@ -564,13 +576,6 @@ impl Loaded {
 
     fn reset(&mut self) -> Result<(), String> {
         self.engine.reset_caches()
-    }
-
-    fn store_prefix(&mut self) -> Result<(), String> {
-        if l1_bytes(self.opts.prefix_slots) == 0 || self.engine.resident_tokens().is_empty() {
-            return Ok(());
-        }
-        self.engine.store_prefix()
     }
 }
 
@@ -1094,7 +1099,6 @@ fn generate(
     } else {
         generate_plain(loaded, prompt, max_new, sampling, schema, allow_thinking, on_token)?
     };
-    loaded.store_prefix()?;
     Ok(GenResult {
         spec: SpecStats::read(&loaded.engine).since(before),
         ..result
@@ -1586,47 +1590,64 @@ fn checkpoint_summary(
     })
 }
 
-struct Checkpoints {
-    store: Mutex<V2Store>,
-    dir: PathBuf,
-}
-
-impl Checkpoints {
-    fn open(cfg: &SsdCacheConfig) -> Result<Self, String> {
-        let store = V2Store::open_with_config(V2StoreConfig {
+/// Opens the store of `--ssd-cache-dir`, if one was asked for.
+fn open_store(cfg: Option<&SsdCacheConfig>) -> Result<Option<V2Store>, String> {
+    let open = |cfg: &SsdCacheConfig| {
+        V2Store::open_with_config(V2StoreConfig {
             dir: cfg.dir.clone(),
             max_bytes: cfg.max_bytes,
             ..Default::default()
         })
-        .map_err(|e| e.to_string())?;
-        Ok(Self {
-            store: Mutex::new(store),
-            dir: cfg.dir.clone(),
-        })
-    }
+        .map_err(|e| format!("{}: {e}", cfg.dir.display()))
+    };
+    cfg.map(open).transpose()
 }
 
 /// HTTP / direct-chat backend for one NemoChonk sequence.
 pub struct NemoChonkBackend {
     loaded: Loaded,
     model_id: String,
-    v2: Option<Checkpoints>,
-    pending_checkpoint: bool,
+    /// Directory of the store behind the engine's prefix cache.
+    store_dir: Option<PathBuf>,
+    /// Set after a turn that is not saved yet: whether it had reasoning.
+    unsaved_turn: Option<bool>,
 }
 
 impl NemoChonkBackend {
     pub fn load(dir: &Path, model_id: String, opts: &NemoChonkCliOptions) -> Result<Self, String> {
-        let loaded = Loaded::load(dir, opts)?;
-        let v2 = match &opts.ssd_cache {
-            Some(ssd) => Some(Checkpoints::open(ssd)?),
-            None => None,
-        };
+        // First, since it fails at once if another process has the store.
+        let store = open_store(opts.ssd_cache.as_ref())?;
         Ok(Self {
-            loaded,
+            loaded: Loaded::load_with_store(dir, opts, store)?,
             model_id,
-            v2,
-            pending_checkpoint: false,
+            store_dir: opts.ssd_cache.as_ref().map(|ssd| ssd.dir.clone()),
+            unsaved_turn: None,
         })
+    }
+
+    /// The checkpoint store and its directory.
+    fn store(&self) -> Result<(&V2Store, &Path), CheckpointError> {
+        let store = self.loaded.engine.prefix_cache().and_then(|c| c.l2());
+        let dir = self.store_dir.as_deref();
+        store.zip(dir).ok_or(CheckpointError::Unsupported)
+    }
+
+    /// Runs `f` with the engine, the checkpoint store, and its directory.
+    fn with_store<T>(
+        &mut self,
+        f: impl FnOnce(&mut NemoChonkEngine, &mut V2Store, &Path) -> Result<T, CheckpointError>,
+    ) -> Result<T, CheckpointError> {
+        let dir = self.store_dir.as_deref();
+        let dir = dir.ok_or(CheckpointError::Unsupported)?;
+        let engine = &mut self.loaded.engine;
+        engine
+            .with_prefix_store(|engine, store| f(engine, store, dir))
+            .unwrap_or(Err(CheckpointError::Unsupported))
+    }
+
+    fn ssd_restores(&self) -> u64 {
+        let cache = self.loaded.engine.prefix_cache();
+        cache.map_or(0, |cache| cache.stats().l2_restores)
     }
 
     pub fn capacity(&self) -> usize {
@@ -1659,8 +1680,13 @@ impl NemoChonkBackend {
                 self.loaded.engine.max_seq_len()
             ));
         }
+        // For callers that do not call `after_turn`.
+        let ssd_spilled = self.after_turn();
+        let restores = self.ssd_restores();
         let reuse = self.loaded.engine.prepare_prompt(&prompt)?;
         let mut stats = GenerateStats {
+            ssd_spilled,
+            ssd_restored: reuse > 0 && self.ssd_restores() > restores,
             prompt_tokens: prompt.len(),
             cached_tokens: reuse,
             finish_reason: "length".into(),
@@ -1743,7 +1769,7 @@ impl NemoChonkBackend {
         } else if result.token_ids.len() < params.max_tokens {
             stats.finish_reason = "stop".into();
         }
-        self.pending_checkpoint = true;
+        self.unsaved_turn = Some(reasoning_tokens > 0);
         Ok(stats)
     }
 }
@@ -1779,29 +1805,17 @@ impl InferenceBackend for NemoChonkBackend {
     }
 
     fn after_turn(&mut self) -> bool {
-        if !std::mem::take(&mut self.pending_checkpoint) {
-            return false;
-        }
-        let _ = self.loaded.store_prefix();
-        let Some(v2) = self.v2.as_mut() else {
+        let Some(reasoning) = self.unsaved_turn.take() else {
             return false;
         };
-        if self.loaded.engine.resident_tokens().is_empty() {
-            return false;
-        }
-        let Ok(mut store) = v2.store.lock() else {
-            return false;
-        };
+        // The next prompt may leave the reasoning out, and then continues the last one only.
         self.loaded
             .engine
-            .save_v2_checkpoint(
-                &mut store,
-                None,
-                None,
-                None,
-                GuaranteeTier::BitwiseContinuation,
-            )
-            .is_ok()
+            .persist_prefix(reasoning)
+            .unwrap_or_else(|e| {
+                eprintln!("NemoChonk: cannot save the turn: {e}");
+                false
+            })
     }
 
     fn multimodal_rejection(&self) -> Option<&'static str> {
@@ -1854,27 +1868,22 @@ impl InferenceBackend for NemoChonkBackend {
         &mut self,
         req: &SaveCheckpointRequest,
     ) -> Result<SaveCheckpointResponse, CheckpointError> {
-        let Some(v2) = self.v2.as_mut() else {
-            return Err(CheckpointError::Unsupported);
-        };
+        self.store()?;
         if let Some(tag) = &req.tag {
             validate_checkpoint_tag(tag)?;
         }
         if self.loaded.engine.resident_tokens().is_empty() {
             return Err(CheckpointError::NotFound("no committed conversation".into()));
         }
-        let mut store = v2
-            .store
-            .lock()
-            .map_err(|_| CheckpointError::Busy("checkpoint store unavailable".into()))?;
-        let report = self
-            .loaded
-            .engine
-            .save_v2_checkpoint(&mut store, None, req.tag.as_deref(), None, model_tier(req.tier))
-            .map_err(CheckpointError::Io)?;
-        Ok(SaveCheckpointResponse {
-            checkpoint: checkpoint_summary(&store, &v2.dir, report.ckpt_id, req.tag.clone())?,
-            written_bytes: report.bytes_written,
+        self.with_store(|engine, store, dir| {
+            let tag = req.tag.as_deref();
+            let report = engine
+                .save_v2_checkpoint(store, None, tag, None, model_tier(req.tier))
+                .map_err(CheckpointError::Io)?;
+            Ok(SaveCheckpointResponse {
+                checkpoint: checkpoint_summary(store, dir, report.ckpt_id, req.tag.clone())?,
+                written_bytes: report.bytes_written,
+            })
         })
     }
 
@@ -1882,19 +1891,13 @@ impl InferenceBackend for NemoChonkBackend {
         &mut self,
         req: &RestoreCheckpointRequest,
     ) -> Result<RestoreCheckpointResponse, CheckpointError> {
-        let Some(v2) = self.v2.as_mut() else {
-            return Err(CheckpointError::Unsupported);
-        };
+        self.store()?;
         let sel = selector(&req.selector)?;
-        let store = v2
-            .store
-            .lock()
-            .map_err(|_| CheckpointError::Busy("checkpoint store unavailable".into()))?;
-        let report = self
-            .loaded
-            .engine
-            .restore_v2_checkpoint(&store, sel, model_tier(req.min_tier))
-            .map_err(CheckpointError::Io)?;
+        let report = self.with_store(|engine, store, _| {
+            engine
+                .restore_v2_checkpoint(store, sel, model_tier(req.min_tier))
+                .map_err(CheckpointError::Io)
+        })?;
         Ok(RestoreCheckpointResponse {
             id: report.ckpt_id.0,
             tier: wire_tier(report.achieved_tier),
@@ -1904,15 +1907,9 @@ impl InferenceBackend for NemoChonkBackend {
     }
 
     fn list_checkpoints(&self) -> Result<Vec<CheckpointSummaryDto>, CheckpointError> {
-        let Some(v2) = self.v2.as_ref() else {
-            return Err(CheckpointError::Unsupported);
-        };
-        let store = v2
-            .store
-            .lock()
-            .map_err(|_| CheckpointError::Busy("checkpoint store unavailable".into()))?;
+        let (store, dir) = self.store()?;
         let pins = store.list_checkpoints().map_err(checkpoint_error)?;
-        let status = inspect_v2_store(&v2.dir).map_err(CheckpointError::Io)?;
+        let status = inspect_v2_store(dir).map_err(CheckpointError::Io)?;
         pins.into_iter()
             .map(|pin| {
                 let tag = status
@@ -1921,7 +1918,7 @@ impl InferenceBackend for NemoChonkBackend {
                     .find(|c| c.ckpt_id == pin.ckpt_id)
                     .and_then(|c| c.tags.first())
                     .cloned();
-                checkpoint_summary(&store, &v2.dir, CkptId(pin.ckpt_id), tag)
+                checkpoint_summary(store, dir, CkptId(pin.ckpt_id), tag)
             })
             .collect()
     }
@@ -1930,15 +1927,9 @@ impl InferenceBackend for NemoChonkBackend {
         &self,
         sel: &CheckpointSelectorDto,
     ) -> Result<VerifyCheckpointResponse, CheckpointError> {
-        let Some(v2) = self.v2.as_ref() else {
-            return Err(CheckpointError::Unsupported);
-        };
-        let store = v2
-            .store
-            .lock()
-            .map_err(|_| CheckpointError::Busy("checkpoint store unavailable".into()))?;
+        let (store, dir) = self.store()?;
         let report = store.verify(selector(sel)?).map_err(checkpoint_error)?;
-        let summary = checkpoint_summary(&store, &v2.dir, report.ckpt_id, None)?;
+        let summary = checkpoint_summary(store, dir, report.ckpt_id, None)?;
         Ok(VerifyCheckpointResponse {
             id: summary.id,
             valid: report.mutable_state_ok,
@@ -1949,21 +1940,18 @@ impl InferenceBackend for NemoChonkBackend {
     }
 
     fn unpin_checkpoint(&mut self, sel: &CheckpointSelectorDto) -> Result<(), CheckpointError> {
-        let Some(v2) = self.v2.as_mut() else {
-            return Err(CheckpointError::Unsupported);
-        };
-        let mut store = v2
-            .store
-            .lock()
-            .map_err(|_| CheckpointError::Busy("checkpoint store unavailable".into()))?;
-        let id = match selector(sel)? {
-            bare_model::prefix_cache::ssd_cache::v2_store::V2Selector::Id(id) => id,
-            bare_model::prefix_cache::ssd_cache::v2_store::V2Selector::Tag(tag) => store
-                .resolve_tag(tag)
-                .map_err(checkpoint_error)?
-                .ok_or_else(|| CheckpointError::NotFound(tag.into()))?,
-        };
-        store.unpin_checkpoint(id).map_err(checkpoint_error)
+        self.store()?;
+        let sel = selector(sel)?;
+        self.with_store(|_, store, _| {
+            let id = match sel {
+                bare_model::prefix_cache::ssd_cache::v2_store::V2Selector::Id(id) => id,
+                bare_model::prefix_cache::ssd_cache::v2_store::V2Selector::Tag(tag) => store
+                    .resolve_tag(tag)
+                    .map_err(checkpoint_error)?
+                    .ok_or_else(|| CheckpointError::NotFound(tag.into()))?,
+            };
+            store.unpin_checkpoint(id).map_err(checkpoint_error)
+        })
     }
 }
 
@@ -2026,6 +2014,38 @@ impl multilane::NemoChonkLaneRuntime for NemoChonkMultiLaneEngine {
 
     fn lane_resident_tokens(&self, lane: usize) -> &[u32] {
         NemoChonkMultiLaneEngine::lane_resident_tokens(self, lane)
+    }
+
+    fn capture_lane_prompt_boundary(&mut self, lane: usize) -> Result<(), String> {
+        NemoChonkMultiLaneEngine::capture_lane_prompt_boundary(self, lane)
+    }
+
+    fn lane_prompt_boundary_tokens(&self, lane: usize) -> Option<&[u32]> {
+        NemoChonkMultiLaneEngine::lane_prompt_boundary_tokens(self, lane)
+    }
+
+    fn rewind_lane_to_prompt_boundary(
+        &mut self,
+        lane: usize,
+        prompt: &[u32],
+    ) -> Result<Option<usize>, String> {
+        NemoChonkMultiLaneEngine::rewind_lane_to_prompt_boundary(self, lane, prompt)
+    }
+
+    fn stored_prefixes(&self, prompt: &[u32]) -> Vec<(usize, NemoChonkPrefixSource)> {
+        NemoChonkMultiLaneEngine::stored_prefixes(self, prompt)
+    }
+
+    fn restore_lane(
+        &mut self,
+        lane: usize,
+        source: NemoChonkPrefixSource,
+    ) -> Result<usize, String> {
+        NemoChonkMultiLaneEngine::restore_lane(self, lane, source)
+    }
+
+    fn persist_lane(&mut self, lane: usize, boundary: bool) -> Result<bool, String> {
+        NemoChonkMultiLaneEngine::persist_lane(self, lane, boundary)
     }
 
     fn prefill_lane_chunk(
@@ -2101,10 +2121,12 @@ pub fn serve_nemochonk_multilane(
     if max_seq_len == 0 {
         return Err("--max-seq-len must be > 0".into());
     }
+    let mut engine_options = opts.engine_options(max_seq_len);
+    engine_options.prefix_store = open_store(opts.ssd_cache.as_ref())?;
     let mut engine = NemoChonkMultiLaneEngine::load(
         dir,
         NemoChonkMultiLaneOptions {
-            engine: opts.engine_options(max_seq_len),
+            engine: engine_options,
             num_lanes: batch_lanes,
         },
     )?;
