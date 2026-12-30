@@ -5,13 +5,15 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bare_cuda::vmm::VmmSlabStats;
 use bare_model::model_engine::BareModelEngine;
 use bare_model::nemochonk_batch::{NemoChonkMultiLaneEngine, NemoChonkMultiLaneOptions};
 use bare_model::nemochonk_batch_sched::LaneSpecStep;
+use bare_model::nemochonk_cache::NemoChonkPrefixSource;
+use bare_model::exec_mode::{ExecMode, NEMOCHONK_FAST_OPS};
 use bare_model::nemochonk_cuda::NemoChonkCudaOptions;
 use bare_model::prefix_cache::ssd_cache::{
     format::{CkptId, FormatError, GuaranteeTier},
@@ -183,9 +185,33 @@ fn format_mtp_stats(stats: NemoChonkMtpStats) -> String {
     )
 }
 
-/// Precision and drafters the engine was loaded with.
+/// Operations that run a reordered kernel in `mode`.
+fn reordered_ops(mode: ExecMode) -> &'static [&'static str] {
+    match mode {
+        ExecMode::Exact => &[],
+        ExecMode::Fast => NEMOCHONK_FAST_OPS,
+    }
+}
+
+/// `dense=` value of the execution label.
+fn dense_label(fp8_trunk: bool, fp8_gdp: bool) -> &'static str {
+    match (fp8_trunk, fp8_gdp) {
+        (false, false) => "bf16",
+        (true, false) => "fp8-trunk",
+        (false, true) => "fp8-gdp",
+        (true, true) => "fp8-trunk+fp8-gdp",
+    }
+}
+
+/// The `X-Bare-Execution` value.
+fn execution_label(mode: ExecMode, fp8_trunk: bool, fp8_gdp: bool) -> String {
+    mode.execution_label_with_ops(dense_label(fp8_trunk, fp8_gdp), reordered_ops(mode))
+}
+
+/// Execution mode, precision and drafters the engine was loaded with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ActiveModes {
+    exec_mode: ExecMode,
     fp8_trunk: bool,
     fp8_gdp: bool,
     codrafter: bool,
@@ -225,6 +251,20 @@ impl ActiveModes {
             (false, true) => "MXFP4+BF16+FP8-GDP",
             (true, true) => "MXFP4+FP8+FP8-GDP",
         }
+    }
+
+    fn execution_label(self) -> String {
+        execution_label(self.exec_mode, self.fp8_trunk, self.fp8_gdp)
+    }
+
+    /// `execution` object of the `bare bench` JSON.
+    fn execution_json(self) -> Value {
+        serde_json::json!({
+            "mode": self.exec_mode.as_str(),
+            "dense": dense_label(self.fp8_trunk, self.fp8_gdp),
+            "reordered_ops": reordered_ops(self.exec_mode),
+            "label": self.execution_label(),
+        })
     }
 
     /// The fields that `bare bench` JSON and the stderr summary share.
@@ -324,9 +364,10 @@ impl NemoChonkFlags {
     }
 }
 
-/// Precision and drafters to load, resolved from the flags and the environment.
+/// Execution mode, precision and drafters to load, resolved from the flags and the environment.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NemoChonkModes {
+    pub exec_mode: ExecMode,
     pub fp8_trunk: bool,
     pub fp8_gdp: bool,
     pub use_mtp: bool,
@@ -337,7 +378,7 @@ pub struct NemoChonkModes {
 }
 
 impl NemoChonkModes {
-    /// `draft_steps` is `None` for `auto`. `env` reads the environment.
+    /// The mode stays EXACT; the caller sets it. `draft_steps` is `None` for `auto`. `env` reads the environment.
     pub(crate) fn resolve(
         flags: &NemoChonkFlags,
         choice: &crate::DrafterChoice,
@@ -388,6 +429,7 @@ impl NemoChonkModes {
             (None, _) => None,
         };
         Ok(Self {
+            exec_mode: ExecMode::default(),
             fp8_trunk,
             fp8_gdp: flags.fp8_gdp,
             use_mtp,
@@ -397,14 +439,9 @@ impl NemoChonkModes {
         })
     }
 
-    /// `dense=` value of the execution label.
-    pub fn dense_label(&self) -> &'static str {
-        match (self.fp8_trunk, self.fp8_gdp) {
-            (false, false) => "bf16",
-            (true, false) => "fp8-trunk",
-            (false, true) => "fp8-gdp",
-            (true, true) => "fp8-trunk+fp8-gdp",
-        }
+    /// The `X-Bare-Execution` value.
+    pub fn execution_label(&self) -> String {
+        execution_label(self.exec_mode, self.fp8_trunk, self.fp8_gdp)
     }
 }
 
@@ -424,6 +461,7 @@ pub struct NemoChonkCliOptions {
     pub max_mem_gb: Option<f64>,
     pub use_vmm_kv: bool,
     pub vmm_shrink: bool,
+    pub exec_mode: ExecMode,
     pub fp8_trunk: bool,
     pub fp8_gdp: bool,
     pub use_mtp: bool,
@@ -448,6 +486,7 @@ impl Default for NemoChonkCliOptions {
             max_mem_gb: None,
             use_vmm_kv: true,
             vmm_shrink: false,
+            exec_mode: ExecMode::default(),
             fp8_trunk: false,
             fp8_gdp: false,
             use_mtp: true,
@@ -481,6 +520,7 @@ impl NemoChonkCliOptions {
     }
 
     pub fn set_modes(&mut self, modes: NemoChonkModes) {
+        self.exec_mode = modes.exec_mode;
         self.fp8_trunk = modes.fp8_trunk;
         self.fp8_gdp = modes.fp8_gdp;
         self.use_mtp = modes.use_mtp;
@@ -499,6 +539,7 @@ impl NemoChonkCliOptions {
                 max_mem_gb: self.max_mem_gb,
                 fp8_trunk: self.fp8_trunk,
                 fp8_gdp: self.fp8_gdp,
+                fast_indexer: self.exec_mode == ExecMode::Fast,
                 ..NemoChonkCudaOptions::default()
             },
             load_mtp: self.use_mtp,
@@ -532,6 +573,15 @@ struct Loaded {
 
 impl Loaded {
     fn load(dir: &Path, opts: &NemoChonkCliOptions) -> Result<Self, String> {
+        Self::load_with_store(dir, opts, None)
+    }
+
+    /// [`Self::load`] with an SSD store behind the prefix cache.
+    fn load_with_store(
+        dir: &Path,
+        opts: &NemoChonkCliOptions,
+        store: Option<V2Store>,
+    ) -> Result<Self, String> {
         let t0 = Instant::now();
         let cfg = NemoChonkConfig::from_dir(dir)?;
         let tokenizer = TekkenTokenizer::from_dir(dir)?;
@@ -542,7 +592,9 @@ impl Loaded {
         if max_seq_len == 0 {
             return Err("--max-seq-len must be > 0".into());
         }
-        let mut engine = NemoChonkEngine::load(dir, opts.engine_options(max_seq_len))?;
+        let mut engine_options = opts.engine_options(max_seq_len);
+        engine_options.prefix_store = store;
+        let mut engine = NemoChonkEngine::load(dir, engine_options)?;
         attach_shortlist(&mut engine, dir, opts)?;
         Ok(Self {
             engine,
@@ -554,6 +606,11 @@ impl Loaded {
 
     fn modes(&self) -> ActiveModes {
         ActiveModes {
+            exec_mode: if self.engine.fast_indexer() {
+                ExecMode::Fast
+            } else {
+                ExecMode::Exact
+            },
             fp8_trunk: self.engine.fp8_trunk(),
             fp8_gdp: self.engine.fp8_gdp(),
             codrafter: self.opts.codrafter,
@@ -564,13 +621,6 @@ impl Loaded {
 
     fn reset(&mut self) -> Result<(), String> {
         self.engine.reset_caches()
-    }
-
-    fn store_prefix(&mut self) -> Result<(), String> {
-        if l1_bytes(self.opts.prefix_slots) == 0 || self.engine.resident_tokens().is_empty() {
-            return Ok(());
-        }
-        self.engine.store_prefix()
     }
 }
 
@@ -1094,7 +1144,6 @@ fn generate(
     } else {
         generate_plain(loaded, prompt, max_new, sampling, schema, allow_thinking, on_token)?
     };
-    loaded.store_prefix()?;
     Ok(GenResult {
         spec: SpecStats::read(&loaded.engine).since(before),
         ..result
@@ -1347,6 +1396,7 @@ pub fn run_nemochonk(dir: &Path, opts: &NemoChonkCliOptions, req: &RunRequest<'_
     );
     println!("TTFT       : {:.1} ms", result.ttft_ms);
     println!("Total toks : {}", prompt.len() + result.token_ids.len());
+    println!("Execution  : {}", loaded.modes().execution_label());
     if loaded.engine.has_mtp() {
         println!("MTP        : {}", format_mtp_stats(result.spec.mtp));
     }
@@ -1455,13 +1505,15 @@ pub fn bench_nemochonk(
         "vmm_peak_committed_bytes": stats.peak_committed_bytes,
         "warmup": opts.warmup,
         "iters": iters,
+        "execution": modes.execution_json(),
     });
     if let Value::Object(fields) = &mut json {
         fields.extend(modes.stats_json(spec));
     }
     eprintln!("{}", modes.summary(spec));
     let mut prefix = format!(
-        "Prefill tok/s: {prefill_tok_s:.2}\nDecode tok/s: {decode_tok_s:.2}\n"
+        "Execution: {}\nPrefill tok/s: {prefill_tok_s:.2}\nDecode tok/s: {decode_tok_s:.2}\n",
+        modes.execution_label()
     );
     if loaded.engine.has_mtp() {
         prefix.push_str(&format!("MTP mean accepted: {mtp_mean:.2}\n"));
@@ -1493,7 +1545,7 @@ pub fn bench_nemochonk(
     provenance.linear_drafter = modes.drafter_label();
     let report = crate::bench_cli::LocalReport {
         model_id: crate::bench_cli::path_label(dir),
-        mode_summary: crate::bench_cli::join_mode("local", &[], opts.warmup, iters),
+        mode_summary: crate::bench_cli::join_mode("local", &[modes.exec_mode.as_str()], opts.warmup, iters),
         iterations: samples,
         cold_load_ms: loaded.load_ms,
         output_hash: Some(hash),
@@ -1586,47 +1638,64 @@ fn checkpoint_summary(
     })
 }
 
-struct Checkpoints {
-    store: Mutex<V2Store>,
-    dir: PathBuf,
-}
-
-impl Checkpoints {
-    fn open(cfg: &SsdCacheConfig) -> Result<Self, String> {
-        let store = V2Store::open_with_config(V2StoreConfig {
+/// Opens the store of `--ssd-cache-dir`, if one was asked for.
+fn open_store(cfg: Option<&SsdCacheConfig>) -> Result<Option<V2Store>, String> {
+    let open = |cfg: &SsdCacheConfig| {
+        V2Store::open_with_config(V2StoreConfig {
             dir: cfg.dir.clone(),
             max_bytes: cfg.max_bytes,
             ..Default::default()
         })
-        .map_err(|e| e.to_string())?;
-        Ok(Self {
-            store: Mutex::new(store),
-            dir: cfg.dir.clone(),
-        })
-    }
+        .map_err(|e| format!("{}: {e}", cfg.dir.display()))
+    };
+    cfg.map(open).transpose()
 }
 
 /// HTTP / direct-chat backend for one NemoChonk sequence.
 pub struct NemoChonkBackend {
     loaded: Loaded,
     model_id: String,
-    v2: Option<Checkpoints>,
-    pending_checkpoint: bool,
+    /// Directory of the store behind the engine's prefix cache.
+    store_dir: Option<PathBuf>,
+    /// Set after a turn that is not saved yet: whether it had reasoning.
+    unsaved_turn: Option<bool>,
 }
 
 impl NemoChonkBackend {
     pub fn load(dir: &Path, model_id: String, opts: &NemoChonkCliOptions) -> Result<Self, String> {
-        let loaded = Loaded::load(dir, opts)?;
-        let v2 = match &opts.ssd_cache {
-            Some(ssd) => Some(Checkpoints::open(ssd)?),
-            None => None,
-        };
+        // First, since it fails at once if another process has the store.
+        let store = open_store(opts.ssd_cache.as_ref())?;
         Ok(Self {
-            loaded,
+            loaded: Loaded::load_with_store(dir, opts, store)?,
             model_id,
-            v2,
-            pending_checkpoint: false,
+            store_dir: opts.ssd_cache.as_ref().map(|ssd| ssd.dir.clone()),
+            unsaved_turn: None,
         })
+    }
+
+    /// The checkpoint store and its directory.
+    fn store(&self) -> Result<(&V2Store, &Path), CheckpointError> {
+        let store = self.loaded.engine.prefix_cache().and_then(|c| c.l2());
+        let dir = self.store_dir.as_deref();
+        store.zip(dir).ok_or(CheckpointError::Unsupported)
+    }
+
+    /// Runs `f` with the engine, the checkpoint store, and its directory.
+    fn with_store<T>(
+        &mut self,
+        f: impl FnOnce(&mut NemoChonkEngine, &mut V2Store, &Path) -> Result<T, CheckpointError>,
+    ) -> Result<T, CheckpointError> {
+        let dir = self.store_dir.as_deref();
+        let dir = dir.ok_or(CheckpointError::Unsupported)?;
+        let engine = &mut self.loaded.engine;
+        engine
+            .with_prefix_store(|engine, store| f(engine, store, dir))
+            .unwrap_or(Err(CheckpointError::Unsupported))
+    }
+
+    fn ssd_restores(&self) -> u64 {
+        let cache = self.loaded.engine.prefix_cache();
+        cache.map_or(0, |cache| cache.stats().l2_restores)
     }
 
     pub fn capacity(&self) -> usize {
@@ -1659,8 +1728,13 @@ impl NemoChonkBackend {
                 self.loaded.engine.max_seq_len()
             ));
         }
+        // For callers that do not call `after_turn`.
+        let ssd_spilled = self.after_turn();
+        let restores = self.ssd_restores();
         let reuse = self.loaded.engine.prepare_prompt(&prompt)?;
         let mut stats = GenerateStats {
+            ssd_spilled,
+            ssd_restored: reuse > 0 && self.ssd_restores() > restores,
             prompt_tokens: prompt.len(),
             cached_tokens: reuse,
             finish_reason: "length".into(),
@@ -1743,7 +1817,7 @@ impl NemoChonkBackend {
         } else if result.token_ids.len() < params.max_tokens {
             stats.finish_reason = "stop".into();
         }
-        self.pending_checkpoint = true;
+        self.unsaved_turn = Some(reasoning_tokens > 0);
         Ok(stats)
     }
 }
@@ -1779,29 +1853,17 @@ impl InferenceBackend for NemoChonkBackend {
     }
 
     fn after_turn(&mut self) -> bool {
-        if !std::mem::take(&mut self.pending_checkpoint) {
-            return false;
-        }
-        let _ = self.loaded.store_prefix();
-        let Some(v2) = self.v2.as_mut() else {
+        let Some(reasoning) = self.unsaved_turn.take() else {
             return false;
         };
-        if self.loaded.engine.resident_tokens().is_empty() {
-            return false;
-        }
-        let Ok(mut store) = v2.store.lock() else {
-            return false;
-        };
+        // The next prompt may leave the reasoning out, and then continues the last one only.
         self.loaded
             .engine
-            .save_v2_checkpoint(
-                &mut store,
-                None,
-                None,
-                None,
-                GuaranteeTier::BitwiseContinuation,
-            )
-            .is_ok()
+            .persist_prefix(reasoning)
+            .unwrap_or_else(|e| {
+                eprintln!("NemoChonk: cannot save the turn: {e}");
+                false
+            })
     }
 
     fn multimodal_rejection(&self) -> Option<&'static str> {
@@ -1854,27 +1916,22 @@ impl InferenceBackend for NemoChonkBackend {
         &mut self,
         req: &SaveCheckpointRequest,
     ) -> Result<SaveCheckpointResponse, CheckpointError> {
-        let Some(v2) = self.v2.as_mut() else {
-            return Err(CheckpointError::Unsupported);
-        };
+        self.store()?;
         if let Some(tag) = &req.tag {
             validate_checkpoint_tag(tag)?;
         }
         if self.loaded.engine.resident_tokens().is_empty() {
             return Err(CheckpointError::NotFound("no committed conversation".into()));
         }
-        let mut store = v2
-            .store
-            .lock()
-            .map_err(|_| CheckpointError::Busy("checkpoint store unavailable".into()))?;
-        let report = self
-            .loaded
-            .engine
-            .save_v2_checkpoint(&mut store, None, req.tag.as_deref(), None, model_tier(req.tier))
-            .map_err(CheckpointError::Io)?;
-        Ok(SaveCheckpointResponse {
-            checkpoint: checkpoint_summary(&store, &v2.dir, report.ckpt_id, req.tag.clone())?,
-            written_bytes: report.bytes_written,
+        self.with_store(|engine, store, dir| {
+            let tag = req.tag.as_deref();
+            let report = engine
+                .save_v2_checkpoint(store, None, tag, None, model_tier(req.tier))
+                .map_err(CheckpointError::Io)?;
+            Ok(SaveCheckpointResponse {
+                checkpoint: checkpoint_summary(store, dir, report.ckpt_id, req.tag.clone())?,
+                written_bytes: report.bytes_written,
+            })
         })
     }
 
@@ -1882,19 +1939,13 @@ impl InferenceBackend for NemoChonkBackend {
         &mut self,
         req: &RestoreCheckpointRequest,
     ) -> Result<RestoreCheckpointResponse, CheckpointError> {
-        let Some(v2) = self.v2.as_mut() else {
-            return Err(CheckpointError::Unsupported);
-        };
+        self.store()?;
         let sel = selector(&req.selector)?;
-        let store = v2
-            .store
-            .lock()
-            .map_err(|_| CheckpointError::Busy("checkpoint store unavailable".into()))?;
-        let report = self
-            .loaded
-            .engine
-            .restore_v2_checkpoint(&store, sel, model_tier(req.min_tier))
-            .map_err(CheckpointError::Io)?;
+        let report = self.with_store(|engine, store, _| {
+            engine
+                .restore_v2_checkpoint(store, sel, model_tier(req.min_tier))
+                .map_err(CheckpointError::Io)
+        })?;
         Ok(RestoreCheckpointResponse {
             id: report.ckpt_id.0,
             tier: wire_tier(report.achieved_tier),
@@ -1904,15 +1955,9 @@ impl InferenceBackend for NemoChonkBackend {
     }
 
     fn list_checkpoints(&self) -> Result<Vec<CheckpointSummaryDto>, CheckpointError> {
-        let Some(v2) = self.v2.as_ref() else {
-            return Err(CheckpointError::Unsupported);
-        };
-        let store = v2
-            .store
-            .lock()
-            .map_err(|_| CheckpointError::Busy("checkpoint store unavailable".into()))?;
+        let (store, dir) = self.store()?;
         let pins = store.list_checkpoints().map_err(checkpoint_error)?;
-        let status = inspect_v2_store(&v2.dir).map_err(CheckpointError::Io)?;
+        let status = inspect_v2_store(dir).map_err(CheckpointError::Io)?;
         pins.into_iter()
             .map(|pin| {
                 let tag = status
@@ -1921,7 +1966,7 @@ impl InferenceBackend for NemoChonkBackend {
                     .find(|c| c.ckpt_id == pin.ckpt_id)
                     .and_then(|c| c.tags.first())
                     .cloned();
-                checkpoint_summary(&store, &v2.dir, CkptId(pin.ckpt_id), tag)
+                checkpoint_summary(store, dir, CkptId(pin.ckpt_id), tag)
             })
             .collect()
     }
@@ -1930,15 +1975,9 @@ impl InferenceBackend for NemoChonkBackend {
         &self,
         sel: &CheckpointSelectorDto,
     ) -> Result<VerifyCheckpointResponse, CheckpointError> {
-        let Some(v2) = self.v2.as_ref() else {
-            return Err(CheckpointError::Unsupported);
-        };
-        let store = v2
-            .store
-            .lock()
-            .map_err(|_| CheckpointError::Busy("checkpoint store unavailable".into()))?;
+        let (store, dir) = self.store()?;
         let report = store.verify(selector(sel)?).map_err(checkpoint_error)?;
-        let summary = checkpoint_summary(&store, &v2.dir, report.ckpt_id, None)?;
+        let summary = checkpoint_summary(store, dir, report.ckpt_id, None)?;
         Ok(VerifyCheckpointResponse {
             id: summary.id,
             valid: report.mutable_state_ok,
@@ -1949,21 +1988,18 @@ impl InferenceBackend for NemoChonkBackend {
     }
 
     fn unpin_checkpoint(&mut self, sel: &CheckpointSelectorDto) -> Result<(), CheckpointError> {
-        let Some(v2) = self.v2.as_mut() else {
-            return Err(CheckpointError::Unsupported);
-        };
-        let mut store = v2
-            .store
-            .lock()
-            .map_err(|_| CheckpointError::Busy("checkpoint store unavailable".into()))?;
-        let id = match selector(sel)? {
-            bare_model::prefix_cache::ssd_cache::v2_store::V2Selector::Id(id) => id,
-            bare_model::prefix_cache::ssd_cache::v2_store::V2Selector::Tag(tag) => store
-                .resolve_tag(tag)
-                .map_err(checkpoint_error)?
-                .ok_or_else(|| CheckpointError::NotFound(tag.into()))?,
-        };
-        store.unpin_checkpoint(id).map_err(checkpoint_error)
+        self.store()?;
+        let sel = selector(sel)?;
+        self.with_store(|_, store, _| {
+            let id = match sel {
+                bare_model::prefix_cache::ssd_cache::v2_store::V2Selector::Id(id) => id,
+                bare_model::prefix_cache::ssd_cache::v2_store::V2Selector::Tag(tag) => store
+                    .resolve_tag(tag)
+                    .map_err(checkpoint_error)?
+                    .ok_or_else(|| CheckpointError::NotFound(tag.into()))?,
+            };
+            store.unpin_checkpoint(id).map_err(checkpoint_error)
+        })
     }
 }
 
@@ -2026,6 +2062,38 @@ impl multilane::NemoChonkLaneRuntime for NemoChonkMultiLaneEngine {
 
     fn lane_resident_tokens(&self, lane: usize) -> &[u32] {
         NemoChonkMultiLaneEngine::lane_resident_tokens(self, lane)
+    }
+
+    fn capture_lane_prompt_boundary(&mut self, lane: usize) -> Result<(), String> {
+        NemoChonkMultiLaneEngine::capture_lane_prompt_boundary(self, lane)
+    }
+
+    fn lane_prompt_boundary_tokens(&self, lane: usize) -> Option<&[u32]> {
+        NemoChonkMultiLaneEngine::lane_prompt_boundary_tokens(self, lane)
+    }
+
+    fn rewind_lane_to_prompt_boundary(
+        &mut self,
+        lane: usize,
+        prompt: &[u32],
+    ) -> Result<Option<usize>, String> {
+        NemoChonkMultiLaneEngine::rewind_lane_to_prompt_boundary(self, lane, prompt)
+    }
+
+    fn stored_prefixes(&self, prompt: &[u32]) -> Vec<(usize, NemoChonkPrefixSource)> {
+        NemoChonkMultiLaneEngine::stored_prefixes(self, prompt)
+    }
+
+    fn restore_lane(
+        &mut self,
+        lane: usize,
+        source: NemoChonkPrefixSource,
+    ) -> Result<usize, String> {
+        NemoChonkMultiLaneEngine::restore_lane(self, lane, source)
+    }
+
+    fn persist_lane(&mut self, lane: usize, boundary: bool) -> Result<bool, String> {
+        NemoChonkMultiLaneEngine::persist_lane(self, lane, boundary)
     }
 
     fn prefill_lane_chunk(
@@ -2101,10 +2169,12 @@ pub fn serve_nemochonk_multilane(
     if max_seq_len == 0 {
         return Err("--max-seq-len must be > 0".into());
     }
+    let mut engine_options = opts.engine_options(max_seq_len);
+    engine_options.prefix_store = open_store(opts.ssd_cache.as_ref())?;
     let mut engine = NemoChonkMultiLaneEngine::load(
         dir,
         NemoChonkMultiLaneOptions {
-            engine: opts.engine_options(max_seq_len),
+            engine: engine_options,
             num_lanes: batch_lanes,
         },
     )?;
@@ -2546,7 +2616,7 @@ mod tests {
     #[test]
     fn modes_reach_the_engine_and_default_to_exact() {
         let engine = NemoChonkCliOptions::default().engine_options(64);
-        assert!(!engine.cuda.fp8_trunk && !engine.cuda.fp8_gdp);
+        assert!(!engine.cuda.fp8_trunk && !engine.cuda.fp8_gdp && !engine.cuda.fast_indexer);
         assert!(engine.codrafter.is_none() && engine.dflash2_dir.is_none());
         assert!(engine.dflash2_active_block_size.is_none() && engine.load_mtp);
 
@@ -2594,6 +2664,7 @@ mod tests {
         assert_eq!(
             modes,
             NemoChonkModes {
+                exec_mode: ExecMode::Exact,
                 fp8_trunk: true,
                 fp8_gdp: true,
                 use_mtp: false,
@@ -2618,6 +2689,12 @@ mod tests {
             assert_eq!(modes.dflash2_dir.is_some(), flags.contains(&d2), "{flags:?}");
         }
 
+        // `chat_cli` gets the mode as well.
+        let list = args(&[dir, "--mode", "fast"]);
+        let (rest, modes) = crate::nemochonk_chat(&list).unwrap().unwrap();
+        assert_eq!(rest, args(&[dir, "--mode", "fast", "--drafter", "mtp"]));
+        assert_eq!(modes.exec_mode, ExecMode::Fast);
+
         assert!(crate::nemochonk_chat(&args(&["--no-stats"])).unwrap().is_none());
         assert!(crate::nemochonk_chat(&args(&["--url", "http://h", dir])).unwrap().is_none());
         let error = crate::nemochonk_chat(&args(&["other", "--fp8-gdp"])).unwrap_err();
@@ -2634,6 +2711,64 @@ mod tests {
         assert!(crate::check_codrafter(true, ModelKind::Qwen4Moe).is_err());
         assert!(crate::check_model_flags(ModelKind::NemoChonk, 15, None).is_ok());
         assert!(crate::check_model_flags(ModelKind::Qwen4Moe, 15, None).is_err());
+    }
+
+    /// `run`, `bench`, `serve` and `chat` all build their options from these modes.
+    #[test]
+    fn nemochonk_mode_flag_reaches_the_engine_and_the_label() {
+        use crate::DrafterChoice::Auto;
+        let flags = NemoChonkFlags { fp8_gdp: true, ..Default::default() };
+        for (list, fast, label) in [
+            (&[][..], false, "mode=exact; dense=fp8-trunk+fp8-gdp; reordered-ops=none"),
+            (&["--mode", "exact"], false, "mode=exact; dense=fp8-trunk+fp8-gdp; reordered-ops=none"),
+            (&["--mode", "fast"], true, "mode=fast; dense=fp8-trunk+fp8-gdp; reordered-ops=dsa-indexer-tc"),
+        ] {
+            // As `serve` and `chat` parse them.
+            let list = args(&[&["--fp8-trunk", "--fp8-gdp"], list].concat());
+            let mut engine = crate::EngineOptions::default();
+            let mut i = 0;
+            while i < list.len() {
+                assert!(engine.parse_flag(&list, &mut i).unwrap(), "{list:?}");
+                i += 1;
+            }
+            let modes = engine.nemochonk_modes().unwrap();
+            // As `run` and `bench` do.
+            let direct = crate::nemochonk_modes(
+                engine.exec_mode, &flags, &Auto, false, true, false, crate::DRAFT_STEPS_AUTO,
+            );
+            assert_eq!(direct.unwrap(), modes);
+            assert_eq!(modes.execution_label(), label);
+            let mut opts = NemoChonkCliOptions::default();
+            opts.set_modes(modes);
+            assert_eq!(opts.engine_options(64).cuda.fast_indexer, fast, "{list:?}");
+        }
+        assert_eq!(
+            NemoChonkModes::default().execution_label(),
+            "mode=exact; dense=bf16; reordered-ops=none"
+        );
+        let active = |exec_mode| ActiveModes {
+            exec_mode,
+            fp8_trunk: false,
+            fp8_gdp: false,
+            codrafter: false,
+            mtp: true,
+            dflash2: false,
+        };
+        let exact = active(ExecMode::Exact);
+        assert_eq!(
+            exact.execution_json(),
+            serde_json::json!({
+                "mode": "exact", "dense": "bf16", "reordered_ops": [],
+                "label": "mode=exact; dense=bf16; reordered-ops=none",
+            })
+        );
+        assert_eq!(
+            active(ExecMode::Fast).execution_json(),
+            serde_json::json!({
+                "mode": "fast", "dense": "bf16", "reordered_ops": ["dsa-indexer-tc"],
+                "label": "mode=fast; dense=bf16; reordered-ops=dsa-indexer-tc",
+            })
+        );
     }
 
     #[test]
@@ -2656,6 +2791,7 @@ mod tests {
         assert_eq!(one.plus(one).since(one), one);
         assert_eq!(one.total(), rounds(25, 12, 5));
         let modes = ActiveModes {
+            exec_mode: ExecMode::Exact,
             fp8_trunk: true,
             fp8_gdp: false,
             codrafter: true,

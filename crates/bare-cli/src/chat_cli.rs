@@ -306,6 +306,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                     .mem_cfg
                     .max_mem_bytes
                     .map(|bytes| bytes as f64 / (1u64 << 30) as f64);
+                opts.exec_mode = engine.exec_mode;
                 opts.fp8_trunk = engine.fp8_trunk;
                 opts.use_mtp = use_mtp;
                 opts.prefix_slots = engine.muse.prefix_slots;

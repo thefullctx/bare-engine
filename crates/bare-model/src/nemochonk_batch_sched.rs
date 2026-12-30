@@ -189,6 +189,7 @@ pub struct NemoChonkBatchScheduler {
     lanes: Vec<Lane>,
     consecutive_decode_steps: usize,
     next_prefill_cursor: usize,
+    solo_prefill_chunk_tokens: usize,
 }
 
 impl NemoChonkBatchScheduler {
@@ -204,10 +205,34 @@ impl NemoChonkBatchScheduler {
         }
         Ok(Self {
             lanes: vec![Lane::empty(); policy.max_lanes],
+            solo_prefill_chunk_tokens: policy.prefill_chunk_tokens,
             policy,
             consecutive_decode_steps: 0,
             next_prefill_cursor: 0,
         })
+    }
+
+    /// Raise the prefill chunk size used when a single lane is prefilling alone.
+    ///
+    /// `tokens` must be `> 0` and `>= policy.prefill_chunk_tokens`. Existing
+    /// schedulers keep `solo_prefill_chunk_tokens == policy.prefill_chunk_tokens`
+    /// until this builder is applied.
+    pub fn with_solo_prefill_chunk(mut self, tokens: usize) -> Result<Self, String> {
+        if tokens == 0 {
+            return Err("solo_prefill_chunk_tokens must be > 0".into());
+        }
+        if tokens < self.policy.prefill_chunk_tokens {
+            return Err(format!(
+                "solo_prefill_chunk_tokens {tokens} must be >= prefill_chunk_tokens {}",
+                self.policy.prefill_chunk_tokens
+            ));
+        }
+        self.solo_prefill_chunk_tokens = tokens;
+        Ok(self)
+    }
+
+    pub fn solo_prefill_chunk_tokens(&self) -> usize {
+        self.solo_prefill_chunk_tokens
     }
 
     pub fn submit(
@@ -289,9 +314,10 @@ impl NemoChonkBatchScheduler {
                 || self.consecutive_decode_steps >= self.policy.decode_priority_steps);
         if admit_prefill {
             let lane = self.pick_prefill_lane(&prefilling);
+            let solo = decoding.is_empty() && prefilling.len() == 1;
             self.consecutive_decode_steps = 0;
             self.next_prefill_cursor = lane.0.saturating_add(1);
-            return self.prefill_chunk_for(lane);
+            return self.prefill_chunk_for(lane, solo);
         }
 
         self.consecutive_decode_steps = self.consecutive_decode_steps.saturating_add(1);
@@ -307,7 +333,10 @@ impl NemoChonkBatchScheduler {
         lane: LaneId,
         tokens_done: usize,
     ) -> Result<(), String> {
-        let chunk = self.policy.prefill_chunk_tokens;
+        let chunk = self
+            .policy
+            .prefill_chunk_tokens
+            .max(self.solo_prefill_chunk_tokens);
         let slot = self.lane_mut(lane)?;
         match slot.state {
             LaneState::Prefilling { done, total } => {
@@ -442,11 +471,16 @@ impl NemoChonkBatchScheduler {
             .unwrap_or(prefilling[0])
     }
 
-    fn prefill_chunk_for(&self, lane: LaneId) -> BatchStep {
+    fn prefill_chunk_for(&self, lane: LaneId, solo: bool) -> BatchStep {
         match self.lanes[lane.0].state {
             LaneState::Prefilling { done, total } => {
                 let remaining = total.saturating_sub(done);
-                let len = remaining.min(self.policy.prefill_chunk_tokens);
+                let chunk = if solo {
+                    self.solo_prefill_chunk_tokens
+                } else {
+                    self.policy.prefill_chunk_tokens
+                };
+                let len = remaining.min(chunk);
                 BatchStep::PrefillChunk {
                     lane,
                     start: done,

@@ -22,6 +22,9 @@
 //! committed round extends it with the target's features. A restore cannot, because snapshots and
 //! checkpoints do not hold them; DFlash-2 then rests, and the MTP drafter or plain decoding takes
 //! over, until its window has filled again or the state is reset.
+//!
+//! The recurrent state at the end of the last prompt stays on the host. A prompt that extends the
+//! last one but not the answer, as when the client strips the reasoning, continues from there.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -41,7 +44,10 @@ use crate::model_engine::{
     generate_stream_after, BareModelEngine, SpecTargetEngine, SpecTargetHead, TapSink,
 };
 use crate::nemochonk_batch_sched::LaneSpecStep;
-use crate::nemochonk_cache::{checkpoint_fingerprint, NemoChonkPrefixCache, NemoChonkSnapshot};
+use crate::nemochonk_cache::{
+    checkpoint_fingerprint, longest_first, NemoChonkPrefixCache, NemoChonkPrefixSource,
+    NemoChonkPromptBoundary, NemoChonkSnapshot, PromptBoundaryDevice,
+};
 use crate::nemochonk_codrafter::{
     NemoChonkCoDrafter, NemoChonkCoDrafterConfig, NemoChonkCoDrafterStats,
 };
@@ -53,9 +59,11 @@ use crate::nemochonk_kv::{NemoChonkGdpSnapshot, NemoChonkKvLayout, NEMOCHONK_PAG
 use crate::nemochonk_mtp::{
     accepted_drafts, verify_row, DraftHeadRef, NemoChonkMtpDrafter, Q4DraftHead, MAX_DRAFT_DEPTH,
 };
-use crate::nemochonk_v2::{NemoChonkCompatIdentity, NemoChonkHybridAdapter, NemoChonkStateDevice};
+use crate::nemochonk_v2::{
+    nemochonk_compat_spec, NemoChonkCompatIdentity, NemoChonkHybridAdapter, NemoChonkStateDevice,
+};
 use crate::prefix_cache::ssd_cache::format::{CkptId, ExecModeWire, GuaranteeTier, SamplerWire};
-use crate::prefix_cache::ssd_cache::page_state::PageMetaTable;
+use crate::prefix_cache::ssd_cache::page_state::{PageBackingState, PageMetaTable};
 use crate::prefix_cache::ssd_cache::sampler_bridge::runtime_build_sha256;
 use crate::prefix_cache::ssd_cache::v2_store::{
     V2RestoreReport, V2SaveReport, V2Selector, V2Store,
@@ -516,6 +524,8 @@ pub(crate) struct EngineLane {
     target: CudaLane,
     codrafter: Option<NemoChonkCoDrafter>,
     prefix: Vec<u32>,
+    boundary: Option<NemoChonkPromptBoundary>,
+    pages: PageMetaTable,
     broken: bool,
 }
 
@@ -530,6 +540,10 @@ impl EngineLane {
 
     pub(crate) fn resident_tokens(&self) -> &[u32] {
         &self.prefix
+    }
+
+    pub(crate) fn prompt_boundary_tokens(&self) -> Option<&[u32]> {
+        self.boundary.as_ref().map(|b| &b.tokens[..])
     }
 
     pub(crate) fn vmm_stats(&self) -> VmmSlabStats {
@@ -598,6 +612,11 @@ pub struct NemoChonkEngine {
     pages: PageMetaTable,
     /// Consumed input tokens.
     prefix: Vec<u32>,
+    /// The end of the last prompt, which `prefix` starts with.
+    boundary: Option<NemoChonkPromptBoundary>,
+    /// Whether the last restore brought cache rows of the MTP drafter. A lane saved without the
+    /// drafter has zeros in their place.
+    restored_mtp_rows: bool,
     round: Option<Round>,
     /// Logits after the round's last consumed token, once someone asked for them.
     round_logits: OnceLock<Vec<f32>>,
@@ -633,6 +652,7 @@ impl NemoChonkEngine {
         lanes: usize,
     ) -> Result<(Self, Vec<EngineLane>, DeviceBuffer), String> {
         let codrafter = opts.codrafter.filter(|c| c.enabled);
+        let max_seq_len = opts.cuda.max_seq_len;
         let (engine, extra) = Self::load_with(tokenizer, model_dir, opts, |cuda| {
             NemoChonkCudaEngine::load_lanes(model_dir, cuda, lanes)
         })?;
@@ -641,6 +661,8 @@ impl NemoChonkEngine {
             target,
             codrafter: codrafter.map(NemoChonkCoDrafter::new),
             prefix: Vec::new(),
+            boundary: None,
+            pages: page_table(max_seq_len),
             broken: false,
         };
         Ok((engine, lanes.into_iter().map(lane).collect(), logits))
@@ -668,6 +690,7 @@ impl NemoChonkEngine {
         let max_seq_len = opts.cuda.max_seq_len;
         let mut cuda = opts.cuda;
         let (fp8_trunk, fp8_gdp, max_mem_gb) = (cuda.fp8_trunk, cuda.fp8_gdp, cuda.max_mem_gb);
+        let fast_indexer = cuda.fast_indexer;
         let dflash2 = opts.dflash2_dir.as_deref();
         let block = match (dflash2, opts.dflash2_active_block_size) {
             (None, None) => 0,
@@ -702,7 +725,8 @@ impl NemoChonkEngine {
         let dflash2 = dflash2
             .map(|dir| DflashDrafter::load(dir, &target, block, max_mem_gb))
             .transpose()?;
-        let fingerprint = checkpoint_fingerprint(&config, fp8_trunk, fp8_gdp, with_mtp);
+        let fingerprint =
+            checkpoint_fingerprint(&config, fp8_trunk, fp8_gdp, fast_indexer, with_mtp);
         let (bytes, store) = (opts.prefix_cache_bytes, opts.prefix_store);
         let cache = (bytes > 0 || store.is_some())
             .then(|| NemoChonkPrefixCache::new(bytes, fingerprint, store))
@@ -726,6 +750,8 @@ impl NemoChonkEngine {
             cache,
             pages: page_table(max_seq_len),
             prefix: Vec::new(),
+            boundary: None,
+            restored_mtp_rows: false,
             round: None,
             round_logits: OnceLock::new(),
             stats: NemoChonkMtpStats::default(),
@@ -736,8 +762,8 @@ impl NemoChonkEngine {
     }
 
     /// Exchanges the current sequence with `lane`. Only for engines that are driven without
-    /// [`BareModelEngine::greedy_step`], whose open round belongs to the current sequence, and
-    /// without checkpoints. The drafters stay: see [`Self::swap_drafters`].
+    /// [`BareModelEngine::greedy_step`], whose open round belongs to the current sequence. The
+    /// drafters stay: see [`Self::swap_drafters`].
     pub(crate) fn swap_lane(&mut self, lane: &mut EngineLane) -> Result<(), String> {
         self.settle()?;
         if !self.broken {
@@ -746,6 +772,8 @@ impl NemoChonkEngine {
         self.target.swap_lane(&mut lane.target);
         std::mem::swap(&mut self.codrafter, &mut lane.codrafter);
         std::mem::swap(&mut self.prefix, &mut lane.prefix);
+        std::mem::swap(&mut self.boundary, &mut lane.boundary);
+        std::mem::swap(&mut self.pages, &mut lane.pages);
         std::mem::swap(&mut self.broken, &mut lane.broken);
         Ok(())
     }
@@ -826,6 +854,11 @@ impl NemoChonkEngine {
 
     pub fn fp8_gdp(&self) -> bool {
         self.target.fp8_gdp()
+    }
+
+    /// Whether prefill scores the DSA indexer on tensor cores (BARE FAST).
+    pub fn fast_indexer(&self) -> bool {
+        self.target.fast_indexer()
     }
 
     /// Whether the suffix co-drafter is on.
@@ -1104,19 +1137,33 @@ impl NemoChonkEngine {
 
     // ------------------------------------------------------------------- generation
 
-    /// Makes the longest available prefix of `prompt` resident, from the current state or a
-    /// host snapshot, and returns its length. At least one prompt token is left to run.
+    /// Makes the longest available prefix of `prompt` resident and returns its length: the current
+    /// state, its prompt boundary, a host snapshot, or a checkpoint of the store behind the prefix
+    /// cache. At least one prompt token is left to run. A source that fails is passed over.
     pub fn prepare_prompt(&mut self, prompt: &[u32]) -> Result<usize, String> {
-        let resident = self.prefix_reuse_len(prompt);
-        let stored = self.cache.as_ref().and_then(|cache| cache.best(prompt));
-        if let Some((index, tokens)) = stored.filter(|&(_, tokens)| tokens > resident) {
-            self.restore_snapshot(index)?;
-            return Ok(tokens);
+        use NemoChonkPrefixSource::{Boundary, Resident};
+        let boundary = self.boundary.as_ref().filter(|_| !self.broken);
+        let boundary = boundary.filter(|b| b.continues(prompt, &self.prefix));
+        let mut candidates = vec![
+            (self.prefix_reuse_len(prompt), Resident),
+            (boundary.map_or(0, |b| b.tokens.len()), Boundary),
+        ];
+        candidates.extend(self.stored_prefixes(prompt));
+        for (tokens, source) in longest_first(candidates) {
+            let ready = match source {
+                // A restore that failed has reset the state.
+                Resident => Ok((self.prefix_reuse_len(prompt) == tokens).then_some(tokens)),
+                Boundary => self.rewind_to_prompt_boundary(prompt),
+                stored => self.restore_stored(stored).map(Some),
+            };
+            match ready {
+                Ok(Some(tokens)) => return Ok(tokens),
+                Ok(None) => {}
+                Err(e) => eprintln!("NemoChonk: cannot reuse {tokens} tokens: {e}"),
+            }
         }
-        if resident == 0 {
-            self.reset_caches()?;
-        }
-        Ok(resident)
+        self.reset_caches()?;
+        Ok(0)
     }
 
     /// Generates up to `max_new_tokens` after `prompt`, reusing what [`Self::prepare_prompt`]
@@ -1315,30 +1362,249 @@ impl NemoChonkEngine {
         }))
     }
 
+    // ------------------------------------------------------------- prompt boundary
+
+    /// Remembers the current state as the end of a prompt, for
+    /// [`Self::rewind_to_prompt_boundary`]. Call it after the prefill and before decoding;
+    /// [`BareModelEngine::prefill`] does so itself. Copies the recurrent state alone.
+    pub fn capture_prompt_boundary(&mut self) -> Result<(), String> {
+        self.boundary = None;
+        self.settle_for_reading()?;
+        let boundary = NemoChonkPromptBoundary::capture(&self.target, &self.prefix)?;
+        // The host copy must be complete before a step changes the state.
+        let settled = self.target.stream().synchronize();
+        settled.map_err(|e| e.to_string())?;
+        self.boundary = Some(boundary);
+        Ok(())
+    }
+
+    /// The tokens of the last prompt whose end can be returned to.
+    pub fn prompt_boundary_tokens(&self) -> Option<&[u32]> {
+        self.boundary.as_ref().map(|b| &b.tokens[..])
+    }
+
+    /// Drops everything after the last prompt if `prompt` strictly extends that one, and returns
+    /// its length. `None`, with nothing changed, if it does not. Copies the recurrent state
+    /// back, but no attention rows. If this fails, the engine is reset.
+    pub fn rewind_to_prompt_boundary(&mut self, prompt: &[u32]) -> Result<Option<usize>, String> {
+        if self.broken {
+            return Ok(None);
+        }
+        let applies = |b: &mut NemoChonkPromptBoundary| b.continues(prompt, &self.prefix);
+        let Some(boundary) = self.boundary.take_if(applies) else {
+            return Ok(None);
+        };
+        // What an open round has not committed is dropped anyway.
+        self.round = None;
+        self.round_logits.take();
+        self.forget_dflash2_context();
+        self.broken = true;
+        let rewound = boundary.rewind(&mut self.target).and_then(|tokens| {
+            if let Some(drafter) = &mut self.drafter {
+                // Its rows pair each token with the one before, so there is one less.
+                drafter.rewind(tokens - 1)?;
+            }
+            Ok(tokens)
+        });
+        let tokens = match rewound {
+            Ok(tokens) => tokens,
+            Err(e) => return Err(self.reset_after(e)),
+        };
+        // Stored copies of later pages, and of the one cut in two, are of other tokens now.
+        for slot in tokens / NEMOCHONK_PAGE_TOKENS..self.pages.len() {
+            self.pages
+                .bump_slot(slot as u32)
+                .map_err(|e| e.to_string())?;
+        }
+        self.clear_prefix();
+        self.extend_prefix(&boundary.tokens);
+        self.boundary = Some(boundary);
+        self.broken = false;
+        Ok(Some(tokens))
+    }
+
+    /// Resets the engine because of `error`, and returns that.
+    fn reset_after(&mut self, error: String) -> String {
+        match self.reset_caches() {
+            Ok(()) => error,
+            Err(reset) => format!("{error}; then the reset failed: {reset}"),
+        }
+    }
+
     // ------------------------------------------------------ snapshots and checkpoints
 
     pub fn prefix_cache(&self) -> Option<&NemoChonkPrefixCache> {
         self.cache.as_ref()
     }
 
-    /// Keeps a host snapshot of the current state for later prompts that extend it.
+    /// Runs `f` with the store behind the prefix cache, which the engine does without meanwhile.
+    /// `None` if there is no store.
+    pub fn with_prefix_store<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self, &mut V2Store) -> T,
+    ) -> Option<T> {
+        let mut store = self.cache.as_mut()?.l2_slot().take()?;
+        let result = f(self, &mut store);
+        if let Some(cache) = &mut self.cache {
+            *cache.l2_slot() = Some(store);
+        }
+        Some(result)
+    }
+
+    /// Host snapshots and checkpoints that `prompt` strictly extends, with their lengths.
+    pub(crate) fn stored_prefixes(&self, prompt: &[u32]) -> Vec<(usize, NemoChonkPrefixSource)> {
+        let Some(cache) = &self.cache else {
+            return Vec::new();
+        };
+        let identity = self.compat_identity();
+        match nemochonk_compat_spec(self.target.config(), &self.layout, &identity) {
+            Ok(compat) => cache.stored_prefixes(prompt, &compat),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Replaces the current state with one that [`Self::stored_prefixes`] found, and returns its
+    /// length. If this fails, the engine is reset.
+    pub(crate) fn restore_stored(
+        &mut self,
+        source: NemoChonkPrefixSource,
+    ) -> Result<usize, String> {
+        match source {
+            NemoChonkPrefixSource::L1(index) => self.restore_snapshot(index)?,
+            NemoChonkPrefixSource::L2(hit) => {
+                self.restore_with(|adapter, cache| {
+                    let cache = cache.ok_or("the NemoChonk prefix cache is off")?;
+                    cache.restore_l2_hit(adapter, hit)
+                })?;
+            }
+            NemoChonkPrefixSource::Resident | NemoChonkPrefixSource::Boundary => {
+                return Err("a live NemoChonk state is not a stored one".into())
+            }
+        }
+        Ok(self.prefix.len())
+    }
+
+    /// Whether the MTP drafter, if there is one, has the cache rows of the restored sequence.
+    pub(crate) fn restored_drafter_state(&self) -> bool {
+        self.drafter.is_none() || self.restored_mtp_rows
+    }
+
+    /// Saves the current state, and with `boundary` also that at the end of the last prompt, to
+    /// the store and the host snapshots, as far as there are any. Returns whether the store wrote
+    /// something. A tier that fails is reported and leaves out nothing else.
+    pub fn persist_prefix(&mut self, boundary: bool) -> Result<bool, String> {
+        if self.cache.is_none() {
+            return Ok(false);
+        }
+        self.settle_for_reading()?;
+        let failed = |what: &str, e: String| eprintln!("NemoChonk: {what} failed: {e}");
+        // The store comes first, so that the snapshots know which pages it has.
+        let mut spilled = self.spill_prefix().unwrap_or_else(|e| {
+            failed("SSD spill", e);
+            false
+        });
+        self.store_prefix()
+            .unwrap_or_else(|e| failed("prefix snapshot", e));
+        let shorter = |b: &mut NemoChonkPromptBoundary| b.tokens.len() < self.prefix.len();
+        if let Some(b) = self.boundary.take_if(|b| boundary && shorter(b)) {
+            // After the whole turn, whose spill has the pages of the prompt.
+            spilled |= self.spill_boundary(&b).unwrap_or_else(|e| {
+                failed("SSD spill of the prompt", e);
+                false
+            });
+            self.store_boundary(&b)
+                .unwrap_or_else(|e| failed("prefix snapshot of the prompt", e));
+            self.boundary = Some(b);
+        }
+        Ok(spilled)
+    }
+
+    fn spill_prefix(&mut self) -> Result<bool, String> {
+        self.with_adapter(None, |adapter, cache| {
+            cache.map_or(Ok(false), |cache| cache.spill_l2(adapter))
+        })
+    }
+
+    fn spill_boundary(&mut self, boundary: &NemoChonkPromptBoundary) -> Result<bool, String> {
+        let identity = self.compat_identity();
+        let config = self.target.config().clone();
+        let pages = std::mem::replace(&mut self.pages, page_table(self.layout.max_seq_len));
+        let (device, cache, _) = self.device();
+        let device = PromptBoundaryDevice::new(device, boundary)?;
+        let tokens = boundary.tokens.clone();
+        let mut adapter = NemoChonkHybridAdapter::new(device, &config, &identity, tokens, pages)?;
+        let result = cache.map_or(Ok(false), |cache| cache.spill_l2(&mut adapter));
+        self.pages = adapter.into_page_meta();
+        result
+    }
+
+    fn store_boundary(&mut self, boundary: &NemoChonkPromptBoundary) -> Result<(), String> {
+        let pages = self.stored_pages(boundary.tokens.len());
+        let (device, cache, _) = self.device();
+        let Some(cache) = cache.filter(|c| c.has_room(device.layout, boundary.tokens.len())) else {
+            return Ok(());
+        };
+        let fingerprint = device.fingerprint;
+        let device = PromptBoundaryDevice::new(device, boundary)?;
+        let snapshot = NemoChonkSnapshot::capture(&device, &boundary.tokens, fingerprint)?;
+        cache.put_with_pages(snapshot, pages)
+    }
+
+    /// Where the store has each full page of the first `tokens` tokens.
+    fn stored_pages(&self, tokens: usize) -> Vec<PageBackingState> {
+        let backing = |slot| {
+            let id = self.pages.current_id(slot as u32)?;
+            self.pages.backing(id)
+        };
+        (0..tokens / NEMOCHONK_PAGE_TOKENS)
+            .map(|slot| backing(slot).unwrap_or(PageBackingState::Unbacked))
+            .collect()
+    }
+
+    /// Keeps a host snapshot of the current state for later prompts that extend it, unless it is
+    /// larger than all the memory for them.
     pub fn store_prefix(&mut self) -> Result<(), String> {
         self.settle_for_reading()?;
+        let pages = self.stored_pages(self.prefix.len());
         let (mut device, cache, prefix) = self.device();
         let cache = cache.ok_or("the NemoChonk prefix cache is off")?;
+        if !cache.has_room(device.layout, prefix.len()) {
+            return Ok(());
+        }
         let fingerprint = device.fingerprint;
         device.prepare_save(prefix.len())?;
-        cache.put(NemoChonkSnapshot::capture(&device, prefix, fingerprint)?)
+        let snapshot = NemoChonkSnapshot::capture(&device, prefix, fingerprint)?;
+        cache.put_with_pages(snapshot, pages)
     }
 
     fn restore_snapshot(&mut self, index: usize) -> Result<(), String> {
+        let pages = self.cache.as_ref().map(|cache| cache.pages(index).to_vec());
         self.begin_restore();
         let (mut device, cache, _) = self.device();
         let restored = cache
             .ok_or_else(|| "the NemoChonk prefix cache is off".to_string())
             .and_then(|cache| cache.restore(index, &mut device));
         let restored = restored.map(|(tokens, _)| tokens);
-        self.end_restore(restored).map(|_| ())
+        self.end_restore(restored)?;
+        // The store may still have the pages, which then need not be written again.
+        for (slot, page) in (0..).zip(pages.unwrap_or_default()) {
+            if let PageBackingState::Backed {
+                seg_uid,
+                slot_idx,
+                page_crc32c,
+            } = page
+            {
+                let full = NEMOCHONK_PAGE_TOKENS as u16;
+                self.pages
+                    .current_id(slot)
+                    .and_then(|id| {
+                        let table = &mut self.pages;
+                        table.mark_backed(id, full, full, seg_uid, slot_idx, page_crc32c)
+                    })
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
     }
 
     /// Saves the current state to `store` as a `.bssd` v2 checkpoint. Pages that an earlier
@@ -1408,8 +1674,25 @@ impl NemoChonkEngine {
             drafter: self.drafter.as_mut(),
             layout: &self.layout,
             fingerprint: self.fingerprint,
+            restored_mtp_rows: &mut self.restored_mtp_rows,
         };
         (device, self.cache.as_mut(), &self.prefix)
+    }
+
+    /// What checkpoints of this engine depend on besides the model and its layout.
+    fn compat_identity(&self) -> NemoChonkCompatIdentity {
+        NemoChonkCompatIdentity {
+            exec_mode: if self.target.fast_indexer() {
+                ExecModeWire::Fast
+            } else {
+                ExecModeWire::Exact
+            },
+            fp8_trunk: self.target.fp8_trunk(),
+            fp8_gdp: self.target.fp8_gdp(),
+            sm_arch_code: SM_ARCH_CODE,
+            adapter_fp: [0; 16],
+            runtime_build_sha256: runtime_build_sha256(),
+        }
     }
 
     fn with_adapter<T>(
@@ -1420,14 +1703,7 @@ impl NemoChonkEngine {
             Option<&mut NemoChonkPrefixCache>,
         ) -> Result<T, String>,
     ) -> Result<T, String> {
-        let identity = NemoChonkCompatIdentity {
-            exec_mode: ExecModeWire::Exact,
-            fp8_trunk: self.target.fp8_trunk(),
-            fp8_gdp: self.target.fp8_gdp(),
-            sm_arch_code: SM_ARCH_CODE,
-            adapter_fp: [0; 16],
-            runtime_build_sha256: runtime_build_sha256(),
-        };
+        let identity = self.compat_identity();
         let config = self.target.config().clone();
         // Until the adapter gives them back, no page counts as stored.
         let pages = std::mem::replace(&mut self.pages, page_table(self.layout.max_seq_len));
@@ -1464,6 +1740,8 @@ impl NemoChonkEngine {
         self.round = None;
         self.round_logits.take();
         self.clear_prefix();
+        self.boundary = None;
+        self.restored_mtp_rows = false;
         self.pages.reset_all();
         self.broken = true;
     }
@@ -1486,10 +1764,7 @@ impl NemoChonkEngine {
                 self.broken = false;
                 Ok(())
             }
-            Err(e) => match self.reset_caches() {
-                Ok(()) => Err(e),
-                Err(reset) => Err(format!("{e}; then the reset failed: {reset}")),
-            },
+            Err(e) => Err(self.reset_after(e)),
         }
     }
 }
@@ -1536,6 +1811,7 @@ impl BareModelEngine for NemoChonkEngine {
         self.round = None;
         self.round_logits.take();
         self.clear_prefix();
+        self.boundary = None;
         self.pages.reset_all();
         self.forget_dflash2_context();
         self.target.reset_caches()?;
@@ -1557,6 +1833,10 @@ impl BareModelEngine for NemoChonkEngine {
 
     fn prefill(&mut self, tokens: &[u32]) -> Result<u32, String> {
         let next = self.prefill_tokens(tokens, true)?;
+        // Without it, the next prompt only has less to reuse.
+        if let Err(e) = self.capture_prompt_boundary() {
+            eprintln!("NemoChonk: no prompt boundary: {e}");
+        }
         next.ok_or_else(|| "prefill made no prediction".into())
     }
 
@@ -1621,12 +1901,15 @@ impl BareModelEngine for NemoChonkEngine {
 
 /// The checkpointed state of the target and the drafter. The drafter's planes come last, as in
 /// [`NemoChonkKvLayout`]; its cache has one row less than the target's, so the last row saved is
-/// a placeholder.
+/// a placeholder. Without the drafter, which may be with another lane, its planes read as zeros and
+/// what is written to them is dropped.
 struct EngineState<'a> {
     target: &'a mut NemoChonkCudaEngine,
     drafter: Option<&'a mut NemoChonkMtpDrafter>,
     layout: &'a NemoChonkKvLayout,
     fingerprint: [u8; 32],
+    /// Set once rows that are not all zeros are written to the drafter's planes.
+    restored_mtp_rows: &'a mut bool,
 }
 
 impl EngineState<'_> {
@@ -1640,7 +1923,8 @@ impl EngineState<'_> {
 
     /// Which of the drafter's planes `plane` is, if it is one.
     fn drafter_plane(&self, plane: usize) -> Option<usize> {
-        plane.checked_sub(2 * self.layout.num_dsa)
+        let plane = plane.checked_sub(2 * self.layout.num_dsa)?;
+        self.layout.include_mtp.then_some(plane)
     }
 }
 
@@ -1675,7 +1959,11 @@ impl NemoChonkStateDevice for EngineState<'_> {
     ) -> Result<(), String> {
         match (self.drafter_plane(plane), &self.drafter) {
             (Some(plane), Some(drafter)) => drafter.read_plane(plane, (start_token, tokens), dst),
-            _ => self.target.read_plane(plane, start_token, tokens, dst),
+            (Some(_), None) => {
+                dst.fill(0);
+                Ok(())
+            }
+            (None, _) => self.target.read_plane(plane, start_token, tokens, dst),
         }
     }
 
@@ -1687,8 +1975,12 @@ impl NemoChonkStateDevice for EngineState<'_> {
         src: &[u8],
     ) -> Result<(), String> {
         match (self.drafter_plane(plane), &mut self.drafter) {
-            (Some(plane), Some(drafter)) => drafter.write_plane(plane, (start_token, tokens), src),
-            _ => self.target.write_plane(plane, start_token, tokens, src),
+            (Some(plane), Some(drafter)) => {
+                *self.restored_mtp_rows |= src.iter().any(|&b| b != 0);
+                drafter.write_plane(plane, (start_token, tokens), src)
+            }
+            (Some(_), None) => Ok(()),
+            (None, _) => self.target.write_plane(plane, start_token, tokens, src),
         }
     }
 
@@ -2013,8 +2305,8 @@ pub(crate) mod tests {
         let tokenizer = synth_tokenizer(&dir);
         assert_eq!(tokenizer.vocab_size(), config.vocab_size);
         assert_ne!(
-            checkpoint_fingerprint(&config, false, false, true),
-            checkpoint_fingerprint(&config, false, false, false)
+            checkpoint_fingerprint(&config, false, false, false, true),
+            checkpoint_fingerprint(&config, false, false, false, false)
         );
         let params = read_json(&dir.join("params.json")).unwrap();
         let [kv, index] = Config::parse(&params).unwrap().cache_row_bytes();
@@ -2064,6 +2356,14 @@ pub(crate) mod tests {
         out.unwrap().token_ids
     }
 
+    /// Each test prompt extends the shorter ones. Continuing from one of those cuts the first
+    /// prefill where that of a repeated prompt is not cut, which rounds differently.
+    fn forget_last_prompt<const N: usize>(engines: [&mut NemoChonkEngine; N]) {
+        for engine in engines {
+            engine.reset_caches().unwrap();
+        }
+    }
+
     /// Greedy, and sampled where only one token is possible, with drafts of every kind: the
     /// drafter's own, and single-token shortlists that the target does choose now and then.
     #[test]
@@ -2083,6 +2383,7 @@ pub(crate) mod tests {
         };
         for n in [1, 7, 60, 530] {
             let prompt = prompt(n);
+            forget_last_prompt([&mut plain, &mut mtp]);
             let want = generate(&mut plain, &prompt, &greedy);
             let want_penalized = generate(&mut plain, &prompt, &penalized);
             let mut shortlists = vec![None];
@@ -2136,6 +2437,7 @@ pub(crate) mod tests {
             for n in [1, 7, 60, 530, 1000] {
                 let prompt = prompt(n);
                 engine.set_workspace_suffix_index(None);
+                forget_last_prompt([&mut plain, &mut engine]);
                 let want = generate(&mut plain, &prompt, &greedy);
                 assert_eq!(generate(&mut engine, &prompt, &greedy), want, "{n}");
                 // An index of the answer itself, which makes drafts that are accepted.
@@ -2163,14 +2465,16 @@ pub(crate) mod tests {
         assert!(!plain.has_q4_draft_head());
         let greedy = SamplingParams::default();
         let prompts = [1, 7, 60, 530].map(prompt);
-        let want = prompts
-            .each_ref()
-            .map(|prompt| generate(&mut plain, prompt, &greedy));
+        let want = prompts.each_ref().map(|prompt| {
+            forget_last_prompt([&mut plain]);
+            generate(&mut plain, prompt, &greedy)
+        });
         for use_cuda_graph in [false, true] {
             let mut mtp = load_with(true, 0, use_cuda_graph);
             let mut q4_rounds = 0;
             for (prompt, want) in prompts.iter().zip(&want) {
                 let label = format!("graph={use_cuda_graph}, {} prompt tokens", prompt.len());
+                forget_last_prompt([&mut mtp]);
                 mtp.set_q4_draft_head(true).unwrap();
                 assert!(mtp.has_q4_draft_head() && mtp.shortlist.is_none());
                 let before = mtp.mtp_stats().rounds;
@@ -2374,6 +2678,98 @@ pub(crate) mod tests {
             assert!(failed.is_err());
             assert_eq!(engine.pos(), 0);
             engine.prefill(&tokens[..5]).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Greedy tokens and the logits after each, speculating if there is a drafter.
+    fn continuation(engine: &mut NemoChonkEngine, first: u32) -> Vec<(u32, Vec<f32>)> {
+        let mut out = vec![(first, engine.logits().to_vec())];
+        for left in (0..16).rev() {
+            let next = engine.greedy_step(out[out.len() - 1].0, left + 1).unwrap();
+            engine.sync_logits().unwrap();
+            out.push((next, engine.logits().to_vec()));
+        }
+        out
+    }
+
+    /// After an answer was decoded, the prompt goes on as in an engine that never decoded one:
+    /// from the live state, a host snapshot, and a checkpoint, all three saved after the answer.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_prompt_boundary_rewind_is_bitexact_realdims() {
+        let dir = std::env::temp_dir().join(format!("nemochonk-boundary-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for with_mtp in [false, true] {
+            let mut cold = load(with_mtp, 0);
+            for n in [1, 5, 64, 81, 300] {
+                let label = format!("mtp={with_mtp}, {n} prompt tokens");
+                let (first, more) = (prompt(n), [11, 12, 13, 14, 15]);
+                let next = [&first[..], &more].concat();
+                cold.reset_caches().unwrap();
+                cold.prefill(&first).unwrap();
+                let token = cold.prefill(&more).unwrap();
+                let want = continuation(&mut cold, token);
+
+                // A store of its own: a checkpoint of a shorter prompt would cut the prefill of this
+                // one where the cold engine does not, which rounds differently.
+                let dir = dir.join(format!("{with_mtp}-{n}"));
+                std::fs::create_dir_all(&dir).unwrap();
+                let store = V2Store::open(&dir).unwrap();
+                let opts = |bytes, store| NemoChonkEngineOptions {
+                    cuda: NemoChonkCudaOptions {
+                        max_seq_len: 1024,
+                        ..Default::default()
+                    },
+                    load_mtp: with_mtp,
+                    prefix_cache_bytes: bytes,
+                    prefix_store: store,
+                    ..Default::default()
+                };
+                let load = |bytes, store| {
+                    let (dir, opts) = (realdims_dir(), opts(bytes, store));
+                    NemoChonkEngine::load_with_tokenizer(&dir, synth_tokenizer(&dir), opts).unwrap()
+                };
+                let mut warm = load(64 << 20, Some(store));
+                let answer = generate(&mut warm, &first, &SamplingParams::default());
+                assert!(answer.len() > 1 && warm.pos() > first.len(), "{label}");
+                let stats = warm.prefix_cache().unwrap().stats();
+                assert_eq!((stats.l1_restores, stats.l2_restores), (0, 0), "{label}");
+                assert_eq!(warm.prompt_boundary_tokens(), Some(&first[..]));
+                assert!(warm.persist_prefix(true).unwrap(), "{label}");
+
+                // Twice, since a boundary outlives the rewind.
+                for _ in 0..2 {
+                    let rewound = warm.rewind_to_prompt_boundary(&next).unwrap();
+                    assert_eq!(rewound, Some(first.len()), "{label}");
+                    assert_eq!(warm.resident_tokens(), first);
+                    assert!(warm.logits().is_empty(), "stale logits");
+                    warm.plain_step(3).unwrap();
+                }
+                assert_eq!(warm.prepare_prompt(&next).unwrap(), first.len());
+                let token = warm.prefill(&more).unwrap();
+                assert!(continuation(&mut warm, token) == want, "{label}: rewind");
+                assert_eq!(warm.prefix_cache().unwrap().stats().l1_restores, 0);
+
+                warm.reset_caches().unwrap();
+                assert_eq!(warm.prompt_boundary_tokens(), None);
+                assert_eq!(warm.prepare_prompt(&next).unwrap(), first.len());
+                assert_eq!(warm.prefix_cache().unwrap().stats().l1_restores, 1);
+                let token = warm.prefill(&more).unwrap();
+                assert!(continuation(&mut warm, token) == want, "{label}: snapshot");
+                drop(warm);
+
+                let mut restarted = load(0, Some(V2Store::open(&dir).unwrap()));
+                assert_eq!(restarted.prepare_prompt(&next).unwrap(), first.len());
+                let stats = restarted.prefix_cache().unwrap().stats();
+                assert_eq!(stats.l2_restores, 1, "{label}");
+                let token = restarted.prefill(&more).unwrap();
+                assert!(
+                    continuation(&mut restarted, token) == want,
+                    "{label}: checkpoint"
+                );
+            }
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -65,8 +65,9 @@ use crate::safetensors::{DType, SafetensorsArchive, TensorView};
 /// smaller. At 512 tokens a pass already uses nearly every expert of a layer, so one of 2048
 /// reads hardly more expert weights and spreads them over 4 times the tokens.
 pub const PREFILL_ROWS: usize = 2048;
-/// Rows per indexer launch, which bounds the `[rows, max_seq_len]` score scratch.
-const INDEX_ROWS: usize = 32;
+/// Most rows per indexer launch, and most bytes of its `[rows, max_seq_len]` score scratch.
+const INDEX_ROWS: usize = 64;
+const INDEX_SCORE_BYTES: usize = 64 << 20;
 /// Most tokens per verify pass.
 pub const MAX_VERIFY_ROWS: usize = 16;
 /// Verify passes of up to this many tokens equal decoding bit for bit. Longer ones leave the
@@ -112,6 +113,9 @@ pub struct NemoChonkCudaOptions {
     /// Experimental: keep the projections of the Gated DeltaProduct layers in MXFP8 too. The
     /// checkpoint has no scales for them, so they are computed at load.
     pub fp8_gdp: bool,
+    /// BARE FAST: prefill scores the DSA indexer on tensor cores, at the same precision but in
+    /// another order. Past `topk` cached tokens this can change the output.
+    pub fast_indexer: bool,
     /// Sublayers whose features every pass keeps for a drafter
     /// ([`NemoChonkCudaEngine::taps_device_ptr`]), ascending. A mixer's index taps its
     /// normalized input; the number of sublayers taps the final hidden state. Empty costs
@@ -131,6 +135,7 @@ impl Default for NemoChonkCudaOptions {
             extra_resident_bytes: 0,
             fp8_trunk: false,
             fp8_gdp: false,
+            fast_indexer: false,
             tap_layers: Vec::new(),
         }
     }
@@ -1330,9 +1335,11 @@ pub(crate) struct Scratch {
     index_in: u64,
     index_q: u64,
     index_k: u64,
-    /// `[INDEX_ROWS, ld_scores]` FP32.
+    /// `[index_rows, ld_scores]` FP32.
     scores: u64,
     ld_scores: usize,
+    /// Rows per indexer launch, from [`index_rows`].
+    index_rows: usize,
     /// `[rows, topk]` i32.
     selected: u64,
     /// `[rows, experts]` FP32.
@@ -1360,6 +1367,14 @@ pub(crate) struct Scratch {
     argmax: u64,
 }
 
+/// Rows per indexer launch of passes of up to `rows` tokens: [`INDEX_ROWS`], or on long contexts
+/// as many as [`INDEX_SCORE_BYTES`] holds, in whole tensor-core operands of 16 where possible.
+fn index_rows(rows: usize, ld_scores: usize) -> usize {
+    let fit = (INDEX_SCORE_BYTES / (ld_scores * 4)).clamp(1, INDEX_ROWS);
+    let whole = if fit >= 16 { fit / 16 * 16 } else { fit };
+    rows.min(whole)
+}
+
 impl Scratch {
     pub(crate) fn new(
         a: &mut Arena,
@@ -1370,6 +1385,7 @@ impl Scratch {
         let width = c.heads * c.head_dim;
         let ld_proj = c.gdp_proj().max(c.dsa_proj()).next_multiple_of(8);
         let ld_scores = max_seq_len.next_multiple_of(4);
+        let index_rows = index_rows(rows, ld_scores);
         let pairs = rows * c.moe.topk;
         let mut bf16 = |n: usize| a.alloc(n * 2);
         Ok(Self {
@@ -1396,8 +1412,9 @@ impl Scratch {
             ffn_out: bf16(rows * c.dim)?,
             hidden: bf16(c.dim)?,
             hiddens: bf16(rows * c.dim)?,
-            scores: a.alloc(rows.min(INDEX_ROWS) * ld_scores * 4)?,
+            scores: a.alloc(index_rows * ld_scores * 4)?,
             ld_scores,
+            index_rows,
             selected: a.alloc(rows * c.topk.min(max_seq_len) * 4)?,
             router_logits: a.alloc(rows * c.moe.experts * 4)?,
             expert_ids: a.alloc(pairs * 4)?,
@@ -1455,6 +1472,8 @@ pub(crate) struct Layers {
     pub(crate) stream: CudaStream,
     pub(crate) cfg: Config,
     pub(crate) s: Scratch,
+    /// [`NemoChonkCudaOptions::fast_indexer`].
+    pub(crate) fast_indexer: bool,
     /// `[kv, indexer]` cache base of each DSA layer.
     pub(crate) caches: Vec<[u64; 2]>,
 }
@@ -1917,7 +1936,7 @@ impl Layers {
                 index_q,
                 DenseOut::Bf16,
             )?;
-            for row0 in (0..rows).step_by(INDEX_ROWS) {
+            for row0 in (0..rows).step_by(s.index_rows) {
                 k.indexer_score_topk(
                     st,
                     IndexerQuery {
@@ -1929,13 +1948,14 @@ impl Layers {
                         heads: c.index_heads,
                         dim: c.index_dim,
                         row0,
+                        fast_indexer: self.fast_indexer,
                     },
                     pass.pos,
                     c.topk,
                     (s.scores, s.ld_scores),
                     pass.keys,
                     selected + (row0 * c.topk * 4) as u64,
-                    INDEX_ROWS.min(rows - row0),
+                    s.index_rows.min(rows - row0),
                 )?;
             }
         }
@@ -2438,6 +2458,7 @@ pub(crate) struct TargetShare {
     pub(crate) shrink: bool,
     pub(crate) use_graph: bool,
     pub(crate) fp8_trunk: bool,
+    pub(crate) fast_indexer: bool,
 }
 
 /// Single-sequence NemoChonk engine on one GB10.
@@ -2610,6 +2631,7 @@ impl NemoChonkCudaEngine {
                     stream,
                     cfg,
                     s: parts.s,
+                    fast_indexer: opts.fast_indexer,
                     caches,
                 },
                 embeddings: parts.embeddings,
@@ -2633,7 +2655,13 @@ impl NemoChonkCudaEngine {
             shrink: opts.vmm_shrink || vmm_shrink_enabled_by_env(),
             use_graph: opts.use_cuda_graph,
             tracker,
-            fingerprint: checkpoint_fingerprint(&model, opts.fp8_trunk, opts.fp8_gdp, false),
+            fingerprint: checkpoint_fingerprint(
+                &model,
+                opts.fp8_trunk,
+                opts.fp8_gdp,
+                opts.fast_indexer,
+                false,
+            ),
             fp8_trunk: opts.fp8_trunk,
             fp8_gdp: opts.fp8_gdp,
             model,
@@ -2775,6 +2803,7 @@ impl NemoChonkCudaEngine {
             shrink: self.shrink,
             use_graph: self.use_graph,
             fp8_trunk: self.fp8_trunk,
+            fast_indexer: self.fast_indexer(),
         }
     }
 
@@ -2786,6 +2815,11 @@ impl NemoChonkCudaEngine {
     /// Whether the Gated DeltaProduct projections are MXFP8.
     pub fn fp8_gdp(&self) -> bool {
         self.fp8_gdp
+    }
+
+    /// Whether prefill scores the DSA indexer on tensor cores (BARE FAST).
+    pub fn fast_indexer(&self) -> bool {
+        self.net.layers.fast_indexer
     }
 
     /// Features of the last pass for a drafter, `[tokens, taps, dim]` BF16, in the order of
@@ -3372,6 +3406,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn nemochonk_index_scratch_stays_within_64_mib() {
+        assert_eq!(index_rows(PREFILL_ROWS, 32_768), 64);
+        assert_eq!(index_rows(PREFILL_ROWS, 262_144), 64);
+        assert_eq!(index_rows(PREFILL_ROWS, 262_148), 48);
+        assert_eq!(index_rows(PREFILL_ROWS, 1 << 20), 16);
+        assert_eq!(index_rows(PREFILL_ROWS, 1 << 21), 8);
+        assert_eq!(index_rows(1, 262_144), 1);
+        assert_eq!(index_rows(12, 32_768), 12);
+        for ld in [4, 4096, 262_144, 262_148, 1 << 20, 3 << 20] {
+            assert!(index_rows(PREFILL_ROWS, ld) * ld * 4 <= INDEX_SCORE_BYTES);
+        }
+    }
+
+    #[test]
     fn nemochonk_full_model_config_fits_the_kernels() {
         let c = Config::parse(&full_params()).unwrap();
         let count = |f: &dyn Fn(&BlockSpec) -> bool| c.blocks.iter().filter(|b| f(b)).count();
@@ -3566,6 +3614,11 @@ pub(crate) mod tests {
         let fp8 = LinearWeight::MxFp8 { data: 1000, scales: 50 };
         let want = LinearWeight::MxFp8 { data: 1192, scales: 56 };
         assert_eq!(fp8.at_row(3, 64), want);
+    }
+
+    #[test]
+    fn nemochonk_fast_indexer_is_opt_in() {
+        assert!(!NemoChonkCudaOptions::default().fast_indexer);
     }
 
     /// FP8 is off by default, takes a byte per weight and one per 32 when on, and needs the

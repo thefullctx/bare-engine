@@ -4,6 +4,10 @@
 //! [`BatchInferenceBackend::run_batch_joinable`]. [`NemoChonkLaneRuntime`] matches
 //! the Wave 3B `NemoChonkMultiLaneEngine` surface so `main.rs` can wrap that
 //! engine later without changing this loop.
+//!
+//! A request starts from the longest strict prefix of its prompt that an idle lane holds, an idle
+//! lane had at the end of its last prompt, or the prefix cache has in RAM or on SSD. After its
+//! turn, the lane is saved for later requests, and restarts of the server.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,6 +16,8 @@ use bare_cuda::vmm::VmmSlabStats;
 use bare_model::nemochonk_batch_sched::{
     BatchPolicy, BatchStep, LaneId, LaneSpecStep, LaneState, NemoChonkBatchScheduler,
 };
+use bare_model::nemochonk_cache::{longest_first, NemoChonkPrefixSource};
+use bare_model::nemochonk_cuda::PREFILL_ROWS;
 use bare_model::sampling::{Rng, SamplingParams, TokenHistory};
 use bare_model::structured::{Constraints, StructuredEvent, StructuredSampler, TokenVocabulary};
 use bare_model::{
@@ -41,6 +47,17 @@ pub trait NemoChonkLaneRuntime: Send {
     fn reset_lane(&mut self, lane: usize) -> Result<(), String>;
     fn release_drafters(&mut self) {}
     fn lane_resident_tokens(&self, lane: usize) -> &[u32];
+    fn capture_lane_prompt_boundary(&mut self, lane: usize) -> Result<(), String>;
+    fn lane_prompt_boundary_tokens(&self, lane: usize) -> Option<&[u32]>;
+    fn rewind_lane_to_prompt_boundary(
+        &mut self,
+        lane: usize,
+        prompt: &[u32],
+    ) -> Result<Option<usize>, String>;
+    fn stored_prefixes(&self, prompt: &[u32]) -> Vec<(usize, NemoChonkPrefixSource)>;
+    fn restore_lane(&mut self, lane: usize, source: NemoChonkPrefixSource)
+        -> Result<usize, String>;
+    fn persist_lane(&mut self, lane: usize, boundary: bool) -> Result<bool, String>;
     fn prefill_lane_chunk(
         &mut self,
         lane: usize,
@@ -138,6 +155,11 @@ impl NemoChonkDecoder for TekkenCodecDecoder {
     }
 }
 
+/// Chunks of `policy.prefill_chunk_tokens`, or [`PREFILL_ROWS`] while one lane prefills alone.
+fn new_scheduler(policy: BatchPolicy) -> Result<NemoChonkBatchScheduler, String> {
+    NemoChonkBatchScheduler::new(policy).and_then(|s| s.with_solo_prefill_chunk(PREFILL_ROWS))
+}
+
 /// Continuous-batching backend driven by [`NemoChonkBatchScheduler`].
 pub struct NemoChonkMultiLaneBackend<R> {
     runtime: R,
@@ -164,7 +186,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
                 runtime.num_lanes()
             ));
         }
-        NemoChonkBatchScheduler::new(policy)?;
+        new_scheduler(policy)?;
         Ok(Self {
             runtime,
             codec,
@@ -187,7 +209,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
                 runtime.num_lanes()
             ));
         }
-        NemoChonkBatchScheduler::new(policy)?;
+        new_scheduler(policy)?;
         Ok(Self {
             runtime,
             codec,
@@ -211,7 +233,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         jobs: Vec<J>,
         next: &mut dyn FnMut(&Self, Duration) -> Option<J>,
     ) {
-        let mut scheduler = match NemoChonkBatchScheduler::new(self.policy) {
+        let mut scheduler = match new_scheduler(self.policy) {
             Ok(scheduler) => scheduler,
             Err(err) => {
                 for job in jobs {
@@ -413,17 +435,23 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         if self.empty_lane_count(scheduler, active) == 0 {
             return Some(PendingJob { job, choice });
         }
-        for (idx, slot) in active.iter().enumerate().take(self.policy.max_lanes) {
-            let candidate = LaneId(idx);
-            if slot.is_none() && scheduler.lane_state(candidate) == Some(LaneState::Empty) {
-                let resident = self.runtime.lane_resident_tokens(idx);
-                let cache = if exact_append(resident, &prepared.prompt) {
-                    resident.to_vec()
-                } else {
-                    Vec::new()
-                };
-                let _ = scheduler.sync_lane_cache(candidate, cache);
-            }
+        let idle: Vec<usize> = (0..self.policy.max_lanes)
+            .filter(|&idx| {
+                active[idx].is_none() && scheduler.lane_state(LaneId(idx)) == Some(LaneState::Empty)
+            })
+            .collect();
+        let alone = active.iter().all(Option::is_none);
+        let reuse = self.reuse_prefix(&idle, alone, &prepared.prompt);
+        let cached = reuse.as_ref().map_or(0, |reuse| reuse.tokens);
+        let ssd_restored = reuse.as_ref().is_some_and(|reuse| reuse.from_ssd);
+        // The scheduler must place the request on that lane and start behind what it holds, so it
+        // may see no other prefix.
+        for &idx in &idle {
+            let held = match &reuse {
+                Some(reuse) if reuse.lane == idx => prepared.prompt[..cached].to_vec(),
+                _ => Vec::new(),
+            };
+            let _ = scheduler.sync_lane_cache(LaneId(idx), held);
         }
         let request_id = *request_seq;
         *request_seq = request_seq.saturating_add(1);
@@ -433,20 +461,25 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
                 Err(_) => return Some(PendingJob { job, choice }),
             };
         let lane_idx = lane.0;
-        let resident = self.runtime.lane_resident_tokens(lane_idx).to_vec();
-        let exact = exact_append(&resident, &prepared.prompt);
-        let cached = if exact { resident.len() } else { 0 };
-        if !exact {
-            if let Err(err) = self.runtime.reset_lane(lane_idx) {
-                let _ = scheduler.cancel(lane);
-                let _ = scheduler.release_lane(lane);
-                job.finish(choice, Err(err.clone()));
-                finish_remaining_choices_err(&job, choice, err);
-                return None;
+        let ready = match &reuse {
+            Some(reuse) if (reuse.lane, reuse.tokens) == (lane_idx, prefix_len) => Ok(()),
+            None if prefix_len == 0 => {
+                let reset = self.runtime.reset_lane(lane_idx);
+                if reset.is_ok() && alone {
+                    self.runtime.release_drafters();
+                }
+                reset
             }
-            if active.iter().all(Option::is_none) {
-                self.runtime.release_drafters();
-            }
+            _ => Err(format!(
+                "NemoChonk scheduler starts lane {lane_idx} at {prefix_len} tokens, not {cached}"
+            )),
+        };
+        if let Err(err) = ready {
+            let _ = scheduler.cancel(lane);
+            let _ = scheduler.release_lane(lane);
+            job.finish(choice, Err(err.clone()));
+            finish_remaining_choices_err(&job, choice, err);
+            return None;
         }
         if !job.event(
             choice,
@@ -465,6 +498,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
                     cached_tokens: cached,
                     finish_reason: "cancelled".into(),
                     prefix_cache_hit: Some(cached > 0),
+                    ssd_restored,
                     ..GenerateStats::default()
                 },
             );
@@ -495,6 +529,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
             pending_token: None,
             prefill_done: cached,
             cached_tokens: cached,
+            ssd_restored,
             started: Instant::now(),
             ttft_ms: None,
             drafted: 0,
@@ -515,6 +550,59 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         }
 
         active[lane_idx] = Some(work);
+        None
+    }
+
+    /// Brings the longest available strict prefix of `prompt` into one of the `idle` lanes. `None`
+    /// if there is none, or none that works. `alone` tells that no other lane is in use.
+    fn reuse_prefix(&mut self, idle: &[usize], alone: bool, prompt: &[u32]) -> Option<LaneReuse> {
+        use NemoChonkPrefixSource::{Boundary, Resident};
+        let mut candidates = Vec::new();
+        for &lane in idle {
+            let resident = self.runtime.lane_resident_tokens(lane);
+            if exact_append(resident, prompt) {
+                candidates.push((resident.len(), (lane, Resident)));
+            }
+        }
+        for &lane in idle {
+            let boundary = self.runtime.lane_prompt_boundary_tokens(lane);
+            if let Some(boundary) = boundary.filter(|b| exact_append(b, prompt)) {
+                candidates.push((boundary.len(), (lane, Boundary)));
+            }
+        }
+        // A stored prefix replaces what is cheapest to lose.
+        let held = |&lane: &usize| self.runtime.lane_resident_tokens(lane).len();
+        let target = idle.iter().copied().min_by_key(held)?;
+        let stored = self.runtime.stored_prefixes(prompt);
+        candidates.extend(stored.into_iter().map(|(n, source)| (n, (target, source))));
+
+        for (tokens, (lane, source)) in longest_first(candidates) {
+            let ready = match source {
+                Resident => {
+                    // A restore that failed may have emptied the lane.
+                    let resident = self.runtime.lane_resident_tokens(lane);
+                    Ok(exact_append(resident, prompt).then_some(resident.len()))
+                }
+                Boundary => self.runtime.rewind_lane_to_prompt_boundary(lane, prompt),
+                stored => {
+                    if alone {
+                        self.runtime.release_drafters();
+                    }
+                    self.runtime.restore_lane(lane, stored).map(Some)
+                }
+            };
+            match ready {
+                Ok(Some(tokens)) => {
+                    return Some(LaneReuse {
+                        lane,
+                        tokens,
+                        from_ssd: matches!(source, NemoChonkPrefixSource::L2(_)),
+                    })
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("NemoChonk lane {lane}: cannot reuse {tokens} tokens: {e}"),
+            }
+        }
         None
     }
 
@@ -540,12 +628,13 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
             self.runtime.reset_lane(lane)?;
             work.prefill_done = 0;
             work.cached_tokens = 0;
+            work.ssd_restored = false;
         }
         while work.prefill_done < work.prompt.len() {
             if work.job.is_cancelled() {
                 return Err("cancelled".into());
             }
-            let end = (work.prefill_done + self.policy.prefill_chunk_tokens).min(work.prompt.len());
+            let end = (work.prefill_done + PREFILL_ROWS).min(work.prompt.len());
             let last = end == work.prompt.len();
             self.runtime
                 .prefill_lane_chunk(lane, &work.prompt[work.prefill_done..end], last)?;
@@ -617,6 +706,10 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         lane: LaneId,
         mut work: LaneWork<J>,
     ) -> Option<LaneWork<J>> {
+        // Without it, the next prompt only has less to reuse.
+        if let Err(e) = self.runtime.capture_lane_prompt_boundary(lane.0) {
+            eprintln!("NemoChonk lane {}: no prompt boundary: {e}", lane.0);
+        }
         let logits = self.runtime.lane_logits(lane.0).to_vec();
         match self.sample_and_emit(&mut work, &logits) {
             Ok(SampleOutcome::Continue(token)) => {
@@ -972,6 +1065,13 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         }
         work.job.finish(work.choice, Ok(finish_stats(&work)));
         let _ = scheduler.release_lane(lane);
+        // The client has its answer. Its next prompt may leave the reasoning out, and then
+        // continues this prompt only.
+        let saved = self.runtime.persist_lane(lane.0, work.reasoning_tokens > 0);
+        work.job.record_post_turn_spill(saved.unwrap_or_else(|e| {
+            eprintln!("NemoChonk lane {}: cannot save the turn: {e}", lane.0);
+            false
+        }));
         requeue_next_choice(work.job, work.choice, queued);
     }
 
@@ -1091,6 +1191,8 @@ trait BatchJob {
     fn event(&self, index: usize, event: StreamEvent) -> bool;
     fn finish(&self, index: usize, result: Result<GenerateStats, String>);
     fn finish_count(&self, result: Result<usize, String>);
+    /// Whether the turn, which has finished, was written to SSD.
+    fn record_post_turn_spill(&self, spilled: bool);
 }
 
 impl BatchJob for BatchRequest {
@@ -1127,11 +1229,21 @@ impl BatchJob for BatchRequest {
     fn finish_count(&self, result: Result<usize, String>) {
         BatchRequest::finish_count(self, result);
     }
+    fn record_post_turn_spill(&self, spilled: bool) {
+        BatchRequest::record_post_turn_spill(self, spilled);
+    }
 }
 
 struct PendingJob<J> {
     job: J,
     choice: usize,
+}
+
+/// A prefix of a prompt that is ready in a lane.
+struct LaneReuse {
+    lane: usize,
+    tokens: usize,
+    from_ssd: bool,
 }
 
 struct PreparedChoice {
@@ -1164,6 +1276,7 @@ struct LaneWork<J> {
     pending_token: Option<u32>,
     prefill_done: usize,
     cached_tokens: usize,
+    ssd_restored: bool,
     started: Instant,
     ttft_ms: Option<f64>,
     drafted: u64,
@@ -1252,6 +1365,7 @@ fn finish_stats<J>(work: &LaneWork<J>) -> GenerateStats {
         finish_reason: work.finish_reason.clone(),
         ttft_ms: work.ttft_ms,
         prefix_cache_hit: Some(work.cached_tokens > 0),
+        ssd_restored: work.ssd_restored,
         reasoning_tokens: work.chat.then_some(work.reasoning_tokens),
         ..GenerateStats::default()
     };
@@ -1310,23 +1424,25 @@ fn fail_unstarted<J: BatchJob>(job: &J, err: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bare_model::nemochonk_cache::NemoChonkL2Hit;
+    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
-    #[derive(Clone, Debug)]
+    #[derive(Clone, Debug, PartialEq)]
     enum Call {
         Reset(usize),
         ReleaseDrafters,
-        Prefill {
-            tokens: Vec<u32>,
-        },
-        Decode {
-            lanes: Vec<usize>,
-        },
-        Spec {
-            lane: usize,
-        },
+        Prefill { tokens: Vec<u32> },
+        Decode { lanes: Vec<usize> },
+        Spec { lane: usize },
+        Rewind(usize),
+        Restore(usize, NemoChonkPrefixSource),
+        Persist(usize, bool),
     }
+
+    /// Token sequences that outlive the runtime, as on an SSD.
+    type Ssd = Arc<Mutex<Vec<Vec<u32>>>>;
 
     struct MockRuntime {
         lanes: usize,
@@ -1341,6 +1457,12 @@ mod tests {
         stats: VmmSlabStats,
         spec_push_history: bool,
         spec_history_seen: Vec<u8>,
+        boundary: Vec<Option<Vec<u32>>>,
+        l1: Option<Vec<Vec<u32>>>,
+        ssd: Option<Ssd>,
+        fail_restore: bool,
+        /// What each lane says before it repeats `emit`.
+        script: Vec<VecDeque<u32>>,
     }
 
     impl MockRuntime {
@@ -1364,7 +1486,30 @@ mod tests {
                 },
                 spec_push_history: true,
                 spec_history_seen: Vec::new(),
+                boundary: vec![None; lanes],
+                l1: None,
+                ssd: None,
+                fail_restore: false,
+                script: vec![VecDeque::new(); lanes],
             }
+        }
+
+        fn next_token(&mut self, lane: usize) -> u32 {
+            self.script[lane].pop_front().unwrap_or(self.emit[lane])
+        }
+
+        /// Saves `tokens` to both tiers and returns whether they are new to the SSD.
+        fn save(&mut self, tokens: &[u32]) -> bool {
+            if let Some(l1) = &mut self.l1 {
+                l1.push(tokens.to_vec());
+            }
+            let Some(ssd) = &self.ssd else { return false };
+            let mut ssd = ssd.lock().unwrap();
+            let new = !ssd.iter().any(|held| held == tokens);
+            if new {
+                ssd.push(tokens.to_vec());
+            }
+            new
         }
 
         fn seed_resident(&mut self, lane: usize, tokens: Vec<u32>) {
@@ -1404,7 +1549,78 @@ mod tests {
         fn reset_lane(&mut self, lane: usize) -> Result<(), String> {
             self.log.push(Call::Reset(lane));
             self.resident[lane].clear();
+            self.boundary[lane] = None;
             Ok(())
+        }
+        fn capture_lane_prompt_boundary(&mut self, lane: usize) -> Result<(), String> {
+            self.boundary[lane] = Some(self.resident[lane].clone());
+            Ok(())
+        }
+        fn lane_prompt_boundary_tokens(&self, lane: usize) -> Option<&[u32]> {
+            self.boundary[lane].as_deref()
+        }
+        fn rewind_lane_to_prompt_boundary(
+            &mut self,
+            lane: usize,
+            prompt: &[u32],
+        ) -> Result<Option<usize>, String> {
+            let boundary = self.boundary[lane].clone();
+            let Some(boundary) = boundary.filter(|b| exact_append(b, prompt)) else {
+                return Ok(None);
+            };
+            self.log.push(Call::Rewind(lane));
+            self.resident[lane] = boundary;
+            Ok(Some(self.resident[lane].len()))
+        }
+        fn stored_prefixes(&self, prompt: &[u32]) -> Vec<(usize, NemoChonkPrefixSource)> {
+            let best = |held: &[Vec<u32>]| {
+                let fits = held
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| exact_append(t, prompt));
+                fits.map(|(at, t)| (t.len(), at)).max()
+            };
+            let l1 = self.l1.as_deref().and_then(best);
+            let l1 = l1.map(|(n, at)| (n, NemoChonkPrefixSource::L1(at)));
+            let l2 = self.ssd.as_ref().and_then(|ssd| best(&ssd.lock().unwrap()));
+            let l2 = l2.map(|(tokens, at)| {
+                let hit = NemoChonkL2Hit {
+                    tokens,
+                    ckpt_id: None,
+                    lru_id: Some(at as u64),
+                };
+                (tokens, NemoChonkPrefixSource::L2(hit))
+            });
+            l1.into_iter().chain(l2).collect()
+        }
+        fn restore_lane(
+            &mut self,
+            lane: usize,
+            source: NemoChonkPrefixSource,
+        ) -> Result<usize, String> {
+            self.log.push(Call::Restore(lane, source));
+            self.resident[lane].clear();
+            self.boundary[lane] = None;
+            if self.fail_restore {
+                return Err("damaged".into());
+            }
+            self.resident[lane] = match source {
+                NemoChonkPrefixSource::L1(at) => self.l1.as_ref().unwrap()[at].clone(),
+                NemoChonkPrefixSource::L2(hit) => {
+                    let at = hit.lru_id.unwrap() as usize;
+                    self.ssd.as_ref().unwrap().lock().unwrap()[at].clone()
+                }
+                live => return Err(format!("{live:?} is not stored")),
+            };
+            Ok(self.resident[lane].len())
+        }
+        fn persist_lane(&mut self, lane: usize, boundary: bool) -> Result<bool, String> {
+            self.log.push(Call::Persist(lane, boundary));
+            let mut spilled = self.save(&self.resident[lane].clone());
+            if let Some(tokens) = self.boundary[lane].clone().filter(|_| boundary) {
+                spilled |= self.save(&tokens);
+            }
+            Ok(spilled)
         }
         fn release_drafters(&mut self) {
             self.log.push(Call::ReleaseDrafters);
@@ -1426,7 +1642,8 @@ mod tests {
             });
             self.resident[lane].extend_from_slice(tokens);
             if predict {
-                self.logits[lane] = peak_logits(self.vocab, self.emit[lane]);
+                let next = self.next_token(lane);
+                self.logits[lane] = peak_logits(self.vocab, next);
             }
             Ok(())
         }
@@ -1444,7 +1661,8 @@ mod tests {
             let mut out = Vec::new();
             for (&lane, &token) in lanes.iter().zip(tokens.iter()) {
                 self.resident[lane].push(token);
-                self.logits[lane] = peak_logits(self.vocab, self.emit[lane]);
+                let next = self.next_token(lane);
+                self.logits[lane] = peak_logits(self.vocab, next);
                 out.push(self.logits[lane].clone());
             }
             Ok(out)
@@ -1465,7 +1683,7 @@ mod tests {
             let mut tokens = Vec::new();
             for offset in 0..n {
                 let token = if self.spec_push_history {
-                    self.emit[lane]
+                    self.next_token(lane)
                 } else {
                     25 + offset as u32
                 };
@@ -1517,10 +1735,16 @@ mod tests {
 
     struct TinyDecoder;
 
+    const THINK: u32 = 30;
+    const END_THINK: u32 = 31;
+
     impl NemoChonkDecoder for TinyDecoder {
         fn push(&mut self, token: u32) -> Result<String, String> {
-            if token <= 1 {
-                return Ok(String::new());
+            match token {
+                0 | 1 => return Ok(String::new()),
+                THINK => return Ok("[THINK]".into()),
+                END_THINK => return Ok("[/THINK]".into()),
+                _ => {}
             }
             let ch = char::from_u32(96 + (token % 26)).unwrap_or('?');
             Ok(ch.to_string())
@@ -1540,6 +1764,7 @@ mod tests {
         events: Arc<Mutex<Vec<StreamEvent>>>,
         result: Arc<Mutex<Option<Result<GenerateStats, String>>>>,
         count: Arc<Mutex<Option<Result<usize, String>>>>,
+        spilled: Arc<Mutex<Option<bool>>>,
     }
 
     impl TestJob {
@@ -1560,6 +1785,7 @@ mod tests {
                 events: Arc::new(Mutex::new(Vec::new())),
                 result: Arc::new(Mutex::new(None)),
                 count: Arc::new(Mutex::new(None)),
+                spilled: Arc::new(Mutex::new(None)),
             }
         }
 
@@ -1644,6 +1870,13 @@ mod tests {
         }
         fn finish_count(&self, result: Result<usize, String>) {
             *self.count.lock().unwrap() = Some(result);
+        }
+        fn record_post_turn_spill(&self, spilled: bool) {
+            assert!(
+                self.result.lock().unwrap().is_some(),
+                "the answer comes first"
+            );
+            *self.spilled.lock().unwrap() = Some(spilled);
         }
     }
 
@@ -2014,6 +2247,57 @@ mod tests {
         );
     }
 
+    /// Sizes of the prefill chunks made only of `token`, in order.
+    fn prefill_sizes(runtime: &MockRuntime, token: u32) -> Vec<usize> {
+        runtime
+            .log
+            .iter()
+            .filter_map(|call| match call {
+                Call::Prefill { tokens } if tokens.iter().all(|&t| t == token) => {
+                    Some(tokens.len())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nemochonk_multilane_solo_prefill_uses_full_rows_until_lanes_overlap() {
+        assert_eq!(PREFILL_ROWS, 2048);
+
+        let mut solo = backend(2);
+        solo.runtime_mut().max_seq_len = 8192;
+        drive(&mut solo, vec![TestJob::generate(vec![4; 5000], 2)]);
+        assert_eq!(prefill_sizes(solo.runtime(), 4), [2048, 2048, 904]);
+
+        let mut shared = backend(2);
+        shared.runtime_mut().max_seq_len = 8192;
+        let first = TestJob::generate(vec![4; 6144], 2);
+        // Decodes for longer than the first prompt takes to prefill, so the lanes stay overlapped.
+        let second = TestJob::generate(vec![5; 1000], 64);
+        let (p1, p2) = (first.clone(), second.clone());
+        let mut queued = Some(second);
+        shared.drive(vec![first], &mut |_, _| {
+            let started = p1
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event, StreamEvent::PrefillTokens(_)));
+            if started {
+                queued.take()
+            } else {
+                None
+            }
+        });
+        assert_eq!(p1.stats().completion_tokens, 2);
+        assert_eq!(p2.stats().completion_tokens, 64);
+        let mut expected = vec![2048];
+        expected.extend([512; 8]);
+        assert_eq!(prefill_sizes(shared.runtime(), 4), expected);
+        assert_eq!(prefill_sizes(shared.runtime(), 5), [512, 488]);
+    }
+
     #[test]
     fn nemochonk_multilane_shared_partial_prefix_does_not_split_prefill() {
         let mut backend = backend(1);
@@ -2054,5 +2338,236 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    /// Runs a chat turn alone in `lane` whose answer is a thought and two tokens, `[18, 19]`.
+    fn reasoning_turn(
+        backend: &mut NemoChonkMultiLaneBackend<MockRuntime>,
+        lane: usize,
+        prompt: &[u32],
+    ) -> TestJob {
+        let runtime = backend.runtime_mut();
+        runtime.log.clear();
+        runtime.script[lane] = [THINK, 12, 13, END_THINK, 18, 19, 1].into();
+        let mut job = TestJob::generate(prompt.to_vec(), 32);
+        job.params.is_chat = true;
+        drive(backend, vec![job.clone()]);
+        assert!(job.stats().reasoning_tokens.unwrap() > 0);
+        assert_eq!(job.stats().finish_reason, "stop");
+        job
+    }
+
+    fn cached_backend(lanes: usize, l1: bool, ssd: &Ssd) -> NemoChonkMultiLaneBackend<MockRuntime> {
+        let mut backend = backend(lanes);
+        let runtime = backend.runtime_mut();
+        runtime.l1 = l1.then(Vec::new);
+        runtime.ssd = Some(Arc::clone(ssd));
+        backend
+    }
+
+    fn prefilled(runtime: &MockRuntime) -> Vec<u32> {
+        let chunks = runtime.log.iter().filter_map(|call| match call {
+            Call::Prefill { tokens } => Some(tokens.clone()),
+            _ => None,
+        });
+        chunks.flatten().collect()
+    }
+
+    const FIRST: [u32; 5] = [4, 5, 6, 7, 8];
+    /// [`FIRST`], its answer without the thought, and another question.
+    const STRIPPED: [u32; 9] = [4, 5, 6, 7, 8, 18, 19, 1, 9];
+
+    #[test]
+    fn nemochonk_multilane_stripped_reasoning_rewinds_to_the_prompt() {
+        let mut backend = backend(2);
+        reasoning_turn(&mut backend, 0, &FIRST);
+        assert!(backend.runtime().resident[0].len() > FIRST.len());
+        let next = reasoning_turn(&mut backend, 0, &STRIPPED);
+        assert_eq!(next.stats().cached_tokens, FIRST.len());
+        assert!(!next.stats().ssd_restored);
+        let log = &backend.runtime().log;
+        assert_eq!(log[0], Call::Rewind(0), "{log:?}");
+        assert_eq!(prefilled(backend.runtime()), STRIPPED[FIRST.len()..]);
+        // The lane keeps its drafters and is never emptied.
+        let lost = |c: &Call| matches!(c, Call::Reset(_) | Call::ReleaseDrafters);
+        assert!(!log.iter().any(lost), "{log:?}");
+        // The boundary has moved on to the new prompt.
+        let boundary = backend.runtime().lane_prompt_boundary_tokens(0);
+        assert_eq!(boundary, Some(&STRIPPED[..]));
+    }
+
+    #[test]
+    fn nemochonk_multilane_restart_restores_the_prompt_from_ssd() {
+        let ssd = Ssd::default();
+        let mut before = cached_backend(2, true, &ssd);
+        let first = reasoning_turn(&mut before, 0, &FIRST);
+        assert_eq!(*first.spilled.lock().unwrap(), Some(true));
+        assert!(before.runtime().log.contains(&Call::Persist(0, true)));
+        let resident = before.runtime().resident[0].clone();
+        assert_eq!(*ssd.lock().unwrap(), [resident, FIRST.to_vec()]);
+        drop(before);
+
+        let mut after = cached_backend(2, true, &ssd);
+        let next = reasoning_turn(&mut after, 0, &STRIPPED);
+        let stats = next.stats();
+        assert_eq!(
+            (stats.cached_tokens, stats.ssd_restored),
+            (FIRST.len(), true)
+        );
+        assert_eq!(stats.prefix_cache_hit, Some(true));
+        assert_eq!(prefilled(after.runtime()), STRIPPED[FIRST.len()..]);
+        let log = &after.runtime().log;
+        // The restored lane may claim the drafters, since no other one is at work.
+        assert_eq!(log[0], Call::ReleaseDrafters);
+        assert!(
+            matches!(log[1], Call::Restore(0, NemoChonkPrefixSource::L2(_))),
+            "{log:?}"
+        );
+        assert!(!log.contains(&Call::Reset(0)));
+    }
+
+    #[test]
+    fn nemochonk_multilane_turns_without_reasoning_save_no_boundary() {
+        let ssd = Ssd::default();
+        let mut backend = cached_backend(1, false, &ssd);
+        let job = TestJob::generate(FIRST.to_vec(), 3);
+        drive(&mut backend, vec![job.clone()]);
+        assert!(backend.runtime().log.contains(&Call::Persist(0, false)));
+        assert_eq!(
+            *ssd.lock().unwrap(),
+            [backend.runtime().resident[0].clone()]
+        );
+        assert_eq!(*job.spilled.lock().unwrap(), Some(true));
+        // Without a store, nothing counts as spilled.
+        backend.runtime_mut().ssd = None;
+        let job = TestJob::generate(vec![20, 21], 3);
+        drive(&mut backend, vec![job.clone()]);
+        assert_eq!(*job.spilled.lock().unwrap(), Some(false));
+    }
+
+    #[test]
+    fn nemochonk_multilane_switching_back_restores_from_ram_into_another_lane() {
+        let mut backend = backend(2);
+        backend.runtime_mut().l1 = Some(Vec::new());
+        reasoning_turn(&mut backend, 0, &FIRST);
+        // Another session takes the lane.
+        reasoning_turn(&mut backend, 0, &[20, 21, 22]);
+        assert!(backend.runtime().log.contains(&Call::Reset(0)));
+        // The first one comes back while the second is resident: the empty lane gets it.
+        let back = reasoning_turn(&mut backend, 1, &STRIPPED);
+        assert_eq!(back.stats().cached_tokens, FIRST.len());
+        assert!(!back.stats().ssd_restored);
+        let log = &backend.runtime().log;
+        let restored = |c: &Call| matches!(c, Call::Restore(1, NemoChonkPrefixSource::L1(_)));
+        assert!(log.iter().any(restored), "{log:?}");
+        assert_eq!(backend.runtime().resident[0][..3], [20, 21, 22]);
+    }
+
+    /// The longest strict prefix wins wherever it is; of equal ones, the cheapest.
+    #[test]
+    fn nemochonk_multilane_picks_the_longest_prefix_of_all_tiers() {
+        let prompt: Vec<u32> = (2..12).collect();
+        let head = |n: usize| prompt[..n].to_vec();
+        // Lengths of: resident in lane 0, boundary in lane 1, RAM, SSD.
+        for (lengths, want) in [
+            (
+                [6, 5, 4, 3],
+                Call::Prefill {
+                    tokens: prompt[6..].to_vec(),
+                },
+            ),
+            ([4, 6, 5, 3], Call::Rewind(1)),
+            ([4, 5, 7, 6], Call::Restore(0, NemoChonkPrefixSource::L1(0))),
+            (
+                [3, 3, 3, 3],
+                Call::Prefill {
+                    tokens: prompt[3..].to_vec(),
+                },
+            ),
+            ([2, 3, 3, 3], Call::Rewind(1)),
+            // The whole prompt leaves nothing to predict from.
+            (
+                [10, 10, 5, 10],
+                Call::Restore(0, NemoChonkPrefixSource::L1(0)),
+            ),
+        ] {
+            let mut backend = cached_backend(2, true, &Ssd::default());
+            let runtime = backend.runtime_mut();
+            runtime.seed_resident(0, head(lengths[0]));
+            runtime.seed_resident(1, [&prompt[..lengths[1]], &[25; 9]].concat());
+            runtime.boundary[1] = Some(head(lengths[1]));
+            runtime.l1.as_mut().unwrap().push(head(lengths[2]));
+            runtime
+                .ssd
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .push(head(lengths[3]));
+            let job = TestJob::generate(prompt.clone(), 2);
+            drive(&mut backend, vec![job.clone()]);
+            let log = &backend.runtime().log;
+            let first = log.iter().find(|c| !matches!(c, Call::ReleaseDrafters));
+            assert_eq!(first, Some(&want), "{lengths:?}");
+            let cached = job.stats().cached_tokens;
+            let longest = lengths.into_iter().filter(|&n| n < prompt.len()).max();
+            assert_eq!(Some(cached), longest, "{lengths:?}");
+            // Scheduler and runtime agree on where the prompt goes on.
+            assert_eq!(
+                prefilled(backend.runtime()),
+                prompt[cached..],
+                "{lengths:?}"
+            );
+        }
+
+        let ssd = Ssd::default();
+        ssd.lock().unwrap().extend([head(4), head(8)]);
+        let mut backend = cached_backend(2, true, &ssd);
+        backend.runtime_mut().seed_resident(1, head(5));
+        let job = TestJob::generate(prompt.clone(), 2);
+        drive(&mut backend, vec![job.clone()]);
+        let stats = job.stats();
+        assert_eq!((stats.cached_tokens, stats.ssd_restored), (8, true));
+        assert_eq!(backend.runtime().resident[1], head(5));
+    }
+
+    #[test]
+    fn nemochonk_multilane_failed_restore_falls_back() {
+        let prompt: Vec<u32> = (2..12).collect();
+        let ssd = Ssd::default();
+        ssd.lock().unwrap().push(prompt[..8].to_vec());
+        for lanes in [1, 2] {
+            let mut backend = cached_backend(lanes, false, &ssd);
+            backend.runtime_mut().fail_restore = true;
+            backend.runtime_mut().seed_resident(0, prompt[..5].to_vec());
+            let job = TestJob::generate(prompt.clone(), 2);
+            drive(&mut backend, vec![job.clone()]);
+            // The only lane lost its state to the attempt; otherwise the resident prefix is next.
+            let cached = if lanes == 1 { 0 } else { 5 };
+            let stats = job.stats();
+            assert_eq!((stats.cached_tokens, stats.ssd_restored), (cached, false));
+            assert_eq!(prefilled(backend.runtime()), prompt[cached..]);
+        }
+    }
+
+    /// A lane that is restored while another decodes neither disturbs it nor takes its drafters.
+    #[test]
+    fn nemochonk_multilane_restores_beside_a_busy_lane() {
+        let ssd = Ssd::default();
+        ssd.lock().unwrap().push(FIRST.to_vec());
+        let mut backend = cached_backend(2, false, &ssd);
+        backend.runtime_mut().set_emit(0, 10);
+        backend.runtime_mut().set_emit(1, 11);
+        let busy = TestJob::generate(vec![20, 21], 16);
+        let restored = TestJob::generate(STRIPPED.to_vec(), 8);
+        let mut queued = Some(restored.clone());
+        backend.drive(vec![busy.clone()], &mut |_, _| queued.take());
+        assert_eq!(busy.text(), "j".repeat(16));
+        assert_eq!(restored.text(), "k".repeat(8));
+        assert_eq!(restored.stats().cached_tokens, FIRST.len());
+        assert!(restored.stats().ssd_restored);
+        let log = &backend.runtime().log;
+        let released = log.iter().filter(|c| **c == Call::ReleaseDrafters).count();
+        assert_eq!(released, 1, "only for the first request: {log:?}");
     }
 }

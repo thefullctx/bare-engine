@@ -34,6 +34,10 @@ pub const FAST_OPS: &[&str] = &[
 /// MMA kernels serve prefill, decode, verification and drafting.
 pub const MUSE_FAST_OPS: &[&str] = &["muse_w4a16_mma", "muse_nvfp4_mlp_mma", "muse_flash_prefill"];
 
+/// Operations reordered by [`ExecMode::Fast`] in the NemoChonk engine: the DSA indexer of
+/// prefill passes from 16 tokens on.
+pub const NEMOCHONK_FAST_OPS: &[&str] = &["dsa-indexer-tc"];
+
 impl ExecMode {
     /// Parses a `--mode` value: `exact` or `fast` (case-insensitive).
     pub fn parse(value: &str) -> Result<Self, String> {
@@ -66,7 +70,11 @@ impl ExecMode {
     }
 
     pub fn execution_label_with_dense(self, dense: &str) -> String {
-        let ops = self.reordered_ops();
+        self.execution_label_with_ops(dense, self.reordered_ops())
+    }
+
+    /// The label of an engine with reordered operations of its own.
+    pub fn execution_label_with_ops(self, dense: &str, ops: &[&str]) -> String {
         let ops = if ops.is_empty() { "none".to_owned() } else { ops.join(",") };
         format!("mode={}; dense={dense}; reordered-ops={ops}", self.as_str())
     }

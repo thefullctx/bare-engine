@@ -620,6 +620,7 @@ pub(crate) fn nemochonk_mtp(choice: &DrafterChoice, _use_spec: bool) -> Result<b
 }
 
 fn nemochonk_modes(
+    exec_mode: ExecMode,
     flags: &nemochonk_cli::NemoChonkFlags,
     choice: &DrafterChoice,
     no_mtp: bool,
@@ -628,9 +629,10 @@ fn nemochonk_modes(
     draft_steps: usize,
 ) -> Result<nemochonk_cli::NemoChonkModes, String> {
     let steps = (draft_steps != DRAFT_STEPS_AUTO).then_some(draft_steps);
-    nemochonk_cli::NemoChonkModes::resolve(
+    let modes = nemochonk_cli::NemoChonkModes::resolve(
         flags, choice, no_mtp, fp8_trunk, codrafter, steps, |name| env::var(name).ok(),
-    )
+    )?;
+    Ok(nemochonk_cli::NemoChonkModes { exec_mode, ..modes })
 }
 
 /// Reject `--codrafter` for models without a co-drafter.
@@ -1516,7 +1518,9 @@ NemoChonk
     --fp8-trunk  FP8 trunk projections: attention and dense layers (default: BF16).
     --fp8-gdp    EXPERIMENTAL opt-in: FP8 GDP projections. Combines with --fp8-trunk.
     Embeddings, LM head, router gates and norms always stay BF16. FP8 changes the
-    target's own output; without these flags the trunk stays BF16.";
+    target's own output; without these flags the trunk stays BF16.
+    --mode fast  Tensor-core DSA indexer for faster long prompts. Past 2048 tokens the
+    output can differ from --mode exact (default). The modes do not share caches.";
 
 const RUN_USAGE: &str = "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--prompt-file <path>] [--image <path_or_url>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7> (Muse Glimmer, NemoChonk DFlash-2: 1..=15)] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--top-k <N>] [--presence-penalty <F>] [--repetition-penalty <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--spec | --drafter <dflash2|dspark|solospec[:dir]|path|mtp|none>] [--drafter-dir <path> (NemoChonk)] [--fp8-dense] [--fp8-trunk] [--fp8-gdp (experimental)] (NemoChonk) [--mode <exact|fast>] [--shortlist-len <N> (default: 65536 Qwen4, 131072 Inkling, full 202048 head Muse Glimmer)] [--no-shortlist] [--prefix-slots <auto|N>] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--save-checkpoint <tag>] [--restore-checkpoint <id:N|tag>] [--nvfp4-kv] [--show-thinking] [--adapter <local-file> (Muse Glimmer projection)] [--workspace-index <path[,path]>] [--codrafter] [--codrafter-calib] [--no-codrafter] [--verify-width <16|32|48|64>] [--dump-dflash-features <dir> [--dump-corpus <jsonl>] [--dump-shard-tokens <N> (default 32768)] [--dump-top-k <K> (default 16; 0 disables logits)]] [--vmm-kv | --no-vmm-kv] [--vmm-shrink]";
 
@@ -1879,7 +1883,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             return Err("--fp8-dense does not apply to NemoChonk; use --fp8-trunk".into());
         }
         let modes = nemochonk_modes(
-            &nemochonk_flags, &drafter_choice, no_mtp, fp8_trunk, use_codrafter, draft_steps,
+            exec_mode, &nemochonk_flags, &drafter_choice, no_mtp, fp8_trunk, use_codrafter, draft_steps,
         )?;
         let ssd = if muse_ssd_dir.is_none() && muse_ssd_bytes.is_none() {
             None
@@ -2616,7 +2620,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
             return Err("--fp8-dense does not apply to NemoChonk; use --fp8-trunk".into());
         }
         let modes = nemochonk_modes(
-            &nemochonk_flags, &drafter_choice, no_mtp, fp8_trunk, use_codrafter, draft_steps,
+            exec_mode, &nemochonk_flags, &drafter_choice, no_mtp, fp8_trunk, use_codrafter, draft_steps,
         )?;
         let ssd = ssd_dir.map(|dir| SsdCacheConfig::new(dir, ssd_gb.unwrap_or_else(ssd_budget_from_env)));
         let effort = if chat {
@@ -4551,7 +4555,7 @@ impl EngineOptions {
 
     fn nemochonk_modes(&self) -> Result<nemochonk_cli::NemoChonkModes, String> {
         nemochonk_modes(
-            &self.nemochonk, &self.drafter_choice, self.no_mtp, self.fp8_trunk,
+            self.exec_mode, &self.nemochonk, &self.drafter_choice, self.no_mtp, self.fp8_trunk,
             self.muse.use_codrafter, self.draft_steps,
         )
     }
@@ -5101,9 +5105,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         }
         let modes = engine_options.nemochonk_modes()?;
         ui.muse(modes.dflash2_dir.is_some(), batch_lanes);
-        serve_config.execution = Some(format!(
-            "mode={}; dense={}; reordered-ops=none", engine_options.exec_mode, modes.dense_label()
-        ));
+        serve_config.execution = Some(modes.execution_label());
         let opts = nemochonk_opts(
             engine_options.max_seq_len,
             &engine_options.mem_cfg,

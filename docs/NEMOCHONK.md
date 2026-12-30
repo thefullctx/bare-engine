@@ -314,6 +314,117 @@ throughput pulls clearly ahead of solo MTP-3 (`+37.6%` BF16 / `+36.8%` FP8 at
 `C=4`). GB10 GPU verification also passed `nemochonk_batch::tests` (`2/2`,
 bitwise parity + lossless spec) and single-lane regression (`17/17`).
 
+### Wave 4: Long-Context TTFT, Prompt-Boundary Rewind & Tiled Indexer
+
+Wave 4 targets cold long-context TTFT and Hermes-style multi-turn reuse:
+
+1. **Banked top-k, and a Tensor-Core DSA indexer in `--mode fast`.** The 8 DSA
+   mixers score cached keys with a 4-head FP8 lightning indexer
+   (`topk = 2048`). The top-k histogram is banked by lane in both modes. The
+   default `--mode exact` scores with the scalar kernel
+   (`nemochonk_indexer_score`) only. `--mode fast` scores passes of 16 rows or
+   more on FP8 tensor cores (`nemochonk_indexer_score_tc`).
+2. **Prompt-boundary GDP rewind + multi-lane L1/`.bssd` v2 auto-restore/spill.**
+   GDP recurrent state cannot rewind, so Wave 3 prefix reuse is exact-append
+   only. Wave 4 snapshots GDP at the prompt boundary; KV rows stay in place. A later turn
+   that strips reasoning, as Hermes does, rewinds to that boundary or restores
+   it from L1 or `.bssd` v2, and skips a full re-prefill. Multi-lane serving
+   auto-spills and auto-restores those snapshots.
+3. **Adaptive 2048 solo / 512 interleaved prefill chunks.** A solo request
+   prefills in 2048-token chunks (`PREFILL_ROWS`). When 2–4 lanes interleave,
+   chunks drop to 512 so decode stays responsive while the long prompt fills.
+
+`scripts/bench_nemochonk_longctx.sh` is the operator HTTP client for these
+paths. It talks to an already-running `bare serve`, never takes
+`/tmp/bare-gpu.lock`, and uses only bash plus python3 stdlib. Suites: `cold`
+(unique-nonce TTFT at each `--lengths` value), `strip` (Hermes reasoning-strip turn-2
+TTFT, `cached_tokens`, and `/metrics` SSD spill/restore deltas), and `prose`
+(short and ~32K-context decode tok/s). The server `max_seq_len` must cover
+the longest prompt plus generation.
+
+```sh
+scripts/bench_nemochonk_longctx.sh --dry-run
+scripts/bench_nemochonk_longctx.sh --url http://127.0.0.1:8080 --suite all
+scripts/bench_nemochonk_longctx.sh --suite cold --lengths 4096,16384,32768,65536 --json-out /tmp/nemochonk-longctx.json
+scripts/bench_nemochonk_longctx.sh --suite strip
+scripts/bench_nemochonk_longctx.sh --suite prose --prose-tokens 256
+```
+
+#### EXACT and FAST
+
+| | `--mode exact` (default) | `--mode fast` |
+|---|---|---|
+| Indexer scoring | `nemochonk_indexer_score` | `nemochonk_indexer_score_tc` from 16 rows on |
+| Cold 55K-token prompt, 40.1 s before | 28.4 s | 23.4–23.8 s |
+| Cold 110K-token prompt, 91.2 s before | not measured | 48.6 s |
+| Greedy output of the fixed 55K-token prompt | `2609935a`, as at `40f8d4c` | `64eccfd4` |
+| `X-Bare-Execution` | `mode=exact; dense=…; reordered-ops=none` | `mode=fast; dense=…; reordered-ops=dsa-indexer-tc` |
+
+Tensor cores add the indexer's FP32 terms in another order, at the same
+precision. Past 2,048 cached tokens a FAST prefill can therefore select other
+keys at near-ties and change the output; no quality benchmark was run. The two
+modes have different checkpoint fingerprints and `.bssd` execution modes, so
+neither restores the other's RAM or SSD prefixes. EXACT keeps the fingerprints
+it had before.
+
+A turn that continues from a cached prompt may round differently than a full
+prefill of the same text, in both modes, as any prefill cut at no multiple of
+16 tokens does. EXACT now continues stripped turns that `40f8d4c` prefilled in
+full, so their output is not guaranteed to equal that of `40f8d4c`.
+
+#### Measurements
+
+Measured on `d381` (GB10) on 2026-12-30 with `--drafter mtp --fp8-trunk
+--fp8-gdp --codrafter --batch-lanes 2 --vmm-kv --max-seq-len 262144`, one run
+each, `40f8d4c` before. They predate the `--mode` switch: the FAST numbers come
+from a build that always used tensor cores, the EXACT ones from one that never
+did, which are the kernels each mode now selects. `--lengths` counts words, so
+the prompts hold about 1.7 times as many tokens.
+
+Cold prompts (`cold`), FAST:
+
+| Target words | Prompt tokens | TTFT before | TTFT FAST | Prefill before | Prefill FAST | Speedup |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4,096 | 6,949 | 4.43 s | 3.01 s | 1,567 tok/s | 2,314 tok/s | 1.48x |
+| 16,384 | 27,685 | 18.38 s | 11.55 s | 1,506 tok/s | 2,398 tok/s | 1.59x |
+| 32,768 | 55,333 | 39.53 s | 23.39 s | 1,400 tok/s | 2,366 tok/s | 1.69x |
+| 65,536 | 110,629 | 91.21 s | 48.56 s | 1,213 tok/s | 2,278 tok/s | 1.88x |
+
+Reasoning strip (`strip`). Turn 2 runs 13 new tokens, too few for tensor cores,
+so both modes run the same kernels for it. `bare_ssd_spills_total` rose by 2.
+After the restart `bare_ssd_restores_total` rose from 0 to 1, and Turn 2 gave
+the same output as before it:
+
+| Request | Cached before | Cached after | TTFT before | TTFT after |
+|---|---:|---:|---:|---:|
+| Turn 1, 27.7K tokens, FAST | 0 | 0 | 19.02 s | 11.81 s |
+| Turn 2, reasoning stripped | 0 | 27,687 | 19.02 s | **0.10 s** |
+| Turn 2 again after a server restart | not measured | 27,687 | not measured | **0.12 s** |
+
+Prose at `temperature=0`, 256 tokens (`prose`, with the nonce fixed so that
+every run gets the same prompt):
+
+| Context | Build | TTFT | Decode | Accepted per round | Output hash |
+|---:|---|---:|---:|---:|---|
+| 35 | `40f8d4c` | 0.16 s | 43.1 tok/s | 1.04 | `02907b0f` |
+| 35 | FAST | 0.16 s | 43.0 tok/s | 1.04 | `02907b0f` |
+| 55,349 | `40f8d4c` | 40.06 s | 49.0 tok/s | 1.49 | `2609935a` |
+| 55,349 | EXACT | 28.42 s | 48.6 tok/s | 1.49 | `2609935a` |
+| 55,349 | FAST | 23.80 s | 53.4 tok/s | 1.71 | `64eccfd4` |
+
+FAST decodes the long context faster only because the drafter accepts more of
+its different text; the decode path is the same.
+
+Indexer scoring at `n = 70,000` keys, without the top-k (`nemochonk_indexer_tc_matches_scalar_and_bench`):
+
+| Rows per launch | Scalar | Tensor cores | Speedup |
+|---:|---:|---:|---:|
+| 1 | 0.035 ms | 0.049 ms | 0.71x (stays scalar) |
+| 4 | 0.123 ms | 0.049 ms | 2.50x (stays scalar) |
+| 16 | 0.455 ms | 0.054 ms | 8.36x |
+| 32 | 0.906 ms | 0.053 ms | 17.22x |
+| 64 | 1.802 ms | 0.121 ms | 14.92x |
+
 ## Invariants
 
 - CPU-only builds/tests: `CUDA_VISIBLE_DEVICES=""` and

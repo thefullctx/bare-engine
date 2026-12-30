@@ -17,6 +17,34 @@ fn scheduler(max_lanes: usize, chunk: usize, decode_priority: usize) -> NemoChon
     NemoChonkBatchScheduler::new(policy(max_lanes, chunk, decode_priority)).expect("valid policy")
 }
 
+fn solo_scheduler(
+    max_lanes: usize,
+    chunk: usize,
+    solo_chunk: usize,
+    decode_priority: usize,
+) -> NemoChonkBatchScheduler {
+    scheduler(max_lanes, chunk, decode_priority)
+        .with_solo_prefill_chunk(solo_chunk)
+        .expect("valid solo prefill chunk")
+}
+
+fn expect_prefill_chunk(
+    sched: &mut NemoChonkBatchScheduler,
+    expect_lane: Option<LaneId>,
+    expect_len: usize,
+) -> (LaneId, usize) {
+    match sched.next_step() {
+        BatchStep::PrefillChunk { lane, len, .. } => {
+            if let Some(want) = expect_lane {
+                assert_eq!(lane, want, "prefill lane mismatch");
+            }
+            assert_eq!(len, expect_len, "prefill chunk length mismatch");
+            (lane, len)
+        }
+        other => panic!("expected PrefillChunk len={expect_len}, got {other:?}"),
+    }
+}
+
 fn apply_progress(sched: &mut NemoChonkBatchScheduler, step: &BatchStep) {
     match step {
         BatchStep::PrefillChunk { lane, len, .. } => {
@@ -559,4 +587,209 @@ fn submit_rejects_empty_prompt_and_zero_max_new_tokens() {
     let mut sched = scheduler(1, 512, 2);
     assert!(sched.submit(1, vec![], 4).is_err());
     assert!(sched.submit(2, vec![1, 2], 0).is_err());
+}
+
+#[test]
+fn default_solo_prefill_chunk_tokens_equals_policy_chunk() {
+    let sched = scheduler(2, 512, 4);
+    assert_eq!(sched.solo_prefill_chunk_tokens(), 512);
+    let other = scheduler(1, 2048, 2);
+    assert_eq!(other.solo_prefill_chunk_tokens(), 2048);
+}
+
+#[test]
+fn with_solo_prefill_chunk_rejects_zero_and_below_policy_chunk() {
+    let zero = NemoChonkBatchScheduler::new(policy(2, 512, 4))
+        .expect("valid policy")
+        .with_solo_prefill_chunk(0)
+        .unwrap_err();
+    assert!(
+        !zero.is_empty(),
+        "solo chunk 0 should be rejected, got empty error"
+    );
+    let below = NemoChonkBatchScheduler::new(policy(2, 512, 4))
+        .expect("valid policy")
+        .with_solo_prefill_chunk(256)
+        .unwrap_err();
+    assert!(
+        !below.is_empty(),
+        "solo chunk 256 below policy 512 should be rejected, got empty error"
+    );
+    let equal = NemoChonkBatchScheduler::new(policy(2, 512, 4))
+        .expect("valid policy")
+        .with_solo_prefill_chunk(512)
+        .expect("solo chunk equal to policy chunk is valid");
+    assert_eq!(equal.solo_prefill_chunk_tokens(), 512);
+    let raised = NemoChonkBatchScheduler::new(policy(2, 512, 4))
+        .expect("valid policy")
+        .with_solo_prefill_chunk(2048)
+        .expect("solo chunk 2048 is valid");
+    assert_eq!(raised.solo_prefill_chunk_tokens(), 2048);
+}
+
+#[test]
+fn solo_prefill_emits_2048_token_chunks_and_complete_succeeds() {
+    let mut sched = solo_scheduler(2, 512, 2048, 4);
+    let prompt: Vec<u32> = (0..5000).collect();
+    let (lane, prefix_len) = sched.submit(1, prompt, 8).unwrap();
+    assert_eq!(prefix_len, 0);
+
+    let (step_lane, len) = expect_prefill_chunk(&mut sched, Some(lane), 2048);
+    sched
+        .complete_prefill_chunk(step_lane, len)
+        .expect("complete 2048-token solo chunk");
+    assert_eq!(
+        sched.lane_state(lane),
+        Some(LaneState::Prefilling {
+            done: 2048,
+            total: 5000
+        })
+    );
+
+    let (_, len) = expect_prefill_chunk(&mut sched, Some(lane), 2048);
+    sched.complete_prefill_chunk(lane, len).unwrap();
+    let (_, len) = expect_prefill_chunk(&mut sched, Some(lane), 904);
+    sched.complete_prefill_chunk(lane, len).unwrap();
+    assert_eq!(sched.lane_state(lane), Some(LaneState::Decoding));
+}
+
+#[test]
+fn concurrent_prefilling_lane_drops_solo_chunks_to_policy_size() {
+    let mut sched = solo_scheduler(2, 512, 2048, 4);
+    let long_a: Vec<u32> = (0..5000).collect();
+    let (lane_a, _) = sched.submit(1, long_a, 8).unwrap();
+    let (_, len) = expect_prefill_chunk(&mut sched, Some(lane_a), 2048);
+    sched.complete_prefill_chunk(lane_a, len).unwrap();
+
+    let long_b: Vec<u32> = (10_000..15_000).collect();
+    let (lane_b, _) = sched.submit(2, long_b, 8).unwrap();
+    assert_ne!(lane_a, lane_b);
+
+    let (first, len) = expect_prefill_chunk(&mut sched, None, 512);
+    assert!(first == lane_a || first == lane_b);
+    sched.complete_prefill_chunk(first, len).unwrap();
+    let (second, len) = expect_prefill_chunk(&mut sched, None, 512);
+    assert_ne!(second, first);
+    sched.complete_prefill_chunk(second, len).unwrap();
+}
+
+#[test]
+fn concurrent_decoding_lane_drops_solo_chunks_to_policy_size() {
+    let mut sched = solo_scheduler(2, 512, 2048, 1);
+    let (decode_lane, _) = sched.submit(1, vec![1, 2, 3], 64).unwrap();
+    drain_prefill(&mut sched, decode_lane);
+    assert_eq!(sched.lane_state(decode_lane), Some(LaneState::Decoding));
+
+    let long_prompt: Vec<u32> = (100..5100).collect();
+    let (prefill_lane, _) = sched.submit(2, long_prompt, 8).unwrap();
+    assert_eq!(
+        sched.lane_state(prefill_lane),
+        Some(LaneState::Prefilling {
+            done: 0,
+            total: 5000
+        })
+    );
+
+    let mut saw_policy_chunk = false;
+    for _ in 0..8 {
+        match sched.next_step() {
+            BatchStep::SingleLaneSpeculative { lane } => {
+                assert_eq!(lane, decode_lane);
+                sched.record_decode_token(lane, 7, false).unwrap();
+            }
+            BatchStep::PrefillChunk { lane, len, .. } => {
+                assert_eq!(lane, prefill_lane);
+                assert_eq!(
+                    len, 512,
+                    "prefill beside an active decoder must use the 512-token policy chunk"
+                );
+                sched.complete_prefill_chunk(lane, len).unwrap();
+                saw_policy_chunk = true;
+                break;
+            }
+            other => panic!("expected decode or 512-token prefill, got {other:?}"),
+        }
+    }
+    assert!(
+        saw_policy_chunk,
+        "prefilling lane never ran while the second lane was decoding"
+    );
+}
+
+#[test]
+fn remaining_solo_prefill_returns_to_2048_after_second_lane_released() {
+    let mut sched = solo_scheduler(2, 512, 2048, 1);
+
+    let long_a: Vec<u32> = (0..8000).collect();
+    let (lane_a, _) = sched.submit(1, long_a, 8).unwrap();
+    let (_, len) = expect_prefill_chunk(&mut sched, Some(lane_a), 2048);
+    sched.complete_prefill_chunk(lane_a, len).unwrap();
+
+    let long_b: Vec<u32> = (20_000..25_000).collect();
+    let (lane_b, _) = sched.submit(2, long_b, 8).unwrap();
+    let (busy, len) = expect_prefill_chunk(&mut sched, None, 512);
+    sched.complete_prefill_chunk(busy, len).unwrap();
+
+    sched.cancel(lane_b).unwrap();
+    sched.release_lane(lane_b).unwrap();
+    assert_eq!(sched.lane_state(lane_b), Some(LaneState::Empty));
+    let (_, len) = expect_prefill_chunk(&mut sched, Some(lane_a), 2048);
+    sched.complete_prefill_chunk(lane_a, len).unwrap();
+
+    let (decode_lane, _) = sched.submit(3, vec![9, 8, 7], 4).unwrap();
+    drain_prefill(&mut sched, decode_lane);
+    match sched.next_step() {
+        BatchStep::SingleLaneSpeculative { lane } => {
+            assert_eq!(lane, decode_lane);
+            sched.record_decode_token(lane, 7, true).unwrap();
+        }
+        BatchStep::PrefillChunk { lane, len, .. } => {
+            assert_eq!(lane, lane_a);
+            assert_eq!(len, 512);
+            sched.complete_prefill_chunk(lane, len).unwrap();
+            loop {
+                match sched.next_step() {
+                    BatchStep::SingleLaneSpeculative { lane } if lane == decode_lane => {
+                        sched.record_decode_token(lane, 7, true).unwrap();
+                        break;
+                    }
+                    BatchStep::PrefillChunk { lane, len, .. } => {
+                        assert_eq!(lane, lane_a);
+                        assert_eq!(len, 512);
+                        sched.complete_prefill_chunk(lane, len).unwrap();
+                    }
+                    other => panic!("expected decode finish or 512 prefill, got {other:?}"),
+                }
+            }
+        }
+        other => panic!("expected decode or interleaved prefill, got {other:?}"),
+    }
+    assert_eq!(sched.lane_state(decode_lane), Some(LaneState::Finished));
+    sched.release_lane(decode_lane).unwrap();
+    let (_, len) = expect_prefill_chunk(&mut sched, Some(lane_a), 2048);
+    sched.complete_prefill_chunk(lane_a, len).unwrap();
+}
+
+#[test]
+fn complete_prefill_chunk_rejects_2049_when_remaining_exceeds_solo_chunk() {
+    let mut sched = solo_scheduler(1, 512, 2048, 2);
+    let prompt: Vec<u32> = (0..5000).collect();
+    let (lane, _) = sched.submit(1, prompt, 4).unwrap();
+    match sched.next_step() {
+        BatchStep::PrefillChunk { len, .. } => assert_eq!(len, 2048),
+        other => panic!("expected 2048-token solo PrefillChunk, got {other:?}"),
+    }
+    let err = sched.complete_prefill_chunk(lane, 2049).unwrap_err();
+    assert!(
+        err.contains("2049") || err.contains("chunk"),
+        "completing 2049 tokens with remaining > 2049 should fail, got {err}"
+    );
+    assert_eq!(
+        sched.lane_state(lane),
+        Some(LaneState::Prefilling {
+            done: 0,
+            total: 5000
+        })
+    );
+    sched.complete_prefill_chunk(lane, 2048).unwrap();
 }

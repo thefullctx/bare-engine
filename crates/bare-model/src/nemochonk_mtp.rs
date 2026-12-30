@@ -474,6 +474,7 @@ impl NemoChonkMtpDrafter {
                     stream,
                     cfg,
                     s: parts.s,
+                    fast_indexer: share.fast_indexer,
                     caches: planes.ptrs().as_chunks().0.to_vec(),
                 },
                 w: parts.w,
