@@ -9,8 +9,9 @@
 //!
 //! The MTP and DFlash-2 drafters follow one sequence, that of the *drafter owner*. A lane
 //! becomes it when its first prompt chunk runs while there is no owner, and stops being it when
-//! it is reset, a step of it fails, or any decode step advances another lane. After that only
-//! the co-drafter, which each lane has on the host, drafts for it until its next reset.
+//! it is reset, a step of it fails, or a batch decodes it together with others. After that only
+//! the co-drafter, which each lane has on the host, drafts for it until its next reset. Steps of
+//! other lanes alone leave an idle owner, and what the drafters know of it, as they are.
 //!
 //! The recurrent state only moves forward. A lane can return to the end of its last prompt, whose
 //! recurrent state it keeps on the host; to any other point only a reset or a restore leads.
@@ -90,10 +91,10 @@ fn check_lane(lane: usize, num_lanes: usize) -> Result<(), String> {
     }
 }
 
-/// The drafter owner after `lanes` were decoded: the drafters see the tokens of their owner
-/// alone, and only when it is decoded alone.
+/// The drafter owner after `lanes` were decoded: the drafters miss the tokens of their owner if it
+/// is decoded with others. An owner that is not among `lanes` got no token they could miss.
 fn owner_after_decode(owner: Option<usize>, lanes: &[usize]) -> Option<usize> {
-    owner.filter(|&owner| lanes == [owner])
+    owner.filter(|owner| lanes == [*owner] || !lanes.contains(owner))
 }
 
 /// Whether a prompt chunk of `lane`, which holds `pos` tokens, goes to the drafters too.
@@ -254,6 +255,11 @@ impl NemoChonkMultiLaneEngine {
     /// Whether the DFlash-2 drafter is loaded.
     pub fn has_dflash2(&self) -> bool {
         self.engine.has_dflash2() || self.drafters.has_dflash2()
+    }
+
+    /// The lane that the MTP and DFlash-2 drafters follow, if any.
+    pub fn drafter_owner(&self) -> Option<usize> {
+        self.drafter_owner
     }
 
     /// Whether the suffix co-drafter is on. Every lane has its own.
@@ -496,7 +502,7 @@ impl NemoChonkMultiLaneEngine {
     /// A request that is refused, or for which cache memory runs out, changes no lane. If the
     /// pass itself fails, all of `lanes` need a reset.
     ///
-    /// The drafters keep following their owner only if it is the one lane decoded.
+    /// The drafters stop following their owner if it is decoded together with other lanes.
     pub fn decode_lanes_batch(
         &mut self,
         lanes: &[usize],
@@ -728,12 +734,31 @@ mod tests {
         assert!(!drafters_follow(None, 2, 7));
         assert!(drafters_follow(Some(2), 2, 7));
         assert!(!drafters_follow(Some(1), 2, 0));
-        // Only decoding the owner alone keeps them in step.
-        assert_eq!(owner_after_decode(Some(1), &[1]), Some(1));
-        for lanes in [&[0][..], &[0, 1], &[1, 2], &[2, 3]] {
+        // They stay in step while the owner is decoded alone, or not at all.
+        for lanes in [&[1][..], &[0], &[2, 3]] {
+            assert_eq!(owner_after_decode(Some(1), lanes), Some(1), "{lanes:?}");
+        }
+        for lanes in [&[0, 1][..], &[1, 2], &[0, 1, 2, 3]] {
             assert_eq!(owner_after_decode(Some(1), lanes), None, "{lanes:?}");
         }
-        assert_eq!(owner_after_decode(None, &[1]), None);
+        for lanes in [&[1][..], &[0, 1]] {
+            assert_eq!(owner_after_decode(None, lanes), None, "{lanes:?}");
+        }
+    }
+
+    /// A short request in another lane, from its first chunk to its last token, leaves an idle
+    /// owner alone.
+    #[test]
+    fn nemochonk_drafters_stay_with_an_idle_owner() {
+        let owner = Some(0);
+        assert!(!drafters_follow(owner, 1, 0));
+        let owner = owner_after_decode(owner, &[1]);
+        assert_eq!(owner, Some(0));
+        assert!(drafters_follow(owner, 0, 15_000));
+        // A batch with the owner ends it, and lane 0 cannot claim them back halfway.
+        let owner = owner_after_decode(owner, &[0, 1]);
+        assert_eq!(owner, None);
+        assert!(!drafters_follow(owner, 0, 15_000));
     }
 
     /// Steps of any length bring a lane to its limit, with one unfed token at any time.
@@ -979,6 +1004,95 @@ mod tests {
                 assert_eq!(out, want, "codraft={codraft}");
             }
         }
+    }
+
+    /// `drafter_owner` through every way to gain and lose the drafters. An owner that idled while
+    /// another lane worked still drafts losslessly.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_drafter_owner_is_tracked_realdims() {
+        let dir = std::env::temp_dir().join(format!("nemochonk-owner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = realdims_dir();
+        let opts = NemoChonkMultiLaneOptions {
+            engine: NemoChonkEngineOptions {
+                cuda: NemoChonkCudaOptions {
+                    max_seq_len: 512,
+                    ..Default::default()
+                },
+                load_mtp: true,
+                prefix_store: Some(V2Store::open(&dir).unwrap()),
+                ..Default::default()
+            },
+            num_lanes: 2,
+        };
+        let mut lanes =
+            NemoChonkMultiLaneEngine::load_with_tokenizer(&model, synth_tokenizer(&model), opts)
+                .unwrap();
+        let (long, short) = (prompt(130, 5), prompt(12, 9));
+        let sampling = SamplingParams::default();
+        // Greedy tokens of `lane` after `prompt`, and the rounds that drafted.
+        let run = |lanes: &mut NemoChonkMultiLaneEngine, lane: usize, prompt: &[u32]| {
+            let mut history = sampling.history(prompt);
+            let mut rng = Rng::from_seed(None);
+            let (mut out, mut rounds) = (vec![argmax(lanes.lane_logits(lane))], 0);
+            while out.len() < 16 {
+                let (anchor, most) = (out[out.len() - 1], 16 - out.len());
+                let step = lanes
+                    .single_lane_spec_step(lane, anchor, most, &sampling, &mut history, &mut rng)
+                    .unwrap();
+                rounds += step.rounds;
+                out.extend(step.tokens);
+            }
+            (out, rounds)
+        };
+        assert_eq!(lanes.drafter_owner(), None);
+
+        lanes.prefill_lane_chunk(0, &long, true).unwrap();
+        assert_eq!(lanes.drafter_owner(), Some(0));
+        lanes.capture_lane_prompt_boundary(0).unwrap();
+        let (want, _) = run(&mut lanes, 0, &long);
+        assert!(lanes.persist_lane(0, true).unwrap());
+
+        // A short request in the other lane.
+        lanes.reset_lane(1).unwrap();
+        lanes.prefill_lane_chunk(1, &short, true).unwrap();
+        assert_eq!(run(&mut lanes, 1, &short).1, 0, "lane 1 has no drafter");
+        lanes.persist_lane(1, false).unwrap();
+        assert_eq!(lanes.drafter_owner(), Some(0));
+
+        let next = [&long[..], &want[..1]].concat();
+        let rewound = lanes.rewind_lane_to_prompt_boundary(0, &next).unwrap();
+        assert_eq!(rewound, Some(long.len()));
+        assert_eq!(lanes.drafter_owner(), Some(0));
+        lanes.prefill_lane_chunk(0, &want[..1], true).unwrap();
+        let (out, rounds) = run(&mut lanes, 0, &next);
+        assert_eq!(out[..15], want[1..]);
+        assert!(rounds > 0, "nothing was drafted");
+
+        let anchors = [0, 1].map(|lane| argmax(lanes.lane_logits(lane)));
+        lanes.decode_lanes_batch(&[0, 1], &anchors).unwrap();
+        assert_eq!(lanes.drafter_owner(), None);
+
+        // The prompt was saved with the rows of the drafter.
+        let stored = lanes.stored_prefixes(&next);
+        let &(tokens, source) = stored.first().unwrap();
+        assert_eq!(tokens, long.len());
+        assert_eq!(lanes.restore_lane(0, source).unwrap(), tokens);
+        assert_eq!(lanes.drafter_owner(), Some(0));
+
+        lanes.release_drafters();
+        assert_eq!(lanes.drafter_owner(), None);
+        lanes.reset_lane(1).unwrap();
+        lanes.prefill_lane_chunk(1, &short, true).unwrap();
+        assert_eq!(lanes.drafter_owner(), Some(1));
+        lanes.reset_lane(0).unwrap();
+        assert_eq!(lanes.drafter_owner(), Some(1));
+        lanes.reset_lane(1).unwrap();
+        assert_eq!(lanes.drafter_owner(), None);
+        drop(lanes);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Lanes that decoded an answer, one alone with the drafters and one in a batch, continue

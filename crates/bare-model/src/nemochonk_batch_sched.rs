@@ -271,6 +271,46 @@ impl NemoChonkBatchScheduler {
         Ok((lane_id, prefix_len))
     }
 
+    /// [`Self::submit`] onto `lane_id`, which must be empty, whatever the other lanes hold.
+    /// Returns how much of the prompt the lane's cache already has.
+    pub fn submit_on_lane(
+        &mut self,
+        lane_id: LaneId,
+        request_id: u64,
+        prompt_tokens: Vec<u32>,
+        max_new_tokens: usize,
+    ) -> Result<usize, String> {
+        let _ = request_id;
+        if prompt_tokens.is_empty() {
+            return Err("prompt_tokens must be non-empty".into());
+        }
+        if max_new_tokens == 0 {
+            return Err("max_new_tokens must be > 0".into());
+        }
+        let lane = self.lane_mut(lane_id)?;
+        if lane.state != LaneState::Empty {
+            return Err(format!(
+                "lane {} is busy/occupied ({:?}); reject until it is released",
+                lane_id.0, lane.state
+            ));
+        }
+        let prefix_len = common_prefix_len(&lane.cache, &prompt_tokens);
+        let total = prompt_tokens.len();
+        lane.cache.truncate(prefix_len);
+        lane.prompt = prompt_tokens;
+        lane.generated = 0;
+        lane.max_new_tokens = max_new_tokens;
+        lane.state = if prefix_len == total {
+            LaneState::Decoding
+        } else {
+            LaneState::Prefilling {
+                done: prefix_len,
+                total,
+            }
+        };
+        Ok(prefix_len)
+    }
+
     pub fn best_lane_for_prefix(&self, prompt: &[u32]) -> Option<(LaneId, usize)> {
         let mut best: Option<(LaneId, usize)> = None;
         for (idx, lane) in self.lanes.iter().enumerate() {

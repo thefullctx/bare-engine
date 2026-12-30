@@ -8,6 +8,9 @@
 //! A request starts from the longest strict prefix of its prompt that an idle lane holds, an idle
 //! lane had at the end of its last prompt, or the prefix cache has in RAM or on SSD. After its
 //! turn, the lane is saved for later requests, and restarts of the server.
+//!
+//! The lanes share one set of GPU drafters, which know the sequence of one lane only. A long idle
+//! conversation keeps them, and its lane, while a short unrelated request runs in another one.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,8 +24,8 @@ use bare_model::nemochonk_cuda::PREFILL_ROWS;
 use bare_model::sampling::{Rng, SamplingParams, TokenHistory};
 use bare_model::structured::{Constraints, StructuredEvent, StructuredSampler, TokenVocabulary};
 use bare_model::{
-    find_stop_suffix, NemoChonkMtpStats, NemoChonkReasoningEffort, NemoChonkStreamEvent,
-    NemoChonkStreamParser, TekkenStreamDecoder, TekkenTokenizer,
+    find_stop_suffix, NemoChonkMtpStats, NemoChonkMultiLaneEngine, NemoChonkReasoningEffort,
+    NemoChonkStreamEvent, NemoChonkStreamParser, TekkenStreamDecoder, TekkenTokenizer,
 };
 use bare_server::{
     BatchInferenceBackend, BatchRequest, GenerateParams, GenerateStats, ResponseFormat,
@@ -35,10 +38,32 @@ use super::{
 };
 
 const IDLE_POLL: Duration = Duration::from_millis(2);
+/// An idle conversation of at least this many tokens can keep the drafters from a new request...
+const LONG_OWNER_TOKENS: usize = 2048;
+/// ...whose prompt is less than one part in this many of it.
+const LONG_OWNER_RATIO: usize = 4;
+
+/// What the serve loop needs to know of the GPU drafters, MTP and DFlash-2.
+pub trait NemoChonkDrafterState {
+    /// Whether there are any.
+    fn has_gpu_drafter(&self) -> bool;
+    /// The lane whose sequence they follow.
+    fn drafter_owner(&self) -> Option<usize>;
+}
+
+impl NemoChonkDrafterState for NemoChonkMultiLaneEngine {
+    fn has_gpu_drafter(&self) -> bool {
+        self.has_mtp() || self.has_dflash2()
+    }
+
+    fn drafter_owner(&self) -> Option<usize> {
+        NemoChonkMultiLaneEngine::drafter_owner(self)
+    }
+}
 
 /// Wave 3B multi-lane engine contract. Method signatures match
 /// `NemoChonkMultiLaneEngine` verbatim.
-pub trait NemoChonkLaneRuntime: Send {
+pub trait NemoChonkLaneRuntime: NemoChonkDrafterState + Send {
     fn num_lanes(&self) -> usize;
     fn max_seq_len(&self) -> usize;
     fn vocab_size(&self) -> usize;
@@ -444,28 +469,32 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         let reuse = self.reuse_prefix(&idle, alone, &prepared.prompt);
         let cached = reuse.as_ref().map_or(0, |reuse| reuse.tokens);
         let ssd_restored = reuse.as_ref().is_some_and(|reuse| reuse.from_ssd);
-        // The scheduler must place the request on that lane and start behind what it holds, so it
-        // may see no other prefix.
-        for &idx in &idle {
-            let held = match &reuse {
-                Some(reuse) if reuse.lane == idx => prepared.prompt[..cached].to_vec(),
-                _ => Vec::new(),
-            };
-            let _ = scheduler.sync_lane_cache(LaneId(idx), held);
-        }
+        let target = match &reuse {
+            Some(reuse) => Some(reuse.lane),
+            None => self.cheapest_lane(&idle),
+        };
+        let Some(lane_idx) = target else {
+            return Some(PendingJob { job, choice });
+        };
+        let lane = LaneId(lane_idx);
+        // The scheduler must start behind what the runtime holds of the prompt.
+        let _ = scheduler.sync_lane_cache(lane, prepared.prompt[..cached].to_vec());
         let request_id = *request_seq;
         *request_seq = request_seq.saturating_add(1);
-        let (lane, prefix_len) =
-            match scheduler.submit(request_id, prepared.prompt.clone(), prepared.max_tokens) {
-                Ok(admitted) => admitted,
-                Err(_) => return Some(PendingJob { job, choice }),
-            };
-        let lane_idx = lane.0;
+        let prefix_len = match scheduler.submit_on_lane(
+            lane,
+            request_id,
+            prepared.prompt.clone(),
+            prepared.max_tokens,
+        ) {
+            Ok(prefix_len) => prefix_len,
+            Err(_) => return Some(PendingJob { job, choice }),
+        };
         let ready = match &reuse {
-            Some(reuse) if (reuse.lane, reuse.tokens) == (lane_idx, prefix_len) => Ok(()),
+            Some(reuse) if reuse.tokens == prefix_len => Ok(()),
             None if prefix_len == 0 => {
                 let reset = self.runtime.reset_lane(lane_idx);
-                if reset.is_ok() && alone {
+                if reset.is_ok() && alone && !self.long_owner_keeps(lane_idx, &prepared.prompt) {
                     self.runtime.release_drafters();
                 }
                 reset
@@ -553,28 +582,70 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         None
     }
 
+    /// How much of a sequence is lost with the state of `lane`.
+    fn held_tokens(&self, lane: usize) -> usize {
+        let boundary = self.runtime.lane_prompt_boundary_tokens(lane);
+        let resident = self.runtime.lane_resident_tokens(lane).len();
+        resident.max(boundary.map_or(0, <[u32]>::len))
+    }
+
+    /// The idle lane that a request without any prefix empties: the one that holds least, and of
+    /// equal ones the first without the drafters.
+    fn cheapest_lane(&self, idle: &[usize]) -> Option<usize> {
+        let owner = self.runtime.drafter_owner();
+        let cost = |&lane: &usize| (self.held_tokens(lane), owner == Some(lane), lane);
+        idle.iter().copied().min_by_key(cost)
+    }
+
+    /// Whether the drafters stay with the long conversation of another lane instead of going to
+    /// `lane` for `prompt`, which is tiny next to it. They would have to see all of it again.
+    /// Only meaningful while every lane is idle.
+    fn long_owner_keeps(&self, lane: usize, prompt: &[u32]) -> bool {
+        let owner = self.runtime.drafter_owner().filter(|&owner| owner != lane);
+        owner.is_some_and(|owner| {
+            let held = self.held_tokens(owner);
+            held >= LONG_OWNER_TOKENS && held > prompt.len().saturating_mul(LONG_OWNER_RATIO)
+        })
+    }
+
     /// Brings the longest available strict prefix of `prompt` into one of the `idle` lanes. `None`
     /// if there is none, or none that works. `alone` tells that no other lane is in use.
+    ///
+    /// Of equally long ones, what a lane holds is cheapest. But a lane that lost the drafters does
+    /// not get them back that way, so a stored prefix, which can bring their state along, comes
+    /// before it and replaces it in the same lane. If that fails, the lane is usually empty.
     fn reuse_prefix(&mut self, idle: &[usize], alone: bool, prompt: &[u32]) -> Option<LaneReuse> {
         use NemoChonkPrefixSource::{Boundary, Resident};
-        let mut candidates = Vec::new();
+        let mut live = Vec::new();
         for &lane in idle {
             let resident = self.runtime.lane_resident_tokens(lane);
             if exact_append(resident, prompt) {
-                candidates.push((resident.len(), (lane, Resident)));
+                live.push((resident.len(), (lane, Resident)));
             }
         }
         for &lane in idle {
             let boundary = self.runtime.lane_prompt_boundary_tokens(lane);
             if let Some(boundary) = boundary.filter(|b| exact_append(b, prompt)) {
-                candidates.push((boundary.len(), (lane, Boundary)));
+                live.push((boundary.len(), (lane, Boundary)));
             }
         }
+        let reclaim = alone && self.runtime.has_gpu_drafter();
+        let owner = self.runtime.drafter_owner();
+        let (undrafted, mut candidates): (Vec<_>, Vec<_>) =
+            live.into_iter().partition(|&(_, (lane, _))| {
+                reclaim && owner != Some(lane) && !self.long_owner_keeps(lane, prompt)
+            });
         // A stored prefix replaces what is cheapest to lose.
         let held = |&lane: &usize| self.runtime.lane_resident_tokens(lane).len();
         let target = idle.iter().copied().min_by_key(held)?;
         let stored = self.runtime.stored_prefixes(prompt);
-        candidates.extend(stored.into_iter().map(|(n, source)| (n, (target, source))));
+        candidates.extend(stored.into_iter().map(|(n, source)| {
+            let replaced = undrafted.iter().filter(|&&(live, _)| live <= n);
+            let lane = replaced.max_by_key(|&&(live, _)| live);
+            (n, (lane.map_or(target, |&(_, (lane, _))| lane), source))
+        }));
+        // The order decides between equal lengths.
+        candidates.extend(undrafted);
 
         for (tokens, (lane, source)) in longest_first(candidates) {
             let ready = match source {
@@ -585,7 +656,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
                 }
                 Boundary => self.runtime.rewind_lane_to_prompt_boundary(lane, prompt),
                 stored => {
-                    if alone {
+                    if alone && !self.long_owner_keeps(lane, prompt) {
                         self.runtime.release_drafters();
                     }
                     self.runtime.restore_lane(lane, stored).map(Some)
@@ -1461,6 +1532,12 @@ mod tests {
         l1: Option<Vec<Vec<u32>>>,
         ssd: Option<Ssd>,
         fail_restore: bool,
+        /// Fails restores before they touch the lane.
+        refuse_restore: bool,
+        gpu_drafter: bool,
+        owner: Option<usize>,
+        /// Saved sequences that came with the rows of the drafter.
+        drafter_rows: Vec<Vec<u32>>,
         /// What each lane says before it repeats `emit`.
         script: Vec<VecDeque<u32>>,
     }
@@ -1490,6 +1567,10 @@ mod tests {
                 l1: None,
                 ssd: None,
                 fail_restore: false,
+                refuse_restore: false,
+                gpu_drafter: false,
+                owner: None,
+                drafter_rows: Vec::new(),
                 script: vec![VecDeque::new(); lanes],
             }
         }
@@ -1498,8 +1579,12 @@ mod tests {
             self.script[lane].pop_front().unwrap_or(self.emit[lane])
         }
 
-        /// Saves `tokens` to both tiers and returns whether they are new to the SSD.
-        fn save(&mut self, tokens: &[u32]) -> bool {
+        /// Saves `tokens` of `lane` to both tiers and returns whether they are new to the SSD.
+        fn save(&mut self, lane: usize, tokens: &[u32]) -> bool {
+            self.drafter_rows.retain(|held| held != tokens);
+            if self.owner == Some(lane) {
+                self.drafter_rows.push(tokens.to_vec());
+            }
             if let Some(l1) = &mut self.l1 {
                 l1.push(tokens.to_vec());
             }
@@ -1530,6 +1615,16 @@ mod tests {
         logits
     }
 
+    impl NemoChonkDrafterState for MockRuntime {
+        fn has_gpu_drafter(&self) -> bool {
+            self.gpu_drafter
+        }
+        fn drafter_owner(&self) -> Option<usize> {
+            self.owner
+        }
+    }
+
+    /// Drafter ownership changes as in `NemoChonkMultiLaneEngine`.
     impl NemoChonkLaneRuntime for MockRuntime {
         fn num_lanes(&self) -> usize {
             self.lanes
@@ -1548,6 +1643,7 @@ mod tests {
         }
         fn reset_lane(&mut self, lane: usize) -> Result<(), String> {
             self.log.push(Call::Reset(lane));
+            self.owner = self.owner.filter(|&owner| owner != lane);
             self.resident[lane].clear();
             self.boundary[lane] = None;
             Ok(())
@@ -1599,6 +1695,10 @@ mod tests {
             source: NemoChonkPrefixSource,
         ) -> Result<usize, String> {
             self.log.push(Call::Restore(lane, source));
+            self.owner = self.owner.filter(|&owner| owner != lane);
+            if self.refuse_restore {
+                return Err("refused".into());
+            }
             self.resident[lane].clear();
             self.boundary[lane] = None;
             if self.fail_restore {
@@ -1612,18 +1712,23 @@ mod tests {
                 }
                 live => return Err(format!("{live:?} is not stored")),
             };
+            let rows = self.drafter_rows.contains(&self.resident[lane]);
+            if self.gpu_drafter && self.owner.is_none() && rows {
+                self.owner = Some(lane);
+            }
             Ok(self.resident[lane].len())
         }
         fn persist_lane(&mut self, lane: usize, boundary: bool) -> Result<bool, String> {
             self.log.push(Call::Persist(lane, boundary));
-            let mut spilled = self.save(&self.resident[lane].clone());
+            let mut spilled = self.save(lane, &self.resident[lane].clone());
             if let Some(tokens) = self.boundary[lane].clone().filter(|_| boundary) {
-                spilled |= self.save(&tokens);
+                spilled |= self.save(lane, &tokens);
             }
             Ok(spilled)
         }
         fn release_drafters(&mut self) {
             self.log.push(Call::ReleaseDrafters);
+            self.owner = None;
         }
         fn lane_resident_tokens(&self, lane: usize) -> &[u32] {
             &self.resident[lane]
@@ -1640,6 +1745,9 @@ mod tests {
             self.log.push(Call::Prefill {
                 tokens: tokens.to_vec(),
             });
+            if self.gpu_drafter && self.owner.is_none() && self.resident[lane].is_empty() {
+                self.owner = Some(lane);
+            }
             self.resident[lane].extend_from_slice(tokens);
             if predict {
                 let next = self.next_token(lane);
@@ -1658,6 +1766,8 @@ mod tests {
             self.log.push(Call::Decode {
                 lanes: lanes.to_vec(),
             });
+            let missed = |owner: &usize| lanes.len() > 1 && lanes.contains(owner);
+            self.owner = self.owner.filter(|owner| !missed(owner));
             let mut out = Vec::new();
             for (&lane, &token) in lanes.iter().zip(tokens.iter()) {
                 self.resident[lane].push(token);
@@ -2450,9 +2560,12 @@ mod tests {
         let mut backend = backend(2);
         backend.runtime_mut().l1 = Some(Vec::new());
         reasoning_turn(&mut backend, 0, &FIRST);
-        // Another session takes the lane.
+        // Other sessions take first the empty lane, then the one that holds less.
+        reasoning_turn(&mut backend, 1, &[24, 25, 26, 27, 28, 29]);
+        assert!(backend.runtime().log.contains(&Call::Reset(1)));
         reasoning_turn(&mut backend, 0, &[20, 21, 22]);
         assert!(backend.runtime().log.contains(&Call::Reset(0)));
+        backend.runtime_mut().reset_lane(1).unwrap();
         // The first one comes back while the second is resident: the empty lane gets it.
         let back = reasoning_turn(&mut backend, 1, &STRIPPED);
         assert_eq!(back.stats().cached_tokens, FIRST.len());
@@ -2569,5 +2682,234 @@ mod tests {
         let log = &backend.runtime().log;
         let released = log.iter().filter(|c| **c == Call::ReleaseDrafters).count();
         assert_eq!(released, 1, "only for the first request: {log:?}");
+    }
+
+    const LONG: usize = 15_000;
+
+    /// Two lanes that share GPU drafters, with room for long prompts and an L1 cache.
+    fn drafted_backend() -> NemoChonkMultiLaneBackend<MockRuntime> {
+        let mut backend = backend(2);
+        let runtime = backend.runtime_mut();
+        runtime.max_seq_len = 32_768;
+        runtime.gpu_drafter = true;
+        runtime.l1 = Some(Vec::new());
+        backend
+    }
+
+    /// A chat prompt of `n` tokens, without a prefix in common with one of another `first`.
+    fn chat_prompt(first: u32, n: usize) -> Vec<u32> {
+        let mut prompt = vec![7; n];
+        prompt[0] = first;
+        prompt
+    }
+
+    /// The prompt after [`reasoning_turn`]: its answer without the thought, and a question.
+    fn next_prompt(prompt: &[u32]) -> Vec<u32> {
+        [prompt, &[18, 19, 1, 9]].concat()
+    }
+
+    fn solo(backend: &mut NemoChonkMultiLaneBackend<MockRuntime>, prompt: Vec<u32>) -> TestJob {
+        backend.runtime_mut().log.clear();
+        let job = TestJob::generate(prompt, 4);
+        drive(backend, vec![job.clone()]);
+        assert_eq!(job.stats().completion_tokens, 4);
+        job
+    }
+
+    fn restores(runtime: &MockRuntime) -> Vec<usize> {
+        let lanes = runtime.log.iter().filter_map(|call| match call {
+            Call::Restore(lane, _) => Some(*lane),
+            _ => None,
+        });
+        lanes.collect()
+    }
+
+    #[test]
+    fn nemochonk_multilane_cold_miss_spares_the_long_lane() {
+        // The long chat may be there as the live sequence, or as the boundary of one.
+        for boundary in [false, true] {
+            let mut backend = drafted_backend();
+            let long = chat_prompt(3, LONG);
+            let runtime = backend.runtime_mut();
+            if boundary {
+                runtime.boundary[0] = Some(long.clone());
+            } else {
+                runtime.seed_resident(0, long.clone());
+            }
+            solo(&mut backend, chat_prompt(4, 150));
+            // The lane with less is taken again, though it is not empty now.
+            solo(&mut backend, chat_prompt(5, 150));
+            let runtime = backend.runtime();
+            assert!(runtime.log.contains(&Call::Reset(1)), "{:?}", runtime.log);
+            assert!(!runtime.log.contains(&Call::Reset(0)));
+            assert_eq!(runtime.resident[1][0], 5);
+            if boundary {
+                assert_eq!(runtime.boundary[0].as_ref(), Some(&long));
+            } else {
+                assert_eq!(runtime.resident[0], long);
+            }
+        }
+    }
+
+    #[test]
+    fn nemochonk_multilane_cold_miss_ties_go_to_the_first_lane_without_drafters() {
+        for (owner, want) in [(None, 0), (Some(0), 1), (Some(1), 0)] {
+            let mut backend = drafted_backend();
+            backend.runtime_mut().owner = owner;
+            backend.runtime_mut().seed_resident(0, vec![3; 20]);
+            backend.runtime_mut().seed_resident(1, vec![3; 20]);
+            assert_eq!(backend.cheapest_lane(&[0, 1]), Some(want), "{owner:?}");
+            // Length comes first.
+            backend.runtime_mut().seed_resident(want, vec![3; 21]);
+            assert_eq!(backend.cheapest_lane(&[0, 1]), Some(1 - want), "{owner:?}");
+        }
+    }
+
+    #[test]
+    fn nemochonk_multilane_tiny_miss_leaves_the_drafters_with_the_long_chat() {
+        let mut backend = drafted_backend();
+        let first = chat_prompt(3, LONG);
+        reasoning_turn(&mut backend, 0, &first);
+        assert_eq!(backend.runtime().drafter_owner(), Some(0));
+        let title = chat_prompt(4, 150);
+        solo(&mut backend, title.clone());
+        let runtime = backend.runtime();
+        assert!(runtime.log.contains(&Call::Reset(1)));
+        assert!(!runtime.log.contains(&Call::ReleaseDrafters));
+        assert_eq!(runtime.drafter_owner(), Some(0));
+
+        // Nor does it take them when it continues, live or restored.
+        let again = [&backend.runtime().resident[1][..], &[9]].concat();
+        let job = solo(&mut backend, again.clone());
+        assert_eq!(job.stats().cached_tokens, again.len() - 1);
+        assert!(restores(backend.runtime()).is_empty());
+        assert_eq!(backend.runtime().drafter_owner(), Some(0));
+        backend.runtime_mut().reset_lane(1).unwrap();
+        solo(&mut backend, again);
+        assert_eq!(restores(backend.runtime()), [1]);
+        assert_eq!(backend.runtime().drafter_owner(), Some(0));
+
+        let next = reasoning_turn(&mut backend, 0, &next_prompt(&first));
+        assert_eq!(next.stats().cached_tokens, LONG);
+        let runtime = backend.runtime();
+        assert_eq!(runtime.log[0], Call::Rewind(0));
+        assert_eq!(runtime.drafter_owner(), Some(0));
+    }
+
+    #[test]
+    fn nemochonk_multilane_large_miss_takes_the_drafters() {
+        // Tokens that the owner holds, those of the new prompt, and whether the owner keeps them.
+        for (held, prompt, keeps) in [
+            (4000, 5000, false),
+            (4000, 1000, false),
+            (4000, 999, true),
+            (2048, 100, true),
+            (2047, 100, false),
+        ] {
+            let mut backend = drafted_backend();
+            backend.runtime_mut().seed_resident(0, vec![3; held]);
+            backend.runtime_mut().owner = Some(0);
+            solo(&mut backend, chat_prompt(4, prompt));
+            let runtime = backend.runtime();
+            let released = runtime.log.contains(&Call::ReleaseDrafters);
+            assert_eq!(released, !keeps, "{held} {prompt}");
+            let owner = if keeps { 0 } else { 1 };
+            assert_eq!(runtime.drafter_owner(), Some(owner), "{held} {prompt}");
+            assert_eq!(runtime.resident[0].len(), held);
+        }
+    }
+
+    #[test]
+    fn nemochonk_multilane_stored_prefix_brings_the_drafters_back() {
+        for l1 in [true, false] {
+            // Lost to a batch, and to another large session.
+            for batch in [true, false] {
+                let ssd = Ssd::default();
+                let mut backend = drafted_backend();
+                backend.runtime_mut().ssd = Some(Arc::clone(&ssd));
+                if !l1 {
+                    backend.runtime_mut().l1 = None;
+                }
+                let first = chat_prompt(3, LONG);
+                reasoning_turn(&mut backend, 0, &first);
+                if batch {
+                    let runtime = backend.runtime_mut();
+                    runtime.decode_lanes_batch(&[0, 1], &[8, 8]).unwrap();
+                    assert_eq!(runtime.drafter_owner(), None);
+                } else {
+                    solo(&mut backend, chat_prompt(4, 5000));
+                    assert_eq!(backend.runtime().drafter_owner(), Some(1));
+                }
+                let other = backend.runtime().resident[1].clone();
+                let next = reasoning_turn(&mut backend, 0, &next_prompt(&first));
+                let stats = next.stats();
+                assert_eq!((stats.cached_tokens, stats.ssd_restored), (LONG, !l1));
+                let runtime = backend.runtime();
+                assert_eq!(runtime.log[0], Call::ReleaseDrafters);
+                assert_eq!(restores(runtime), [0], "over its own boundary");
+                assert_eq!(runtime.drafter_owner(), Some(0));
+                assert_eq!(runtime.resident[1], other);
+                // The next turn needs no copy.
+                reasoning_turn(&mut backend, 0, &next_prompt(&next_prompt(&first)));
+                assert_eq!(backend.runtime().log[0], Call::Rewind(0));
+                assert_eq!(backend.runtime().drafter_owner(), Some(0));
+            }
+        }
+    }
+
+    /// Without the drafter's rows, a stored prefix still is as good as the boundary.
+    #[test]
+    fn nemochonk_multilane_stored_prefix_without_drafter_rows_still_serves() {
+        let mut backend = drafted_backend();
+        let first = chat_prompt(3, LONG);
+        reasoning_turn(&mut backend, 0, &first);
+        backend.runtime_mut().drafter_rows.clear();
+        backend.runtime_mut().owner = None;
+        let next = reasoning_turn(&mut backend, 0, &next_prompt(&first));
+        assert_eq!(next.stats().cached_tokens, LONG);
+        assert_eq!(restores(backend.runtime()), [0]);
+        assert_eq!(backend.runtime().drafter_owner(), None);
+    }
+
+    #[test]
+    fn nemochonk_multilane_rewinds_if_no_stored_prefix_works() {
+        let first = chat_prompt(3, LONG);
+        let turn = || {
+            let mut backend = drafted_backend();
+            reasoning_turn(&mut backend, 0, &first);
+            backend.runtime_mut().owner = None;
+            backend
+        };
+        // Nothing stored.
+        let mut backend = turn();
+        backend.runtime_mut().l1 = None;
+        let next = reasoning_turn(&mut backend, 0, &next_prompt(&first));
+        assert_eq!(next.stats().cached_tokens, LONG);
+        assert_eq!(backend.runtime().log[0], Call::Rewind(0));
+
+        // A restore that fails before it touches the lane.
+        let mut backend = turn();
+        backend.runtime_mut().refuse_restore = true;
+        let next = reasoning_turn(&mut backend, 0, &next_prompt(&first));
+        assert_eq!(next.stats().cached_tokens, LONG);
+        assert_eq!(restores(backend.runtime()), [0]);
+        assert!(backend.runtime().log.contains(&Call::Rewind(0)));
+
+        // One that empties it, while another lane has the same boundary.
+        let mut backend = turn();
+        backend.runtime_mut().fail_restore = true;
+        backend.runtime_mut().boundary[1] = Some(first.clone());
+        let next = solo(&mut backend, next_prompt(&first));
+        assert_eq!(next.stats().cached_tokens, LONG);
+        assert_eq!(restores(backend.runtime()).len(), 1);
+
+        // One that empties the only lane with it: from the start, but with the drafters.
+        let mut backend = turn();
+        backend.runtime_mut().fail_restore = true;
+        let next = solo(&mut backend, next_prompt(&first));
+        assert_eq!(next.stats().cached_tokens, 0);
+        assert_eq!(restores(backend.runtime()), [0]);
+        assert_eq!(prefilled(backend.runtime()), next_prompt(&first));
+        assert_eq!(backend.runtime().drafter_owner(), Some(0));
     }
 }
