@@ -444,6 +444,16 @@ Wave 5 speeds up chat at `temperature > 0`, such as Hermes at 1.0:
 turns at `temperature=1.0` after a 13.9K-token system prompt, reasoning
 stripped between turns, with a title request between Turns 1 and 2.
 
+#### `reasoning_effort: "none"`
+
+`reasoning_effort: "none"` skips hidden thinking by prefilling an empty
+`[THINK][/THINK]` pair, token IDs `34` and `35`, instead of generating
+reasoning tokens. The empty pair keeps the assistant turn in the same
+shape as a reasoning turn, so multi-turn prefix-cache reuse is preserved
+across turns. `low`, `high`, and `max` are unchanged. With structured
+output, `reasoning_effort: "none"` disallows `[THINK]`: the response must
+be the structured payload directly, with no thinking block.
+
 #### `chat_temp1` on `d381`
 
 Measured on 2026-12-30 with `--mode fast --fp8-trunk --fp8-gdp --batch-lanes 2
@@ -467,6 +477,23 @@ runs (seeds 42, 43, 44):
   decodes at the plain 31 tok/s there. This happened even when the title request
   itself ran without the drafter; the cause has not been isolated. Use MTP for
   multi-turn chats.
+
+#### `chat_temp1` MTP-3 vs DFlash-2 v12 (post-PR #157): pending `d381` measurement
+
+**Pending `d381` measurement.** No numbers are recorded yet. This table is a
+placeholder for the post-PR #157 re-run of
+`scripts/bench_nemochonk_longctx.sh --suite chat_temp1` on `d381`, comparing
+MTP-3 against DFlash-2 v12 at `k=4`, `k=5`, and `k=7`. Fill it from the
+`--json-out` report (Turns 2–4 aggregates, including `reasoning_tokens` and
+`visible_tokens`) once measured; do not fill it from the pre-PR #157 rows
+above.
+
+| Build and drafter | Total latency | Decode | TTFT | Acceptance | Output tokens per turn | Mean reasoning tokens (Turns 2–4) | Mean visible tokens (Turns 2–4) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| MTP-3 | pending | pending | pending | pending | pending | pending | pending |
+| DFlash-2 v12, `k=4` | pending | pending | pending | pending | pending | pending | pending |
+| DFlash-2 v12, `k=5` | pending | pending | pending | pending | pending | pending | pending |
+| DFlash-2 v12, `k=7` | pending | pending | pending | pending | pending | pending | pending |
 
 #### Lossless checks
 
