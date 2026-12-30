@@ -38,6 +38,10 @@ use bare_server::{
 };
 use serde_json::Value;
 
+#[path = "nemochonk_multilane.rs"]
+#[allow(dead_code)]
+pub(crate) mod multilane;
+
 const DEFAULT_MAX_SEQ_LEN: usize = 32_768;
 const DEFAULT_L1_BYTES: usize = 512 * 1024 * 1024;
 /// Tekken draft shortlist for the published 95B vocabulary.
@@ -46,7 +50,7 @@ pub const DEFAULT_NEMOCHONK_SHORTLIST: usize = 65_536;
 pub const NEMOCHONK_SHORTLIST_VOCAB_GATE: usize = 32_768;
 /// Built-in MTP depth on NemoChonk-Nano-95B-A7B.
 pub const NEMOCHONK_MTP_DEPTH: usize = 3;
-const TEXT_ONLY_REJECT: &str =
+pub(crate) const TEXT_ONLY_REJECT: &str =
     "NemoChonk vision/image inputs are not supported in BARE text-only v1";
 
 /// Shortlist cap for MTP drafts. `None` means the drafter scans the full head.
@@ -161,7 +165,7 @@ impl SpecStats {
     }
 }
 
-fn accept_rate_pct(stats: NemoChonkMtpStats) -> f64 {
+pub(crate) fn accept_rate_pct(stats: NemoChonkMtpStats) -> f64 {
     if stats.drafted_tokens == 0 {
         return 0.0;
     }
@@ -648,7 +652,7 @@ pub fn parse_reasoning_effort(value: Option<&str>) -> Result<NemoChonkReasoningE
     }
 }
 
-pub fn sampling_from_params(params: &GenerateParams) -> SamplingParams {
+pub(crate) fn sampling_from_params(params: &GenerateParams) -> SamplingParams {
     SamplingParams {
         temperature: params.temperature,
         top_p: params.top_p,
@@ -661,7 +665,7 @@ pub fn sampling_from_params(params: &GenerateParams) -> SamplingParams {
     }
 }
 
-pub fn apply_serve_sampling_defaults(defaults: &mut SamplingDefaults) {
+pub(crate) fn apply_serve_sampling_defaults(defaults: &mut SamplingDefaults) {
     let recommended = sampling_defaults();
     if defaults.temperature.is_none() {
         defaults.temperature = Some(recommended.temperature);
@@ -674,7 +678,7 @@ pub fn apply_serve_sampling_defaults(defaults: &mut SamplingDefaults) {
     }
 }
 
-fn effort_from_params(params: &GenerateParams) -> NemoChonkReasoningEffort {
+pub(crate) fn effort_from_params(params: &GenerateParams) -> NemoChonkReasoningEffort {
     match params.nemochonk_reasoning_effort() {
         "none" => NemoChonkReasoningEffort::None,
         "low" => NemoChonkReasoningEffort::Low,
@@ -898,7 +902,39 @@ fn schema_value(format: &ResponseFormat) -> Result<Option<Value>, String> {
     }
 }
 
-fn constraints_for(format: &ResponseFormat) -> Result<Option<Constraints>, String> {
+/// Tokenize one serve request the same way the single-lane NemoChonk backend does.
+pub(crate) fn render_request_tokens(
+    tokenizer: &TekkenTokenizer,
+    params: &GenerateParams,
+    wire: Option<&WireChat>,
+) -> Result<Vec<u32>, String> {
+    if !params.image_urls.is_empty() {
+        return Err(TEXT_ONLY_REJECT.into());
+    }
+    reject_multimodal_inputs(params.image_urls.len(), 0).map_err(|_| TEXT_ONLY_REJECT.to_string())?;
+    if let Some(ids) = &params.prompt_ids {
+        return Ok(ids.clone());
+    }
+    if params.is_chat {
+        let messages = messages_from_params(params, wire)?;
+        let chat = chat_messages_from_wire(&messages)?;
+        let tools = tools_from_params(params, wire)?;
+        render_nemochonk_prompt_tokens(
+            tokenizer,
+            &chat,
+            &NemoChonkChatOptions {
+                reasoning_effort: effort_from_params(params),
+                json_schema: schema_value(&params.response_format)?,
+                tools,
+                add_generation_prompt: true,
+            },
+        )
+    } else {
+        tokenizer.encode(&params.prompt, true)
+    }
+}
+
+pub(crate) fn constraints_for(format: &ResponseFormat) -> Result<Option<Constraints>, String> {
     let Some(value) = schema_value(format)? else {
         return Ok(None);
     };
@@ -925,7 +961,7 @@ fn process_call_nonce() -> u64 {
     })
 }
 
-pub fn map_stream_event(event: NemoChonkStreamEvent, tool_index: &mut usize) -> StreamEvent {
+pub(crate) fn map_stream_event(event: NemoChonkStreamEvent, tool_index: &mut usize) -> StreamEvent {
     match event {
         NemoChonkStreamEvent::Reasoning(text) => StreamEvent::Reasoning(text),
         NemoChonkStreamEvent::Content(text) => StreamEvent::Content(text),
@@ -1601,30 +1637,7 @@ impl NemoChonkBackend {
         params: &GenerateParams,
         wire: Option<&WireChat>,
     ) -> Result<Vec<u32>, String> {
-        if !params.image_urls.is_empty() {
-            return Err(TEXT_ONLY_REJECT.into());
-        }
-        reject_multimodal_inputs(params.image_urls.len(), 0).map_err(|_| TEXT_ONLY_REJECT.to_string())?;
-        if let Some(ids) = &params.prompt_ids {
-            return Ok(ids.clone());
-        }
-        if params.is_chat {
-            let messages = messages_from_params(params, wire)?;
-            let chat = chat_messages_from_wire(&messages)?;
-            let tools = tools_from_params(params, wire)?;
-            render_nemochonk_prompt_tokens(
-                &self.loaded.tokenizer,
-                &chat,
-                &NemoChonkChatOptions {
-                    reasoning_effort: effort_from_params(params),
-                    json_schema: schema_value(&params.response_format)?,
-                    tools,
-                    add_generation_prompt: true,
-                },
-            )
-        } else {
-            self.loaded.tokenizer.encode(&params.prompt, true)
-        }
+        render_request_tokens(&self.loaded.tokenizer, params, wire)
     }
 
     fn run_wire(
