@@ -75,7 +75,9 @@ and `bare inspect` must report the budget.
 ## Rules That Apply to Both Paths
 
 - `cargo clippy --workspace --all-targets --locked -- -D warnings` is clean.
-- No precision lowering or approximation in either EXACT or FAST mode.
+- EXACT never lowers precision or approximates; FAST permits deterministic
+  reordered reductions and native `sm_121a` `W8A8`/`W4A4` dynamic activation
+  quantization with FP32 accumulation and no fast-math approximations.
 - No new external dependencies without justification; `Cargo.toml` and
   `Cargo.lock` stay unchanged otherwise.
 - GPU work runs serialized behind `flock -x /tmp/bare-gpu.lock`. See

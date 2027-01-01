@@ -80,7 +80,7 @@ fn top_level_help() -> String {
     format!(
         "bare {VERSION} — Blackwell Accelerated Runtime Engine (GB10)\n\n\
 USAGE:\n    bare <COMMAND> [OPTIONS]\n\n\
-COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Benchmark a running server or use bare bench <model> locally\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    service  Run bare serve in the background: start, stop, restart, status, logs\n    monitor  Watch live throughput, unified memory, and recent requests\n    xray     Watch where each token comes from: target, drafter or lookup\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n    theme    Show or set the terminal theme (dark or light), saved between runs\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|solospec[:dir]|path>   Speculative drafter\n    --mode <exact|fast>               EXACT (default): bit-identical output; FAST: same precision, reordered sums\n    --fp8-dense                       FP8 dense projections / LM head\n    --fp8-trunk / --fp8-gdp           NemoChonk FP8 trunk / GDP projections (--fp8-gdp is experimental)\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default: 65536 Qwen4, 131072 Inkling, full 202048 head Muse Glimmer)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=16>             Concurrent requests (default: 2 Muse Glimmer, 1 others; maximum 16 Qwen4, 8 Inkling and Muse Glimmer, 4 NemoChonk)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
+COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Benchmark a running server or use bare bench <model> locally\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    service  Run bare serve in the background: start, stop, restart, status, logs\n    monitor  Watch live throughput, unified memory, and recent requests\n    xray     Watch where each token comes from: target, drafter or lookup\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n    theme    Show or set the terminal theme (dark or light), saved between runs\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|solospec[:dir]|mtp|none|path>   Speculative drafter\n    --mode <exact|fast>               EXACT (default): bit-identical output; FAST: reordered sums and native W8A8/W4A4\n    --fp8-dense                       FP8 dense projections / LM head\n    --fp8-trunk / --fp8-gdp           NemoChonk FP8 trunk / GDP projections (--fp8-gdp is experimental)\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default: 65536 Qwen4, 131072 Inkling, full 202048 head Muse Glimmer)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=16>             Concurrent requests (default: 2 Muse Glimmer, 1 others; maximum 16 Qwen4, 8 Inkling and Muse Glimmer, 4 NemoChonk)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
 VMM KV OPTIONS (serve, run, bench, chat, diag, inspect):\n{}\n\n\
 DIAG OPTIONS:\n    --max-mem-gb <N>      Simulate or cap total unified memory in GiB (e.g. 64)\n    --os-reserve-gb <N>   Override OS safety buffer in GiB (default: 8 for <=72G, 12 otherwise)\n    -h, --help            Print help\n    -V, --version         Print version\n\n\
 THEME:\n    --theme <dark|light>  Theme for chat, monitor, xray, bench and serve (this run only)\n    BARE_THEME            Same, from the environment\n    bare theme <name>     Save a theme for future runs (default: dark)",
@@ -116,7 +116,7 @@ Model and speed
 
 Execution
     --mode <exact|fast> (default: exact). EXACT output is bit-identical to the
-    reference. FAST keeps the same precision but may sum in a different order.
+    reference. FAST allows reordered sums and native W8A8/W4A4 activation quant.
     Every response carries the mode in an X-Bare-Execution header.
 
 LoRA adapters
@@ -1535,8 +1535,8 @@ NemoChonk
     --fp8-gdp    EXPERIMENTAL opt-in: FP8 GDP projections. Combines with --fp8-trunk.
     Embeddings, LM head, router gates and norms always stay BF16. FP8 changes the
     target's own output; without these flags the trunk stays BF16.
-    --mode fast  Tensor-core DSA indexer for faster long prompts. Past 2048 tokens the
-    output can differ from --mode exact (default). The modes do not share caches.";
+    --mode fast  Tensor-core DSA indexer, W8A8/W4A4 prefill, 8-warp MQA and 4096-row
+    solo chunks. Output can differ from --mode exact (default); caches stay separate.";
 
 const RUN_USAGE: &str = "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--prompt-file <path>] [--image <path_or_url>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7> (Muse Glimmer, NemoChonk DFlash-2: 1..=15)] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--top-k <N>] [--presence-penalty <F>] [--repetition-penalty <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--spec | --drafter <dflash2|dspark|solospec[:dir]|path|mtp|none>] [--drafter-dir <path> (NemoChonk)] [--fp8-dense] [--fp8-trunk] [--fp8-gdp (experimental)] (NemoChonk) [--mode <exact|fast>] [--shortlist-len <N> (default: 65536 Qwen4, 131072 Inkling, full 202048 head Muse Glimmer)] [--no-shortlist] [--prefix-slots <auto|N>] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--save-checkpoint <tag>] [--restore-checkpoint <id:N|tag>] [--nvfp4-kv] [--show-thinking] [--adapter <local-file> (Muse Glimmer projection)] [--workspace-index <path[,path]>] [--codrafter] [--codrafter-calib] [--no-codrafter] [--verify-width <16|32|48|64>] [--dump-dflash-features <dir> [--dump-corpus <jsonl>] [--dump-shard-tokens <N> (default 32768)] [--dump-top-k <K> (default 16; 0 disables logits)]] [--vmm-kv | --no-vmm-kv] [--vmm-shrink]";
 
@@ -2162,10 +2162,10 @@ USAGE
                [--reasoning-effort <level>] [--json [<file>]] [--json-out <file>] [--no-color]
     bare bench <model_dir_or_hf_repo> [--tokens <N>] [--warmup <N>] [--iters <N>]
                [--max-seq-len <N>] [--draft-steps <auto|1..=7> (Muse Glimmer: 1..=15)]
-               [--prefill-chunk <1..=4096>] [--exact-prefill] [--prompt <text>]
+               [--prefill-chunk <1..=4096>] [--exact-prefill] [--prompt <text>] [--prompt-file <path>]
                [--chat [--reasoning-effort <level>]] [--mtp <1..=3> (qwen3_5)]
-               [--spec | --drafter <dflash2|dspark|solospec[:dir]|path>] [--fp8-dense] [--mode <exact|fast>]
-               [--drafter-dir <path>] [--fp8-trunk] [--fp8-gdp (experimental)] [--codrafter] (NemoChonk)
+               [--spec | --drafter <dflash2|dspark|solospec[:dir]|path|mtp|none>] [--fp8-dense] [--mode <exact|fast>]
+               [--drafter-dir <path>] [--fp8-trunk] [--fp8-gdp (experimental)] [--codrafter] [--eval-nll] (NemoChonk)
                [--shortlist-len <N> (default: 65536 Qwen4, 131072 Inkling, full 202048 head Muse Glimmer)]
                [--no-shortlist] [--verify-baseline (Inkling)]
                [--prefix-slots <auto|N>] [--nvfp4-kv] [--show-thinking] (Muse Glimmer)
@@ -7708,5 +7708,14 @@ mod run_checkpoint_flag_tests {
         assert!(err.contains("missing value for --save-checkpoint"), "{err}");
         let err = run_inference(&["--restore-checkpoint".into()]).unwrap_err();
         assert!(err.contains("missing value for --restore-checkpoint"), "{err}");
+    }
+
+    #[test]
+    fn help_reflects_fast_mode_and_bench_nll_flags() {
+        assert!(BENCH_HELP.contains("--prompt-file"));
+        assert!(BENCH_HELP.contains("--eval-nll"));
+        assert!(!SERVE_HELP.contains("same precision"));
+        assert!(!NEMOCHONK_HELP.contains("Tensor-core DSA indexer for faster long prompts"));
+        assert!(!top_level_help().contains("same precision"));
     }
 }

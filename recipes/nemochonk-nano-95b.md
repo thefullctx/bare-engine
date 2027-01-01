@@ -93,13 +93,14 @@ bare serve mistralai/NemoChonk-Nano-95B-A7B-Preview \
   --host 127.0.0.1 --port 8080
 ```
 
-`--mode fast` scores DSA indexer passes of 16 rows or more on FP8 tensor
-cores (`nemochonk_indexer_score_tc`). Tensor cores add the indexer's FP32
-terms in another order, at the same precision. Past 2,048 cached tokens a
-FAST prefill can therefore select other keys at near-ties and change the
-output; no quality benchmark was run. The two modes have different
-checkpoint fingerprints and `.bssd` execution modes, so neither restores the
-other's RAM or SSD prefixes.
+`--mode fast` enables the Wave 4 tensor-core DSA indexer
+(`nemochonk_indexer_score_tc`) and the Wave 6 `W8A8` MXFP8 dense kernels, `W4A4`
+MXFP4 routed experts, 8-warp Flash-MQA, pruned DSA top-k, and 4,096-row solo
+prefill chunks. Output can differ from `--mode exact`; Wave 6/7 quality checks
+(`--suite fast_quality` and the 42,021-token 8-domain `eval_nemochonk_nll.py`
+gate) are recorded in [`docs/NEMOCHONK.md`](../docs/NEMOCHONK.md). The two modes
+have different checkpoint fingerprints and `.bssd` execution modes, so neither
+restores the other's RAM or SSD prefixes.
 
 `X-Bare-Execution`:
 
@@ -167,7 +168,7 @@ MoE, and LM-head reads happen once across the active lanes while each lane
 runs its own GDP recurrence and DSA attention inside a cached
 `(lane_mask, sparse_mask)` CUDA graph.
 
-A solo request prefills in 2048-token chunks. When 2–4 lanes interleave,
+A solo request prefills in 2048-token chunks in `--mode exact` (4096 in `--mode fast`). When 2–4 lanes interleave,
 chunks drop to 512 so decode stays responsive while the long prompt fills.
 
 GDP recurrent state cannot rewind, so Wave 3 prefix reuse is exact-append
@@ -383,13 +384,16 @@ behind `flock -x /tmp/bare-gpu.lock` and refuses to run over a live
 `bare serve` unless `--allow-live-serve` is given. `--dry-run` never takes the
 lock.
 
-`scripts/bench_nemochonk_longctx.sh` is the operator HTTP client for Wave 4
-paths. It talks to an already-running `bare serve`, never takes
+`scripts/bench_nemochonk_longctx.sh` is the operator HTTP client for long-context
+and serving paths. It talks to an already-running `bare serve`, never takes
 `/tmp/bare-gpu.lock`, and uses only bash plus python3 stdlib. Suites: `cold`
 (unique-nonce TTFT at each `--lengths` value), `strip` (Hermes reasoning-strip
 turn-2 TTFT, `cached_tokens`, and `/metrics` SSD spill/restore deltas), and
-`prose` (short and ~32K-context decode tok/s). The server `max_seq_len` must
-cover the longest prompt plus generation.
+`prose` (short and ~32K-context decode tok/s), plus opt-in `chat_temp1`,
+`shared_sys`, and `fast_quality` (not included in `--suite all`). For
+teacher-forced `EXACT` vs `FAST` NLL evaluation, run
+`scripts/eval_nemochonk_nll.py` (see [`docs/NEMOCHONK.md`](../docs/NEMOCHONK.md)).
+The server `max_seq_len` must cover the longest prompt plus generation.
 
 ```bash
 scripts/bench_nemochonk_longctx.sh --dry-run

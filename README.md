@@ -336,17 +336,18 @@ local `bare serve` instances on ports `8080–8089` and benchmarks them sequenti
 | `--lora-scale <f32>` | `1.0` | Qwen4, Inkling | Global multiplier applied on top of each adapter's `lora_alpha / r` (or `lora_alpha / sqrt(r)` for `use_rslora`) |
 | `--lora-merge` | off | Qwen4, Inkling | Fold a single dense-trunk `--lora` directly into weights at load (`0 µs` runtime overhead; disables unadapted `base` route) |
 | `--adapter <path>` | off | Muse Glimmer | Load one startup projection-edit `.safetensors` file (fused into post-norm, isolated by `.bssd` cache identity; incompatible with `--lora*`) |
-| `--drafter <dflash2\|dspark\|path>` | off | Inkling, Qwen4, Muse Glimmer, NemoChonk | Enable speculative decoding with `DFlash2` (HF, local dir, or auto-discovered assistant) or bundled `DSpark`. NemoChonk: `--drafter mtp\|dflash2` (default `mtp`; `dflash2` replaces MTP) |
+| `--drafter <dflash2\|dspark\|solospec[:dir]\|mtp\|none\|path>` | off (`mtp` on NemoChonk) | Inkling, Qwen4, Qwen3.5, Muse Glimmer, NemoChonk | Enable speculative decoding with `DFlash2` (HF, local dir, or auto-discovered assistant) or bundled `DSpark`. Qwen3.5: `solospec[:dir]`. NemoChonk: `mtp\|dflash2\|none` (default `mtp`; `--drafter-dir <path>` supplies the `dflash2` checkpoint and replaces MTP) |
 | `--spec` | off | Qwen4, Inkling | Enable bundled `Dflash2/` (Qwen4) or bundled `DSpark` (Inkling) |
 | `--draft-steps <auto\|1..=7>` | `auto` | Qwen4, Inkling, Muse Glimmer | Adaptive draft length controller (`auto`) or fixed draft length `K` (Muse Glimmer: `1..=15`) |
 | `--shortlist-len <N>` / `--no-shortlist` | `65536` (Qwen4) / `131072` (Inkling) / full `202048` head (Muse Glimmer) | Qwen4, Inkling, Muse Glimmer, NemoChonk | Lossless `DFlash2` draft-head vocabulary shortlist cap (opt-in on Muse Glimmer), or disable shortlist. NemoChonk supports `--shortlist-len` for its DFlash-2 drafter |
-| `--mode <exact\|fast>` | `exact` | Qwen4, Muse Glimmer, NemoChonk | `EXACT` (default): bit-identical output; `FAST`: opt-in same-precision kernels with reordered sums. NemoChonk: `--mode exact\|fast` |
+| `--mode <exact\|fast>` | `exact` | Qwen4, Muse Glimmer, NemoChonk | `EXACT` (default): bit-identical output; `FAST`: opt-in deterministic reordered kernels and native `sm_121a` `W8A8`/`W4A4` activation quantization (`FP32` accumulation) |
 | `--nvfp4-kv` | off | Muse Glimmer | Opt-in NVFP4 global KV history (`-299 MiB` at 32K; not lossless vs BF16 KV reference pins) |
 | `--verify-width <16\|32\|48\|64>` | `auto` (`64` BF16 / `32` NVFP4) | Muse Glimmer | Override `FAST` DFlash-2 verification tile width (`BARE_MUSE_VERIFY_WIDTH`); `EXACT` stays at `16` |
-| `--codrafter` / `--no-codrafter` | off | Muse Glimmer | Opt in to the Grace-CPU co-drafter (`--no-codrafter` ignores `BARE_WORKSPACE_INDEX` and rejects sibling co-drafter flags) |
+| `--codrafter` / `--no-codrafter` | off | Muse Glimmer, NemoChonk | Opt in to the Grace-CPU co-drafter (`--codrafter` applies to both; `--no-codrafter` is Muse Glimmer only, ignores `BARE_WORKSPACE_INDEX`, and rejects sibling co-drafter flags) |
 | `--codrafter-calib` | off | Muse Glimmer | Enable session calibrator for the opt-in co-drafter (also turns on `--codrafter`) |
 | `--workspace-index <path[,path]>` | `BARE_WORKSPACE_INDEX` | Muse Glimmer | Index local source files with the parallel suffix index for the opt-in co-drafter (repeatable; turns on `--codrafter`) |
-| `--fp8-dense` | off | All (except Muse Glimmer) | Quantize dense trunk projections & LM head to E4M3 FP8 at load |
+| `--fp8-dense` | off | Qwen4, Inkling, Qwen3-MoE | Quantize dense trunk projections & LM head to E4M3 FP8 at load |
+| `--fp8-trunk` / `--fp8-gdp` | off | NemoChonk | Opt-in FP8 trunk projections and experimental FP8 GDP projections (LM head, embeddings, router gates, and norms stay BF16) |
 | `--batch-lanes <N>` | `2` (Muse Glimmer) / `1` (others) | `serve` | Concurrent requests. Qwen4 supports 1–16 lanes, Inkling and Muse Glimmer 1–8, NemoChonk 1–4 (`--batch-lanes 1..=4`). Qwen4 shares immutable DFlash2 weights and reserves full BF16 KV capacity per lane; Muse Glimmer shares one weight pass across active lanes with isolated KV/assistant rings (`+~0.5 GiB`/lane at 16K BF16); `--batch-lanes 1` serves one Muse Glimmer request at a time. Inkling multi-lane prefills full prompts (`cached_tokens: 0`). |
 | `--max-seq-len <N>` | `auto` | Both | Qwen4 defaults to 262,144 tokens. Request 524,288 or 1,048,576 with `--max-seq-len 512K` or `--max-seq-len 1M`. Model and memory limits apply. |
 | `--prefix-slots <auto\|0..N>` | `auto` (`2` on 128G, `1` on 64G for cache-capable backends) | `serve` | Retained conversations, including the live one (`0` disables reuse). Qwen3.5: `auto` keeps up to four checkpoints, `N` is an explicit count, and `0` disables reuse. |
@@ -356,9 +357,11 @@ local `bare serve` instances on ports `8080–8089` and benchmarks them sequenti
 | `--exact-prefill` | off | Both | Use CUDA-core prefill instead of Tensor-Core MMA prefill |
 | `--max-mem-gb <N>` | system RAM | All | Cap total unified memory budget in GiB (e.g. `64` to coexist with other workloads) |
 | `--os-reserve-gb <N>` | `12` (128G) / `8` (64G) | All | Override OS unified-memory safety reserve |
-| `--vmm-kv` / `--no-vmm-kv` / `--vmm-shrink` | auto | `serve` | Force on/off demand-paged CUDA VMM KV slabs; `--vmm-shrink` shrinks slabs on reset. `BARE_DISABLE_VMM=1` disables VMM unless `--vmm-kv` is given ([details](docs/VMM_KV_SLABS.md)) |
+| `--vmm-kv` / `--no-vmm-kv` / `--vmm-shrink` | auto | `serve`, `run`, `bench`, `chat`, `diag`, `inspect` | Force on/off demand-paged CUDA VMM KV slabs; `--vmm-shrink` shrinks slabs on reset. `BARE_DISABLE_VMM=1` disables VMM unless `--vmm-kv` is given ([details](docs/VMM_KV_SLABS.md)) |
 | `--chat` / `--raw` | raw (`bench`), chat (`run`) | `bench`, `run` | Toggle chat template formatting on CLI prompts |
 | `--reasoning-effort <level>` | `0.0` (`run`), `0.9` (`bench --chat`) | `run`, `bench --chat` | `none` (`0.0`), `minimal` (`0.1`), `low` (`0.2`), `medium` (`0.7`), `high` (`0.9`), `xhigh`/`max` (`0.99`), or `0.0..=0.99` |
+| `--prompt-file <path>` | unset | `run`, local `bench` | Read prompt text from a UTF-8 file (cannot be combined with `--prompt`) |
+| `--eval-nll` | off | local `bench` (NemoChonk) | Evaluate teacher-forced prefill NLL and greedy top-1 next-token accuracy on the prompt |
 
 ### Environment Variables
 

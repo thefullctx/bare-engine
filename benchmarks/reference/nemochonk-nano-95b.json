@@ -1,5 +1,5 @@
 {
-  "about": "Live checkpoint reference manifest for NemoChonk-Nano-95B-A7B-Preview. EXACT and FAST pins are recorded separately on GB10 via scripts/bare_reference.py record; expected.exact and expected.fast stay empty until that recording. Dense labels match bare bench execution.dense from crates/bare-cli/src/nemochonk_cli.rs dense_label: fp8-trunk+fp8-gdp when --fp8-trunk and --fp8-gdp are set, and bf16 otherwise. fp8_flag is empty so cases pass --fp8-trunk/--fp8-gdp themselves and --fp8-dense is never appended. Lanes checks use reasoning_effort none. Plain cases pass --drafter none, because bare bench loads the MTP drafter by default.",
+  "about": "Live checkpoint reference manifest for NemoChonk-Nano-95B-A7B-Preview. EXACT (10 cases) and FAST (10 cases) pins are recorded on GB10 via scripts/bare_reference.py record. Dense labels match bare bench execution.dense from crates/bare-cli/src/nemochonk_cli.rs dense_label: fp8-trunk+fp8-gdp when --fp8-trunk and --fp8-gdp are set, and bf16 otherwise. fp8_flag is empty so cases pass --fp8-trunk/--fp8-gdp themselves and --fp8-dense is never appended. Lanes checks use reasoning_effort none. Plain cases pass --drafter none, because bare bench loads the MTP drafter by default.",
   "model": "NemoChonk-Nano-95B-A7B-Preview",
   "default_dense": "fp8-trunk+fp8-gdp",
   "fp8_flag": "",

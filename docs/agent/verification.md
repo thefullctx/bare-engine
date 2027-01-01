@@ -49,12 +49,14 @@ python3 scripts/bare_reference.py ab --baseline <old-bare> --candidate target/re
 
 `bare_reference.py` runs its GPU subprocesses under `flock /tmp/bare-gpu.lock` automatically.
 
-`scripts/verify_bssd_v2_gpu.sh` runs the ignored `.bssd` v2 GPU tests for all
-five model families. `--dry-run` prints the planned commands without taking
-the lock or running cargo. `--only <target>` runs a single target:
-`qwen4`, `muse`, `qwen35`, `inkling2`, or `qwen3_moe`. It refuses to touch
-the GPU while a live `bare serve` holds it, unless `--allow-live-serve` is
-given.
+`scripts/verify_bssd_v2_gpu.sh` runs the ignored `.bssd` v2 GPU tests for five
+model families (`qwen4`, `muse`, `qwen35`, `inkling2`, `qwen3_moe`).
+NemoChonk's `.bssd` v2 GPU test runs via
+`scripts/verify_nemochonk_gpu.sh --only checkpoints`. `--dry-run` prints the
+planned commands without taking the lock or running cargo. `--only <target>`
+runs a single target: `qwen4`, `muse`, `qwen35`, `inkling2`, or `qwen3_moe`. It
+refuses to touch the GPU while a live `bare serve` holds it, unless
+`--allow-live-serve` is given.
 
 `python3 scripts/bare_reference.py check` compares greedy output hashes with
 the pinned EXACT references. `python3 scripts/bare_reference.py ab` is the

@@ -17,7 +17,7 @@ BARE is a single-target engine: Rust + the CUDA Driver API on NVIDIA GB10
   the PR says why.
 - No speed regressions: include before/after numbers for hot paths, from
   `python3 scripts/bare_reference.py ab` (interleaved A B B A, identical output).
-- `crates/bare-server` stays free of CUDA and `bare-model` (serde + serde_json only).
+- `crates/bare-server` stays free of CUDA and `bare-model` (serde + serde_json only, plus `libloading` on Linux).
 - Run GPU work under `flock /tmp/bare-gpu.lock <cmd>` on shared machines.
 
 ## Licensing

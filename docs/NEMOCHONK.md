@@ -360,12 +360,14 @@ scripts/bench_nemochonk_longctx.sh --suite prose --prose-tokens 256
 | Greedy output of the fixed 55K-token prompt | `2609935a`, as at `40f8d4c` | `64eccfd4` |
 | `X-Bare-Execution` | `mode=exact; dense=…; reordered-ops=none` | `mode=fast; dense=…; reordered-ops=dsa-indexer-tc,mxfp8-w8a8-mma,mxfp4-w4a4-moe,dsa-mqa-fast` |
 
-Tensor cores add the indexer's FP32 terms in another order, at the same
-precision. Past 2,048 cached tokens a FAST prefill can therefore select other
-keys at near-ties and change the output; no quality benchmark was run. The two
-modes have different checkpoint fingerprints and `.bssd` execution modes, so
-neither restores the other's RAM or SSD prefixes. EXACT keeps the fingerprints
-it had before.
+Wave 4 introduced `nemochonk_indexer_score_tc` (reordered FP32 sums at the
+same precision); Waves 6–7 added `W8A8` dense, `W4A4` MoE, 8-warp Flash-MQA,
+4,096-row solo prefill chunks, `fast_quality`, and the 8-domain
+`scripts/eval_nemochonk_nll.py` quality gate (see the Wave 6 and Wave 7 sections
+below). Past 2,048 cached tokens a FAST prefill can select different keys or
+quantized outputs than EXACT. The two modes have different checkpoint
+fingerprints and `.bssd` execution modes, so neither restores the other's RAM
+or SSD prefixes. EXACT keeps the fingerprints it had before.
 
 A turn that continues from a cached prompt may round differently than a full
 prefill of the same text, in both modes, as any prefill cut at no multiple of

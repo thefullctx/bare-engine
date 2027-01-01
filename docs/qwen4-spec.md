@@ -417,5 +417,5 @@ Regenerating gives bit-identical tensors; the JSON differs only in timings.
 * Tap acceptance: all four candidates.
 * Peak GPU memory: designed for under 12 GiB (dense weights resident, experts dequantized per layer); each prompt's `peak_gpu_gib` records the measured value.
 
-The run is blocked on the shard re-download. Until it completes, 8 of 11 target shards fail their
-SHA-256 and contain zero-filled spans.
+Historical note from the initial real-checkpoint oracle capture: that run was blocked on the
+shard re-download, because 8 of 11 target shards failed their SHA-256 and contained zero-filled spans.

@@ -53,12 +53,14 @@ Defined in `crates/bare-model/src/exec_mode.rs`:
 - `EXACT` (default) is bit-identical to the pinned references:
   `qwen4_pinned_engine_digests` in `cargo test` and
   `python3 scripts/bare_reference.py check` must pass unchanged.
-- `FAST` (`--mode fast`) keeps identical precision (same weight and activation
-  formats, FP32 or wider accumulation wherever EXACT accumulates in FP32, no
-  fast-math or approximate functions) while permitting reordered reductions.
-  It has its own pins and quality limits, fixed before measuring.
-- Neither mode may lower precision or approximate. An operation with no FAST
-  kernel runs its EXACT kernel; EXACT never runs a FAST kernel.
+- `FAST` (`--mode fast`) permits deterministic reordered tensor-core reductions
+  and opt-in dynamic block- or row-scaled activation quantization matching
+  native `sm_121a` weight formats (`W8A8` FP8/MXFP8, `W4A4` MXFP4), with FP32
+  or wider accumulation wherever EXACT accumulates in FP32 and no fast-math
+  approximations. It has its own pins and quality limits, fixed before
+  measuring.
+- EXACT never lowers precision, approximates, or runs a FAST kernel. An
+  operation with no FAST kernel runs its EXACT kernel.
 
 ### Dependencies
 
