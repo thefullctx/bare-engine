@@ -43,6 +43,7 @@ use bare_cuda::{
     copy_from_device_on_stream, copy_to_device_sync, CudaContext, CudaStream, DeviceBuffer,
 };
 use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig};
+use bare_runtime::vmm_budget::VmmBudgetTracker;
 
 use crate::codrafter::WorkspaceSuffixIndex;
 use crate::dflash2::{DFlash2Config, DFlash2Engine};
@@ -89,6 +90,29 @@ const SUFFIX_CONTEXT: usize = 16;
 /// DFlash-2 rows per round, the anchor included, unless the caller picks another number: the
 /// most that verify bit for bit.
 const DFLASH2_BLOCK: usize = EXACT_VERIFY_ROWS;
+/// Most MTP drafts of a lane that shares its verify pass with others.
+const SHARED_DRAFT_DEPTH: usize = 3;
+
+/// A drafter that can turn from one sequence to another by exchanging host-side handles.
+pub(crate) trait SequenceSwap: Sized {
+    /// What belongs to one sequence.
+    type Sequence;
+
+    /// Device memory of a [`Self::new_sequence`], without the cache rows that come later if
+    /// `paged`. Does not touch the device.
+    fn sequence_bytes(model_dir: &Path, max_seq_len: usize, paged: bool) -> Result<u64, String>;
+    /// An empty sequence. `tracker` is that of the target, and `None` without demand paging.
+    fn new_sequence(
+        &self,
+        tracker: Option<Arc<VmmBudgetTracker>>,
+    ) -> Result<Self::Sequence, String>;
+    /// Exchanges the current sequence with `other`.
+    fn swap_sequence(&mut self, other: &mut Self::Sequence);
+    fn sequence_stats(sequence: &Self::Sequence) -> VmmSlabStats;
+}
+
+/// What the MTP drafter has of a lane that the engine is not turned to.
+pub(crate) type MtpLane = <NemoChonkMtpDrafter as SequenceSwap>::Sequence;
 
 pub struct NemoChonkEngineOptions {
     /// `verify_rows`, `extra_resident_bytes` and `tap_layers` are set for the drafters.
@@ -144,6 +168,16 @@ fn planned_verify_rows(
     rows.max(dflash2_block)
 }
 
+/// Rows of a verify pass that `lanes` lanes share, each with its anchor and as many MTP drafts as it
+/// may have: as many as they want, but no more than verify bit for bit. None for a single lane, or
+/// without the drafter.
+fn planned_shared_rows(lanes: usize, mtp_depth: usize) -> usize {
+    if lanes < 2 || mtp_depth == 0 {
+        return 0;
+    }
+    (lanes * (1 + mtp_depth.min(SHARED_DRAFT_DEPTH))).min(EXACT_VERIFY_ROWS)
+}
+
 /// `anchor`, which follows `prefix`, and up to `max_drafts` tokens that may come next. `None` if
 /// the co-drafter knows none. `vocab` guards against an index made with another tokenizer.
 fn suffix_draft(
@@ -192,18 +226,36 @@ enum DraftSource {
 }
 
 /// The anchor and the drafts to verify after it.
-struct Drafted {
-    tokens: Vec<u32>,
+pub(crate) struct Drafted {
+    pub(crate) tokens: Vec<u32>,
     source: DraftSource,
     /// The distribution each draft was sampled from. Empty if they were chosen, not sampled.
     proposals: Vec<Proposal>,
 }
 
+impl Drafted {
+    /// Only the anchor.
+    pub(crate) fn nothing(anchor: u32) -> Self {
+        Self {
+            tokens: vec![anchor],
+            source: DraftSource::Mtp,
+            proposals: Vec::new(),
+        }
+    }
+
+    /// As many drafts as before, but those of `oracle`, which nobody sampled.
+    #[cfg(test)]
+    pub(crate) fn replace(&mut self, oracle: &[u32]) {
+        self.tokens[1..].copy_from_slice(oracle);
+        self.proposals.clear();
+    }
+}
+
 /// What sampled drafts are drawn with.
-struct DraftSampling<'a> {
-    params: &'a SamplingParams,
-    history: &'a TokenHistory,
-    rng: &'a mut Rng,
+pub(crate) struct DraftSampling<'a> {
+    pub(crate) params: &'a SamplingParams,
+    pub(crate) history: &'a TokenHistory,
+    pub(crate) rng: &'a mut Rng,
 }
 
 /// The token after one verified row, distributed exactly as the target's `p`, given a `draft`
@@ -323,6 +375,52 @@ enum VerifiedRows {
     Full(Vec<Vec<f32>>),
     /// What sampling needs of each row, or `None` for a row that has to be copied whole.
     Survivors(Vec<Option<Vec<(u32, f32)>>>),
+}
+
+/// Samples what follows `drafted`, whose logits after each token are `rows`, until a draft is
+/// rejected or `emit`, which gets every chosen token, returns `false`. `history` gets them too.
+/// `whole_row` copies the logits of a row that has too many survivors. Returns how many of
+/// `drafted` were consumed, the anchor included, and how many drafts were chosen.
+fn sample_rows(
+    drafted: &Drafted,
+    rows: &VerifiedRows,
+    (sampling, vocab): (&SamplingParams, usize),
+    (history, rng, scratch): (&mut TokenHistory, &mut Rng, &mut SamplingScratch),
+    whole_row: &mut dyn FnMut(usize) -> Result<Vec<f32>, String>,
+    emit: &mut dyn FnMut(u32) -> bool,
+) -> Result<(usize, usize), String> {
+    let tokens = &drafted.tokens;
+    let (mut used, mut accepted) = (0, 0);
+    let mut entries = Vec::new();
+    for row in 0..tokens.len() {
+        used += 1;
+        let draft = tokens.get(used).copied();
+        let overflowed;
+        let logits = match rows {
+            VerifiedRows::Full(rows) => Ok(&rows[row]),
+            VerifiedRows::Survivors(rows) => match &rows[row] {
+                Some(survivors) => Err(survivors),
+                None => {
+                    overflowed = whole_row(row)?;
+                    Ok(&overflowed)
+                }
+            },
+        };
+        let probs = match logits {
+            Ok(logits) => scratch.target_probs(sampling, logits, vocab, history, &[]),
+            Err(survivors) => survivor_probs(sampling, vocab, survivors, scratch, &mut entries),
+        };
+        let next = match (draft, drafted.proposals.get(used - 1)) {
+            (Some(draft), Some(q)) => verify_sampled(probs, draft, q, rng),
+            (draft, _) => verify_row(probs, draft, rng),
+        };
+        accepted += usize::from(draft == Some(next));
+        history.push(next);
+        if !emit(next) || draft != Some(next) {
+            break;
+        }
+    }
+    Ok((used, accepted))
 }
 
 /// The target as DFlash-2 sees it: weights, kernels and a stream. DFlash-2 never steps it.
@@ -709,14 +807,20 @@ impl EngineLane {
         !self.broken
     }
 
+    /// [`NemoChonkEngine::has_prediction`] for this lane.
+    pub(crate) fn has_prediction(&self) -> bool {
+        self.target.has_prediction()
+    }
+
     /// Refuses steps until the lane is reset.
     pub(crate) fn invalidate(&mut self) {
         self.broken = true;
     }
 }
 
-/// The drafters that hold device state of one sequence. An engine without them still drafts
-/// with the co-drafter, and is otherwise the same.
+/// The drafters that hold device state of a sequence. An engine without them still drafts
+/// with the co-drafter, and is otherwise the same. The MTP drafter can turn from one sequence to
+/// another ([`Self::swap_mtp_lane`]); DFlash-2 cannot.
 #[derive(Default)]
 pub(crate) struct Drafters {
     dflash2: Option<DflashDrafter>,
@@ -732,12 +836,23 @@ impl Drafters {
         self.dflash2.is_some()
     }
 
-    /// Forgets the sequence they followed.
-    pub(crate) fn reset(&mut self) -> Result<(), String> {
+    /// DFlash-2 forgets the sequence it followed.
+    pub(crate) fn reset_dflash2(&mut self) {
         if let Some(dflash2) = &mut self.dflash2 {
             dflash2.context = SyncedContext::default();
         }
+    }
+
+    /// The MTP drafter forgets its current sequence.
+    pub(crate) fn reset_mtp(&mut self) -> Result<(), String> {
         self.mtp.as_mut().map_or(Ok(()), NemoChonkMtpDrafter::reset)
+    }
+
+    /// Exchanges the current sequence of the MTP drafter with `lane`.
+    pub(crate) fn swap_mtp_lane(&mut self, lane: &mut MtpLane) {
+        if let Some(mtp) = &mut self.mtp {
+            mtp.swap_sequence(lane);
+        }
     }
 
     pub(crate) fn vmm_stats(&self) -> VmmSlabStats {
@@ -797,25 +912,34 @@ impl NemoChonkEngine {
         tokenizer: TekkenTokenizer,
         opts: NemoChonkEngineOptions,
     ) -> Result<Self, String> {
-        Self::load_with(tokenizer, model_dir, opts, |cuda| {
+        Self::load_with(tokenizer, model_dir, opts, 1, |cuda| {
             Ok((NemoChonkCudaEngine::load(model_dir, cuda)?, ()))
         })
         .map(|(engine, ())| engine)
     }
 
     /// [`Self::load_with_tokenizer`] with `lanes` sequences. The engine starts on the first;
-    /// the others, and the device's `[lanes, vocab]` FP32 logits rows, are returned.
+    /// the others, what the MTP drafter, if there is one, keeps of each of those, and the device's
+    /// `[lanes, vocab]` FP32 logits rows, are returned.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn load_lanes(
         model_dir: &Path,
         tokenizer: TekkenTokenizer,
         opts: NemoChonkEngineOptions,
         lanes: usize,
-    ) -> Result<(Self, Vec<EngineLane>, DeviceBuffer), String> {
+    ) -> Result<(Self, Vec<EngineLane>, Vec<MtpLane>, DeviceBuffer), String> {
         let codrafter = opts.codrafter.filter(|c| c.enabled);
         let max_seq_len = opts.cuda.max_seq_len;
-        let (engine, extra) = Self::load_with(tokenizer, model_dir, opts, |cuda| {
+        let (engine, extra) = Self::load_with(tokenizer, model_dir, opts, lanes, |cuda| {
             NemoChonkCudaEngine::load_lanes(model_dir, cuda, lanes)
         })?;
+        let mtp_lanes = match &engine.drafter {
+            Some(drafter) => {
+                let lane = |_| drafter.new_sequence(engine.target.share().tracker);
+                (1..lanes).map(lane).collect::<Result<_, _>>()?
+            }
+            None => Vec::new(),
+        };
         let ExtraLanes { lanes, logits } = extra;
         let lane = |target| EngineLane {
             target,
@@ -825,13 +949,15 @@ impl NemoChonkEngine {
             pages: page_table(max_seq_len),
             broken: false,
         };
-        Ok((engine, lanes.into_iter().map(lane).collect(), logits))
+        let lanes = lanes.into_iter().map(lane).collect();
+        Ok((engine, lanes, mtp_lanes, logits))
     }
 
     fn load_with<T>(
         tokenizer: TekkenTokenizer,
         model_dir: &Path,
         opts: NemoChonkEngineOptions,
+        lanes: usize,
         load_target: impl FnOnce(NemoChonkCudaOptions) -> Result<(NemoChonkCudaEngine, T), String>,
     ) -> Result<(Self, T), String> {
         let config = NemoChonkConfig::from_dir(model_dir)?;
@@ -872,11 +998,15 @@ impl NemoChonkEngine {
             }
         };
         let verify_rows = planned_verify_rows(depth, opts.codrafter.as_ref(), block);
-        cuda.verify_rows = verify_rows;
+        // Lanes that share a pass may take more of them than one alone.
+        let pass_rows = verify_rows.max(planned_shared_rows(lanes, depth));
+        cuda.verify_rows = pass_rows;
         if with_mtp {
             let paged = cuda.use_vmm_kv && !vmm_disabled_by_env();
+            let others = lanes.saturating_sub(1) as u64;
             cuda.extra_resident_bytes +=
-                NemoChonkMtpDrafter::planned_bytes(model_dir, max_seq_len, paged, fp8_trunk)?;
+                NemoChonkMtpDrafter::planned_bytes(model_dir, max_seq_len, paged, fp8_trunk)?
+                    + others * NemoChonkMtpDrafter::sequence_bytes(model_dir, max_seq_len, paged)?;
         }
         let (target, extra) = load_target(cuda)?;
         let drafter = with_mtp
@@ -894,7 +1024,7 @@ impl NemoChonkEngine {
         let engine = Self {
             layout: NemoChonkKvLayout::from_config(&config, max_seq_len, with_mtp)?,
             dflash2,
-            survivors: SurvivorBuffers::alloc(&target, verify_rows)?,
+            survivors: SurvivorBuffers::alloc(&target, pass_rows)?,
             target,
             drafter,
             tokenizer,
@@ -924,7 +1054,7 @@ impl NemoChonkEngine {
 
     /// Exchanges the current sequence with `lane`. Only for engines that are driven without
     /// [`BareModelEngine::greedy_step`], whose open round belongs to the current sequence. The
-    /// drafters stay: see [`Self::swap_drafters`].
+    /// drafters stay: see [`Self::swap_mtp`] and [`Self::swap_dflash2`].
     pub(crate) fn swap_lane(&mut self, lane: &mut EngineLane) -> Result<(), String> {
         self.settle()?;
         if !self.broken {
@@ -939,8 +1069,11 @@ impl NemoChonkEngine {
         Ok(())
     }
 
-    pub(crate) fn swap_drafters(&mut self, drafters: &mut Drafters) {
+    pub(crate) fn swap_dflash2(&mut self, drafters: &mut Drafters) {
         std::mem::swap(&mut self.dflash2, &mut drafters.dflash2);
+    }
+
+    pub(crate) fn swap_mtp(&mut self, drafters: &mut Drafters) {
         std::mem::swap(&mut self.drafter, &mut drafters.mtp);
     }
 
@@ -975,6 +1108,12 @@ impl NemoChonkEngine {
     /// Whether the current sequence can go on without a reset.
     pub(crate) fn is_valid(&self) -> bool {
         !self.broken
+    }
+
+    /// Whether logits and hidden state of the last token are there, so that the MTP drafter can
+    /// draft if it follows the sequence.
+    pub(crate) fn has_prediction(&self) -> bool {
+        self.target.has_prediction()
     }
 
     /// Refuses steps until the current sequence is reset.
@@ -1293,25 +1432,8 @@ impl NemoChonkEngine {
             .draft_chain_sampled_with_head(anchor, hidden, depth, head, s.params, s.history, s.rng)
     }
 
-    /// Brings the MTP drafter, which has followed the first `synced` tokens of the sequence, up to
-    /// its end, though the hidden states of the other tokens are gone. The target's own last one
-    /// may be too, so a [`Self::plain_step`] has to come before the next draft. DFlash-2 stays
-    /// behind until it has seen its window again.
-    pub(crate) fn resync_mtp(&mut self, synced: usize) -> Result<(), String> {
-        let drafter = self.drafter.as_mut().ok_or("no MTP drafter")?;
-        let missed = self.prefix.get(synced..).unwrap_or_default();
-        if synced == 0 || drafter.synced_pos() + 1 != synced {
-            return Err(format!(
-                "the MTP drafter has {} rows, not those of {synced} tokens",
-                drafter.synced_pos()
-            ));
-        }
-        drafter.sync_without_hiddens(missed)
-    }
-
     /// Makes the MTP drafter, whatever it followed before, follow this sequence from its first
-    /// token on, as [`Self::resync_mtp`] does from `synced` on. A plain step has to come next here
-    /// too. Expects a settled state.
+    /// token on, though the hidden states of its tokens are gone. Expects a settled state.
     pub(crate) fn sync_mtp_cold(&mut self) -> Result<(), String> {
         let drafter = self.drafter.as_mut().ok_or("no MTP drafter")?;
         drafter.reset()?;
@@ -1556,39 +1678,15 @@ impl NemoChonkEngine {
             };
             Ok((drafted, rows))
         })?;
+        let (used, accepted) = sample_rows(
+            &drafted,
+            &rows,
+            (sampling, vocab),
+            (history, rng, scratch),
+            &mut |row| self.guarded(|e| e.target.verify_logits(row)),
+            emit,
+        )?;
         let tokens = &drafted.tokens;
-        let (mut used, mut accepted) = (0, 0);
-        let mut entries = Vec::new();
-        for row in 0..tokens.len() {
-            used += 1;
-            let draft = tokens.get(used).copied();
-            let overflowed;
-            let logits = match &rows {
-                VerifiedRows::Full(rows) => Ok(&rows[row]),
-                VerifiedRows::Survivors(rows) => match &rows[row] {
-                    Some(survivors) => Err(survivors),
-                    None => {
-                        overflowed = self.guarded(|e| e.target.verify_logits(row))?;
-                        Ok(&overflowed)
-                    }
-                },
-            };
-            let probs = match logits {
-                Ok(logits) => scratch.target_probs(sampling, logits, vocab, history, &[]),
-                Err(survivors) => {
-                    survivor_probs(sampling, vocab, survivors, scratch, &mut entries)
-                }
-            };
-            let next = match (draft, drafted.proposals.get(used - 1)) {
-                (Some(draft), Some(q)) => verify_sampled(probs, draft, q, rng),
-                (draft, _) => verify_row(probs, draft, rng),
-            };
-            accepted += usize::from(draft == Some(next));
-            history.push(next);
-            if !emit(next) || draft != Some(next) {
-                break;
-            }
-        }
         self.guarded(|e| e.commit(&tokens[..used]))?;
         self.extend_prefix(&tokens[..used]);
         self.record_round(drafted.source, tokens.len() - 1, accepted);
@@ -1645,6 +1743,115 @@ impl NemoChonkEngine {
             accepted: accepted as u64,
             rounds: 1,
         }))
+    }
+
+    // --------------------------------------------------------- shared verify passes
+
+    /// How many MTP drafts the current lane can use in a pass it shares with others, if at most
+    /// `outputs` more predictions are useful. 0 if it has to feed its anchor alone.
+    pub(crate) fn shared_draft_depth(&self, outputs: usize) -> usize {
+        if self.drafter.is_none() || !self.has_prediction() {
+            return 0;
+        }
+        // The anchor takes a row of the cache too.
+        let room = self.target.max_seq_len() - self.prefix.len();
+        let most = outputs.min(room).saturating_sub(1);
+        self.depth.min(SHARED_DRAFT_DEPTH).min(most)
+    }
+
+    /// `depth` MTP drafts of the current lane after `anchor`, sampled if `sampling` is given.
+    /// Changes nothing but the drafter's own rows, which [`Self::sync_mtp`] replaces. If this
+    /// fails, the drafter needs a reset, and the lane is as before.
+    pub(crate) fn draft_shared(
+        &mut self,
+        anchor: u32,
+        depth: usize,
+        sampling: Option<DraftSampling<'_>>,
+    ) -> Result<Drafted, String> {
+        if let Some(drafter) = &mut self.drafter {
+            // Drafts of a pass that did not run.
+            drafter.rewind(drafter.synced_pos())?;
+        }
+        self.draft_tokens(anchor, Draft::Mtp(depth), sampling)
+    }
+
+    /// The tokens that follow the anchor of `drafted`, at most `most`, after a shared pass in which
+    /// its rows start at `first`. `greedy` is the target's own choice after each row, which decides
+    /// if `sampling` is greedy; otherwise they are sampled as in a round of one lane. `history`
+    /// gets them. Returns them and how many were drafted. As many of the rows are consumed.
+    pub(crate) fn choose_shared(
+        &self,
+        first: usize,
+        drafted: &Drafted,
+        greedy: &[u32],
+        most: usize,
+        s: (&SamplingParams, &mut TokenHistory, &mut Rng),
+    ) -> Result<(Vec<u32>, usize), String> {
+        let (sampling, history, rng) = s;
+        let count = drafted.tokens.len();
+        if sampling.is_greedy() {
+            let round = Round::new(drafted.tokens[0], &drafted.tokens[1..], greedy.to_vec());
+            let (tokens, accepted) = emitted_by(round);
+            history.extend(&tokens);
+            return Ok((tokens, accepted));
+        }
+        let rows = match (survivor_rule(sampling), &self.survivors) {
+            (Some(rule), Some(SurvivorBuffers { scratch, out })) => {
+                let rows = self
+                    .target
+                    .lanes_survivors((first, count), rule, (scratch, out))?;
+                VerifiedRows::Survivors(rows)
+            }
+            _ => {
+                let rows = (first..first + count).map(|row| self.target.lanes_logits(row));
+                VerifiedRows::Full(rows.collect::<Result<_, _>>()?)
+            }
+        };
+        let (mut tokens, mut scratch) = (Vec::new(), SamplingScratch::default());
+        let (_, accepted) = sample_rows(
+            drafted,
+            &rows,
+            (sampling, self.target.vocab_size()),
+            (history, rng, &mut scratch),
+            &mut |row| self.target.lanes_logits(first + row),
+            &mut |token| {
+                tokens.push(token);
+                token != EOS_TOKEN_ID && tokens.len() < most
+            },
+        )?;
+        Ok((tokens, accepted))
+    }
+
+    /// Appends the first `consumed` tokens of `drafted` to the current lane, whose rows of the last
+    /// shared pass start at `first`, and makes it valid again. `accepted` is for the statistics.
+    pub(crate) fn commit_shared(
+        &mut self,
+        first: usize,
+        drafted: &Drafted,
+        (consumed, accepted): (usize, usize),
+    ) -> Result<(), String> {
+        let rows = drafted.tokens.len();
+        self.target.commit_lane_rows((first, rows), consumed)?;
+        self.extend_prefix(&drafted.tokens[..consumed]);
+        self.broken = false;
+        if rows > 1 {
+            self.record_round(drafted.source, rows - 1, accepted);
+        }
+        Ok(())
+    }
+
+    /// Shows the MTP drafter, if the engine has it, `tokens` that the current lane was just fed,
+    /// whose hidden states are those of the last shared pass from `row` on.
+    pub(crate) fn sync_mtp(&mut self, tokens: &[u32], row: usize) -> Result<(), String> {
+        let Some(drafter) = &mut self.drafter else {
+            return Ok(());
+        };
+        drafter.prefill_sync(tokens, self.target.lanes_hidden_ptr(row))?;
+        let (rows, held) = (drafter.synced_pos(), self.prefix.len());
+        if rows + 1 != held {
+            return Err(format!("the MTP drafter has {rows} rows for {held} tokens"));
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------- prompt boundary
@@ -2384,6 +2591,98 @@ pub(crate) mod tests {
         let regular = file["vocab"].as_array().unwrap().len();
         file["config"]["num_vocab_tokens"] = (specials + regular).into();
         TekkenTokenizer::from_json(&file.to_string()).unwrap()
+    }
+
+    #[test]
+    fn nemochonk_shared_rows_stay_bit_exact() {
+        // One lane has verify passes of its own, and without the drafter nobody drafts.
+        assert_eq!(planned_shared_rows(1, 3), 0);
+        assert_eq!(planned_shared_rows(4, 0), 0);
+        assert_eq!(planned_shared_rows(2, 1), 4);
+        for lanes in 2..=4 {
+            for depth in 1..=MAX_DRAFT_DEPTH {
+                let rows = planned_shared_rows(lanes, depth);
+                // Each lane can draft, whatever the others do.
+                assert!(rows >= 2 * lanes, "{lanes} lanes, depth {depth}");
+                assert!(rows <= EXACT_VERIFY_ROWS.min(MAX_VERIFY_ROWS));
+            }
+        }
+    }
+
+    /// The tokens of a round with two sampled drafts follow the target's distribution, after any
+    /// prefix of them: the first is distributed as row 0, and the second, if the first draft was
+    /// taken, as row 1.
+    #[test]
+    fn nemochonk_shared_rows_sample_the_target() {
+        const RUNS: usize = 60_000;
+        let sampling = SamplingParams {
+            temperature: 1.0,
+            ..Default::default()
+        };
+        let rows = [
+            vec![1.0f32, 0.2, -0.5, 0.4],
+            vec![-1.0, 0.9, 0.3, 0.0],
+            vec![0.0; 4],
+        ];
+        let want = rows.each_ref().map(|logits| {
+            let p = sampling.probs(logits, 4, &TokenHistory::default(), &[]);
+            p.into_iter().map(f64::from).collect::<Vec<_>>()
+        });
+        // The drafter prefers what the target does not.
+        let proposals = [
+            vec![(2u32, 0.5f32), (0, 0.3), (1, 0.2)],
+            vec![(3, 0.6), (1, 0.4)],
+        ];
+        let verified = VerifiedRows::Full(rows.to_vec());
+        let mut rng = Rng::from_seed(Some(11));
+        let mut scratch = SamplingScratch::default();
+        let (mut first, mut second, mut taken) = ([0usize; 4], [0usize; 4], 0);
+        for _ in 0..RUNS {
+            let mut draw = |q: &[(u32, f32)]| {
+                let mut left = rng.next_f32();
+                let drawn = q.iter().find(|e| {
+                    left -= e.1;
+                    left < 0.0
+                });
+                drawn.unwrap_or(&q[0]).0
+            };
+            let drafts = proposals.each_ref().map(|q| draw(q));
+            let drafted = Drafted {
+                tokens: vec![3, drafts[0], drafts[1]],
+                source: DraftSource::Mtp,
+                proposals: proposals.to_vec(),
+            };
+            let (mut out, mut history) = (Vec::new(), TokenHistory::default());
+            let (used, accepted) = sample_rows(
+                &drafted,
+                &verified,
+                (&sampling, 4),
+                (&mut history, &mut rng, &mut scratch),
+                &mut |_| Err("no row overflows".into()),
+                &mut |token| {
+                    out.push(token);
+                    true
+                },
+            )
+            .unwrap();
+            // The anchor and every draft that was taken are consumed.
+            assert_eq!(used, out.len());
+            assert!(out[..accepted] == drafts[..accepted] && used == accepted + 1);
+            first[out[0] as usize] += 1;
+            if accepted > 0 {
+                taken += 1;
+                second[out[1] as usize] += 1;
+            }
+        }
+        for (counts, runs, want) in [(first, RUNS, &want[0]), (second, taken, &want[1])] {
+            for (&count, &want) in counts.iter().zip(want) {
+                let (got, sigma) = (
+                    count as f64 / runs as f64,
+                    (want * (1.0 - want) / runs as f64).sqrt(),
+                );
+                assert!((got - want).abs() < 5.0 * sigma, "{got} for {want}");
+            }
+        }
     }
 
     #[test]

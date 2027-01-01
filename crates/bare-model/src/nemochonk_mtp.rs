@@ -2124,3 +2124,4 @@ mod tests {
         assert!(stats.rounds > 0 && stats.drafted_tokens >= stats.accepted_tokens);
     }
 }
+#[path = "nemochonk_mtp_lanes.rs"] mod mtp_lanes;

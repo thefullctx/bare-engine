@@ -4929,3 +4929,4 @@ pub(crate) mod tests {
         eprintln!("sparse_w2_overlap delta: {:.2}%", (o_ms - b_ms) / b_ms * 100.0);
     }
 }
+#[path = "nemochonk_lanes_verify.rs"] mod lanes_verify;

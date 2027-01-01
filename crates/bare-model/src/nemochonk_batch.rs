@@ -3,28 +3,30 @@
 //! Every lane has its own recurrent state, attention caches, and position; weights, activations
 //! and drafters exist once. The engine inside is the single-sequence [`NemoChonkEngine`], which
 //! is turned from lane to lane by exchanging host-side handles, so prompts, single-lane steps
-//! and speculation run the very code that serves one sequence. Only
-//! [`NemoChonkMultiLaneEngine::decode_lanes_batch`] is new: it feeds a token to several lanes in
-//! one pass, reading the weights once, and gives each lane the bits it would get alone.
+//! and speculation run the very code that serves one sequence. Two steps are new, and read the
+//! weights once for several lanes: [`NemoChonkMultiLaneEngine::decode_lanes_batch`] feeds one token
+//! to each, and [`NemoChonkMultiLaneEngine::multi_lane_spec_step`] the MTP drafts of each. Both
+//! give each lane the bits it would get alone.
 //!
-//! The MTP and DFlash-2 drafters follow one sequence, that of the *drafter owner*. A lane
-//! becomes it when its first prompt chunk runs while there is no owner, and stops being it when
-//! it is reset, a step of it fails, or a batch decodes it together with others. After that only
-//! the co-drafter, which each lane has on the host, drafts for it until its next reset. Steps of
-//! other lanes alone leave an idle owner, and what the drafters know of it, as they are.
+//! The MTP drafter keeps a cache and a position for every lane, and turns along with the engine.
+//! It *follows* a lane from its first prompt chunk on, through steps alone and with others, until
+//! the lane is reset. A lane that was restored without its rows, or for which it failed, goes on
+//! without it until [`NemoChonkMultiLaneEngine::catch_up_lane_mtp`].
 //!
-//! What the drafters know of an owner that a batch took from them stays valid up to that batch,
-//! until they follow another sequence. If the lane returns to a prompt boundary before it, it is
-//! the owner again. So it is if it decodes alone within [`MAX_RESYNC_TOKENS`] of it: the MTP drafter
-//! then gets rows for the tokens in between, without the hidden states, which batches do not keep.
-//! DFlash-2 cannot do that and rests until it has seen its window again.
+//! DFlash-2 follows one sequence only, that of the *drafter owner*. A lane becomes it when its
+//! first prompt chunk runs while there is no owner, and stops being it when it is reset, a step of
+//! it fails, or it is decoded together with others. Steps of other lanes alone leave an idle
+//! owner, and what DFlash-2 knows of it, as they are. What it knows of an owner that a batch took
+//! from it stays valid up to that batch, until it follows another sequence. If the lane returns to
+//! a prompt boundary before it, or decodes alone within [`MAX_RESYNC_TOKENS`] of it, the lane is the
+//! owner again; in the latter case DFlash-2 rests until it has seen its window again. A shared pass
+//! never asks it, nor the co-drafter, which each lane has on the host.
 //!
 //! The recurrent state only moves forward. A lane can return to the end of its last prompt, whose
 //! recurrent state it keeps on the host; to any other point only a reset or a restore leads.
 //!
 //! All lanes share one prefix cache, so what one lane saved can be restored into any other. A lane
-//! that owns the drafters is saved with the rows of the MTP drafter, and its restore can make the
-//! new lane their owner. Others are saved, and continue, without.
+//! that the MTP drafter follows is saved with its rows, and so is followed again after its restore.
 //!
 //! [`NemoChonkMultiLaneEngine::persist_lane_async`] saves a lane while others go on. The store marks
 //! what it wrote in the page table of the lane it is given, so only one lane is saved at a time, its
@@ -42,9 +44,10 @@ use crate::nemochonk_cache::{NemoChonkCacheStats, NemoChonkPrefixCache, NemoChon
 use crate::nemochonk_config::NemoChonkConfig;
 use crate::nemochonk_cuda::{GraphSlot, LanePtrs};
 use crate::nemochonk_engine::{
-    add_stats, Drafters, EngineLane, NemoChonkEngine, NemoChonkEngineOptions,
+    add_stats, DraftSampling, Drafted, Drafters, EngineLane, MtpLane, NemoChonkEngine,
+    NemoChonkEngineOptions, SequenceSwap,
 };
-use crate::nemochonk_mtp::verify_row;
+use crate::nemochonk_mtp::{verify_row, NemoChonkMtpDrafter};
 use crate::qwen4_shortlist::DraftShortlist;
 use crate::sampling::{Rng, SamplingParams, SamplingScratch, TokenHistory};
 use crate::tekken::TekkenTokenizer;
@@ -58,15 +61,14 @@ const MAX_BATCH_GRAPHS: usize = 32;
 /// the store. Whoever needs the end waits for it instead.
 const SPILL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Most tokens that the MTP drafter may have missed in batches and still go on with the lane. Rows
-/// without hidden states draft worse, and nothing mends them.
+/// Most tokens that DFlash-2 may have missed in batches and still go on with the lane.
 const MAX_RESYNC_TOKENS: usize = 64;
 
-/// Most tokens of a lane that the MTP drafter reads from the start to join it halfway. More would
-/// hold up its answer for too long.
+/// Most tokens of a lane that a drafter joins halfway. The MTP drafter reads all of them, and more
+/// would hold up the answer for too long.
 const MAX_COLD_CATCH_UP_TOKENS: usize = 32_768;
 
-/// A lane with fewer tokens does not join halfway if that costs another lane at least this many
+/// DFlash-2 does not join a lane with fewer tokens halfway if that costs another lane at least this many
 /// rows, which that one could still return to.
 const LONG_DETACHED_ROWS: usize = 2048;
 
@@ -158,13 +160,13 @@ fn check_lane(lane: usize, num_lanes: usize) -> Result<(), String> {
     }
 }
 
-/// The drafter owner after `lanes` were decoded: the drafters miss the tokens of their owner if it
+/// The drafter owner after `lanes` were decoded: DFlash-2 misses the tokens of its owner if that
 /// is decoded with others. An owner that is not among `lanes` got no token they could miss.
 fn owner_after_decode(owner: Option<usize>, lanes: &[usize]) -> Option<usize> {
     owner.filter(|owner| lanes == [*owner] || !lanes.contains(owner))
 }
 
-/// Which lane the drafters still have rows of though they do not follow it, and of how many tokens,
+/// Which lane DFlash-2 still has rows of though it does not follow it, and of how many tokens,
 /// after a batch of `lanes` that were at `positions`. `owner` and `detached` are from before it.
 fn detached_after_batch(
     owner: Option<usize>,
@@ -180,7 +182,7 @@ fn detached_after_batch(
     left.map(|(&lane, &pos)| (lane, pos)).or(detached)
 }
 
-/// How many tokens of `lane` the drafters, which follow no lane, still know, if that covers the
+/// How many tokens of `lane` DFlash-2, which follows no lane, still knows, if that covers the
 /// `boundary` tokens of its prompt boundary.
 fn detached_rows(
     owner: Option<usize>,
@@ -193,8 +195,8 @@ fn detached_rows(
     (of == lane && covered).then_some(synced)
 }
 
-/// How many tokens the drafters, which follow no lane, know of `lanes`, if that is one lane with
-/// `pos` tokens, decoded alone, of which they missed few enough to catch up.
+/// How many tokens DFlash-2, which follows no lane, knows of `lanes`, if that is one lane with
+/// `pos` tokens, decoded alone, of which it missed few enough to go on.
 fn resync_from(
     owner: Option<usize>,
     detached: Option<(usize, usize)>,
@@ -206,9 +208,9 @@ fn resync_from(
     (lanes == [of] && synced > 0 && (1..=MAX_RESYNC_TOKENS).contains(&missed)).then_some(synced)
 }
 
-/// Whether the MTP drafter may leave what it knows and read all `pos` tokens of `lane`, which
-/// decodes while every other lane is idle. Not if it has rows of `lane`: those have hidden states,
-/// and [`resync_from`] or the prompt boundary brings them back.
+/// Whether DFlash-2 may leave what it knows for `lane`, which has `pos` tokens and decodes while
+/// every other lane is idle. Not if it has rows of `lane`: [`resync_from`] or the prompt boundary
+/// brings them back.
 fn catches_up_cold(
     owner: Option<usize>,
     detached: Option<(usize, usize)>,
@@ -225,7 +227,7 @@ fn catches_up_cold(
     free && (1..=MAX_COLD_CATCH_UP_TOKENS).contains(&pos)
 }
 
-/// Whether a prompt chunk of `lane`, which holds `pos` tokens, goes to the drafters too.
+/// Whether a prompt chunk of `lane`, which holds `pos` tokens, goes to DFlash-2 too.
 fn drafters_follow(owner: Option<usize>, lane: usize, pos: usize) -> bool {
     match owner {
         Some(owner) => owner == lane,
@@ -237,6 +239,54 @@ fn drafters_follow(owner: Option<usize>, lane: usize, pos: usize) -> bool {
 /// a position, except that a lane with a single position left predicts one last token.
 fn step_limit(max_steps: usize, pos: usize, max_seq_len: usize) -> usize {
     max_steps.min(max_seq_len.saturating_sub(pos + 1)).max(1)
+}
+
+/// How many drafts each lane gets in a pass of at most `max_rows` rows, if `wants` are the most it
+/// can use. Every lane has a row for its anchor. The others go around one by one, so that no lane
+/// has two more than another that could use them.
+fn share_drafts(wants: &[usize], max_rows: usize) -> Vec<usize> {
+    let mut depths = vec![0; wants.len()];
+    let mut left = max_rows.saturating_sub(wants.len());
+    while left > 0 && depths != wants {
+        for (depth, &want) in depths.iter_mut().zip(wants) {
+            if *depth < want && left > 0 {
+                *depth += 1;
+                left -= 1;
+            }
+        }
+    }
+    depths
+}
+
+/// The `(first, count)` rows of each lane in a pass, one after another.
+fn pack_rows(counts: impl IntoIterator<Item = usize>) -> Vec<(usize, usize)> {
+    let mut end = 0;
+    let place = |count| {
+        let first = end;
+        end += count;
+        (first, count)
+    };
+    counts.into_iter().map(place).collect()
+}
+
+/// A lane in a [`NemoChonkMultiLaneEngine::multi_lane_spec_step`].
+pub struct LaneSpecRequest<'a> {
+    pub lane: usize,
+    /// The token chosen last, which is not fed yet.
+    pub anchor: u32,
+    /// How to choose what follows. Without it the lane is only fed its anchor, and the caller
+    /// chooses from [`NemoChonkMultiLaneEngine::lane_logits`], as for structured output.
+    pub choose: Option<LaneChoice<'a>>,
+}
+
+/// How a lane chooses its tokens, as in [`NemoChonkMultiLaneEngine::single_lane_spec_step`].
+pub struct LaneChoice<'a> {
+    /// Most tokens to return.
+    pub max_steps: usize,
+    pub sampling: &'a SamplingParams,
+    /// Holds the prompt and every token chosen so far, the anchor included. Gets the new ones.
+    pub history: &'a mut TokenHistory,
+    pub rng: &'a mut Rng,
 }
 
 /// The lane that the store is writing.
@@ -294,12 +344,14 @@ fn drain_lane_spill(
     }
 }
 
-/// Captures bind lane addresses and each lane’s attention regime and score grid.
+/// Captures bind lane addresses and each lane’s rows, attention regime and score grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct GraphKey {
     lane_mask: u8,
     sparse_mask: u8,
     keys: [usize; MAX_LANES],
+    /// 0 in a batch, where every lane has one row and no snapshots.
+    rows: [u8; MAX_LANES],
 }
 
 impl GraphKey {
@@ -308,6 +360,7 @@ impl GraphKey {
             lane_mask: 0,
             sparse_mask: 0,
             keys: [0; MAX_LANES],
+            rows: [0; MAX_LANES],
         };
         for (lane, sparse, keys) in lanes {
             key.keys[lane] = keys;
@@ -315,6 +368,14 @@ impl GraphKey {
             key.sparse_mask |= u8::from(sparse) << lane;
         }
         key
+    }
+
+    /// The key of a shared verify pass with `rows` of each lane.
+    fn with_rows(mut self, rows: impl IntoIterator<Item = (usize, usize)>) -> Self {
+        for (lane, rows) in rows {
+            self.rows[lane] = rows as u8;
+        }
+        self
     }
 }
 
@@ -348,26 +409,38 @@ impl<T> GraphCache<T> {
 pub struct NemoChonkMultiLaneEngine {
     // Fields drop in this order: what lives in the engine's context goes before the engine.
     graphs: GraphCache<GraphSlot>,
+    /// Those of shared verify passes, which both kinds of step would else take from each other.
+    spec_graphs: GraphCache<GraphSlot>,
+    /// What the MTP drafter has of every lane but the active one. Empty without the drafter.
+    parked_mtp: Vec<Option<MtpLane>>,
     /// Every lane but the active one, whose place is empty.
     parked: Vec<Option<EngineLane>>,
-    /// The drafters, or the empty place they left while the engine has them.
+    /// The drafters, or the empty places they left while the engine has them. The MTP drafter is
+    /// turned to lane `active`.
     drafters: Drafters,
     /// `[num_lanes, vocab]` FP32: the logits of a batched step.
     logits: DeviceBuffer,
-    /// Turned to lane `active`. Has the drafters if `attached`.
+    /// Turned to lane `active`. Has the drafters that are attached.
     engine: NemoChonkEngine,
     active: usize,
-    attached: bool,
-    /// The lane whose sequence the drafters have followed without a gap.
+    mtp_attached: bool,
+    dflash2_attached: bool,
+    /// The lanes whose sequence the MTP drafter has followed without a gap.
+    mtp_follows: Vec<bool>,
+    /// The lane whose sequence DFlash-2 has followed without a gap.
     drafter_owner: Option<usize>,
-    /// While there is no owner: the lane that a batch took the drafters from, and how many of its
-    /// tokens they had seen. Their rows of those are still in place.
+    /// While there is no owner: the lane that a batch took DFlash-2 from, and how many of its
+    /// tokens it had seen. Its rows of those are still in place.
     detached_owner: Option<(usize, usize)>,
     /// What [`Self::persist_lane_async`] started and nobody saw the end of.
     pending_spill: Option<LaneSpill>,
     last_spill_poll: Option<Instant>,
     /// State addresses of every lane.
     states: Vec<LanePtrs>,
+    /// The whole sequence of each lane, from which it then drafts in shared passes instead of asking
+    /// the drafter.
+    #[cfg(test)]
+    oracle: Vec<Vec<u32>>,
 }
 
 impl NemoChonkMultiLaneEngine {
@@ -386,14 +459,20 @@ impl NemoChonkMultiLaneEngine {
         opts: NemoChonkMultiLaneOptions,
     ) -> Result<Self, String> {
         check_num_lanes(opts.num_lanes)?;
-        let (mut engine, others, logits) =
+        let (mut engine, others, mtp_lanes, logits) =
             NemoChonkEngine::load_lanes(model_dir, tokenizer, opts.engine, opts.num_lanes)?;
         let mut states = vec![engine.target().lane_ptrs()];
         states.extend(others.iter().map(EngineLane::ptrs));
         let mut drafters = Drafters::default();
-        engine.swap_drafters(&mut drafters);
+        engine.swap_mtp(&mut drafters);
+        engine.swap_dflash2(&mut drafters);
         Ok(Self {
             graphs: GraphCache::new(),
+            spec_graphs: GraphCache::new(),
+            parked_mtp: std::iter::once(None)
+                .chain(mtp_lanes.into_iter().map(Some))
+                .collect(),
+            mtp_follows: vec![false; states.len()],
             parked: std::iter::once(None)
                 .chain(others.into_iter().map(Some))
                 .collect(),
@@ -401,12 +480,15 @@ impl NemoChonkMultiLaneEngine {
             logits,
             engine,
             active: 0,
-            attached: false,
+            mtp_attached: false,
+            dflash2_attached: false,
             drafter_owner: None,
             detached_owner: None,
             pending_spill: None,
             last_spill_poll: None,
             states,
+            #[cfg(test)]
+            oracle: Vec::new(),
         })
     }
 
@@ -427,11 +509,13 @@ impl NemoChonkMultiLaneEngine {
         self.engine.eos_token_id()
     }
 
-    /// Attention cache memory of all lanes and the MTP drafter.
+    /// Attention cache memory of all lanes, and of the MTP drafter for each.
     pub fn vmm_stats(&self) -> VmmSlabStats {
         let parked = self.parked.iter().flatten().map(EngineLane::vmm_stats);
+        let mtp = self.parked_mtp.iter().flatten();
+        let mtp = mtp.map(NemoChonkMtpDrafter::sequence_stats);
         let engine = add_stats(self.engine.vmm_stats(), self.drafters.vmm_stats());
-        parked.fold(engine, add_stats)
+        parked.chain(mtp).fold(engine, add_stats)
     }
 
     /// Cache growth that the memory budget, which all lanes share, denied so far.
@@ -457,15 +541,34 @@ impl NemoChonkMultiLaneEngine {
         self.engine.has_dflash2() || self.drafters.has_dflash2()
     }
 
-    /// The lane that the MTP and DFlash-2 drafters follow, if any.
+    /// The lane that DFlash-2 follows, if any. The MTP drafter has no owner: see
+    /// [`Self::lane_has_mtp`].
     pub fn drafter_owner(&self) -> Option<usize> {
         self.drafter_owner
     }
 
-    /// Whether the drafters follow `lane` once it is at its prompt boundary: they follow it now,
-    /// or a batch took them from it after the boundary and they still have its rows.
+    /// Whether the MTP drafter follows `lane`, as it can any number of them at once.
+    pub fn lane_has_mtp(&self, lane: usize) -> bool {
+        self.has_mtp() && self.mtp_follows.get(lane) == Some(&true)
+    }
+
+    /// Whether the next step of `lane` can draft with the MTP drafter: that follows it, and the
+    /// hidden state of its last token is there. Right after a restore it is not.
+    pub fn lane_mtp_ready(&self, lane: usize) -> bool {
+        let predicted = match self.parked.get(lane) {
+            Some(Some(parked)) => parked.is_valid() && parked.has_prediction(),
+            Some(None) => self.engine.is_valid() && self.engine.has_prediction(),
+            None => false,
+        };
+        predicted && self.lane_has_mtp(lane)
+    }
+
+    /// Whether a drafter follows `lane` once it is at its prompt boundary: it does now, or a batch
+    /// took DFlash-2 from the lane after the boundary and it still has its rows.
     pub fn boundary_reclaims_drafters(&self, lane: usize) -> bool {
-        self.drafter_owner == Some(lane) || self.detached_rows(lane).is_some()
+        self.lane_has_mtp(lane)
+            || self.drafter_owner == Some(lane)
+            || self.detached_rows(lane).is_some()
     }
 
     fn detached_rows(&self, lane: usize) -> Option<usize> {
@@ -499,12 +602,12 @@ impl NemoChonkMultiLaneEngine {
     /// [`NemoChonkEngine::set_shortlist`]. Never changes the output.
     pub fn set_shortlist(&mut self, shortlist: Option<DraftShortlist>) -> Result<(), String> {
         let ids = shortlist.as_ref().map(DraftShortlist::token_ids);
-        self.with_drafters(|engine| engine.set_shortlist(ids))
+        self.with_mtp(|engine| engine.set_shortlist(ids))
     }
 
     /// [`NemoChonkEngine::set_q4_draft_head`]. Never changes the output.
     pub fn set_q4_draft_head(&mut self, enabled: bool) -> Result<(), String> {
-        self.with_drafters(|engine| engine.set_q4_draft_head(enabled))
+        self.with_mtp(|engine| engine.set_q4_draft_head(enabled))
     }
 
     /// Tokens `lane` holds; none if there is no such lane.
@@ -540,33 +643,46 @@ impl NemoChonkMultiLaneEngine {
 
     // ------------------------------------------------------------------------ lanes
 
-    /// Turns the engine to `lane`, with the drafters if they follow it.
+    /// Turns the engine and the MTP drafter to `lane`. The engine has the drafters that follow it.
     fn activate(&mut self, lane: usize) -> Result<(), String> {
         if let Some(mut next) = self.parked[lane].take() {
+            self.attach_mtp(false);
             let swapped = self.engine.swap_lane(&mut next);
             // Without the swap, `next` still is `lane`.
             let place = if swapped.is_ok() { self.active } else { lane };
             self.parked[place] = Some(next);
             swapped?;
+            if let Some(mut next) = self.parked_mtp.get_mut(lane).and_then(Option::take) {
+                self.drafters.swap_mtp_lane(&mut next);
+                self.parked_mtp[self.active] = Some(next);
+            }
             self.active = lane;
         }
-        self.attach_drafters(self.drafter_owner == Some(lane));
+        self.attach_mtp(self.mtp_follows[lane]);
+        self.attach_dflash2(self.drafter_owner == Some(lane));
         Ok(())
     }
 
-    fn attach_drafters(&mut self, attached: bool) {
-        if self.attached != attached {
-            self.engine.swap_drafters(&mut self.drafters);
-            self.attached = attached;
+    fn attach_mtp(&mut self, attached: bool) {
+        if self.mtp_attached != attached {
+            self.engine.swap_mtp(&mut self.drafters);
+            self.mtp_attached = attached;
         }
     }
 
-    /// Runs `f`, which does not step the engine, while the engine has the drafters.
-    fn with_drafters<T>(&mut self, f: impl FnOnce(&mut NemoChonkEngine) -> T) -> T {
-        let attached = self.attached;
-        self.attach_drafters(true);
+    fn attach_dflash2(&mut self, attached: bool) {
+        if self.dflash2_attached != attached {
+            self.engine.swap_dflash2(&mut self.drafters);
+            self.dflash2_attached = attached;
+        }
+    }
+
+    /// Runs `f`, which does not step the engine, while the engine has the MTP drafter.
+    fn with_mtp<T>(&mut self, f: impl FnOnce(&mut NemoChonkEngine) -> T) -> T {
+        let attached = self.mtp_attached;
+        self.attach_mtp(true);
         let result = f(&mut self.engine);
-        self.attach_drafters(attached);
+        self.attach_mtp(attached);
         result
     }
 
@@ -590,80 +706,98 @@ impl NemoChonkMultiLaneEngine {
         result
     }
 
-    /// Gives the drafters back to `lane`, which is active and about to decode alone, if it lost
-    /// them to a batch only [`MAX_RESYNC_TOKENS`] ago. Returns whether it did. Then the lane has to
-    /// take a plain step before it drafts: a batch leaves no hidden state to draft from.
-    fn resync_drafters(&mut self, lane: usize) -> bool {
+    /// Gives DFlash-2 back to `lane`, which is active and about to decode alone, if it lost it to a
+    /// batch only [`MAX_RESYNC_TOKENS`] ago. It does not draft before it has seen its window again.
+    fn resume_dflash2(&mut self, lane: usize) {
         let (owner, detached) = (self.drafter_owner, self.detached_owner);
         let synced = resync_from(owner, detached, &[lane], self.engine.pos());
-        let Some(synced) = synced.filter(|_| self.has_mtp()) else {
-            return false;
-        };
-        self.detached_owner = None;
-        self.attach_drafters(true);
-        let resynced = self.engine.resync_mtp(synced);
-        if let Err(e) = &resynced {
-            // The lane itself is fine, and goes on without them.
-            eprintln!("NemoChonk lane {lane}: the drafters cannot catch up: {e}");
-            self.attach_drafters(false);
-            if let Err(e) = self.reset_drafters() {
-                eprintln!("NemoChonk: the drafters cannot be reset: {e}");
-            }
-            return false;
+        if synced.is_some() && self.has_dflash2() {
+            self.detached_owner = None;
+            self.drafter_owner = Some(lane);
+            self.attach_dflash2(true);
         }
-        self.drafter_owner = Some(lane);
-        true
     }
 
-    /// Gives the MTP drafter to `lane`, which has tokens that it did not see, also if it follows
-    /// another lane. Every other lane must be idle. Returns whether it did; then the next step of
-    /// the lane has to be [`Self::decode_lanes_batch`] of it alone, since a batch leaves no hidden
-    /// state to draft from.
-    ///
-    /// It does not for a lane that is too long, or that can have its own rows back, nor while a
-    /// turn is being saved, perhaps with the rows that this would replace. After an error the
-    /// drafters follow no lane. No lane changes in any case.
-    pub fn catch_up_drafters(&mut self, lane: usize) -> Result<bool, String> {
+    /// Makes the MTP drafter follow `lane`, which has tokens that it did not see, whatever the other
+    /// lanes do. Returns whether it did: not if it follows the lane already, or for one that is too
+    /// long or is being saved. Its rows are made without the hidden states, which are gone, so they
+    /// draft worse. The lane does not change, also after an error.
+    pub fn catch_up_lane_mtp(&mut self, lane: usize) -> Result<bool, String> {
         check_lane(lane, self.num_lanes())?;
-        let pos = self.lane_resident_tokens(lane).len();
+        let fits = (1..=MAX_COLD_CATCH_UP_TOKENS).contains(&self.lane_resident_tokens(lane).len());
         if !self.has_mtp()
+            || self.mtp_follows[lane]
             || !self.lane_is_valid(lane)
-            || self.pending_spill.is_some()
-            || !catches_up_cold(self.drafter_owner, self.detached_owner, lane, pos)
+            || self.pending_spill_lane() == Some(lane)
+            || !fits
         {
             return Ok(false);
         }
-        self.release_drafters();
         self.activate(lane)?;
-        self.reset_drafters()?;
-        self.attach_drafters(true);
-        let synced = self.engine.sync_mtp_cold();
-        if let Err(e) = synced {
-            self.attach_drafters(false);
-            let reset = self.reset_drafters();
-            return Err(match reset {
+        self.attach_mtp(true);
+        if let Err(e) = self.engine.sync_mtp_cold() {
+            self.attach_mtp(false);
+            return Err(match self.drafters.reset_mtp() {
                 Ok(()) => e,
                 Err(reset) => format!("{e}; no reset either: {reset}"),
             });
         }
+        self.mtp_follows[lane] = true;
+        Ok(true)
+    }
+
+    /// [`Self::catch_up_lane_mtp`] that also gives DFlash-2, if it is loaded too, to `lane`, if it
+    /// follows another one or none. Every other lane must be idle. Returns whether the lane got a
+    /// drafter.
+    ///
+    /// DFlash-2 stays with a longer lane that could still have its rows back, and where it is while
+    /// a turn is being saved.
+    pub fn catch_up_drafters(&mut self, lane: usize) -> Result<bool, String> {
+        let caught_up = self.catch_up_lane_mtp(lane)?;
+        let pos = self.lane_resident_tokens(lane).len();
+        if !self.has_dflash2()
+            || !self.has_mtp()
+            || !self.lane_is_valid(lane)
+            || self.pending_spill.is_some()
+            || !catches_up_cold(self.drafter_owner, self.detached_owner, lane, pos)
+        {
+            return Ok(caught_up);
+        }
+        self.release_drafters();
+        self.reset_dflash2();
         self.drafter_owner = Some(lane);
         Ok(true)
     }
 
-    /// Notes that the sequence of `lane` ends or changes, if it is one that the drafters know.
+    /// Notes that the sequence of `lane` ends or changes, for the drafters that know it.
     fn drafters_lose(&mut self, lane: usize) {
+        self.mtp_follows[lane] = false;
+        self.dflash2_loses(lane);
+    }
+
+    fn dflash2_loses(&mut self, lane: usize) {
         self.drafter_owner = self.drafter_owner.filter(|&owner| owner != lane);
         self.detached_owner = self.detached_owner.filter(|&(owner, _)| owner != lane);
     }
 
-    /// Makes the drafters, which the engine does not have, forget every sequence.
-    fn reset_drafters(&mut self) -> Result<(), String> {
+    /// The MTP drafter failed for `lane`, which is active and goes on without it.
+    fn mtp_fails(&mut self, lane: usize, error: &str) {
+        eprintln!("NemoChonk lane {lane}: goes on without the MTP drafter: {error}");
+        self.mtp_follows[lane] = false;
+        self.attach_mtp(false);
+        if let Err(e) = self.drafters.reset_mtp() {
+            eprintln!("NemoChonk lane {lane}: the MTP drafter cannot be reset: {e}");
+        }
+    }
+
+    /// Makes DFlash-2, which the engine does not have, forget its sequence.
+    fn reset_dflash2(&mut self) {
         self.detached_owner = None;
-        self.drafters.reset()
+        self.drafters.reset_dflash2();
     }
 
     /// Empties `lane`: zeroes its recurrent state, forgets its tokens and logits, returns its
-    /// cache pages if shrinking is on, and frees the drafters if they followed it. The other
+    /// cache pages if shrinking is on, and frees DFlash-2 if that followed it. The other
     /// lanes keep their state.
     pub fn reset_lane(&mut self, lane: usize) -> Result<(), String> {
         check_lane(lane, self.num_lanes())?;
@@ -673,18 +807,17 @@ impl NemoChonkMultiLaneEngine {
         self.activate(lane)?;
         self.engine.reset_caches()?;
         if owned {
-            self.reset_drafters()?;
+            self.reset_dflash2();
         }
-        Ok(())
+        self.drafters.reset_mtp()
     }
 
-    /// Detaches the drafters from whichever idle lane last owned them without resetting any
-    /// lane's target KV cache, so the next lane starting at position 0 can claim MTP / DFlash-2.
+    /// Detaches DFlash-2 from whichever idle lane last owned it without resetting any lane's
+    /// target KV cache, so the next lane starting at position 0 can claim it. The MTP drafter
+    /// follows every lane as before.
     pub fn release_drafters(&mut self) {
-        // A lane is saved with the rows of the drafter as long as it has them.
-        self.flush_pending_spills();
         self.drafter_owner = None;
-        self.attach_drafters(false);
+        self.attach_dflash2(false);
     }
 
     // ----------------------------------------------------------------- prefix reuse
@@ -706,8 +839,8 @@ impl NemoChonkMultiLaneEngine {
         }
     }
 
-    /// [`NemoChonkEngine::rewind_to_prompt_boundary`] for `lane`. The drafters stay with it if
-    /// they followed it, and return to it if [`Self::boundary_reclaims_drafters`].
+    /// [`NemoChonkEngine::rewind_to_prompt_boundary`] for `lane`. The drafters that follow it still
+    /// do, and DFlash-2 returns to it if it has the rows of the boundary.
     pub fn rewind_lane_to_prompt_boundary(
         &mut self,
         lane: usize,
@@ -718,15 +851,15 @@ impl NemoChonkMultiLaneEngine {
         self.activate(lane)?;
         let detached = self.detached_rows(lane);
         if detached.is_some() {
-            // The rewind has to take them back to the boundary too.
+            // The rewind has to take it back to the boundary too.
             self.detached_owner = None;
             self.drafter_owner = Some(lane);
-            self.attach_drafters(true);
+            self.attach_dflash2(true);
         }
         let rewound = self.step(|engine| engine.rewind_to_prompt_boundary(prompt));
         if let (Some(synced), Ok(None) | Err(_)) = (detached, &rewound) {
             self.drafter_owner = None;
-            self.attach_drafters(false);
+            self.attach_dflash2(false);
             // Without a rewind, the lane and the rows are as before.
             self.detached_owner = rewound.is_ok().then_some((lane, synced));
         }
@@ -741,9 +874,9 @@ impl NemoChonkMultiLaneEngine {
         self.engine.stored_prefixes(prompt)
     }
 
-    /// Replaces the state of `lane` with a stored one and returns its length. The lane becomes
-    /// the drafter owner if there is no other and the stored state has the drafter's rows. If
-    /// this fails, the lane is empty.
+    /// Replaces the state of `lane` with a stored one and returns its length. The MTP drafter follows
+    /// the lane if the stored state has its rows, and DFlash-2 if it follows no other. If this
+    /// fails, the lane is empty.
     pub fn restore_lane(
         &mut self,
         lane: usize,
@@ -753,18 +886,24 @@ impl NemoChonkMultiLaneEngine {
         self.flush_pending_spills();
         self.drafters_lose(lane);
         self.activate(lane)?;
-        let claim = self.drafter_owner.is_none() && (self.has_mtp() || self.has_dflash2());
+        let has_mtp = self.has_mtp();
+        if has_mtp {
+            self.drafters.reset_mtp()?;
+            self.attach_mtp(true);
+        }
+        let claim = self.drafter_owner.is_none() && self.has_dflash2();
         if claim {
-            self.reset_drafters()?;
-            self.attach_drafters(true);
+            self.reset_dflash2();
+            self.attach_dflash2(true);
         }
         let restored = self.engine.restore_stored(source);
+        if has_mtp {
+            self.mtp_follows[lane] = restored.is_ok() && self.engine.restored_drafter_state();
+            self.attach_mtp(self.mtp_follows[lane]);
+        }
         if claim {
-            if restored.is_ok() && self.engine.restored_drafter_state() {
-                self.drafter_owner = Some(lane);
-            } else {
-                self.attach_drafters(false);
-            }
+            self.drafter_owner = restored.is_ok().then_some(lane);
+            self.attach_dflash2(restored.is_ok());
         }
         restored
     }
@@ -841,7 +980,8 @@ impl NemoChonkMultiLaneEngine {
     /// [`Self::lane_logits`] then
     /// describes the last one if `predict`, and is empty otherwise.
     ///
-    /// The first chunk of a lane makes it the drafter owner if there is none.
+    /// The MTP drafter follows a lane from its first chunk on, and so does DFlash-2 if it follows no
+    /// other.
     pub fn prefill_lane_chunk(
         &mut self,
         lane: usize,
@@ -857,15 +997,20 @@ impl NemoChonkMultiLaneEngine {
         // Without memory for the cache rows, the lane stays as it is.
         self.engine.target_mut().begin(tokens)?;
         let pos = self.engine.pos();
-        let drafters = self.has_mtp() || self.has_dflash2();
-        if drafters && drafters_follow(self.drafter_owner, lane, pos) {
+        if pos == 0 && self.has_mtp() {
+            self.mtp_follows[lane] = false;
+            self.attach_mtp(false);
+            self.drafters.reset_mtp()?;
+            self.mtp_follows[lane] = true;
+            self.attach_mtp(true);
+        }
+        if self.has_dflash2() && drafters_follow(self.drafter_owner, lane, pos) {
             if pos == 0 {
-                self.drafter_owner = None;
-                self.attach_drafters(false);
-                self.reset_drafters()?;
+                self.attach_dflash2(false);
+                self.reset_dflash2();
             }
             self.drafter_owner = Some(lane);
-            self.attach_drafters(true);
+            self.attach_dflash2(true);
         }
         self.step(|engine| engine.prefill_tokens(tokens, predict))?;
         Ok(())
@@ -878,8 +1023,8 @@ impl NemoChonkMultiLaneEngine {
     /// error names the lane if it is only one's fault. If the pass itself fails, all of `lanes`
     /// need a reset.
     ///
-    /// The drafters stop following their owner if it is decoded together with other lanes. If it is
-    /// soon decoded alone again, they catch up.
+    /// The MTP drafter follows all of its lanes through this. DFlash-2 stops following its owner if
+    /// that is decoded together with other lanes, and returns if it is soon decoded alone again.
     pub fn decode_lanes_batch(
         &mut self,
         lanes: &[usize],
@@ -901,26 +1046,15 @@ impl NemoChonkMultiLaneEngine {
             let begun = target.begin(std::slice::from_ref(token));
             begun.map_err(|e| NemoChonkBatchError::of_lane(lane, e))?;
         }
-        let drafters = self.has_mtp() || self.has_dflash2();
-        let detached = (self.drafter_owner, self.detached_owner);
-        let detached = detached_after_batch(detached.0, detached.1, lanes, &positions);
-        self.drafter_owner = owner_after_decode(self.drafter_owner, lanes);
         if let (&[lane], &[token]) = (lanes, tokens) {
             // The lane's own decode graph, which also shows the token to the drafters.
             self.activate(lane)?;
-            self.resync_drafters(lane);
+            self.resume_dflash2(lane);
             self.step(|engine| engine.plain_step(token))?;
             return Ok(vec![self.engine.logits().to_vec()]);
         }
 
-        // Until the pass is known to have succeeded.
-        self.detached_owner = None;
-        for &lane in lanes {
-            match &mut self.parked[lane] {
-                Some(parked) => parked.invalidate(),
-                None => self.engine.invalidate(),
-            }
-        }
+        let detached = self.begin_shared_pass(lanes, &positions);
         let target = self.engine.target_mut();
         let rows: Vec<_> = lanes
             .iter()
@@ -932,12 +1066,202 @@ impl NemoChonkMultiLaneEngine {
             self.graphs.slot(key, || GraphSlot::Empty)
         });
         let logits = target.run_lanes(&rows, (tokens, &positions), &self.logits, slot)?;
-        for ((&lane, &token), logits) in lanes.iter().zip(tokens).zip(&logits) {
+        for (row, ((&lane, &token), logits)) in lanes.iter().zip(tokens).zip(&logits).enumerate() {
             self.activate(lane)?;
+            // Also for a drafter that joins the lane later.
+            if self.has_mtp() {
+                self.engine.target_mut().keep_lane_hidden(row)?;
+            }
             self.engine.record_lane_step(token, logits.clone());
+            self.show_mtp(lane, &[token], row);
         }
-        self.detached_owner = detached.filter(|_| drafters);
+        self.detached_owner = detached;
         Ok(logits)
+    }
+
+    /// Before a pass of several `lanes`, which hold `positions` tokens: all of them are invalid, and
+    /// DFlash-2 is without them, until each has recorded the pass. Returns what
+    /// [`Self::detached_owner`] is if it succeeds.
+    fn begin_shared_pass(
+        &mut self,
+        lanes: &[usize],
+        positions: &[usize],
+    ) -> Option<(usize, usize)> {
+        let (owner, detached) = (self.drafter_owner, self.detached_owner.take());
+        self.drafter_owner = owner_after_decode(owner, lanes);
+        for &lane in lanes {
+            match &mut self.parked[lane] {
+                Some(parked) => parked.invalidate(),
+                None => self.engine.invalidate(),
+            }
+        }
+        detached_after_batch(owner, detached, lanes, positions)
+    }
+
+    /// Shows the MTP drafter, if it follows `lane`, which is active, the `tokens` that the lane took
+    /// in a pass of several, with the hidden states from `row` on.
+    fn show_mtp(&mut self, lane: usize, tokens: &[u32], row: usize) {
+        if !self.mtp_attached {
+            return;
+        }
+        if let Err(e) = self.engine.sync_mtp(tokens, row) {
+            self.mtp_fails(lane, &e);
+        }
+    }
+
+    /// Continues every lane of `requests`, two or more in ascending order, as
+    /// [`Self::single_lane_spec_step`] does for one, in a single pass over the weights: the MTP
+    /// drafter drafts for each lane in turn, and the target verifies all drafts together. Returns
+    /// the tokens of each, and none for a lane without [`LaneSpecRequest::choose`].
+    ///
+    /// The pass has at most [`EXACT_VERIFY_ROWS`](crate::nemochonk_cuda::EXACT_VERIFY_ROWS) rows, an
+    /// anchor and up to three drafts of each lane, so greedy output is that of each lane alone bit
+    /// for bit. The lanes share them evenly. A lane that [`Self::lane_mtp_ready`] denies, or that
+    /// has no use or no memory for drafts, takes a plain step in the same pass.
+    ///
+    /// Errors are as those of [`Self::decode_lanes_batch`]: one that names a lane changed none.
+    pub fn multi_lane_spec_step(
+        &mut self,
+        requests: &mut [LaneSpecRequest<'_>],
+    ) -> Result<Vec<LaneSpecStep>, NemoChonkBatchError> {
+        let lanes: Vec<usize> = requests.iter().map(|r| r.lane).collect();
+        check_batch(&lanes, requests.len(), self.num_lanes())?;
+        let max_rows = self.engine.target().lanes_verify_rows();
+        if lanes.len() < 2 || max_rows < lanes.len() || !self.has_mtp() {
+            let error =
+                "a shared NemoChonk speculative step takes 2 or more lanes and the MTP drafter";
+            return Err(error.to_string().into());
+        }
+        if requests
+            .iter()
+            .any(|r| r.choose.as_ref().is_some_and(|c| c.max_steps == 0))
+        {
+            let error = "a NemoChonk speculative step needs max_steps of at least 1";
+            return Err(error.to_string().into());
+        }
+        self.finish_spill_of(&lanes);
+
+        // Everything that can fail for one lane comes first, and advances nothing.
+        let (mut limits, mut wants) = (Vec::new(), Vec::new());
+        for request in requests.iter() {
+            self.activate(request.lane)?;
+            let checked = self.engine.check(&[request.anchor]);
+            checked.map_err(|e| NemoChonkBatchError::of_lane(request.lane, e))?;
+            let most = request.choose.as_ref().map_or(1, |choice| {
+                step_limit(choice.max_steps, self.engine.pos(), self.max_seq_len())
+            });
+            limits.push(most);
+            wants.push(self.engine.shared_draft_depth(most));
+        }
+        let mut depths = share_drafts(&wants, max_rows);
+        let mut positions = Vec::with_capacity(lanes.len());
+        for (request, depth) in requests.iter().zip(&mut depths) {
+            self.activate(request.lane)?;
+            positions.push(self.engine.pos());
+            let target = self.engine.target_mut();
+            // Only how many there are matters yet.
+            if *depth > 0 && target.begin(&vec![request.anchor; 1 + *depth]).is_err() {
+                *depth = 0;
+            }
+            let begun = target.begin(&[request.anchor]);
+            begun.map_err(|e| NemoChonkBatchError::of_lane(request.lane, e))?;
+        }
+
+        let mut drafts = Vec::with_capacity(lanes.len());
+        for (request, &depth) in requests.iter_mut().zip(&depths) {
+            drafts.push(self.draft_lane(request, depth)?);
+        }
+        let places = pack_rows(drafts.iter().map(|d| d.tokens.len()));
+        let tokens: Vec<u32> = drafts
+            .iter()
+            .flat_map(|d| d.tokens.iter().copied())
+            .collect();
+
+        let detached = self.begin_shared_pass(&lanes, &positions);
+        let target = self.engine.target_mut();
+        let blocks: Vec<_> = lanes
+            .iter()
+            .zip(&positions)
+            .zip(&places)
+            .map(|((&lane, &pos), &place)| target.lane_block(&self.states[lane], pos, place))
+            .collect();
+        let slot = target.uses_graphs().then(|| {
+            let regimes = lanes
+                .iter()
+                .zip(&blocks)
+                .map(|(&id, b)| (id, b.sparse, b.keys));
+            let rows = lanes.iter().zip(&places).map(|(&id, place)| (id, place.1));
+            let key = GraphKey::new(regimes).with_rows(rows);
+            self.spec_graphs.slot(key, || GraphSlot::Empty)
+        });
+        target.run_lanes_verify(&blocks, &tokens, slot)?;
+
+        // The rows are on the device until the next pass, so all lanes choose before any goes on.
+        let greedy = target.lanes_greedy(tokens.len())?;
+        let mut chosen = Vec::with_capacity(lanes.len());
+        for (i, request) in requests.iter_mut().enumerate() {
+            let (first, rows) = places[i];
+            chosen.push(match &mut request.choose {
+                None => (Vec::new(), 0),
+                Some(c) => {
+                    let with = (c.sampling, &mut *c.history, &mut *c.rng);
+                    let greedy = &greedy[first..first + rows];
+                    self.engine
+                        .choose_shared(first, &drafts[i], greedy, limits[i], with)?
+                }
+            });
+        }
+        let mut steps = Vec::with_capacity(lanes.len());
+        for (i, (next, accepted)) in chosen.into_iter().enumerate() {
+            let (lane, first, drafted) = (lanes[i], places[i].0, &drafts[i]);
+            // The anchor and all chosen tokens but the last; without a choice, the anchor.
+            let consumed = next.len().max(1);
+            self.activate(lane)?;
+            self.engine
+                .commit_shared(first, drafted, (consumed, accepted))?;
+            self.show_mtp(lane, &drafted.tokens[..consumed], first);
+            let count = drafted.tokens.len() - 1;
+            steps.push(LaneSpecStep {
+                tokens: next,
+                drafted: count as u64,
+                accepted: accepted as u64,
+                rounds: u64::from(count > 0),
+            });
+        }
+        self.detached_owner = detached;
+        Ok(steps)
+    }
+
+    /// The anchor of `request` and `depth` MTP drafts after it, or none if the drafter fails, which
+    /// then leaves the lane.
+    fn draft_lane(
+        &mut self,
+        request: &mut LaneSpecRequest<'_>,
+        depth: usize,
+    ) -> Result<Drafted, String> {
+        let anchor = request.anchor;
+        let Some(choice) = request.choose.as_mut().filter(|_| depth > 0) else {
+            return Ok(Drafted::nothing(anchor));
+        };
+        self.activate(request.lane)?;
+        let sampling = (!choice.sampling.is_greedy()).then_some(DraftSampling {
+            params: choice.sampling,
+            history: choice.history,
+            rng: choice.rng,
+        });
+        let drafted = self.engine.draft_shared(anchor, depth, sampling);
+        #[cfg(test)]
+        let drafted = drafted.map(|mut drafted| {
+            if let Some(oracle) = self.oracle.get(request.lane).filter(|o| !o.is_empty()) {
+                let next = self.engine.pos() + 1;
+                drafted.replace(&oracle[next..next + depth]);
+            }
+            drafted
+        });
+        Ok(drafted.unwrap_or_else(|e| {
+            self.mtp_fails(request.lane, &e);
+            Drafted::nothing(anchor)
+        }))
     }
 
     /// Continues `lane` alone after `anchor`, the token chosen last and not fed yet, and returns
@@ -948,11 +1272,10 @@ impl NemoChonkMultiLaneEngine {
     /// `max_steps`th. A step ends early at `</s>`, where the drafts end or are rejected, and at
     /// the context limit.
     ///
-    /// If the drafters follow this lane, it runs one speculative round of the co-drafter,
-    /// DFlash-2, or the MTP drafter, whichever is ready first in this order. Otherwise only the
-    /// co-drafter drafts. Without a draft, and when the drafters just caught up with the lane after
-    /// a batch, it decodes one token, as [`Self::decode_lanes_batch`] does. Greedy output is that of plain decoding, and sampled
-    /// tokens follow the target's distribution exactly.
+    /// It runs one speculative round of the co-drafter, DFlash-2, or the MTP drafter, whichever
+    /// follows the lane and is ready first in this order. Without a draft it decodes one token, as
+    /// [`Self::decode_lanes_batch`] does. Greedy output is that of plain decoding, and sampled tokens
+    /// follow the target's distribution exactly.
     ///
     /// `history` must hold the prompt and every token chosen so far, `anchor` included. This
     /// call pushes the tokens it returns, so the caller must not.
@@ -972,12 +1295,9 @@ impl NemoChonkMultiLaneEngine {
         self.finish_spill_of(&[lane]);
         self.activate_for(lane, &[anchor])?;
         let most = step_limit(max_steps, self.engine.pos(), self.max_seq_len());
-        let round = match self.resync_drafters(lane) {
-            true => None,
-            false => self.step(|e| e.spec_round(anchor, most, sampling, history, rng))?,
-        };
+        self.resume_dflash2(lane);
+        let round = self.step(|e| e.spec_round(anchor, most, sampling, history, rng))?;
         if let Some(round) = round {
-            self.drafter_owner = owner_after_decode(self.drafter_owner, &[lane]);
             return Ok(round);
         }
         let rows = self.decode_lanes_batch(&[lane], &[anchor])?;
@@ -1083,6 +1403,7 @@ mod tests {
                     lane_mask: lanes,
                     sparse_mask: sparse,
                     keys: std::array::from_fn(|l| if lanes >> l & 1 == 1 { 4096 } else { 0 }),
+                    rows: [0; MAX_LANES],
                 };
                 assert_eq!(keys.last(), Some(&want));
             }
@@ -1095,6 +1416,61 @@ mod tests {
         let key = |a, b| GraphKey::new([(0, true, a), (2, true, b)]);
         assert_ne!(key(4096, 8192), key(8192, 4096));
         assert_ne!(key(4096, 8192), key(4096, 16384));
+    }
+
+    /// A graph is bound to the rows of each lane, not only to how many there are.
+    #[test]
+    fn nemochonk_shared_graph_keys_tell_rows_apart() {
+        let plain = GraphKey::new([(0, true, 4096), (2, true, 4096)]);
+        let key = |a, b| plain.with_rows([(0, a), (2, b)]);
+        assert_eq!(key(3, 4).rows, [3, 0, 4, 0]);
+        assert_eq!(key(3, 4), key(3, 4));
+        for other in [key(4, 3), key(3, 3), key(1, 1), plain] {
+            assert_ne!(key(3, 4), other);
+        }
+    }
+
+    #[test]
+    fn nemochonk_shared_drafts_are_dealt_evenly() {
+        for (wants, rows, want) in [
+            // What the exact kernels take today.
+            (&[3, 3][..], 8, &[3, 3][..]),
+            (&[3, 3, 3], 8, &[2, 2, 1]),
+            (&[3, 3, 3, 3], 8, &[1, 1, 1, 1]),
+            // With twice the rows every lane has all it can use.
+            (&[3, 3, 3, 3], 16, &[3, 3, 3, 3]),
+            // What one lane cannot use goes to the others.
+            (&[0, 3, 3], 8, &[0, 3, 2]),
+            (&[3, 0, 1, 0], 8, &[3, 0, 1, 0]),
+            (&[0, 0], 8, &[0, 0]),
+            (&[3, 3], 2, &[0, 0]),
+            (&[3, 3], 3, &[1, 0]),
+        ] {
+            assert_eq!(share_drafts(wants, rows), want, "{wants:?} in {rows}");
+        }
+        for lanes in 2..=MAX_LANES {
+            for most in lanes..=16 {
+                for code in 0..4usize.pow(lanes as u32) {
+                    let wants: Vec<usize> = (0..lanes).map(|l| code >> (2 * l) & 3).collect();
+                    let depths = share_drafts(&wants, most);
+                    let total = lanes + depths.iter().sum::<usize>();
+                    // No row is left over that a lane could use.
+                    assert_eq!(total, most.min(lanes + wants.iter().sum::<usize>()));
+                    for (depth, want) in depths.iter().zip(&wants) {
+                        assert!(depth <= want);
+                        let fewest = depths.iter().max().unwrap().saturating_sub(1);
+                        assert!(depth == want || *depth >= fewest, "{wants:?}: {depths:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nemochonk_shared_rows_are_packed_in_lane_order() {
+        assert_eq!(pack_rows([4, 1, 3]), [(0, 4), (4, 1), (5, 3)]);
+        assert_eq!(pack_rows([2, 2, 2, 2]), [(0, 2), (2, 2), (4, 2), (6, 2)]);
+        assert!(pack_rows([]).is_empty());
     }
 
     #[test]
@@ -1593,8 +1969,149 @@ mod tests {
         }
     }
 
-    /// Speculative steps give the tokens of plain decoding, with the drafters in step, after a
-    /// batch took them away, and after a reset brought them back.
+    /// Lanes that verify their drafts in one pass have the tokens, logits and states of decoding
+    /// each alone: with the drafts of the model, and with such that are partly right, while lanes
+    /// cross the attention top-k of 8, and with plain batches and lanes without drafts in between.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_multilane_batched_mtp_matches_single_lane_bitwise_realdims() {
+        const NEW: usize = 40;
+        const MAX: usize = 256;
+        let prompts = [prompt(3, 5), prompt(6, 9), prompt(30, 2), prompt(1, 7)];
+        let greedy = SamplingParams::default();
+        let top1 = SamplingParams {
+            temperature: 1.0,
+            top_k: 1,
+            seed: Some(3),
+            ..Default::default()
+        };
+        for use_cuda_graph in [false, true] {
+            let cuda = NemoChonkCudaOptions {
+                max_seq_len: MAX,
+                use_cuda_graph,
+                ..Default::default()
+            };
+            let mut single = NemoChonkCudaEngine::load(&realdims_dir(), cuda.clone()).unwrap();
+            // The tokens of each lane alone, and the logits that each was chosen from.
+            let want = prompts.each_ref().map(|prompt| {
+                single.reset_caches().unwrap();
+                let mut out = vec![single.prefill(prompt).unwrap()];
+                let mut logits = vec![single.logits().to_vec()];
+                while out.len() < NEW {
+                    out.push(single.decode_step(out[out.len() - 1]).unwrap());
+                    logits.push(single.logits().to_vec());
+                }
+                (out, logits)
+            });
+            drop(single);
+            let mut batch = load(cuda, true, false);
+            let runs = (2..=MAX_LANES).flat_map(|n| [(n, false), (n, true)]);
+            let runs = runs.flat_map(|(n, oracle)| [(n, oracle, &greedy), (n, oracle, &top1)]);
+            for (n, oracle, sampling) in runs {
+                let greedy = sampling.is_greedy();
+                let label = format!("graph={use_cuda_graph} lanes={n} oracle={oracle} {greedy}");
+                batch.oracle = vec![Vec::new(); MAX_LANES];
+                for lane in 0..n {
+                    batch.reset_lane(lane).unwrap();
+                    if oracle {
+                        // What the lane will say, but for a wrong token now and then.
+                        let mut tokens = [&prompts[lane][..], &want[lane].0].concat();
+                        for token in tokens.iter_mut().skip(lane).step_by(5) {
+                            *token ^= 1;
+                        }
+                        tokens.resize(MAX + 8, 0);
+                        batch.oracle[lane] = tokens;
+                    }
+                }
+                for (lane, prompt) in prompts.iter().enumerate().take(n) {
+                    batch.prefill_lane_chunk(lane, prompt, true).unwrap();
+                }
+                let mut out: Vec<Vec<u32>> = (0..n)
+                    .map(|lane| vec![argmax(batch.lane_logits(lane))])
+                    .collect();
+                let mut with: Vec<_> = (0..n)
+                    .map(|lane| {
+                        let mut history = sampling.history(&prompts[lane]);
+                        history.push(out[lane][0]);
+                        (history, Rng::from_seed(Some(lane as u64)))
+                    })
+                    .collect();
+                let (mut rounds, mut accepted, mut rejected) = (0, 0, 0);
+                for step in 0.. {
+                    let lanes: Vec<usize> = (0..n).filter(|&l| out[l].len() < NEW).collect();
+                    let anchors: Vec<u32> =
+                        lanes.iter().map(|&l| *out[l].last().unwrap()).collect();
+                    if lanes.is_empty() {
+                        break;
+                    }
+                    if lanes.len() == 1 || step % 5 == 4 {
+                        batch.decode_lanes_batch(&lanes, &anchors).unwrap();
+                        for &lane in &lanes {
+                            let token = argmax(batch.lane_logits(lane));
+                            with[lane].0.push(token);
+                            out[lane].push(token);
+                        }
+                    } else {
+                        let mut requests = Vec::new();
+                        for (lane, (history, rng)) in with.iter_mut().enumerate() {
+                            if !lanes.contains(&lane) {
+                                continue;
+                            }
+                            let choice = LaneChoice {
+                                max_steps: NEW - out[lane].len(),
+                                sampling,
+                                history,
+                                rng,
+                            };
+                            requests.push(LaneSpecRequest {
+                                lane,
+                                anchor: *out[lane].last().unwrap(),
+                                choose: (lane != 1 || step % 3 != 2).then_some(choice),
+                            });
+                        }
+                        let steps = batch.multi_lane_spec_step(&mut requests).unwrap();
+                        let fed: Vec<bool> = requests.iter().map(|r| r.choose.is_none()).collect();
+                        drop(requests);
+                        for ((&lane, fed), step) in lanes.iter().zip(fed).zip(steps) {
+                            assert_eq!(step.tokens.is_empty(), fed, "{label}");
+                            rounds += step.rounds;
+                            accepted += step.accepted;
+                            rejected += step.drafted - step.accepted;
+                            out[lane].extend(&step.tokens);
+                            if fed {
+                                let token = argmax(batch.lane_logits(lane));
+                                with[lane].0.push(token);
+                                out[lane].push(token);
+                            }
+                        }
+                    }
+                    for &lane in &lanes {
+                        let (out, (tokens, logits)) = (&out[lane], &want[lane]);
+                        let label = format!("{label} step {step} lane {lane}");
+                        assert_eq!(out[..], tokens[..out.len()], "{label}");
+                        assert!(
+                            batch.lane_logits(lane) == logits[out.len() - 1],
+                            "{label}: logits"
+                        );
+                        let fed = [&prompts[lane][..], &out[..out.len() - 1]].concat();
+                        assert_eq!(batch.lane_resident_tokens(lane), fed, "{label}");
+                        assert!(batch.lane_mtp_ready(lane), "{label}: lost the drafter");
+                    }
+                }
+                assert!(rounds > 0, "{label}: nothing was drafted");
+                assert!(rejected > 0, "{label}: nothing was rolled back");
+                assert!(accepted > 0 || !oracle, "{label}: nothing was accepted");
+            }
+            if use_cuda_graph {
+                let ready = |(_, g): &(GraphKey, GraphSlot)| matches!(g, GraphSlot::Ready(_));
+                assert!(!batch.spec_graphs.slots.is_empty());
+                assert!(batch.spec_graphs.slots.iter().all(ready), "graph fallback");
+            }
+        }
+    }
+
+    /// Speculative steps give the tokens of plain decoding, with the MTP drafter in step with both
+    /// lanes, also after a batch, and after a reset.
     #[test]
     #[ignore = "requires GB10 GPU"]
     fn nemochonk_batch_spec_steps_are_lossless_realdims() {
@@ -1631,7 +2148,7 @@ mod tests {
                 for (lane, prompt) in prompts.iter().enumerate() {
                     lanes.prefill_lane_chunk(lane, prompt, true).unwrap();
                 }
-                assert_eq!(lanes.drafter_owner, Some(0));
+                assert!(lanes.lane_has_mtp(0) && lanes.lane_has_mtp(1));
                 let mut out = [0, 1].map(|lane| vec![argmax(lanes.lane_logits(lane))]);
                 let mut rng = Rng::from_seed(Some(1));
                 let mut rounds = 0;
@@ -1661,10 +2178,9 @@ mod tests {
                     }
                 };
                 advance(&mut lanes, 0, &mut out[0], 16);
-                assert_eq!(lanes.drafter_owner, Some(0));
                 let anchors = [0, 1].map(|lane| out[lane][out[lane].len() - 1]);
                 lanes.decode_lanes_batch(&[0, 1], &anchors).unwrap();
-                assert_eq!(lanes.drafter_owner, None);
+                assert!(lanes.lane_mtp_ready(0) && lanes.lane_mtp_ready(1));
                 for lane in [0, 1] {
                     out[lane].push(argmax(lanes.lane_logits(lane)));
                     advance(&mut lanes, lane, &mut out[lane], NEW);
@@ -1675,11 +2191,11 @@ mod tests {
         }
     }
 
-    /// After up to 64 batched steps a lane that goes on alone has its drafters back and drafts at
-    /// once, after more it has not. Its tokens are those of plain decoding in any case.
+    /// After any number of batched steps a lane that goes on alone drafts at once, and its tokens are
+    /// those of plain decoding.
     #[test]
     #[ignore = "requires GB10 GPU"]
-    fn nemochonk_mtp_resync_after_a_batch_is_lossless_realdims() {
+    fn nemochonk_mtp_through_batches_is_lossless_realdims() {
         let cuda = NemoChonkCudaOptions {
             max_seq_len: 256,
             ..Default::default()
@@ -1688,7 +2204,7 @@ mod tests {
         let mut lanes = load(cuda, true, false);
         let (long, short) = (prompt(30, 5), prompt(12, 9));
         let greedy = SamplingParams::default();
-        for (steps, resyncs) in [(1, true), (5, true), (64, true), (65, false)] {
+        for steps in [1, 5, 65] {
             for by_batch in [false, true] {
                 let label = format!("{steps} steps, by_batch={by_batch}");
                 for lane in 0..2 {
@@ -1696,21 +2212,22 @@ mod tests {
                 }
                 lanes.prefill_lane_chunk(0, &long, true).unwrap();
                 lanes.prefill_lane_chunk(1, &short, true).unwrap();
-                assert_eq!(lanes.drafter_owner(), Some(0));
                 let mut out = vec![argmax(lanes.lane_logits(0))];
                 for _ in 0..steps {
                     let tokens = [0, 1].map(|lane| argmax(lanes.lane_logits(lane)));
                     lanes.decode_lanes_batch(&[0, 1], &tokens).unwrap();
                     out.push(argmax(lanes.lane_logits(0)));
                 }
-                assert_eq!(lanes.detached_owner, Some((0, long.len())), "{label}");
                 if by_batch {
                     lanes
                         .decode_lanes_batch(&[0], &out[out.len() - 1..])
                         .unwrap();
                     out.push(argmax(lanes.lane_logits(0)));
-                    assert_eq!(lanes.drafter_owner(), resyncs.then_some(0), "{label}");
                 }
+                assert!(
+                    lanes.lane_mtp_ready(0) && lanes.lane_mtp_ready(1),
+                    "{label}"
+                );
                 let mut history = greedy.history(&long);
                 let (mut rng, mut rounds) = (Rng::from_seed(Some(1)), 0);
                 let until = out.len() + 24;
@@ -1722,8 +2239,7 @@ mod tests {
                     rounds += step.rounds;
                     out.extend(step.tokens);
                 }
-                assert_eq!(lanes.drafter_owner(), resyncs.then_some(0), "{label}");
-                assert_eq!(rounds > 0, resyncs, "{label}: {rounds} rounds");
+                assert!(rounds > 0, "{label}: nothing was drafted");
 
                 single.reset_caches().unwrap();
                 let mut want = vec![single.prefill(&long).unwrap()];
@@ -1735,9 +2251,8 @@ mod tests {
         }
     }
 
-    /// A lane whose prompt the drafters never saw gets them in the middle of its answer, from an
-    /// idle owner or after a batch with it, and drafts after one plain step. Its logits and tokens
-    /// are those of plain decoding.
+    /// The MTP drafter joins a lane whose prompt it never saw in the middle of the answer, and
+    /// stays with the other. The logits and tokens are those of plain decoding.
     #[test]
     #[ignore = "requires GB10 GPU"]
     fn nemochonk_cold_mtp_catchup_is_lossless_realdims() {
@@ -1757,18 +2272,18 @@ mod tests {
             }
             lanes.prefill_lane_chunk(0, &first, true).unwrap();
             lanes.prefill_lane_chunk(1, &chat, true).unwrap();
+            lanes.mtp_follows[1] = false;
             let mut out = vec![argmax(lanes.lane_logits(1))];
             for _ in 0..batches {
                 let tokens = [0, 1].map(|lane| argmax(lanes.lane_logits(lane)));
                 lanes.decode_lanes_batch(&[0, 1], &tokens).unwrap();
                 out.push(argmax(lanes.lane_logits(1)));
             }
-            assert_eq!(lanes.drafter_owner(), (batches == 0).then_some(0));
+            assert!(lanes.lane_has_mtp(0) && !lanes.lane_has_mtp(1));
             let idle = lanes.lane_resident_tokens(0).to_vec();
 
             assert_eq!(lanes.catch_up_drafters(1), Ok(true), "{label}");
-            assert_eq!(lanes.drafter_owner(), Some(1), "{label}");
-            assert_eq!(lanes.detached_owner, None, "{label}");
+            assert!(lanes.lane_has_mtp(0) && lanes.lane_has_mtp(1), "{label}");
             assert_eq!(lanes.catch_up_drafters(1), Ok(false), "{label}: again");
             let anchor = out[out.len() - 1];
             let logits = lanes.decode_lanes_batch(&[1], &[anchor]).unwrap();
@@ -1786,7 +2301,10 @@ mod tests {
                 out.extend(step.tokens);
             }
             assert!(rounds > 0, "{label}: nothing was drafted");
-            assert_eq!(lanes.drafter_owner(), Some(1), "{label}");
+            assert!(
+                lanes.lane_mtp_ready(0) && lanes.lane_mtp_ready(1),
+                "{label}"
+            );
             assert_eq!(lanes.lane_resident_tokens(0), idle, "{label}");
 
             single.reset_caches().unwrap();
@@ -1801,11 +2319,11 @@ mod tests {
         }
     }
 
-    /// `drafter_owner` through every way to gain and lose the drafters. An owner that idled while
-    /// another lane worked still drafts losslessly.
+    /// Which lanes the MTP drafter follows, through every way to gain and lose it. A lane that idled
+    /// while another one worked still drafts losslessly.
     #[test]
     #[ignore = "requires GB10 GPU"]
-    fn nemochonk_drafter_owner_is_tracked_realdims() {
+    fn nemochonk_mtp_lanes_are_tracked_realdims() {
         let dir = std::env::temp_dir().join(format!("nemochonk-owner-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1842,101 +2360,70 @@ mod tests {
             }
             (out, rounds)
         };
-        assert_eq!(lanes.drafter_owner(), None);
+        let follows = |lanes: &NemoChonkMultiLaneEngine| [0, 1].map(|l| lanes.lane_has_mtp(l));
+        assert_eq!(follows(&lanes), [false, false]);
 
         lanes.prefill_lane_chunk(0, &long, true).unwrap();
-        assert_eq!(lanes.drafter_owner(), Some(0));
+        assert_eq!(follows(&lanes), [true, false]);
         lanes.capture_lane_prompt_boundary(0).unwrap();
         let (want, _) = run(&mut lanes, 0, &long);
         assert!(lanes.persist_lane(0, true).unwrap());
 
-        // A short request in the other lane.
+        // A short request in the other lane drafts too.
         lanes.reset_lane(1).unwrap();
         lanes.prefill_lane_chunk(1, &short, true).unwrap();
-        assert_eq!(run(&mut lanes, 1, &short).1, 0, "lane 1 has no drafter");
+        let (answer, rounds) = run(&mut lanes, 1, &short);
+        assert!(rounds > 0, "nothing was drafted in lane 1");
         lanes.persist_lane(1, false).unwrap();
-        assert_eq!(lanes.drafter_owner(), Some(0));
+        assert_eq!(follows(&lanes), [true, true]);
 
         let next = [&long[..], &want[..1]].concat();
+        let again = |lanes: &mut NemoChonkMultiLaneEngine, lane: usize, label: &str| {
+            lanes.prefill_lane_chunk(lane, &want[..1], true).unwrap();
+            let (out, rounds) = run(lanes, lane, &next);
+            assert_eq!(out[..15], want[1..], "{label}");
+            assert!(rounds > 0, "{label}: nothing was drafted");
+        };
         let rewound = lanes.rewind_lane_to_prompt_boundary(0, &next).unwrap();
         assert_eq!(rewound, Some(long.len()));
-        assert_eq!(lanes.drafter_owner(), Some(0));
-        lanes.prefill_lane_chunk(0, &want[..1], true).unwrap();
-        let (out, rounds) = run(&mut lanes, 0, &next);
-        assert_eq!(out[..15], want[1..]);
-        assert!(rounds > 0, "nothing was drafted");
+        again(&mut lanes, 0, "rewound");
 
         let batch = |lanes: &mut NemoChonkMultiLaneEngine| {
             let anchors = [0, 1].map(|lane| argmax(lanes.lane_logits(lane)));
             lanes.decode_lanes_batch(&[0, 1], &anchors).unwrap();
         };
-        let synced = lanes.lane_resident_tokens(0).len();
         batch(&mut lanes);
-        assert_eq!(lanes.drafter_owner(), None);
-        assert_eq!(lanes.detached_owner, Some((0, synced)));
-        // Later steps of either lane do not touch the rows, nor does a rewind that does not apply.
         batch(&mut lanes);
-        lanes.decode_lanes_batch(&[1], &[7]).unwrap();
-        assert!(!lanes.boundary_reclaims_drafters(1));
-        assert_eq!(
-            lanes.rewind_lane_to_prompt_boundary(0, &short).unwrap(),
-            None
-        );
-        assert_eq!(lanes.drafter_owner(), None);
-        assert_eq!(lanes.detached_owner, Some((0, synced)));
-        // The boundary brings the drafters back, in step.
+        assert_eq!(follows(&lanes), [true, true]);
+        // A rewind that does not apply changes nothing.
+        let rewound = lanes.rewind_lane_to_prompt_boundary(0, &short).unwrap();
+        assert_eq!(rewound, None);
         assert!(lanes.boundary_reclaims_drafters(0));
         let rewound = lanes.rewind_lane_to_prompt_boundary(0, &next).unwrap();
         assert_eq!(rewound, Some(long.len()));
-        assert_eq!(lanes.drafter_owner(), Some(0));
-        assert_eq!(lanes.detached_owner, None);
-        lanes.prefill_lane_chunk(0, &want[..1], true).unwrap();
-        let (out, rounds) = run(&mut lanes, 0, &next);
-        assert_eq!(out[..15], want[1..]);
-        assert!(rounds > 0, "nothing was drafted after the batch");
-
-        // So does decoding alone, soon after a batch: the drafters catch up.
-        batch(&mut lanes);
-        batch(&mut lanes);
-        assert_eq!(lanes.drafter_owner(), None);
-        lanes.decode_lanes_batch(&[0], &[7]).unwrap();
-        assert_eq!(lanes.drafter_owner(), Some(0));
-        assert_eq!(lanes.detached_owner, None);
-
-        // Not once they follow another lane.
-        batch(&mut lanes);
-        assert!(lanes.boundary_reclaims_drafters(0));
-        lanes.reset_lane(1).unwrap();
-        assert!(lanes.boundary_reclaims_drafters(0));
-        lanes.prefill_lane_chunk(1, &short, true).unwrap();
-        assert_eq!(lanes.drafter_owner(), Some(1));
-        assert_eq!(lanes.detached_owner, None);
-        assert!(!lanes.boundary_reclaims_drafters(0));
-        lanes.rewind_lane_to_prompt_boundary(0, &next).unwrap();
-        assert_eq!(lanes.drafter_owner(), Some(1));
+        again(&mut lanes, 0, "rewound after a batch");
+        // Only DFlash-2 has to be released for another lane.
         lanes.release_drafters();
+        assert_eq!(follows(&lanes), [true, true]);
 
-        // The prompt was saved with the rows of the drafter.
-        let stored = lanes.stored_prefixes(&next);
-        let &(tokens, source) = stored.first().unwrap();
-        assert_eq!(tokens, long.len());
-        assert_eq!(lanes.restore_lane(0, source).unwrap(), tokens);
-        assert_eq!(lanes.drafter_owner(), Some(0));
+        // The prompt was saved with the rows of the drafter, for any lane.
+        for lane in [0, 1] {
+            let stored = lanes.stored_prefixes(&next);
+            let &(tokens, source) = stored.first().unwrap();
+            assert_eq!(tokens, long.len());
+            assert_eq!(lanes.restore_lane(lane, source).unwrap(), tokens);
+            assert_eq!(follows(&lanes), [true, true]);
+            assert!(!lanes.lane_mtp_ready(lane), "no hidden state yet");
+            again(&mut lanes, lane, "restored");
+        }
 
-        lanes.release_drafters();
-        assert_eq!(lanes.drafter_owner(), None);
         lanes.reset_lane(1).unwrap();
-        lanes.prefill_lane_chunk(1, &short, true).unwrap();
-        assert_eq!(lanes.drafter_owner(), Some(1));
-        lanes.decode_lanes_batch(&[0, 1], &[7, 8]).unwrap();
-        assert_eq!(lanes.detached_owner, Some((1, short.len())));
-        lanes.reset_lane(1).unwrap();
-        assert_eq!(lanes.detached_owner, None);
+        assert_eq!(follows(&lanes), [true, false]);
         lanes.prefill_lane_chunk(1, &short, true).unwrap();
         lanes.reset_lane(0).unwrap();
-        assert_eq!(lanes.drafter_owner(), Some(1));
-        lanes.reset_lane(1).unwrap();
-        assert_eq!(lanes.drafter_owner(), None);
+        assert_eq!(follows(&lanes), [false, true]);
+        assert_eq!(run(&mut lanes, 1, &short).0, answer);
+        assert_eq!(lanes.drafter_owner(), None, "there is no DFlash-2");
         drop(lanes);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1998,14 +2485,14 @@ mod tests {
             let step = warm.single_lane_spec_step(0, token, 8, &sampling, &mut history, &mut rng);
             token = *step.unwrap().tokens.last().unwrap();
         }
-        // The first is saved with the rows of the drafter, the second without.
-        assert_eq!(warm.drafter_owner, Some(0));
+        // Both are saved with the rows of the drafter.
+        assert!(warm.lane_has_mtp(0) && warm.lane_has_mtp(1));
         assert!(warm.persist_lane(0, true).unwrap());
         assert_eq!(
             warm.rewind_lane_to_prompt_boundary(0, &next[0]).unwrap(),
             Some(70)
         );
-        assert_eq!(warm.drafter_owner, Some(0));
+        assert!(warm.lane_has_mtp(0));
         assert!(run(&mut warm, 0) == want[0], "rewind of the owner");
         for _ in 0..5 {
             let tokens = [0, 1].map(|lane| argmax(warm.lane_logits(lane)));
@@ -2030,10 +2517,8 @@ mod tests {
             };
             assert_eq!(tokens, prompts[from].len());
             assert_eq!(restarted.restore_lane(lane, source).unwrap(), tokens);
-            // Only the first was saved with the rows of the drafter.
-            assert_eq!(restarted.drafter_owner, (from == 0).then_some(lane));
+            assert!(restarted.lane_has_mtp(lane));
             assert!(run(&mut restarted, lane) == want[from], "restore of {from}");
-            restarted.release_drafters();
         }
         assert_eq!(restarted.prefix_cache_stats().l2_restores, 2);
         std::fs::remove_dir_all(&dir).unwrap();
