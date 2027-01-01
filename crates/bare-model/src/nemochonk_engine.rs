@@ -1270,7 +1270,7 @@ impl NemoChonkEngine {
 
     /// Drafts with a Q4 copy of the LM head over the whole vocabulary, quantized here on the
     /// GPU, or stops doing so. It replaces a shortlist. The output does not depend on it: the
-    /// target always verifies with its own BF16 head.
+    /// target always verifies with its own LM head (BF16 by default, MXFP8 with `fp8_lm_head`).
     pub fn set_q4_draft_head(&mut self, enabled: bool) -> Result<(), String> {
         if !enabled {
             self.q4_head = None;

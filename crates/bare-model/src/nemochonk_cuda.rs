@@ -2338,14 +2338,6 @@ impl Layers {
     }
 }
 
-fn effective_fp8_lm_head(opt: bool) -> bool {
-    match std::env::var("BARE_NEMOCHONK_FP8_LM_HEAD").as_deref() {
-        Ok("1") => true,
-        Ok("0") => false,
-        _ => opt,
-    }
-}
-
 fn repack_all_w2_k32(
     blocks: &mut [Block],
     cfg: &Config,
@@ -2478,7 +2470,7 @@ impl Parts {
         let mut s = Scratch::new(&mut scratch, c, rows, max_seq_len)?;
         s.enable_fast_prefill(&mut scratch, c, opts.fast_prefill)?;
         let output = l.matrix(&top, c.dim, &[("output", c.vocab)])?;
-        let output_weight = if effective_fp8_lm_head(opts.fp8_lm_head) {
+        let output_weight = if opts.fp8_lm_head {
             l.mxfp8(&top, c.dim, &[("output", c.vocab)], Fp8Scales::Dynamic)?
         } else {
             LinearWeight::Bf16(output)
@@ -2997,7 +2989,6 @@ impl NemoChonkCudaEngine {
         } else {
             (None, None, None)
         };
-        let fp8_lm_head = effective_fp8_lm_head(opts.fp8_lm_head);
         let common = OnceLock::new();
         if !opts.tap_layers.is_empty() {
             let _ = common.set(InklingKernels::load().map_err(cuda)?);
@@ -3077,7 +3068,7 @@ impl NemoChonkCudaEngine {
             ),
             fp8_trunk: opts.fp8_trunk,
             fp8_gdp: opts.fp8_gdp,
-            fp8_lm_head,
+            fp8_lm_head: opts.fp8_lm_head,
             model,
             layout,
             pos: 0,
