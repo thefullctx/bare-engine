@@ -4465,7 +4465,11 @@ mod tests {
             (packed, scales)
         };
         let (w1p, w1s) = make_exp(shape.hidden, shape.latent, &mut next);
-        let (w2p, w2s) = make_exp(shape.latent, shape.hidden, &mut next);
+        let (w2p, mut w2s) = make_exp(shape.latent, shape.hidden, &mut next);
+        // Row-dependent W2 scales catch row swaps in the K32xRow4 scale transpose.
+        for (i, s) in w2s.iter_mut().enumerate() {
+            *s += (i / (shape.hidden / 32) % 7) as u8;
+        }
         let ids: Vec<i32> = (0..rows)
             .flat_map(|r| {
                 let a = (r % shape.experts) as i32;
@@ -4533,7 +4537,34 @@ mod tests {
             shape,
         )
         .unwrap();
+        let w2p_k32 = DeviceBuffer::alloc(w2p.len()).unwrap();
+        let w2s_k32 = DeviceBuffer::alloc(w2s.len()).unwrap();
+        let y_k32_buf = DeviceBuffer::alloc(pairs * shape.latent * 2).unwrap();
+        let w2_k32 = MxExperts { packed: ptr(&w2p_k32), scales: ptr(&w2s_k32) };
+        g.k.repack_moe_w2_k32(
+            &g.st,
+            MxExperts { packed: ptr(&w2p_b), scales: ptr(&w2s_b) },
+            w2_k32,
+            shape.experts,
+            shape,
+        )
+        .unwrap();
+        g.k.moe_w2_w4a4_k32(
+            &g.st,
+            (ptr(&hq_buf), ptr(&hs_buf)),
+            ptr(&ids_buf),
+            jobs,
+            w2_k32,
+            ptr(&y_k32_buf),
+            rows,
+            shape,
+        )
+        .unwrap();
         g.st.synchronize().unwrap();
+        assert!(
+            g.download::<2>(&y_buf) == g.download::<2>(&y_k32_buf),
+            "w4a4 W2 K32xRow4 output differs from row-major"
+        );
 
         let xq = g.download::<1>(&xq_buf).into_iter().map(|b| b[0]).collect::<Vec<_>>();
         let xs = g.download::<1>(&xs_buf).into_iter().map(|b| b[0]).collect::<Vec<_>>();

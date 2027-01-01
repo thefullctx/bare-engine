@@ -939,7 +939,10 @@ extern "C" __global__ void __launch_bounds__(256) nemochonk_mxfp4_moe_w2_w4a4_tc
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int idx = tid + i * 256;
-            const int r = idx >> 2, c = idx & 3;
+            const int rg = idx >> 4;
+            const int c = (idx >> 2) & 3;
+            const int ri = idx & 3;
+            const int r = (rg << 2) | ri;
             const bool b_in = n0 + r < D;
             const uint8_t* b_src =
                 b_in ? w2_k32_packed_ptr(packed, job.expert, n0 + r, kb * 4 + c, D, spr) : packed;
@@ -951,16 +954,24 @@ extern "C" __global__ void __launch_bounds__(256) nemochonk_mxfp4_moe_w2_w4a4_tc
                     ? __ldg(reinterpret_cast<const uint32_t*>(h_s + (long long)order[job.start + tid] * spr + kb * 4))
                     : 0u;
             *reinterpret_cast<uint32_t*>(&Ss[stage][tid * 4]) = s;
-        } else if (tid < NC_W4_BM + NC_W4_BN) {
-            const int br = tid - NC_W4_BM;
-            uint32_t s = 0u;
-            if (n0 + br < D) {
-#pragma unroll
-                for (int q = 0; q < 4; ++q)
-                    s |= (uint32_t)__ldg(w2_k32_scale_ptr(scales, job.expert, n0 + br, kb * 4 + q, D, spr))
-                         << (8 * q);
+        } else if (tid < NC_W4_BM + (NC_W4_BN >> 2)) {
+            // One 16-byte load holds 4 steps x 4 rows; transpose it into one 4-step word per row.
+            const int rg = tid - NC_W4_BM;
+            const int r0 = rg << 2;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (n0 + r0 < D) {
+                v = __ldg(reinterpret_cast<const uint4*>(
+                    w2_k32_scale_ptr(scales, job.expert, n0 + r0, kb * 4, D, spr)));
             }
-            *reinterpret_cast<uint32_t*>(&Ss[stage][tid * 4]) = s;
+            const uint32_t p01_lo = __byte_perm(v.x, v.y, 0x5140);
+            const uint32_t p23_lo = __byte_perm(v.z, v.w, 0x5140);
+            const uint32_t p01_hi = __byte_perm(v.x, v.y, 0x7362);
+            const uint32_t p23_hi = __byte_perm(v.z, v.w, 0x7362);
+            uint32_t* s_dst = reinterpret_cast<uint32_t*>(&Ss[stage][(NC_W4_BM + r0) * 4]);
+            s_dst[0] = __byte_perm(p01_lo, p23_lo, 0x5410);
+            s_dst[1] = __byte_perm(p01_lo, p23_lo, 0x7632);
+            s_dst[2] = __byte_perm(p01_hi, p23_hi, 0x5410);
+            s_dst[3] = __byte_perm(p01_hi, p23_hi, 0x7632);
         }
     };
 
