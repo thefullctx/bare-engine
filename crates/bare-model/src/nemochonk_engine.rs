@@ -1309,6 +1309,21 @@ impl NemoChonkEngine {
         drafter.sync_without_hiddens(missed)
     }
 
+    /// Makes the MTP drafter, whatever it followed before, follow this sequence from its first
+    /// token on, as [`Self::resync_mtp`] does from `synced` on. A plain step has to come next here
+    /// too. Expects a settled state.
+    pub(crate) fn sync_mtp_cold(&mut self) -> Result<(), String> {
+        let drafter = self.drafter.as_mut().ok_or("no MTP drafter")?;
+        drafter.reset()?;
+        // All tokens, though the first gets no row: the drafter leaves it out itself.
+        drafter.sync_without_hiddens(&self.prefix)?;
+        let (rows, pos) = (drafter.synced_pos(), self.target.pos());
+        if rows + 1 != pos {
+            return Err(format!("the MTP drafter has {rows} rows for {pos} tokens"));
+        }
+        Ok(())
+    }
+
     /// Feeds one token without drafting. Expects a settled state.
     pub(crate) fn plain_step(&mut self, token: u32) -> Result<u32, String> {
         self.target.check(&[token])?;
