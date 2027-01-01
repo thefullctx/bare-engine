@@ -6,7 +6,7 @@
 #   strip       Hermes-style reasoning-strip across two turns on a ~16K prompt
 #   prose       real prose decode tok/s at short context and after ~32K context
 #   chat_temp1  Hermes-realistic multi-turn chat at temperature=1.0
-#   shared_sys  two distinct conversations behind one shared system prompt
+#   shared_sys  two distinct conversations behind one shared system+tools prefix
 #   fast_quality  pass/fail needle, arithmetic, code, and tool-call checks
 #
 # --suite all stays cold+strip+prose. chat_temp1, shared_sys, and
@@ -138,8 +138,9 @@ SUITES
   shared_sys
           Shared system-prompt reuse across two distinct conversations. Not
           included in --suite all. Both requests are single-turn and carry
-          the same unique-nonce system prompt of --chat-sys-words words, so
-          Conversation A is cold and B can only reuse the shared prefix.
+          the same unique-nonce system prompt of --chat-sys-words words and
+          the same tools array (get_weather), so Conversation A is cold and B
+          can only reuse the shared system+tools prefix.
             Conversation A: system prompt + "What is the capital of France?"
             Conversation B: same system prompt + "Name three primary colors."
           max_tokens=64, temperature=0, reasoning_effort=none. Prints:
@@ -435,10 +436,10 @@ if [[ "$DRY_RUN" == "1" ]]; then
   fi
   if [[ $run_shared_sys -eq 1 ]]; then
     echo "  suite shared_sys:"
-    echo "    one unique-nonce system prompt of $CHAT_SYS_WORDS words (~14K tokens at 8200), shared by both conversations"
+    echo "    one unique-nonce system prompt of $CHAT_SYS_WORDS words (~14K tokens at 8200) and one get_weather tools array, shared by both conversations"
     echo "    sampling: temperature=0 max_tokens=64 reasoning_effort=none stream=false"
-    echo "    Conversation A: POST system prompt + \"What is the capital of France?\""
-    echo "    Conversation B: POST same system prompt + \"Name three primary colors.\""
+    echo "    Conversation A: POST system prompt + tools + \"What is the capital of France?\""
+    echo "    Conversation B: POST same system prompt + same tools + \"Name three primary colors.\""
     echo "    table: Conv | Prompt Tok | Cached Tok | TTFT (ms) | Total (ms)"
     echo "    json: one line with the same results"
   fi
@@ -973,6 +974,7 @@ def run_shared_sys_suite(base, model, sys_words, nonce):
             max_tokens=64,
             temperature=0,
             reasoning_effort="none",
+            tools=[WEATHER_TOOL],
         )
         record = {"id": label, "question": question, "hash": row["hash"]}
         record.update(timing_fields(row))

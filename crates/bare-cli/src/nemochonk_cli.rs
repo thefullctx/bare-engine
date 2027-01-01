@@ -630,6 +630,7 @@ impl NemoChonkCliOptions {
                 fp8_trunk: self.fp8_trunk,
                 fp8_gdp: self.fp8_gdp,
                 fast_indexer: self.exec_mode == ExecMode::Fast,
+                fast_prefill: self.exec_mode == ExecMode::Fast,
                 ..NemoChonkCudaOptions::default()
             },
             load_mtp: self.use_mtp,
@@ -2501,6 +2502,10 @@ impl multilane::NemoChonkLaneRuntime for NemoChonkMultiLaneEngine {
         NemoChonkMultiLaneEngine::eos_token_id(self)
     }
 
+    fn fast_prefill(&self) -> bool {
+        NemoChonkMultiLaneEngine::fast_prefill(self)
+    }
+
     fn vmm_stats(&self) -> VmmSlabStats {
         NemoChonkMultiLaneEngine::vmm_stats(self)
     }
@@ -3140,6 +3145,7 @@ pub(crate) mod tests {
     fn modes_reach_the_engine_and_default_to_exact() {
         let engine = NemoChonkCliOptions::default().engine_options(64).unwrap();
         assert!(!engine.cuda.fp8_trunk && !engine.cuda.fp8_gdp && !engine.cuda.fast_indexer);
+        assert!(!engine.cuda.fast_prefill);
         assert!(engine.codrafter.is_none() && engine.dflash2_dir.is_none());
         assert!(engine.dflash2_active_block_size.is_none() && engine.load_mtp);
 
@@ -3321,7 +3327,7 @@ pub(crate) mod tests {
         for (list, fast, label) in [
             (&[][..], false, "mode=exact; dense=fp8-trunk+fp8-gdp; reordered-ops=none"),
             (&["--mode", "exact"], false, "mode=exact; dense=fp8-trunk+fp8-gdp; reordered-ops=none"),
-            (&["--mode", "fast"], true, "mode=fast; dense=fp8-trunk+fp8-gdp; reordered-ops=dsa-indexer-tc"),
+            (&["--mode", "fast"], true, "mode=fast; dense=fp8-trunk+fp8-gdp; reordered-ops=dsa-indexer-tc,mxfp8-w8a8-mma,mxfp4-w4a4-moe,dsa-mqa-fast"),
         ] {
             // As `serve` and `chat` parse them.
             let list = args(&[&["--fp8-trunk", "--fp8-gdp"], list].concat());
@@ -3340,11 +3346,8 @@ pub(crate) mod tests {
             assert_eq!(modes.execution_label(), label);
             let mut opts = NemoChonkCliOptions::default();
             opts.set_modes(modes);
-            assert_eq!(
-                opts.engine_options(64).unwrap().cuda.fast_indexer,
-                fast,
-                "{list:?}"
-            );
+            let cuda = opts.engine_options(64).unwrap().cuda;
+            assert_eq!((cuda.fast_indexer, cuda.fast_prefill), (fast, fast), "{list:?}");
         }
         assert_eq!(
             NemoChonkModes::default().execution_label(),
@@ -3369,8 +3372,8 @@ pub(crate) mod tests {
         assert_eq!(
             active(ExecMode::Fast).execution_json(),
             serde_json::json!({
-                "mode": "fast", "dense": "bf16", "reordered_ops": ["dsa-indexer-tc"],
-                "label": "mode=fast; dense=bf16; reordered-ops=dsa-indexer-tc",
+                "mode": "fast", "dense": "bf16", "reordered_ops": ["dsa-indexer-tc", "mxfp8-w8a8-mma", "mxfp4-w4a4-moe", "dsa-mqa-fast"],
+                "label": "mode=fast; dense=bf16; reordered-ops=dsa-indexer-tc,mxfp8-w8a8-mma,mxfp4-w4a4-moe,dsa-mqa-fast",
             })
         );
     }

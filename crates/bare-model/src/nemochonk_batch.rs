@@ -459,6 +459,16 @@ impl NemoChonkMultiLaneEngine {
         self.engine.fp8_gdp()
     }
 
+    /// Whether prefill runs the BARE FAST kernels and chunks.
+    pub fn fast_prefill(&self) -> bool {
+        self.engine.target().fast_prefill()
+    }
+
+    /// Most tokens per prefill pass: more in BARE FAST than in BARE EXACT.
+    pub fn prefill_rows(&self) -> usize {
+        self.engine.prefill_rows()
+    }
+
     /// [`NemoChonkEngine::set_shortlist`]. Never changes the output.
     pub fn set_shortlist(&mut self, shortlist: Option<DraftShortlist>) -> Result<(), String> {
         let ids = shortlist.as_ref().map(DraftShortlist::token_ids);
@@ -765,7 +775,8 @@ impl NemoChonkMultiLaneEngine {
 
     // ------------------------------------------------------------------------ steps
 
-    /// Appends prompt tokens to `lane`, in passes of up to 2048. [`Self::lane_logits`] then
+    /// Appends prompt tokens to `lane`, in passes of up to [`Self::prefill_rows`].
+    /// [`Self::lane_logits`] then
     /// describes the last one if `predict`, and is empty otherwise.
     ///
     /// The first chunk of a lane makes it the drafter owner if there is none.

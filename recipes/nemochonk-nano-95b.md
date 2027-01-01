@@ -106,7 +106,7 @@ other's RAM or SSD prefixes.
 | Mode | Header |
 | :--- | :--- |
 | `--mode exact` (default) | `mode=exact; dense=…; reordered-ops=none` |
-| `--mode fast` | `mode=fast; dense=…; reordered-ops=dsa-indexer-tc` |
+| `--mode fast` | `mode=fast; dense=…; reordered-ops=dsa-indexer-tc,mxfp8-w8a8-mma,mxfp4-w4a4-moe,dsa-mqa-fast` |
 
 `--fp8-trunk` is opt-in Option A FP8 (LM head stays BF16). `--fp8-gdp` is
 experimental opt-in. The FP8 quality gate (`scripts/verify_nemochonk_fp8_quality.sh`)
@@ -302,7 +302,7 @@ the prompts hold about 1.7 times as many tokens.
 | Cold 55K-token prompt, 40.1 s before | 28.4 s | 23.4–23.8 s |
 | Cold 110K-token prompt, 91.2 s before | not measured | 48.6 s |
 | Greedy output of the fixed 55K-token prompt | `2609935a`, as at `40f8d4c` | `64eccfd4` |
-| `X-Bare-Execution` | `mode=exact; dense=…; reordered-ops=none` | `mode=fast; dense=…; reordered-ops=dsa-indexer-tc` |
+| `X-Bare-Execution` | `mode=exact; dense=…; reordered-ops=none` | `mode=fast; dense=…; reordered-ops=dsa-indexer-tc,mxfp8-w8a8-mma,mxfp4-w4a4-moe,dsa-mqa-fast` |
 
 Cold prompts (`cold`), FAST, 6.9K–110.6K tokens:
 

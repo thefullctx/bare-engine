@@ -85,7 +85,7 @@ pub fn checkpoint_fingerprint(
         hash.update(b"fp8-gdp");
     }
     if fast_indexer {
-        hash.update(b"fast-indexer");
+        hash.update(b"fast-indexer-w6");
     }
     hash.finalize().into()
 }

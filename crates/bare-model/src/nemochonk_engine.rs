@@ -60,7 +60,7 @@ use crate::nemochonk_codrafter::{
 };
 use crate::nemochonk_config::NemoChonkConfig;
 use crate::nemochonk_cuda::{
-    CudaLane, ExtraLanes, LanePtrs, NemoChonkCudaEngine, NemoChonkCudaOptions, EXACT_VERIFY_ROWS, PREFILL_ROWS,
+    CudaLane, ExtraLanes, LanePtrs, NemoChonkCudaEngine, NemoChonkCudaOptions, EXACT_VERIFY_ROWS,
 };
 use crate::nemochonk_kv::{NemoChonkGdpSnapshot, NemoChonkKvLayout, NEMOCHONK_PAGE_TOKENS};
 use crate::nemochonk_mtp::{
@@ -1027,6 +1027,11 @@ impl NemoChonkEngine {
         self.target.fast_indexer()
     }
 
+    /// Most tokens per prefill pass: more in BARE FAST than in BARE EXACT.
+    pub fn prefill_rows(&self) -> usize {
+        self.target.prefill_rows()
+    }
+
     /// Whether the suffix co-drafter is on.
     pub(crate) fn has_codrafter(&self) -> bool {
         self.codrafter.is_some()
@@ -1323,8 +1328,9 @@ impl NemoChonkEngine {
         self.target.check(tokens)?;
         self.guarded(|e| {
             let mut next = None;
-            let chunks = tokens.len().div_ceil(PREFILL_ROWS);
-            for (i, chunk) in tokens.chunks(PREFILL_ROWS).enumerate() {
+            let rows = e.target.prefill_rows();
+            let chunks = tokens.len().div_ceil(rows);
+            for (i, chunk) in tokens.chunks(rows).enumerate() {
                 let start = e.target.pos();
                 next = e.target.prefill_chunk(chunk, predict && i + 1 == chunks)?;
                 if let Some(dflash2) = &mut e.dflash2 {
@@ -1339,7 +1345,7 @@ impl NemoChonkEngine {
         })
     }
 
-    /// Runs all of `tokens` but the last pass, in passes of up to [`PREFILL_ROWS`], and predicts
+    /// Runs all of `tokens` but the last pass, in passes of up to [`Self::prefill_rows`], and predicts
     /// nothing. `on_pass` gets the length of each and may return `false` to stop after it. Returns
     /// how many tokens ran, which the engine then holds.
     ///
@@ -1350,11 +1356,12 @@ impl NemoChonkEngine {
         tokens: &[u32],
         on_pass: &mut dyn FnMut(usize) -> bool,
     ) -> Result<usize, String> {
+        let rows = self.prefill_rows();
         let mut done = 0;
-        while tokens.len() - done > PREFILL_ROWS {
-            self.prefill_tokens(&tokens[done..done + PREFILL_ROWS], false)?;
-            done += PREFILL_ROWS;
-            if !on_pass(PREFILL_ROWS) {
+        while tokens.len() - done > rows {
+            self.prefill_tokens(&tokens[done..done + rows], false)?;
+            done += rows;
+            if !on_pass(rows) {
                 break;
             }
         }

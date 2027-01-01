@@ -1420,8 +1420,9 @@ pub fn bench_qwen4(
 fn cache_fingerprint(dir: &Path, mode: bare_model::ExecMode) -> Result<[u8; 16], String> {
     let mut fp = checkpoint_fingerprint(dir)?;
     if mode == bare_model::ExecMode::Fast {
-        for (byte, salt) in fp.iter_mut().zip(*b"q4-fast-hc-wy-v1") {
-            *byte ^= salt;
+        // Longer than the fingerprint: wrap around, so that the version counts too.
+        for (i, salt) in b"q4-fast-hc-wy-w8a8-v2".iter().enumerate() {
+            fp[i % 16] ^= salt;
         }
     }
     Ok(fp)
@@ -3878,7 +3879,14 @@ mod tests {
         let dir = Path::new("/tmp/qwen4-synth");
         let base = checkpoint_fingerprint(dir).unwrap();
         assert_eq!(base, cache_fingerprint(dir, ExecMode::Exact).unwrap());
-        assert_ne!(base, cache_fingerprint(dir, ExecMode::Fast).unwrap());
+        let fast = cache_fingerprint(dir, ExecMode::Fast).unwrap();
+        assert_ne!(base, fast);
+        // FAST caches from before W8A8 must not be restored.
+        let mut before_w8a8 = base;
+        for (byte, salt) in before_w8a8.iter_mut().zip(*b"q4-fast-hc-wy-v1") {
+            *byte ^= salt;
+        }
+        assert_ne!(before_w8a8, fast);
         for (qwen4, mode, expected) in [
             (true, ExecMode::Fast, FAST_OPS),
             (true, ExecMode::Exact, &[][..]),

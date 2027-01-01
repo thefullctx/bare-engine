@@ -18,10 +18,10 @@ use std::time::{Duration, Instant};
 use bare_cuda::vmm::VmmSlabStats;
 use bare_model::nemochonk_batch::NemoChonkBatchError;
 use bare_model::nemochonk_batch_sched::{
-    BatchPolicy, BatchStep, LaneId, LaneSpecStep, LaneState, NemoChonkBatchScheduler,
+    solo_prefill_chunk_for_fast, BatchPolicy, BatchStep, LaneId, LaneSpecStep, LaneState,
+    NemoChonkBatchScheduler,
 };
 use bare_model::nemochonk_cache::{longest_first, NemoChonkPrefixSource};
-use bare_model::nemochonk_cuda::PREFILL_ROWS;
 use bare_model::sampling::{Rng, SamplingParams, TokenHistory};
 use bare_model::structured::{Constraints, StructuredEvent, StructuredSampler, TokenVocabulary};
 use bare_model::{
@@ -76,6 +76,10 @@ pub trait NemoChonkLaneRuntime: NemoChonkDrafterState + Send {
     fn max_seq_len(&self) -> usize;
     fn vocab_size(&self) -> usize;
     fn eos_token_id(&self) -> u32;
+    /// Whether prefill runs the BARE FAST kernels, which take larger chunks.
+    fn fast_prefill(&self) -> bool {
+        false
+    }
     fn vmm_stats(&self) -> VmmSlabStats;
     /// Cache growth that the memory budget denied so far.
     fn vmm_denied_total(&self) -> u64;
@@ -230,9 +234,10 @@ impl NemoChonkDecoder for TekkenCodecDecoder {
     }
 }
 
-/// Chunks of `policy.prefill_chunk_tokens`, or [`PREFILL_ROWS`] while one lane prefills alone.
-fn new_scheduler(policy: BatchPolicy) -> Result<NemoChonkBatchScheduler, String> {
-    NemoChonkBatchScheduler::new(policy).and_then(|s| s.with_solo_prefill_chunk(PREFILL_ROWS))
+/// Chunks of `policy.prefill_chunk_tokens`, or [`solo_prefill_chunk_for_fast`] while one lane
+/// prefills alone.
+fn new_scheduler(policy: BatchPolicy, fast: bool) -> Result<NemoChonkBatchScheduler, String> {
+    NemoChonkBatchScheduler::new(policy).and_then(|s| s.with_fast_solo_prefill_chunk(fast))
 }
 
 /// Continuous-batching backend driven by [`NemoChonkBatchScheduler`].
@@ -261,7 +266,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
                 runtime.num_lanes()
             ));
         }
-        new_scheduler(policy)?;
+        new_scheduler(policy, runtime.fast_prefill())?;
         Ok(Self {
             runtime,
             codec,
@@ -284,7 +289,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
                 runtime.num_lanes()
             ));
         }
-        new_scheduler(policy)?;
+        new_scheduler(policy, runtime.fast_prefill())?;
         Ok(Self {
             runtime,
             codec,
@@ -308,7 +313,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         jobs: Vec<J>,
         next: &mut dyn FnMut(&Self, Duration) -> Option<J>,
     ) {
-        let mut scheduler = match new_scheduler(self.policy) {
+        let mut scheduler = match new_scheduler(self.policy, self.runtime.fast_prefill()) {
             Ok(scheduler) => scheduler,
             Err(err) => {
                 for job in jobs {
@@ -815,11 +820,12 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
             work.ssd_restored = false;
             work.sys_snap_saved = false;
         }
+        let chunk = solo_prefill_chunk_for_fast(self.runtime.fast_prefill());
         while work.prefill_done < work.prompt.len() {
             if work.job.is_cancelled() {
                 return Err("cancelled".into());
             }
-            let end = (work.prefill_done + PREFILL_ROWS).min(work.prompt.len());
+            let end = (work.prefill_done + chunk).min(work.prompt.len());
             self.prefill_lane_span(work, lane, end)?;
         }
         Ok(())
@@ -1601,6 +1607,7 @@ mod tests {
         max_seq_len: usize,
         vocab: usize,
         eos: u32,
+        fast: bool,
         resident: Vec<Vec<u32>>,
         logits: Vec<Vec<f32>>,
         log: Vec<Call>,
@@ -1641,6 +1648,7 @@ mod tests {
                 max_seq_len: 128,
                 vocab,
                 eos: 1,
+                fast: false,
                 resident: vec![Vec::new(); lanes],
                 logits: vec![peak_logits(vocab, 10); lanes],
                 log: Vec::new(),
@@ -1756,6 +1764,9 @@ mod tests {
         }
         fn eos_token_id(&self) -> u32 {
             self.eos
+        }
+        fn fast_prefill(&self) -> bool {
+            self.fast
         }
         fn vmm_stats(&self) -> VmmSlabStats {
             self.stats
@@ -2664,12 +2675,16 @@ mod tests {
 
     #[test]
     fn nemochonk_multilane_solo_prefill_uses_full_rows_until_lanes_overlap() {
-        assert_eq!(PREFILL_ROWS, 2048);
-
         let mut solo = backend(2);
         solo.runtime_mut().max_seq_len = 8192;
         drive(&mut solo, vec![TestJob::generate(vec![4; 5000], 2)]);
         assert_eq!(prefill_sizes(solo.runtime(), 4), [2048, 2048, 904]);
+
+        let mut fast = backend(2);
+        fast.runtime_mut().max_seq_len = 8192;
+        fast.runtime_mut().fast = true;
+        drive(&mut fast, vec![TestJob::generate(vec![4; 5000], 2)]);
+        assert_eq!(prefill_sizes(fast.runtime(), 4), [4096, 904]);
 
         let mut shared = backend(2);
         shared.runtime_mut().max_seq_len = 8192;

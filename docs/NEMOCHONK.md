@@ -358,7 +358,7 @@ scripts/bench_nemochonk_longctx.sh --suite prose --prose-tokens 256
 | Cold 55K-token prompt, 40.1 s before | 28.4 s | 23.4–23.8 s |
 | Cold 110K-token prompt, 91.2 s before | not measured | 48.6 s |
 | Greedy output of the fixed 55K-token prompt | `2609935a`, as at `40f8d4c` | `64eccfd4` |
-| `X-Bare-Execution` | `mode=exact; dense=…; reordered-ops=none` | `mode=fast; dense=…; reordered-ops=dsa-indexer-tc` |
+| `X-Bare-Execution` | `mode=exact; dense=…; reordered-ops=none` | `mode=fast; dense=…; reordered-ops=dsa-indexer-tc,mxfp8-w8a8-mma,mxfp4-w4a4-moe,dsa-mqa-fast` |
 
 Tensor cores add the indexer's FP32 terms in another order, at the same
 precision. Past 2,048 cached tokens a FAST prefill can therefore select other
@@ -583,8 +583,8 @@ Two opt-in suites of `scripts/bench_nemochonk_longctx.sh` cover this wave.
 Neither is part of `--suite all`:
 
 - `shared_sys` sends two distinct conversations behind the same 8,200-word system
-  prompt and reports TTFT, cached tokens, and total latency for each. The requests
-  carry no tools, so it measures the system part of the shared prefix only.
+  prompt and `get_weather` tool definition, and reports TTFT, cached tokens, and
+  total latency for each.
 - `fast_quality` checks needle recall in 16,000 words, `347 * 829`, a Rust
   function, and a `get_weather` tool call. It exits 1 if any check fails.
 
