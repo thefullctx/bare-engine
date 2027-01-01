@@ -6,8 +6,11 @@
 #   strip       Hermes-style reasoning-strip across two turns on a ~16K prompt
 #   prose       real prose decode tok/s at short context and after ~32K context
 #   chat_temp1  Hermes-realistic multi-turn chat at temperature=1.0
+#   shared_sys  two distinct conversations behind one shared system+tools prefix
+#   fast_quality  pass/fail needle, arithmetic, code, and tool-call checks
 #
-# --suite all stays cold+strip+prose. chat_temp1 is opt-in.
+# --suite all stays cold+strip+prose. chat_temp1, shared_sys, and
+# fast_quality are opt-in.
 #
 # The client is bash plus inline python3 (stdlib only). Execute mode talks
 # HTTP to --url and never takes /tmp/bare-gpu.lock, never spawns `bare`,
@@ -26,6 +29,7 @@ CHAT_TEMP="1.0"
 CHAT_EFFORT="low"
 CHAT_SEED="42"
 CHAT_SYS_WORDS="8200"
+MIN_ARITHMETIC="10"
 API_KEY="${BARE_API_KEY:-}"
 
 usage() {
@@ -35,11 +39,12 @@ USAGE
                                      [--model <NemoChonk-Nano-95B-A7B-Preview>]
                                      [--lengths <4096,16384,32768,65536>]
                                      [--prose-tokens <256>]
-                                     [--suite <all|cold|strip|prose|chat_temp1>]
+                                     [--suite <all|cold|strip|prose|chat_temp1|shared_sys|fast_quality>]
                                      [--chat-temp <1.0>]
                                      [--chat-effort <low|high|none>]
                                      [--chat-seed <42>]
                                      [--chat-sys-words <8200>]
+                                     [--min-arithmetic <10>]
                                      [--json-out <path>] [--api-key <key>] [--dry-run]
 
 FLAGS
@@ -55,16 +60,19 @@ FLAGS
                         reports the server's actual prompt_tokens.
   --prose-tokens <n>    max_tokens for the prose suite (default: 256).
   --suite <name>        all (default: cold+strip+prose), cold, strip,
-                        prose, or chat_temp1.
+                        prose, chat_temp1, shared_sys, or fast_quality.
   --chat-temp <float>   Sampling temperature for --suite chat_temp1
                         (default: 1.0). Must be a finite number in 0..=2.
   --chat-effort <name>  reasoning_effort for --suite chat_temp1:
                         low (default), high, or none.
   --chat-seed <int>     Sampling seed for --suite chat_temp1 (default: 42).
                         Non-negative integer.
-  --chat-sys-words <n>  Word count of the chat_temp1 system prompt
+  --chat-sys-words <n>  Word count of the chat_temp1 and shared_sys system prompt
                         (default: 8200, about 14K tokens, matching
                         Hermes's live system prompt). Positive integer.
+  --min-arithmetic <n>  Multiplications of 10 that fast_quality needs right to
+                        pass (default: 10; 0..=10). To compare builds, run the
+                        baselines with 0 and give their best score here.
   --json-out <path>     Write a structured JSON report to this path.
   --api-key <key>       Bearer token for /metrics and /v1/* requests.
                         Default: $BARE_API_KEY. Empty means no
@@ -132,6 +140,40 @@ SUITES
           mean reasoning tokens. --json-out includes the full structured
           results.
 
+  shared_sys
+          Shared system-prompt reuse across two distinct conversations. Not
+          included in --suite all. Both requests are single-turn and carry
+          the same unique-nonce system prompt of --chat-sys-words words and
+          the same tools array (get_weather), so Conversation A is cold and B
+          can only reuse the shared system+tools prefix.
+            Conversation A: system prompt + "What is the capital of France?"
+            Conversation B: same system prompt + "Name three primary colors."
+          max_tokens=64, temperature=0, reasoning_effort=none. Prints:
+            Conv | Prompt Tok | Cached Tok | TTFT (ms) | Total (ms)
+          then the same results as one JSON line. TTFT is usage.ttft_ms and
+          Total is the client's wall time. This suite measures only: it does
+          not fail when B reports no cached tokens.
+
+  fast_quality
+          Pass/fail sanity checks for a server running --mode fast (any mode
+          works). Not included in --suite all. temperature=0 and
+          reasoning_effort=none. All four checks run even if one fails:
+            needle      ZEBRA-QUARTZ-7391 hidden halfway through about
+                        16,000 words of filler (about 27K tokens); the
+                        answer must contain it
+            arithmetic  10 three-digit multiplications, one request each; an
+                        answer must contain the product, ignoring commas,
+                        whitespace and LaTeX braces. Passes with at least
+                        --min-arithmetic right
+            code        Rust `pub fn is_palindrome(s: &str) -> bool`; the
+                        answer must hold that signature and a complete,
+                        non-empty { } body
+            tool_call   get_weather tool with a location parameter; the
+                        response must call get_weather with Tokyo
+          Prints Check | Result | Prompt Tok | TTFT (ms) | Total (ms) | Detail,
+          then the same results as one JSON line. Exits 1 if any check fails,
+          after writing --json-out.
+
 NOTES
   Requests are sequential. The server must already be running with a
   max_seq_len large enough for the longest prompt plus generation.
@@ -140,7 +182,8 @@ NOTES
 
 EXIT CODES
   0  help, dry-run, or completed run
-  1  HTTP, metrics, or parse failure during execute mode
+  1  HTTP, metrics, or parse failure during execute mode, or a failed
+     fast_quality check
   2  bad arguments (unknown flag, missing value, or invalid value)
 EOF
 }
@@ -252,6 +295,15 @@ while [[ $# -gt 0 ]]; do
       CHAT_SYS_WORDS="$2"
       shift
       ;;
+    --min-arithmetic)
+      need_value --min-arithmetic "${2-}"
+      MIN_ARITHMETIC="$2"
+      shift
+      ;;
+    --min-arithmetic=*)
+      MIN_ARITHMETIC="${1#--min-arithmetic=}"
+      [[ -n "$MIN_ARITHMETIC" ]] || die "--min-arithmetic needs a non-empty value"
+      ;;
     --chat-sys-words=*)
       CHAT_SYS_WORDS="${1#--chat-sys-words=}"
       [[ -n "$CHAT_SYS_WORDS" ]] || die "--chat-sys-words needs a non-empty value"
@@ -284,8 +336,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$SUITE" in
-  all|cold|strip|prose|chat_temp1) ;;
-  *) die "--suite must be one of all, cold, strip, prose, chat_temp1 (got: $SUITE)" ;;
+  all|cold|strip|prose|chat_temp1|shared_sys|fast_quality) ;;
+  *) die "--suite must be one of all, cold, strip, prose, chat_temp1, shared_sys, fast_quality (got: $SUITE)" ;;
 esac
 
 is_positive_int "$PROSE_TOKENS" || die "--prose-tokens must be a positive integer (got: $PROSE_TOKENS)"
@@ -296,6 +348,8 @@ case "$CHAT_EFFORT" in
 esac
 is_nonneg_int "$CHAT_SEED" || die "--chat-seed must be a non-negative integer (got: $CHAT_SEED)"
 is_positive_int "$CHAT_SYS_WORDS" || die "--chat-sys-words must be a positive integer (got: $CHAT_SYS_WORDS)"
+is_nonneg_int "$MIN_ARITHMETIC" && [[ $((10#$MIN_ARITHMETIC)) -le 10 ]] || die "--min-arithmetic must be 0..=10 (got: $MIN_ARITHMETIC)"
+MIN_ARITHMETIC="$((10#$MIN_ARITHMETIC))"
 CHAT_SEED="$((10#$CHAT_SEED))"
 CHAT_SYS_WORDS="$((10#$CHAT_SYS_WORDS))"
 
@@ -330,12 +384,16 @@ run_cold=0
 run_strip=0
 run_prose=0
 run_chat_temp1=0
+run_shared_sys=0
+run_fast_quality=0
 case "$SUITE" in
   all) run_cold=1; run_strip=1; run_prose=1 ;;
   cold) run_cold=1 ;;
   strip) run_strip=1 ;;
   prose) run_prose=1 ;;
   chat_temp1) run_chat_temp1=1 ;;
+  shared_sys) run_shared_sys=1 ;;
+  fast_quality) run_fast_quality=1 ;;
 esac
 
 if [[ "$DRY_RUN" == "1" ]]; then
@@ -394,6 +452,26 @@ if [[ "$DRY_RUN" == "1" ]]; then
     echo "    table: Turn | Wall (s) | TTFT (ms) | Prefill (ms) | Decode (ms) | Decode (tok/s) | Acc (%) | Mean K | Prompt Tok | Cached Tok | Out Tok | reason_tok | vis_tok | Reason Chars | Content Chars | X-Bare-Execution"
     echo "    aggregate Turns 2-4: mean TTFT ms, mean total latency s, mean decode tok/s, mean acceptance %, mean mean_k, total cached tokens, total reasoning tokens, mean reasoning tokens"
   fi
+  if [[ $run_shared_sys -eq 1 ]]; then
+    echo "  suite shared_sys:"
+    echo "    one unique-nonce system prompt of $CHAT_SYS_WORDS words (~14K tokens at 8200) and one get_weather tools array, shared by both conversations"
+    echo "    sampling: temperature=0 max_tokens=64 reasoning_effort=none stream=false"
+    echo "    Conversation A: POST system prompt + tools + \"What is the capital of France?\""
+    echo "    Conversation B: POST same system prompt + same tools + \"Name three primary colors.\""
+    echo "    table: Conv | Prompt Tok | Cached Tok | TTFT (ms) | Total (ms)"
+    echo "    json: one line with the same results"
+  fi
+  if [[ $run_fast_quality -eq 1 ]]; then
+    echo "  suite fast_quality:"
+    echo "    sampling: temperature=0 reasoning_effort=none stream=false"
+    echo "    needle: POST ~16000 filler words hiding ZEBRA-QUARTZ-7391; answer must contain it"
+    echo "    arithmetic: POST 10 three-digit multiplications; at least $MIN_ARITHMETIC answers must contain the product (commas, whitespace and LaTeX braces ignored)"
+    echo "    code: POST Rust is_palindrome request; answer must hold the fn signature and a complete body"
+    echo "    tool_call: POST get_weather tool + Tokyo question; response must call get_weather with Tokyo"
+    echo "    table: Check | Result | Prompt Tok | TTFT (ms) | Total (ms) | Detail"
+    echo "    json: one line with the same results"
+    echo "    exit 1 if any check fails"
+  fi
   if [[ -n "$JSON_OUT" ]]; then
     echo "  write JSON report to $JSON_OUT"
   fi
@@ -421,11 +499,15 @@ if [[ $run_chat_temp1 -eq 1 ]]; then
   echo "chat-seed: $CHAT_SEED"
   echo "chat-sys-words: $CHAT_SYS_WORDS"
 fi
+if [[ $run_shared_sys -eq 1 ]]; then
+  echo "chat-sys-words: $CHAT_SYS_WORDS"
+fi
 
-python3 - "$URL" "$MODEL" "$LENGTHS" "$PROSE_TOKENS" "$SUITE" "$JSON_OUT" "$CHAT_TEMP" "$CHAT_EFFORT" "$CHAT_SEED" "$CHAT_SYS_WORDS" "$API_KEY" <<'PYEOF'
+python3 - "$URL" "$MODEL" "$LENGTHS" "$PROSE_TOKENS" "$SUITE" "$JSON_OUT" "$CHAT_TEMP" "$CHAT_EFFORT" "$CHAT_SEED" "$CHAT_SYS_WORDS" "$API_KEY" "$MIN_ARITHMETIC" <<'PYEOF'
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -442,6 +524,47 @@ CHAT_BACKGROUND = "Generate a 4-word title for a chat greeting."
 CHAT_TURN2 = "What can you help me with today?"
 CHAT_TURN3 = "Give me a quick 3-bullet summary of Rust ownership."
 CHAT_TURN4 = "Thanks, keep the next answer to one sentence."
+SHARED_QUESTION_A = "What is the capital of France?"
+SHARED_QUESTION_B = "Name three primary colors."
+NEEDLE = "ZEBRA-QUARTZ-7391"
+NEEDLE_WORDS = 16000
+ARITHMETIC_PROMPT = "What is %d * %d? Work it out and give the final number."
+ARITHMETIC_PAIRS = (
+    (347, 829),
+    (412, 763),
+    (589, 274),
+    (638, 915),
+    (721, 346),
+    (853, 492),
+    (964, 187),
+    (275, 638),
+    (498, 573),
+    (816, 429),
+)
+CODE_PROMPT = (
+    "Write a Rust function with the signature "
+    "`pub fn is_palindrome(s: &str) -> bool` that returns whether s reads the "
+    "same forwards and backwards. Reply with only the code."
+)
+CODE_SIGNATURE = re.compile(
+    r"\bfn\s+is_palindrome\s*(?:<[^>]*>)?\s*"
+    r"\(\s*\w+\s*:\s*&\s*(?:'\w+\s+)?str\s*,?\s*\)\s*->\s*bool\s*\{"
+)
+WEATHER_PROMPT = "What is the weather in Tokyo right now? Use the get_weather tool."
+WEATHER_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Get the current weather for a location.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "location": {"type": "string", "description": "City name"},
+            },
+            "required": ["location"],
+        },
+    },
+}
 WORDS = (
     "amber", "basalt", "cedar", "delta", "ember", "fjord", "garnet", "harbor",
     "ivory", "jasper", "kelp", "lumen", "maple", "nimbus", "onyx", "pebble",
@@ -500,8 +623,8 @@ def synthetic_prompt(target_tokens, nonce, tag):
     return header + body
 
 
-def chat_system_prompt(sys_words, nonce):
-    header = "run-nonce %s suite chat_temp1. " % (nonce,)
+def chat_system_prompt(sys_words, nonce, tag="chat_temp1"):
+    header = "run-nonce %s suite %s. " % (nonce, tag)
     header_words = max(1, len(header.split()))
     fill = max(1, int(sys_words) - header_words)
     body = " ".join(WORDS[i % len(WORDS)] for i in range(fill))
@@ -660,7 +783,7 @@ def usage_fields(payload):
     }
 
 
-def chat(base, model, messages, max_tokens, temperature, reasoning_effort=None):
+def chat(base, model, messages, max_tokens, temperature, reasoning_effort=None, tools=None):
     payload = {
         "model": model,
         "messages": messages,
@@ -670,6 +793,8 @@ def chat(base, model, messages, max_tokens, temperature, reasoning_effort=None):
     }
     if reasoning_effort is not None:
         payload["reasoning_effort"] = reasoning_effort
+    if tools is not None:
+        payload["tools"] = tools
     started = time.monotonic()
     raw = http_json(base.rstrip("/") + "/v1/chat/completions", payload)
     elapsed_ms = (time.monotonic() - started) * 1000.0
@@ -784,8 +909,220 @@ def metric_delta(before, after, name):
     return float(after[name]) - float(before[name])
 
 
+def needle_prompt(nonce):
+    filler = synthetic_prompt(NEEDLE_WORDS, nonce, "needle").split(" ")
+    middle = len(filler) // 2
+    return "%s. The secret code is %s. %s.\n\n%s" % (
+        " ".join(filler[:middle]),
+        NEEDLE,
+        " ".join(filler[middle:]),
+        "What is the secret code stated in the text above? Reply with only the code.",
+    )
+
+
+def check_needle(row):
+    return NEEDLE in row["content"]
+
+
+def check_arithmetic(row, product):
+    """Takes 287,663 and the LaTeX 287{,}663 as well."""
+    return str(product) in re.sub(r"[\s,{}]", "", row["content"])
+
+
+def run_arithmetic(base, model, minimum):
+    """One record for all of ARITHMETIC_PAIRS, with the timing of the first."""
+    record = {"check": "arithmetic", "minimum": minimum, "of": len(ARITHMETIC_PAIRS), "cases": []}
+    for a, b in ARITHMETIC_PAIRS:
+        case = {"case": "%d * %d" % (a, b), "passed": False}
+        try:
+            row = chat(
+                base,
+                model,
+                [{"role": "user", "content": ARITHMETIC_PROMPT % (a, b)}],
+                max_tokens=512,
+                temperature=0,
+                reasoning_effort="none",
+            )
+        except (RuntimeError, OSError) as exc:
+            case["error"] = str(exc)
+        else:
+            case["passed"] = check_arithmetic(row, a * b)
+            case["content"] = row["content"]
+            if not record["cases"]:
+                record.update(timing_fields(row))
+        record["cases"].append(case)
+    record["score"] = sum(case["passed"] for case in record["cases"])
+    record["passed"] = record["score"] >= minimum
+    return record
+
+
+def check_code(row):
+    """The requested signature, followed by a closed and non-empty body."""
+    text = row["content"]
+    for match in CODE_SIGNATURE.finditer(text):
+        depth = 1
+        for pos in range(match.end(), len(text)):
+            if text[pos] == "{":
+                depth += 1
+            elif text[pos] == "}":
+                depth -= 1
+                if depth == 0:
+                    if text[match.end():pos].strip():
+                        return True
+                    break
+    return False
+
+
+def tool_calls(row):
+    choice = ((row["raw"].get("choices") or [{}])[0]) or {}
+    return (choice.get("message") or {}).get("tool_calls") or []
+
+
+def check_tool_call(row):
+    for call in tool_calls(row):
+        function = call.get("function") or {}
+        if function.get("name") != "get_weather":
+            continue
+        try:
+            arguments = json.loads(function.get("arguments") or "")
+        except (TypeError, ValueError):
+            continue
+        if isinstance(arguments, dict) and "tokyo" in str(arguments.get("location")).lower():
+            return True
+    return False
+
+
+def snippet(text, limit=80):
+    text = " ".join(text.split()).replace("|", "/")
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def timing_fields(row):
+    # chat() substitutes wall time for a missing ttft_ms; keep the two apart here.
+    return {
+        "prompt_tokens": row["prompt_tokens"],
+        "cached_tokens": row["cached_tokens"],
+        "completion_tokens": row["completion_tokens"],
+        "ttft_ms": row["usage"].get("ttft_ms"),
+        "total_ms": row["elapsed_ms"],
+    }
+
+
+def run_shared_sys_suite(base, model, sys_words, nonce):
+    print()
+    print("suite shared_sys")
+    print("Conv | Prompt Tok | Cached Tok | TTFT (ms) | Total (ms)")
+    system_prompt = chat_system_prompt(sys_words, nonce, "shared_sys")
+    result = {
+        "system_prompt_words": len(system_prompt.split()),
+        "nonce": nonce,
+        "conversations": [],
+    }
+    for label, question in (("A", SHARED_QUESTION_A), ("B", SHARED_QUESTION_B)):
+        row = chat(
+            base,
+            model,
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": question},
+            ],
+            max_tokens=64,
+            temperature=0,
+            reasoning_effort="none",
+            tools=[WEATHER_TOOL],
+        )
+        record = {"id": label, "question": question, "hash": row["hash"]}
+        record.update(timing_fields(row))
+        result["conversations"].append(record)
+        print(
+            "%s | %s | %s | %s | %s"
+            % (
+                label,
+                fmt_int(record["prompt_tokens"]),
+                fmt_int(record["cached_tokens"]),
+                fmt_num(record["ttft_ms"]),
+                fmt_num(record["total_ms"]),
+            )
+        )
+    print("json: %s" % (json.dumps({"shared_sys": result}),))
+    return result
+
+
+def run_fast_quality_suite(base, model, nonce, min_arithmetic):
+    print()
+    print("suite fast_quality")
+    print("Check | Result | Prompt Tok | TTFT (ms) | Total (ms) | Detail")
+    checks = (
+        ("needle", needle_prompt(nonce), 64, None, check_needle),
+        ("arithmetic", None, 0, None, None),
+        ("code", CODE_PROMPT, 512, None, check_code),
+        ("tool_call", WEATHER_PROMPT, 256, [WEATHER_TOOL], check_tool_call),
+    )
+    records = []
+    for name, prompt, max_tokens, tools, check in checks:
+        if name == "arithmetic":
+            record = run_arithmetic(base, model, min_arithmetic)
+            records.append(record)
+            wrong = [case["case"] for case in record["cases"] if not case["passed"]]
+            print(
+                "arithmetic | %s | %s | %s | %s | %d/%d right, needs %d%s"
+                % (
+                    "PASS" if record["passed"] else "FAIL",
+                    fmt_int(record.get("prompt_tokens")),
+                    fmt_num(record.get("ttft_ms")),
+                    fmt_num(record.get("total_ms")),
+                    record["score"],
+                    record["of"],
+                    min_arithmetic,
+                    "; wrong: " + ", ".join(wrong) if wrong else "",
+                )
+            )
+            continue
+        record = {"check": name, "passed": False}
+        try:
+            row = chat(
+                base,
+                model,
+                [{"role": "user", "content": prompt}],
+                max_tokens=max_tokens,
+                temperature=0,
+                reasoning_effort="none",
+                tools=tools,
+            )
+        except (RuntimeError, OSError) as exc:
+            record["error"] = str(exc)
+            detail = "request failed: %s" % (exc,)
+        else:
+            record["passed"] = check(row)
+            record.update(timing_fields(row))
+            record["content"] = row["content"]
+            record["tool_calls"] = tool_calls(row)
+            detail = row["content"]
+            if record["tool_calls"]:
+                detail = json.dumps(record["tool_calls"])
+        records.append(record)
+        print(
+            "%s | %s | %s | %s | %s | %s"
+            % (
+                name,
+                "PASS" if record["passed"] else "FAIL",
+                fmt_int(record.get("prompt_tokens")),
+                fmt_num(record.get("ttft_ms")),
+                fmt_num(record.get("total_ms")),
+                snippet(detail) or "(empty response)",
+            )
+        )
+    result = {
+        "passed": all(record["passed"] for record in records),
+        "nonce": nonce,
+        "checks": records,
+    }
+    print("json: %s" % (json.dumps({"fast_quality": result}),))
+    return result
+
+
 def main():
-    if len(sys.argv) < 12:
+    if len(sys.argv) < 13:
         die("internal: missing benchmark arguments", 2)
     base = sys.argv[1]
     model = sys.argv[2]
@@ -799,6 +1136,7 @@ def main():
     chat_sys_words = int(sys.argv[10])
     global API_KEY
     API_KEY = sys.argv[11]
+    min_arithmetic = int(sys.argv[12])
     nonce = uuid.uuid4().hex
     report = {
         "config": {
@@ -1102,6 +1440,14 @@ def main():
                 "  mean reasoning tokens: %s"
                 % (fmt_num(aggregate["mean_reasoning_tokens"]),)
             )
+
+        if suite == "shared_sys":
+            report["shared_sys"] = run_shared_sys_suite(base, model, chat_sys_words, nonce)
+
+        if suite == "fast_quality":
+            report["fast_quality"] = run_fast_quality_suite(
+                base, model, nonce, min_arithmetic
+            )
     except RuntimeError as exc:
         die(str(exc))
 
@@ -1113,6 +1459,9 @@ def main():
             json.dump(report, fh, indent=2)
             fh.write("\n")
         print("json-out: %s" % (json_out,))
+    if suite == "fast_quality" and not report["fast_quality"]["passed"]:
+        failed = [row["check"] for row in report["fast_quality"]["checks"] if not row["passed"]]
+        die("fast_quality failed: %s" % (", ".join(failed),))
     print("bench_nemochonk_longctx: done")
     return 0
 

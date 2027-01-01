@@ -820,8 +820,10 @@ pub struct SamplingScratch {
 impl SamplingScratch {
     /// [`SamplingParams::probs`] without per-call allocation. Temperature zero and
     /// `0 < top_k <` [`SPARSE_TOP_K_MAX`] return a sparse distribution built from a single
-    /// selection pass and an `O(k)` softmax; everything else reuses dense buffers. The
-    /// result is bit-identical to `params.probs(...)`.
+    /// selection pass and an `O(k)` softmax; `min_p > 0` at positive temperature also
+    /// returns sparse when at most [`SPARSE_TOP_K_MAX`] tokens survive the exact
+    /// `min_p` filter. Everything else reuses dense buffers. The result is
+    /// bit-identical to `params.probs(...)`.
     pub fn target_probs<'s>(
         &'s mut self,
         params: &SamplingParams,
@@ -852,7 +854,31 @@ impl SamplingScratch {
             sparse_top_k_probs(src, params.top_k, params.temperature, params.top_p, heap, sparse);
             return TargetProbs::Sparse { n, entries: sparse };
         }
-        // `min_p` needs the dense softmax, so the sparse top-k shortcut stays off.
+        if params.temperature > 0.0 && params.min_p > 0.0 && params.min_p.is_finite() && params.temperature.is_finite() {
+            if params.top_k > 0 && params.top_k <= SPARSE_TOP_K_MAX {
+                sparse_min_p_top_k(src, params.top_k, params.temperature, params.min_p, params.top_p, heap, sparse);
+                return TargetProbs::Sparse { n, entries: sparse };
+            }
+            if params.top_k == 0 {
+                if sparse_min_p_scan(src, n, params.temperature, params.min_p, params.top_p, sparse) {
+                    return TargetProbs::Sparse { n, entries: sparse };
+                }
+            } else {
+                // `top_k > SPARSE_TOP_K_MAX`: mask once, then try the sparse
+                // `min_p` scan over the masked buffer; the dense fallback below
+                // reuses that same masked buffer.
+                if !penalties {
+                    buf.clear();
+                    buf.extend_from_slice(&logits[..n]);
+                }
+                apply_top_k_with(buf, params.top_k, sorted);
+                if sparse_min_p_scan(buf, n, params.temperature, params.min_p, params.top_p, sparse) {
+                    return TargetProbs::Sparse { n, entries: sparse };
+                }
+                logits_to_probs_into(buf, n, params.temperature, params.min_p, params.top_p, probs, cand);
+                return TargetProbs::Dense(probs);
+            }
+        }
         if params.top_k > 0 {
             if !penalties {
                 buf.clear();
@@ -970,6 +996,206 @@ fn sparse_top_k_probs(
         }
         out.sort_unstable_by_key(|e| e.0);
     }
+}
+
+/// Apply `apply_min_p` then `apply_top_p` to sparse entries that already hold
+/// the initial normalized probabilities (`exp * inv_sum`, in token-id order),
+/// mirroring the dense functions' FP32 arithmetic and accumulation order.
+/// Entries below the exact `min_p * max_p` threshold are dropped; the
+/// survivors are renormalized with an FP32 sum in token-id order. When
+/// `top_p < 1.0` the `> 1e-7` filter, stable descending sort, FP32 cumulative
+/// walk and renormalization match `apply_top_p` on the dense vector, whose
+/// remaining entries are all zero.
+fn sparse_min_p_finish(entries: &mut Vec<(u32, f32)>, n: usize, min_p: f32, top_p: f32) {
+    if !entries.is_empty() {
+        let mut max_p = 0.0f32;
+        for &(_, p) in entries.iter() {
+            if p > max_p {
+                max_p = p;
+            }
+        }
+        if max_p > 0.0 {
+            let thresh = min_p * max_p;
+            let mut sum = 0.0f32;
+            entries.retain(|e| {
+                if e.1 < thresh {
+                    false
+                } else {
+                    sum += e.1;
+                    true
+                }
+            });
+            if sum > 0.0 {
+                let inv = 1.0 / sum;
+                for e in entries.iter_mut() {
+                    e.1 *= inv;
+                }
+            }
+        }
+    }
+    if top_p < 1.0 {
+        if !entries.iter().any(|e| e.1 > 1e-7) {
+            // Dense `apply_top_p` falls back to its first maximum; with all
+            // entries at or below `1e-7` (including the all-zero case left by
+            // a `min_p > 1` filter) that is the first such entry, or token 0.
+            let mut best = (0u32, -1.0f32);
+            for &(t, p) in entries.iter() {
+                if p > best.1 {
+                    best = (t, p);
+                }
+            }
+            entries.clear();
+            if n > 0 {
+                entries.push((best.0, 1.0));
+            }
+            return;
+        }
+        entries.retain(|e| e.1 > 1e-7);
+        entries.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let mut cum = 0.0f32;
+        let mut keep = 0usize;
+        for (idx, &(_, p)) in entries.iter().enumerate() {
+            cum += p;
+            keep = idx + 1;
+            if cum >= top_p {
+                break;
+            }
+        }
+        entries.truncate(keep);
+        let kept_sum: f32 = entries.iter().map(|&(_, p)| p).sum();
+        let norm = if kept_sum > 0.0 { 1.0 / kept_sum } else { 1.0 };
+        for e in entries.iter_mut() {
+            e.1 *= norm;
+        }
+        entries.sort_unstable_by_key(|e| e.0);
+    }
+}
+
+/// Sparse `min_p` for `0 < top_k <= SPARSE_TOP_K_MAX`: select the same
+/// survivors `apply_top_k` would keep, then run the reference softmax over
+/// exactly those finite survivors in token-id order. The FP64 sum over the
+/// survivors equals the dense sum over the masked vector (every other entry
+/// is `-inf`), so the initial probabilities are bit-identical.
+fn sparse_min_p_top_k(
+    logits: &[f32],
+    k: usize,
+    temperature: f32,
+    min_p: f32,
+    top_p: f32,
+    heap: &mut std::collections::BinaryHeap<std::cmp::Reverse<TopKey>>,
+    out: &mut Vec<(u32, f32)>,
+) {
+    use std::cmp::Reverse;
+    heap.clear();
+    for (i, &v) in logits.iter().enumerate() {
+        let key = TopKey { v: if v.is_nan() { f32::NEG_INFINITY } else { v + 0.0 }, idx: i as u32 };
+        if heap.len() < k {
+            heap.push(Reverse(key));
+        } else if let Some(mut worst) = heap.peek_mut() {
+            if key.v > worst.0.v {
+                *worst = Reverse(key);
+            }
+        }
+    }
+    out.clear();
+    out.extend(heap.drain().map(|Reverse(key)| (key.idx, logits[key.idx as usize])));
+    out.sort_unstable_by_key(|e| e.0);
+    let n = logits.len();
+    let temp = temperature.max(1e-6);
+    let inv_t = 1.0f32 / temp;
+    let mut max_v = f32::NEG_INFINITY;
+    for &(_, v) in out.iter() {
+        if v.is_finite() && v > max_v {
+            max_v = v;
+        }
+    }
+    out.retain(|e| e.1.is_finite());
+    let mut sum = 0.0f64;
+    for e in out.iter_mut() {
+        let p = ((e.1 - max_v) * inv_t).exp();
+        e.1 = p;
+        sum += p as f64;
+    }
+    if sum <= 0.0 {
+        out.clear();
+        if n > 0 {
+            out.push((0, 1.0));
+        }
+        return;
+    }
+    let inv_sum = (1.0 / sum) as f32;
+    for e in out.iter_mut() {
+        e.1 *= inv_sum;
+    }
+    sparse_min_p_finish(out, n, min_p, top_p);
+}
+
+/// Sparse `min_p` over a full (already `top_k`-masked when needed) logit
+/// vector. Returns `false` when more than [`SPARSE_TOP_K_MAX`] tokens pass
+/// the exact `min_p` filter, so the caller falls back to the dense path.
+///
+/// Exactness: the FP64 sum is accumulated over every finite logit in index
+/// order, exactly as `logits_to_probs_into` does, so `inv_sum` and every
+/// initial probability are bit-identical. The `min_p` filter then uses the
+/// same FP32 `min_p * max_p` threshold on those probabilities. A logit
+/// cutoff `max_v + temp * ln(min_p)` is used only to skip `exp` calls that
+/// are provably below the threshold: the cutoff is lowered by
+/// `temp * 1e-3` in log space, far above FP32 rounding in
+/// `(v - max_v) * inv_t` and `exp`, so every token that could pass the exact
+/// FP32 check is still evaluated with `exp` and filtered exactly.
+fn sparse_min_p_scan(
+    logits: &[f32],
+    n: usize,
+    temperature: f32,
+    min_p: f32,
+    top_p: f32,
+    out: &mut Vec<(u32, f32)>,
+) -> bool {
+    out.clear();
+    if n == 0 {
+        return true;
+    }
+    let temp = temperature.max(1e-6);
+    let inv_t = 1.0f32 / temp;
+    let mut max_v = f32::NEG_INFINITY;
+    for &v in &logits[..n] {
+        if v.is_finite() && v > max_v {
+            max_v = v;
+        }
+    }
+    if !max_v.is_finite() {
+        // No finite logit: dense `logits_to_probs_into` returns `probs[0] = 1`.
+        out.push((0, 1.0));
+        return true;
+    }
+    let mut sum = 0.0f64;
+    for &v in &logits[..n] {
+        if v.is_finite() {
+            sum += ((v - max_v) * inv_t).exp() as f64;
+        }
+    }
+    if sum <= 0.0 {
+        out.push((0, 1.0));
+        return true;
+    }
+    let inv_sum = (1.0 / sum) as f32;
+    let thresh = min_p * inv_sum;
+    let cutoff_low = (max_v as f64) + (temp as f64) * (min_p as f64).ln() - (temp as f64) * 1e-3;
+    for (i, &v) in logits[..n].iter().enumerate() {
+        if !v.is_finite() || (v as f64) < cutoff_low {
+            continue;
+        }
+        let p = ((v - max_v) * inv_t).exp() * inv_sum;
+        if p < thresh {
+            continue;
+        }
+        out.push((i as u32, p));
+        if out.len() > SPARSE_TOP_K_MAX {
+            return false;
+        }
+    }
+    sparse_min_p_finish(out, n, min_p, top_p);
+    true
 }
 
 #[cfg(test)]
@@ -1448,12 +1674,227 @@ mod tests {
         let greedy = SamplingParams { temperature: 0.0, min_p: 0.5, ..Default::default() };
         assert_eq!(greedy.probs(&logits, 5, &history, &[]), [1.0, 0.0, 0.0, 0.0, 0.0]);
 
-        // Scratch stays bit-identical when min_p forces the dense path.
+        // Scratch stays bit-identical, now via the sparse `min_p` path.
         let mut scratch = SamplingScratch::default();
         let target = scratch.target_probs(&sp_k, &logits, 5, &history, &[]);
         assert_eq!(bits(&target.to_dense()), bits(&sp_k.probs(&logits, 5, &history, &[])));
-        assert!(matches!(target, TargetProbs::Dense(_)));
+        assert!(matches!(target, TargetProbs::Sparse { .. }));
         let dense = scratch.target_probs(&sp, &logits, 5, &history, &[]);
         assert_eq!(bits(&dense.to_dense()), bits(&got));
+        assert!(matches!(dense, TargetProbs::Sparse { .. }));
+    }
+
+    /// Sparse `min_p` must be bit-identical to the dense reference on every
+    /// probability, and `sample` / `sample_fixed` / `verify` must draw the
+    /// same token from the same RNG stream.
+    fn assert_min_p_sparse_parity(
+        params: &SamplingParams,
+        logits: &[f32],
+        n: usize,
+        history: &TokenHistory,
+        pending: &[u32],
+    ) {
+        let reference = params.probs(logits, n, history, pending);
+        let mut scratch = SamplingScratch::default();
+        let target = scratch.target_probs(params, logits, n, history, pending);
+        assert!(
+            matches!(target, TargetProbs::Sparse { .. }),
+            "expected sparse min_p, got {target:?}"
+        );
+        assert_eq!(bits(&target.to_dense()), bits(&reference));
+        if let TargetProbs::Sparse { entries, .. } = &target {
+            assert!(entries.len() <= SPARSE_TOP_K_MAX, "entries: {}", entries.len());
+            assert!(entries.windows(2).all(|w| w[0].0 < w[1].0), "entries not id-sorted: {entries:?}");
+        }
+        for (tok, &pv) in reference.iter().enumerate() {
+            assert_eq!(target.prob(tok as u32).to_bits(), pv.to_bits(), "token {tok}");
+        }
+        let hot: Vec<u32> = (0..n as u32).filter(|&t| reference[t as usize] > 0.0).take(8).collect();
+        let mut qrng = Rng::from_seed(Some(99));
+        for round in 0..12u64 {
+            let q = proposal(&mut qrng, n, &hot);
+            let qd = q.to_dense(n);
+            let cand = if round % 2 == 0 { hot.first().copied().unwrap_or(0) } else { (round * 131 % n as u64) as u32 };
+            let (mut a, mut b) = (Rng::from_seed(Some(round + 1)), Rng::from_seed(Some(round + 1)));
+            assert_eq!(target.sample(&mut a), sample_from_probs(&reference, &mut b), "sample round {round}");
+            let (mut a, mut b) = (Rng::from_seed(Some(round + 1)), Rng::from_seed(Some(round + 1)));
+            assert_eq!(target.sample_fixed(cand, &mut a), sample_fixed_proposal(&reference, cand, &mut b), "sample_fixed round {round}");
+            let (mut a, mut b) = (Rng::from_seed(Some(round + 1)), Rng::from_seed(Some(round + 1)));
+            let accepted_ref = {
+                let qc = qd[cand as usize];
+                if qc > 0.0 && b.next_f32() * qc < reference[cand as usize] {
+                    cand
+                } else {
+                    sample_residual(&reference, &qd, &mut b)
+                }
+            };
+            assert_eq!(target.verify(cand, &q, &mut a), accepted_ref, "verify round {round}");
+        }
+    }
+
+    #[test]
+    fn sparse_min_p_peaked_262144_matches_dense() {
+        let mut logits = vec![-10.0f32; 262_144];
+        for (i, &v) in [12.0f32, 11.0, 10.0, 9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0, 0.0].iter().enumerate() {
+            logits[i] = v;
+        }
+        logits[100] = 8.5;
+        logits[200] = 7.5;
+        logits[262_143] = 9.5;
+        let params = SamplingParams { temperature: 1.0, min_p: 0.005, ..Default::default() };
+        assert_min_p_sparse_parity(&params, &logits, 262_144, &TokenHistory::default(), &[]);
+        let mut scratch = SamplingScratch::default();
+        let target = scratch.target_probs(&params, &logits, 262_144, &TokenHistory::default(), &[]);
+        if let TargetProbs::Sparse { entries, .. } = &target {
+            assert_eq!(entries.len(), 9, "entries: {entries:?}");
+        } else {
+            panic!("expected sparse");
+        }
+    }
+
+    #[test]
+    fn sparse_min_p_with_top_k_small_and_large() {
+        let mut logits = vec![-10.0f32; 5000];
+        for (i, &v) in [12.0f32, 11.0, 10.0, 9.0, 8.0, 7.0, 6.0, 5.0].iter().enumerate() {
+            logits[i] = v;
+        }
+        logits[4000] = 9.5;
+        let history = TokenHistory::default();
+        // top_k <= SPARSE_TOP_K_MAX: heap selection path.
+        assert_min_p_sparse_parity(
+            &SamplingParams { temperature: 1.0, top_k: 8, min_p: 0.1, ..Default::default() },
+            &logits, 5000, &history, &[],
+        );
+        assert_min_p_sparse_parity(
+            &SamplingParams { temperature: 0.7, top_k: 256, min_p: 0.005, ..Default::default() },
+            &logits, 5000, &history, &[],
+        );
+        // top_k > SPARSE_TOP_K_MAX: masked scan path, still few survivors.
+        assert_min_p_sparse_parity(
+            &SamplingParams { temperature: 1.0, top_k: 257, min_p: 0.005, ..Default::default() },
+            &logits, 5000, &history, &[],
+        );
+        assert_min_p_sparse_parity(
+            &SamplingParams { temperature: 1.0, top_k: 300, min_p: 0.005, ..Default::default() },
+            &logits, 5000, &history, &[],
+        );
+    }
+
+    #[test]
+    fn sparse_min_p_with_top_p() {
+        let mut logits = vec![-10.0f32; 1000];
+        for (i, &v) in [12.0f32, 11.0, 10.0, 9.0, 8.0, 7.0, 6.0, 5.0, 4.0].iter().enumerate() {
+            logits[i] = v;
+        }
+        let history = TokenHistory::default();
+        for top_p in [0.9f32, 0.5, 0.0] {
+            assert_min_p_sparse_parity(
+                &SamplingParams { temperature: 1.0, min_p: 0.005, top_p, ..Default::default() },
+                &logits, 1000, &history, &[],
+            );
+            assert_min_p_sparse_parity(
+                &SamplingParams { temperature: 1.0, top_k: 300, min_p: 0.005, top_p, ..Default::default() },
+                &logits, 1000, &history, &[],
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_min_p_with_penalties() {
+        let mut logits = vec![-10.0f32; 1000];
+        for (i, &v) in [12.0f32, 11.0, 10.0, 9.0, 8.0, 7.0, 6.0].iter().enumerate() {
+            logits[i] = v;
+        }
+        let prompt: Vec<u32> = (0..50).map(|i| (i * 7 % 1000) as u32).collect();
+        let params = SamplingParams {
+            temperature: 1.0,
+            min_p: 0.005,
+            presence_penalty: 0.5,
+            repetition_penalty: 1.3,
+            ..Default::default()
+        };
+        let history = params.history(&prompt);
+        assert_min_p_sparse_parity(&params, &logits, 1000, &history, &[3, 17, 17]);
+        let params2 = SamplingParams {
+            temperature: 0.8,
+            top_k: 300,
+            min_p: 0.01,
+            presence_penalty: -0.3,
+            repetition_penalty: 0.8,
+            ..Default::default()
+        };
+        let history2 = params2.history(&prompt);
+        assert_min_p_sparse_parity(&params2, &logits, 1000, &history2, &[1, 2]);
+    }
+
+    #[test]
+    fn sparse_min_p_uniform_falls_back_to_dense() {
+        let logits = vec![0.0f32; 1000];
+        let params = SamplingParams { temperature: 1.0, min_p: 0.005, ..Default::default() };
+        let mut scratch = SamplingScratch::default();
+        let target = scratch.target_probs(&params, &logits, 1000, &TokenHistory::default(), &[]);
+        assert!(matches!(target, TargetProbs::Dense(_)), "uniform should fall back: {target:?}");
+        assert_eq!(bits(&target.to_dense()), bits(&params.probs(&logits, 1000, &TokenHistory::default(), &[])));
+        // Same fallback through the masked top_k > SPARSE_TOP_K_MAX path.
+        let params_k = SamplingParams { temperature: 1.0, top_k: 300, min_p: 0.005, ..Default::default() };
+        let target_k = scratch.target_probs(&params_k, &logits, 1000, &TokenHistory::default(), &[]);
+        assert!(matches!(target_k, TargetProbs::Dense(_)));
+        assert_eq!(bits(&target_k.to_dense()), bits(&params_k.probs(&logits, 1000, &TokenHistory::default(), &[])));
+    }
+
+    #[test]
+    fn sparse_min_p_edge_cases() {
+        let history = TokenHistory::default();
+        // NaN and -inf carry no mass.
+        let logits = [f32::NAN, 5.0, f32::NEG_INFINITY, 4.0, 3.0, f32::NEG_INFINITY, f32::NAN];
+        assert_min_p_sparse_parity(
+            &SamplingParams { temperature: 1.0, min_p: 0.1, ..Default::default() },
+            &logits, 7, &history, &[],
+        );
+        // All -inf / all NaN: dense returns probs[0] = 1.
+        for logits in [[f32::NEG_INFINITY; 5], [f32::NAN; 5]] {
+            let params = SamplingParams { temperature: 1.0, min_p: 0.005, ..Default::default() };
+            let mut scratch = SamplingScratch::default();
+            let target = scratch.target_probs(&params, &logits, 5, &history, &[]);
+            assert_eq!(bits(&target.to_dense()), bits(&params.probs(&logits, 5, &history, &[])));
+            assert!(matches!(target, TargetProbs::Sparse { .. }));
+        }
+        // Exact threshold boundary: exp(-ln 2) is exactly 0.5 in FP32, so
+        // with logits [0, -ln 2] the second probability is exactly half the
+        // first. min_p = 0.5 keeps it (drop is strict `p < thresh`); the
+        // next float up drops it.
+        let logits = [0.0f32, -std::f32::consts::LN_2, -10.0];
+        let base = SamplingParams { temperature: 1.0, ..Default::default() }.probs(&logits, 3, &history, &[]);
+        assert_eq!(base[1].to_bits(), (base[0] * 0.5).to_bits(), "boundary setup: {base:?}");
+        assert_min_p_sparse_parity(
+            &SamplingParams { temperature: 1.0, min_p: 0.5, ..Default::default() },
+            &logits, 3, &history, &[],
+        );
+        assert_min_p_sparse_parity(
+            &SamplingParams { temperature: 1.0, min_p: 0.5f32.next_up(), ..Default::default() },
+            &logits, 3, &history, &[],
+        );
+        assert_min_p_sparse_parity(
+            &SamplingParams { temperature: 1.0, top_k: 2, min_p: 0.5, ..Default::default() },
+            &logits, 3, &history, &[],
+        );
+        // min_p > 1 drops everything: all-zero with top_p >= 1, one-hot
+        // token 0 with top_p < 1, matching the dense path.
+        let logits = [4.0f32, 3.0, 2.0];
+        assert_min_p_sparse_parity(
+            &SamplingParams { temperature: 1.0, min_p: 2.0, ..Default::default() },
+            &logits, 3, &history, &[],
+        );
+        assert_min_p_sparse_parity(
+            &SamplingParams { temperature: 1.0, min_p: 2.0, top_p: 0.9, ..Default::default() },
+            &logits, 3, &history, &[],
+        );
+        // Temperature zero is untouched by min_p.
+        let mut scratch = SamplingScratch::default();
+        let target = scratch.target_probs(
+            &SamplingParams { temperature: 0.0, min_p: 0.5, ..Default::default() },
+            &logits, 3, &history, &[],
+        );
+        assert_eq!(target.to_dense(), [1.0, 0.0, 0.0]);
     }
 }

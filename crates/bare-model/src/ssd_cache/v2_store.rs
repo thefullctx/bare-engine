@@ -120,7 +120,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
     fs,
-    sync::mpsc,
+    sync::{mpsc, Mutex},
     thread,
 };
 
@@ -498,6 +498,78 @@ impl SegmentReader {
         entry.verify_page(dst, compat)?;
         Ok(())
     }
+}
+
+/// Restores with fewer pages than this read them one by one.
+const PARALLEL_MIN_PAGES: usize = 8;
+const PARALLEL_BATCH_PAGES: usize = 32;
+const PARALLEL_WORKERS: usize = 4;
+/// Limit for the scratch buffer of a parallel restore, including its alignment padding.
+const PARALLEL_SCRATCH_BYTES: usize = 16 << 20;
+
+/// Pages to read per parallel batch, or `None` to read one page at a time: for short restores,
+/// and for pages so large that the scratch limit leaves no room for two.
+fn parallel_batch(pages: usize, page_bytes: usize) -> Option<usize> {
+    let fit = (PARALLEL_SCRATCH_BYTES - PAGE_ALIGN) / page_bytes;
+    let batch = pages.min(PARALLEL_BATCH_PAGES).min(fit);
+    (pages >= PARALLEL_MIN_PAGES && batch >= 2).then_some(batch)
+}
+
+/// Reads and verifies `refs` into consecutive pages of `dst` on scoped worker threads.
+/// Returns the first page that failed, in page order. All pages before it are valid.
+/// `readers` keeps the workers' descriptors open between batches.
+fn load_batch(
+    cache: &HashMap<u128, SegmentReader>,
+    readers: &mut [Option<(SegUid, DirectFile)>; PARALLEL_WORKERS],
+    refs: &[ManifestPageRef],
+    page_bytes: usize,
+    dst: &mut [u8],
+) -> Option<(usize, StoreError)> {
+    // Contiguous shares, so that a worker rarely has to switch segments.
+    let share = refs.len().div_ceil(PARALLEL_WORKERS);
+    let jobs = refs
+        .chunks(share)
+        .zip(dst.chunks_mut(share * page_bytes))
+        .zip(readers)
+        .enumerate();
+    let workers = jobs.len();
+    let jobs = Mutex::new(jobs);
+    let failed: Mutex<Option<(usize, StoreError)>> = Mutex::new(None);
+    let work = || loop {
+        let Some((job, ((refs, dst), reader))) = jobs.lock().unwrap().next() else {
+            break;
+        };
+        for (i, (r, page)) in refs.iter().zip(dst.chunks_mut(page_bytes)).enumerate() {
+            if let Err(e) = cache[&r.seg_uid.0].load(reader, r, page) {
+                let at = job * share + i;
+                let mut failed = failed.lock().unwrap();
+                if failed.as_ref().is_none_or(|(first, _)| at < *first) {
+                    *failed = Some((at, e));
+                }
+                break;
+            }
+        }
+    };
+    #[cfg(test)]
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            let worker = || {
+                work();
+                // The counter is per thread, and this thread is new.
+                #[cfg(test)]
+                reads.fetch_add(PAYLOAD_READS.get(), std::sync::atomic::Ordering::Relaxed);
+            };
+            if thread::Builder::new().spawn_scoped(scope, worker).is_err() {
+                // Out of threads. Do whatever the started workers leave over here.
+                work();
+                break;
+            }
+        }
+    });
+    #[cfg(test)]
+    PAYLOAD_READS.set(PAYLOAD_READS.get() + reads.into_inner());
+    failed.into_inner().unwrap()
 }
 
 struct PendingSegment {
@@ -1141,17 +1213,42 @@ impl V2Store {
                     )
                     .map_err(Source)?;
                 check_ids(target.page_meta_table(), &ids, m.page_refs.len())?;
-                let mut reader = None;
-                let mut buffer = AlignedBuf::new_zeroed(m.compat.stored_page_bytes as usize);
-                for (logical, (r, &page_id)) in m.page_refs.iter().zip(&ids).enumerate() {
-                    let page = buffer.as_mut_slice();
-                    reading.set(true);
-                    cache[&r.seg_uid.0].load(&mut reader, r, page)?;
-                    reading.set(false);
-                    target.page_meta_table().backing(page_id)?;
-                    target
-                        .scatter_full_page(logical, page_id, page)
-                        .map_err(Source)?;
+                let page_bytes = m.compat.stored_page_bytes as usize;
+                if let Some(batch) = parallel_batch(m.page_refs.len(), page_bytes) {
+                    let mut readers = [const { None }; PARALLEL_WORKERS];
+                    let mut buffer = AlignedBuf::new_zeroed(batch * page_bytes);
+                    for (n, refs) in m.page_refs.chunks(batch).enumerate() {
+                        let first = n * batch;
+                        let pages = &mut buffer.as_mut_slice()[..refs.len() * page_bytes];
+                        let failed = load_batch(&cache, &mut readers, refs, page_bytes, pages);
+                        // As in the serial path, the target gets every page before a bad one,
+                        // and its own error on one of those comes first.
+                        let good = failed.as_ref().map_or(refs.len(), |(at, _)| *at);
+                        for (i, page) in pages.chunks(page_bytes).take(good).enumerate() {
+                            let logical = first + i;
+                            target.page_meta_table().backing(ids[logical])?;
+                            target
+                                .scatter_full_page(logical, ids[logical], page)
+                                .map_err(Source)?;
+                        }
+                        if let Some((_, e)) = failed {
+                            reading.set(true);
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    let mut reader = None;
+                    let mut buffer = AlignedBuf::new_zeroed(page_bytes);
+                    for (logical, (r, &page_id)) in m.page_refs.iter().zip(&ids).enumerate() {
+                        let page = buffer.as_mut_slice();
+                        reading.set(true);
+                        cache[&r.seg_uid.0].load(&mut reader, r, page)?;
+                        reading.set(false);
+                        target.page_meta_table().backing(page_id)?;
+                        target
+                            .scatter_full_page(logical, page_id, page)
+                            .map_err(Source)?;
+                    }
                 }
                 target.scatter_mutable_state(&state).map_err(Source)?;
                 target.finish_restore().map_err(Source)?;
@@ -1674,6 +1771,8 @@ mod tests {
         fail: &'static str,
         aborts: usize,
         begins: usize,
+        /// Every page passed to `scatter_full_page`, in call order.
+        scatters: Vec<(usize, Vec<u8>)>,
     }
     impl Cpu {
         fn new(count: usize) -> Self {
@@ -1719,6 +1818,7 @@ mod tests {
                 fail: "",
                 aborts: 0,
                 begins: 0,
+                scatters: vec![],
             }
         }
         fn backing(&self, p: usize) -> PageBackingState {
@@ -1808,6 +1908,7 @@ mod tests {
             assert_eq!(src.as_ptr().align_offset(PAGE_ALIGN), 0);
             assert!(src[32..].iter().all(|&b| b == 0));
             self.pages[p] = src[0];
+            self.scatters.push((p, src.to_vec()));
             self.check("page")
         }
         fn scatter_mutable_state(&mut self, src: &[u8]) -> Result<(), String> {
@@ -1912,6 +2013,104 @@ mod tests {
             assert_eq!(dst.aborts, 1);
             assert!(dst.tokens.is_empty());
         }
+    }
+    /// What `scatter_full_page` must receive for the first `count` pages of `Cpu::new`.
+    fn stored_pages(count: usize) -> Vec<(usize, Vec<u8>)> {
+        (0..count)
+            .map(|p| {
+                let mut page = vec![0; PAGE_ALIGN];
+                page[..32].fill((p + 1) as u8);
+                (p, page)
+            })
+            .collect()
+    }
+    /// A store whose segments hold 5 pages each, so that batches and shares straddle them.
+    fn five_page_segments(d: &Temp) -> V2Store {
+        limited(d, u64::MAX, (SEG_PAYLOAD_OFFSET + 5 * PAGE_ALIGN) as u64)
+    }
+    fn flip_page(seg_dir: PathBuf, r: &ManifestPageRef) {
+        let path = seg_dir.join(seg_filename(r.seg_uid.0));
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[SEG_PAYLOAD_OFFSET + r.slot_idx as usize * PAGE_ALIGN + 1] ^= 1;
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn parallel_batches_stay_within_the_scratch_limit() {
+        assert_eq!(parallel_batch(7, PAGE_ALIGN), None);
+        assert_eq!(parallel_batch(8, PAGE_ALIGN), Some(8));
+        assert_eq!(parallel_batch(1000, PAGE_ALIGN), Some(32));
+        assert_eq!(parallel_batch(1000, 1 << 20), Some(15));
+        assert_eq!(parallel_batch(1000, 8 << 20), None);
+        assert_eq!(parallel_batch(1000, 64 << 20), None);
+    }
+    #[test]
+    fn restores_every_page_once_in_order() {
+        // Around the serial limit, and around one and two batches.
+        for count in [7, 8, 9, 16, 32, 33, 70] {
+            let d = Temp::new();
+            let mut store = five_page_segments(&d);
+            let mut src = Cpu::new(count);
+            let id = store.save(&mut src, None, None, KvRestore).unwrap().ckpt_id;
+            let segments = links(&store.manifest(id).unwrap()).len();
+            assert_eq!(segments, count.div_ceil(5));
+            let mut dst = Cpu::new(0);
+            PAYLOAD_READS.set(0);
+            let out = store.restore(id, &mut dst, KvRestore, false).unwrap();
+            assert_eq!(PAYLOAD_READS.get(), count);
+            assert_eq!(out.restored_pages, count);
+            assert!(dst.scatters == stored_pages(count), "{count} pages");
+            assert_eq!((dst.begins, dst.aborts), (1, 0));
+            assert_eq!(dst.backing(count - 1), src.backing(count - 1));
+        }
+    }
+    #[test]
+    fn parallel_restore_stops_at_the_first_corrupt_page() {
+        // In the first and in the second batch. Later corrupt pages must not matter.
+        for bad in [[0, 1], [13, 30], [37, 39]] {
+            let d = Temp::new();
+            let mut store = five_page_segments(&d);
+            let mut src = Cpu::new(40);
+            let id = store.save(&mut src, None, None, KvRestore).unwrap().ckpt_id;
+            let m = store.manifest(id).unwrap();
+            for p in bad {
+                flip_page(d.0.join("seg"), &m.page_refs[p]);
+            }
+            let mut dst = Cpu::new(0);
+            assert!(matches!(
+                store.restore(id, &mut dst, KvRestore, false),
+                Err(StoreError::Format(FormatError::CrcMismatch))
+            ));
+            assert_eq!(dst.aborts, 1);
+            assert!(dst.tokens.is_empty());
+            assert!(dst.scatters == stored_pages(bad[0]), "{bad:?}");
+        }
+    }
+    #[test]
+    fn parallel_restore_blames_the_target_or_the_entry() {
+        let d = Temp::new();
+        let mut store = five_page_segments(&d);
+        let id = spill(&mut store, &mut Cpu::new(16));
+        let path = d.0.join("lru/ckpt").join(ckpt_filename(id));
+        let (m, _) = decode_checkpoint_file(&fs::read(path).unwrap()).unwrap();
+        flip_page(d.0.join("lru/seg"), &m.page_refs[9]);
+        // The target fails on page 0, before the corrupt page is due. That keeps the entry.
+        let mut dst = Cpu::new(0);
+        dst.fail = "page";
+        assert!(matches!(
+            store.restore_lru(id, &mut dst, KvRestore, false),
+            Err(StoreError::Source(_))
+        ));
+        assert_eq!((dst.scatters.len(), dst.aborts), (1, 1));
+        assert_eq!(store.stats().lru_entries, 1);
+        // The corrupt page itself drops it.
+        let mut dst = Cpu::new(0);
+        assert!(matches!(
+            store.restore_lru(id, &mut dst, KvRestore, false),
+            Err(StoreError::Format(FormatError::CrcMismatch))
+        ));
+        assert_eq!((dst.scatters.len(), dst.aborts), (9, 1));
+        assert_eq!(store.stats().lru_entries, 0);
     }
     #[test]
     fn tier_policy_and_tail_only() {

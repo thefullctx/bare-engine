@@ -26,6 +26,27 @@ pub struct BatchPolicy {
     pub decode_priority_steps: usize,
 }
 
+/// Solo prefill chunk (tokens) when a single lane prefills alone in exact mode.
+pub const SOLO_PREFILL_CHUNK_EXACT: usize = 2048;
+
+/// Solo prefill chunk (tokens) when a single lane prefills alone in fast mode.
+pub const SOLO_PREFILL_CHUNK_FAST: usize = 4096;
+
+/// Solo prefill chunk for `fast` mode: [`SOLO_PREFILL_CHUNK_FAST`] when `fast`,
+/// otherwise [`SOLO_PREFILL_CHUNK_EXACT`].
+///
+/// Callers that know the execution mode pass `mode == ExecMode::Fast` here.
+/// Taking a plain `bool` keeps this module self-contained: it compiles both
+/// as a `#[path]` integration-test module and as part of `bare-model`, with
+/// no `crate::exec_mode` import.
+pub fn solo_prefill_chunk_for_fast(fast: bool) -> usize {
+    if fast {
+        SOLO_PREFILL_CHUNK_FAST
+    } else {
+        SOLO_PREFILL_CHUNK_EXACT
+    }
+}
+
 /// One scheduler decision for the serving loop.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BatchStep {
@@ -233,6 +254,17 @@ impl NemoChonkBatchScheduler {
 
     pub fn solo_prefill_chunk_tokens(&self) -> usize {
         self.solo_prefill_chunk_tokens
+    }
+
+    /// Set the solo prefill chunk from the execution mode.
+    ///
+    /// `fast` selects [`SOLO_PREFILL_CHUNK_FAST`] (4096); otherwise
+    /// [`SOLO_PREFILL_CHUNK_EXACT`] (2048) is used. Callers that know the
+    /// execution mode pass `mode == ExecMode::Fast`. Delegates to
+    /// [`Self::with_solo_prefill_chunk`], so a mode chunk below
+    /// `policy.prefill_chunk_tokens` is rejected the same way.
+    pub fn with_fast_solo_prefill_chunk(self, fast: bool) -> Result<Self, String> {
+        self.with_solo_prefill_chunk(solo_prefill_chunk_for_fast(fast))
     }
 
     pub fn submit(

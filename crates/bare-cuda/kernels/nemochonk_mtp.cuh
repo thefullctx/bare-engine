@@ -202,15 +202,22 @@ __device__ __forceinline__ unsigned long long topk16_key(float v, uint32_t id) {
     return ((unsigned long long)order_key(isnan(v) ? -INFINITY : v) << 32) | (uint32_t)~id;
 }
 
-// The NC_TOPK16 largest of the block's distinct keys, 16 per thread, in descending order and
+// The inverse of topk16_key; {0, -inf} for "no entry".
+__device__ __forceinline__ NcTopk16Entry topk16_entry(unsigned long long key) {
+    if (!key) return {0u, -INFINITY};
+    const uint32_t hi = (uint32_t)(key >> 32);
+    return {~(uint32_t)key, __uint_as_float((hi & 0x80000000u) ? hi ^ 0x80000000u : ~hi)};
+}
+
+// The `ranks` largest of the block's distinct keys, 16 per thread, in descending order and
 // padded with 0. Thread 0 passes each to `emit(rank, key)`. A round finds the largest key below
 // the last one, so nothing has to be sorted or moved. `red` is shared memory.
 template <typename Emit>
-__device__ __forceinline__ void block_topk16(const unsigned long long (&keys)[16], unsigned long long* red,
-                                             Emit emit) {
+__device__ __forceinline__ void block_topk(const unsigned long long (&keys)[16], unsigned long long* red, int ranks,
+                                           Emit emit) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     unsigned long long last = ~0ull;
-    for (int rank = 0; rank < NC_TOPK16; ++rank) {
+    for (int rank = 0; rank < ranks; ++rank) {
         unsigned long long best = 0;
 #pragma unroll
         for (int i = 0; i < 16; ++i) best = keys[i] < last && keys[i] > best ? keys[i] : best;
@@ -244,7 +251,7 @@ extern "C" __global__ void __launch_bounds__(256)
         keys[j] = i < n ? topk16_key(logits[i], ids ? ids[i] : (uint32_t)i) : 0ull;
     }
     unsigned long long* out = scratch + blockIdx.x * NC_TOPK16;
-    block_topk16(keys, red, [=](int rank, unsigned long long key) { out[rank] = key; });
+    block_topk(keys, red, NC_TOPK16, [=](int rank, unsigned long long key) { out[rank] = key; });
 }
 
 // Stage 2 merges the `blocks` rows of `scratch` into out [16], best first. Entries past the
@@ -261,11 +268,229 @@ extern "C" __global__ void __launch_bounds__(256)
         const int i = threadIdx.x + j * 256;
         keys[j] = i < n ? scratch[i] : 0ull;
     }
-    block_topk16(keys, red, [=](int rank, unsigned long long key) {
-        // The inverse of order_key.
-        const uint32_t hi = (uint32_t)(key >> 32);
-        const float val = __uint_as_float((hi & 0x80000000u) ? hi ^ 0x80000000u : ~hi);
-        out[rank].id = key ? ~(uint32_t)key : 0u;
-        out[rank].val = key ? val : -INFINITY;
+    block_topk(keys, red, NC_TOPK16, [=](int rank, unsigned long long key) {
+        out[rank] = topk16_entry(key);
     });
+}
+
+// ------------------------------------------------------------------- sampled drafts
+// What a sampled chain draws with. The host writes it before every chain, so a captured graph
+// serves all sampling parameters. Mirrored by `DraftSampler` in nemochonk_kernels.rs.
+struct NcDraftSampler {
+    unsigned long long seed;
+    float temperature, top_p, min_p;
+    int top_k;
+};
+
+struct NcTokenProb {
+    uint32_t id;
+    float prob;
+};
+
+// Output `index` (from 0) of the SplitMix64 generator whose state is `seed`, as the 24-bit
+// uniform in [0, 1) that `Rng::next_f32` makes of it.
+__device__ __forceinline__ float splitmix_uniform(unsigned long long seed, int index) {
+    unsigned long long z = seed + (unsigned long long)(index + 1) * 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= z >> 31;
+    return (float)(uint32_t)(z >> 40) * 0x1p-24f;
+}
+
+// Sorts n <= 16 entries in place, stably; `before(a, b)` is a strict order.
+template <typename T, typename Before>
+__device__ __forceinline__ void insertion_sort(T* v, int n, Before before) {
+    for (int i = 1; i < n; ++i) {
+        const T x = v[i];
+        int j = i;
+        for (; j > 0 && before(x, v[j - 1]); --j) v[j] = v[j - 1];
+        v[j] = x;
+    }
+}
+
+// `sample_topk_proposal` of nemochonk_mtp.rs without penalties: applies top_k, temperature, min_p
+// and top_p to the candidates [16], best first, and draws a token with uniform `step` of the seed.
+// The steps, their order and their precision are the host's; the FP32 products and sums must not
+// fuse, hence the intrinsics. Writes the distribution to q [16], most likely first and padded with
+// {0, 0}, and {token, probability} to `draft`. Without a finite logit all mass is on the first
+// candidate. Parameters are finite and min_p is at most 1. grid 1, block 1.
+extern "C" __global__ void nemochonk_mtp_sample_topk16(const NcTopk16Entry* __restrict__ best,
+                                                       const NcDraftSampler* __restrict__ sampler, int step,
+                                                       NcTokenProb* __restrict__ q, NcTokenProb* __restrict__ draft) {
+    const NcDraftSampler s = *sampler;
+    NcTokenProb p[NC_TOPK16];
+    int n = 0;
+    // Best first, so the first top_k are the ones to keep: ties already favor the lowest token.
+    const int most = s.temperature <= 0.0f ? 1 : s.top_k > 0 && s.top_k < NC_TOPK16 ? s.top_k : NC_TOPK16;
+    for (int i = 0; i < NC_TOPK16 && n < most; ++i)
+        if (isfinite(best[i].val)) p[n++] = {best[i].id, best[i].val};
+    if (n <= 1) {
+        p[0] = {n ? p[0].id : best[0].id, 1.0f};
+        n = 1;
+    } else {
+        const float inv_t = 1.0f / fmaxf(s.temperature, 1e-6f), max_v = p[0].prob;
+        insertion_sort(p, n, [](const NcTokenProb& a, const NcTokenProb& b) { return a.id < b.id; });
+        double sum = 0.0;
+        for (int i = 0; i < n; ++i) {
+            p[i].prob = (float)exp((double)__fmul_rn(p[i].prob - max_v, inv_t));
+            sum += (double)p[i].prob;
+        }
+        const float inv_sum = (float)(1.0 / sum);
+        float max_p = 0.0f;
+        for (int i = 0; i < n; ++i) {
+            p[i].prob = __fmul_rn(p[i].prob, inv_sum);
+            max_p = fmaxf(max_p, p[i].prob);
+        }
+        if (s.min_p > 0.0f) {
+            const float least = __fmul_rn(s.min_p, max_p);
+            float kept = 0.0f;
+            for (int i = 0; i < n; ++i) {
+                if (p[i].prob < least) p[i].prob = 0.0f;
+                kept = __fadd_rn(kept, p[i].prob);
+            }
+            if (kept > 0.0f) {
+                const float inv = 1.0f / kept;
+                for (int i = 0; i < n; ++i) p[i].prob = __fmul_rn(p[i].prob, inv);
+            }
+        }
+        // Stable, so that equal probabilities stay in token order.
+        insertion_sort(p, n, [](const NcTokenProb& a, const NcTokenProb& b) { return a.prob > b.prob; });
+        if (s.top_p < 1.0f) {
+            // The best token has at least 1 / 16, so one always passes.
+            float covered = 0.0f;
+            int keep = 0;
+            while (keep < n && p[keep].prob > 1e-7f) {
+                covered = __fadd_rn(covered, p[keep++].prob);
+                if (covered >= s.top_p) break;
+            }
+            n = keep;
+            const float inv = 1.0f / covered;
+            for (int i = 0; i < n; ++i) p[i].prob = __fmul_rn(p[i].prob, inv);
+        }
+        while (n > 1 && !(p[n - 1].prob > 0.0f)) --n;
+        sum = 0.0;
+        for (int i = 0; i < n; ++i) sum += (double)p[i].prob;
+        for (int i = 0; i < n; ++i) p[i].prob = (float)((double)p[i].prob / sum);
+    }
+    double left = (double)splitmix_uniform(s.seed, step);
+    int chosen = 0;
+    for (int i = 0; i < n; ++i) {
+        chosen = i;
+        left -= (double)p[i].prob;
+        if (left < 0.0) break;
+    }
+    *draft = p[chosen];
+    for (int i = 0; i < NC_TOPK16; ++i) q[i] = i < n ? p[i] : NcTokenProb{0u, 0.0f};
+}
+
+// ------------------------------------------------------------------- survivors of a verify row
+// Most entries a row can report, most ranks of its top-k, and most blocks per row.
+#define NC_SURVIVORS 256
+#define NC_SURVIVOR_TOPK 64
+#define NC_SURVIVOR_BLOCKS 64
+
+// The logits of a row that sampling can choose from. `count` may exceed NC_SURVIVORS: then the row
+// overflowed, and only that is known. `max` is the largest finite logit (of the top k, if that was
+// asked for), or -inf. The host does not need it.
+struct NcSurvivors {
+    uint32_t count;
+    float max;
+    NcTopk16Entry entries[NC_SURVIVORS];
+};
+
+// Stage 1 of the top k <= 64 of every row of logits [rows, n]: a block writes the keys of the best
+// k of its 4096 logits to scratch [rows, blocks, k]. grid (blocks = ceil(n / 4096), rows), at most
+// 64 blocks; block 256.
+extern "C" __global__ void __launch_bounds__(256)
+    nemochonk_survivors_topk_stage1(const float* __restrict__ logits, int n, int k,
+                                    unsigned long long* __restrict__ scratch) {
+    __shared__ unsigned long long red[8];
+    const float* row = logits + (long long)blockIdx.y * n;
+    const int base = blockIdx.x * NC_TOPK16_CHUNK + threadIdx.x;
+    unsigned long long keys[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int i = base + j * 256;
+        keys[j] = i < n ? topk16_key(row[i], (uint32_t)i) : 0ull;
+    }
+    unsigned long long* out = scratch + ((long long)blockIdx.y * gridDim.x + blockIdx.x) * k;
+    block_topk(keys, red, k, [=](int rank, unsigned long long key) { out[rank] = key; });
+}
+
+// Stage 2 merges them: the survivors of a row are exactly its top k, of which the lowest tokens win
+// ties. `blocks` is the grid width of stage 1. grid rows, block 256.
+extern "C" __global__ void __launch_bounds__(256)
+    nemochonk_survivors_topk_stage2(const unsigned long long* __restrict__ scratch, int blocks, int n, int k,
+                                    NcSurvivors* __restrict__ out) {
+    static_assert(NC_SURVIVOR_BLOCKS * NC_SURVIVOR_TOPK == 256 * 16, "one block holds every winner of stage 1");
+    __shared__ unsigned long long red[8];
+    const int winners = blocks * k;
+    const unsigned long long* row = scratch + (long long)blockIdx.x * winners;
+    unsigned long long keys[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int i = threadIdx.x + j * 256;
+        keys[j] = i < winners ? row[i] : 0ull;
+    }
+    NcSurvivors* to = out + blockIdx.x;
+    float max_v = -INFINITY;
+    block_topk(keys, red, k, [&](int rank, unsigned long long key) {
+        const NcTopk16Entry e = topk16_entry(key);
+        to->entries[rank] = e;
+        if (isfinite(e.val)) max_v = fmaxf(max_v, e.val);
+    });
+    if (threadIdx.x == 0) {
+        to->count = (uint32_t)min(k, n);
+        to->max = max_v;
+    }
+}
+
+// Stage 1 of the survivors near the maximum: the largest finite logit of every 4096 of a row goes
+// to scratch [rows, blocks], and the row's count to zero. grid (ceil(n / 4096), rows), at most 64
+// blocks; block 256.
+extern "C" __global__ void __launch_bounds__(256)
+    nemochonk_survivors_near_stage1(const float* __restrict__ logits, int n, float* __restrict__ scratch,
+                                    NcSurvivors* __restrict__ out) {
+    __shared__ float red[8];
+    const float* row = logits + (long long)blockIdx.y * n;
+    const int base = blockIdx.x * NC_TOPK16_CHUNK + threadIdx.x;
+    float best = -INFINITY;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int i = base + j * 256;
+        const float v = i < n ? row[i] : -INFINITY;
+        if (isfinite(v)) best = fmaxf(best, v);
+    }
+    best = warp_max(best);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = best;
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) best = fmaxf(best, red[w]);
+    scratch[(long long)blockIdx.y * gridDim.x + blockIdx.x] = best;
+    if (blockIdx.x == 0) out[blockIdx.y].count = 0;
+}
+
+// Stage 2 reports every logit v of a row with max - v <= span, +inf included, in no order. The
+// host sorts them and applies the exact threshold, so `span` must not be too small. Same grid.
+extern "C" __global__ void __launch_bounds__(256)
+    nemochonk_survivors_near_stage2(const float* __restrict__ logits, int n, float span,
+                                    const float* __restrict__ scratch, NcSurvivors* __restrict__ out) {
+    const float* row = logits + (long long)blockIdx.y * n;
+    const float* maxima = scratch + (long long)blockIdx.y * gridDim.x;
+    NcSurvivors* to = out + blockIdx.y;
+    // A lane takes two of the at most 64 maxima.
+    const int lane = threadIdx.x & 31;
+    float max_v = lane < gridDim.x ? maxima[lane] : -INFINITY;
+    if (lane + 32 < gridDim.x) max_v = fmaxf(max_v, maxima[lane + 32]);
+    max_v = warp_max(max_v);
+    if (blockIdx.x == 0 && threadIdx.x == 0) to->max = max_v;
+    const int base = blockIdx.x * NC_TOPK16_CHUNK + threadIdx.x;
+    for (int j = 0; j < 16; ++j) {
+        const int i = base + j * 256;
+        // False for NaN and -inf, also if the maximum is -inf.
+        if (i >= n || !(row[i] > -INFINITY && max_v - row[i] <= span)) continue;
+        const uint32_t at = atomicAdd(&to->count, 1u);
+        if (at < NC_SURVIVORS) to->entries[at] = {(uint32_t)i, row[i]};
+    }
 }

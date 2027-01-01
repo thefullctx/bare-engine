@@ -7,11 +7,14 @@ BARE is a single-target engine: Rust + the CUDA Driver API on NVIDIA GB10
 - `cargo test --workspace --locked` passes on a GB10 (GPU tests included).
 - No quality regressions. BARE EXACT, the default, is bit-for-bit identical to
   the pinned reference: `qwen4_pinned_engine_digests` (in `cargo test`) and
-  `python3 scripts/bare_reference.py check` must both pass unchanged. A kernel
-  that sums in a different order at the same precision belongs only in BARE FAST
-  (`--mode fast`), with its own pins and quality limits fixed before measuring.
-  Nothing may lower precision or approximate in either mode. EXACT pins change
-  only with `record --force --reason`, and the PR says why.
+  `python3 scripts/bare_reference.py check` must both pass unchanged. EXACT never
+  lowers precision or approximates. BARE FAST (`--mode fast`, opt-in) permits
+  deterministic reordered tensor-core kernels, and opt-in dynamic block- or
+  row-scaled activation quantization that matches native `sm_121a` weight formats
+  (`W8A8` FP8/MXFP8, `W4A4` MXFP4), with FP32 accumulation and no fast-math
+  approximations. Each FAST kernel needs its own pins and quality limits fixed
+  before measuring. EXACT pins change only with `record --force --reason`, and
+  the PR says why.
 - No speed regressions: include before/after numbers for hot paths, from
   `python3 scripts/bare_reference.py ab` (interleaved A B B A, identical output).
 - `crates/bare-server` stays free of CUDA and `bare-model` (serde + serde_json only).

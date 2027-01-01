@@ -106,7 +106,7 @@ other's RAM or SSD prefixes.
 | Mode | Header |
 | :--- | :--- |
 | `--mode exact` (default) | `mode=exact; dense=…; reordered-ops=none` |
-| `--mode fast` | `mode=fast; dense=…; reordered-ops=dsa-indexer-tc` |
+| `--mode fast` | `mode=fast; dense=…; reordered-ops=dsa-indexer-tc,mxfp8-w8a8-mma,mxfp4-w4a4-moe,dsa-mqa-fast` |
 
 `--fp8-trunk` is opt-in Option A FP8 (LM head stays BF16). `--fp8-gdp` is
 experimental opt-in. The FP8 quality gate (`scripts/verify_nemochonk_fp8_quality.sh`)
@@ -120,6 +120,12 @@ coherent math/Rust completions.
 | `fp8-trunk` | `--fp8-trunk` | `WARN` | `3/3` | `15/20` | `1.650` | `0/3` | `True` | `1.136×` | `0.977×` |
 | `fp8-gdp` | `--fp8-trunk --fp8-gdp` | `WARN` | `3/3` | `17/20` | `1.134` | `0/3` | `True` | `1.432×` | `0.948×` |
 | `fp8-gdp-only` | `--fp8-gdp` | `WARN` | `3/3` | `17/20` | `1.154` | `1/3` | `True` | `1.231×` | `0.973×` |
+
+Wave 6 adds opt-in W8A8 and W4A4 prefill kernels under `--mode fast`, which cut
+the TTFT of a cold 55K-token prompt from 23.7 s to 14.5 s, and shares system+tools
+prefixes between conversations. `--mode exact` stays the default. See "Wave 6
+(GB10 `--mode fast`)" in [`docs/NEMOCHONK.md`](../docs/NEMOCHONK.md) for the
+measurements and the `shared_sys` and `fast_quality` bench suites.
 
 ### Optional native causal DFlash-2
 
@@ -297,7 +303,7 @@ the prompts hold about 1.7 times as many tokens.
 | Cold 55K-token prompt, 40.1 s before | 28.4 s | 23.4–23.8 s |
 | Cold 110K-token prompt, 91.2 s before | not measured | 48.6 s |
 | Greedy output of the fixed 55K-token prompt | `2609935a`, as at `40f8d4c` | `64eccfd4` |
-| `X-Bare-Execution` | `mode=exact; dense=…; reordered-ops=none` | `mode=fast; dense=…; reordered-ops=dsa-indexer-tc` |
+| `X-Bare-Execution` | `mode=exact; dense=…; reordered-ops=none` | `mode=fast; dense=…; reordered-ops=dsa-indexer-tc,mxfp8-w8a8-mma,mxfp4-w4a4-moe,dsa-mqa-fast` |
 
 Cold prompts (`cold`), FAST, 6.9K–110.6K tokens:
 

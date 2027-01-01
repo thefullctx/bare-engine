@@ -33,14 +33,17 @@
 //!
 //! When the target samples, so does the drafter: [`sample_topk_proposal`] draws each draft from
 //! the drafter's 16 best tokens under the target's sampling parameters, and the engine accepts it
-//! by speculative rejection sampling against that proposal. The drawing is on the host, so such
-//! a chain runs one step at a time.
+//! by speculative rejection sampling against that proposal. Without penalties the device does the
+//! same arithmetic and draws with a generator that the host seeds, so the whole chain is one
+//! launch. Penalties depend on the history, which is on the host, and so such a chain runs one
+//! step at a time.
 
 use std::path::Path;
 use std::sync::Arc;
 
 use bare_cuda::nemochonk_kernels::{
-    q4_head_bytes, DenseOut, ARGMAX_SCRATCH_BYTES, TOPK16_OUT_BYTES, TOPK16_SCRATCH_BYTES,
+    q4_head_bytes, DenseOut, DraftSampler, ARGMAX_SCRATCH_BYTES, DRAFT_SAMPLER_BYTES,
+    TOPK16_OUT_BYTES, TOPK16_SCRATCH_BYTES,
 };
 use bare_cuda::vmm::VmmSlabStats;
 use bare_cuda::{
@@ -165,6 +168,37 @@ pub fn sample_topk_proposal(
     (draft, q)
 }
 
+/// Whether the device can draw the proposals of `params`: they do not depend on the history, and
+/// are numbers that the kernel treats as [`SamplingParams::probs`] does.
+fn device_samples(params: &SamplingParams) -> bool {
+    let p = params;
+    let finite = [p.temperature, p.top_p, p.min_p]
+        .iter()
+        .all(|v| v.is_finite());
+    !p.has_penalties() && finite && p.min_p <= 1.0
+}
+
+/// The drafts and proposals of a fused sampled chain of `depth`, from the start of its output:
+/// `[MAX_DRAFT_DEPTH]` drafts, then 16 entries per step. Entries without mass are padding.
+fn sampled_chain(bytes: &[u8], depth: usize) -> (Vec<u32>, Vec<Proposal>) {
+    let (drafts, proposals) = bytes.split_at(MAX_DRAFT_DEPTH * 8);
+    let drafts = drafts.as_chunks::<8>().0[..depth].iter();
+    let proposals = proposals.as_chunks().0[..depth].iter();
+    (
+        drafts
+            .map(|d| u32::from_le_bytes([d[0], d[1], d[2], d[3]]))
+            .collect(),
+        proposals
+            .map(|q| {
+                topk16_entries(q)
+                    .into_iter()
+                    .take_while(|e| e.1 > 0.0)
+                    .collect()
+            })
+            .collect(),
+    )
+}
+
 /// The drafter's own tensors.
 struct Weights {
     norm_e: u64,
@@ -217,8 +251,13 @@ struct Io {
     index_k: u64,
     /// `[dim]`: the target hidden state that starts a draft.
     hidden_in: u64,
-    /// `[MAX_DRAFT_DEPTH]` of `{ i32 id, f32 max }`.
+    /// `[MAX_DRAFT_DEPTH]` of `{ i32 id, f32 max }`, or `{ u32 id, f32 p }` in a sampled chain.
     drafts: u64,
+    /// `[MAX_DRAFT_DEPTH, 16]` of `{ u32 id, f32 p }`, right after `drafts`: what each draft of a
+    /// fused sampled chain was drawn from.
+    proposals: u64,
+    /// One [`DraftSampler`].
+    sampler: u64,
     /// `[dim]`: the target's hidden state after the last synced token; zero if unknown.
     carry: u64,
     argmax_scratch: u64,
@@ -253,6 +292,8 @@ impl Parts {
         let (mut state, mut a) = (Arena::new(dry), Arena::new(dry));
         let rows = PREFILL_ROWS.min(max_seq_len);
         let ld_cached = (2 * c.head_dim + c.index_dim).next_multiple_of(8);
+        // In one piece, so that a chain is one copy.
+        let drafts = a.alloc(MAX_DRAFT_DEPTH * (8 + TOPK16_OUT_BYTES))?;
         Ok(Self {
             io: Io {
                 tokens: a.alloc(rows * 4)?,
@@ -264,7 +305,9 @@ impl Parts {
                 ld_cached,
                 index_k: a.alloc(rows * c.index_dim * 2)?,
                 hidden_in: a.alloc(c.dim * 2)?,
-                drafts: a.alloc(MAX_DRAFT_DEPTH * 8)?,
+                drafts,
+                proposals: drafts + 8 * MAX_DRAFT_DEPTH as u64,
+                sampler: a.alloc(DRAFT_SAMPLER_BYTES)?,
                 topk16_scratch: a.alloc(TOPK16_SCRATCH_BYTES)?,
                 topk16_out: a.alloc(TOPK16_OUT_BYTES)?,
                 carry: state.alloc(c.dim * 2)?,
@@ -460,6 +503,34 @@ impl Net {
 
     /// `depth` chained steps. Depends only on its arguments, so it can be captured.
     fn draft(&self, depth: usize, keys: usize, sparse: bool, head: DraftHeadKey) -> Launch {
+        let (l, scratch) = (&self.layers, self.io.argmax_scratch);
+        self.chain(depth, (keys, sparse), head, |_, (ids, n), draft| {
+            l.kernels
+                .argmax_mapped(&l.stream, l.s.logits, n, ids, scratch, draft)
+        })
+    }
+
+    /// [`Self::draft`] that draws each token with the sampler at `io.sampler`, and writes what
+    /// from to `io.proposals`.
+    fn draft_sampled(&self, depth: usize, keys: usize, sparse: bool, head: DraftHeadKey) -> Launch {
+        let (l, io) = (&self.layers, &self.io);
+        let (k, st, best) = (&l.kernels, &l.stream, io.topk16_out);
+        self.chain(depth, (keys, sparse), head, |step, (ids, n), draft| {
+            k.topk16_mapped(st, l.s.logits, n, ids, io.topk16_scratch, best)?;
+            let proposal = io.proposals + (step * TOPK16_OUT_BYTES) as u64;
+            k.mtp_sample(st, best, io.sampler, step, proposal, draft)
+        })
+    }
+
+    /// `depth` steps, each from the token before it. `choose` gets the step, what
+    /// [`Self::step`] returned, and where to write the token.
+    fn chain(
+        &self,
+        depth: usize,
+        (keys, sparse): (usize, bool),
+        head: DraftHeadKey,
+        choose: impl Fn(usize, (u64, usize), u64) -> Launch,
+    ) -> Launch {
         let (l, io) = (&self.layers, &self.io);
         let draft = |step: usize| io.drafts + 8 * step as u64;
         for step in 0..depth {
@@ -468,10 +539,8 @@ impl Net {
                 _ => (draft(step - 1), l.s.hidden),
             };
             let pos = io.pos + 4 * step as u64;
-            let (ids, n) = self.step(from, pos, (keys, sparse), head)?;
-            let (logits, scratch) = (l.s.logits, io.argmax_scratch);
-            l.kernels
-                .argmax_mapped(&l.stream, logits, n, ids, scratch, draft(step))?;
+            let logits = self.step(from, pos, (keys, sparse), head)?;
+            choose(step, logits, draft(step))?;
         }
         Ok(())
     }
@@ -527,6 +596,9 @@ pub struct NemoChonkMtpDrafter {
     graphs: Vec<[GraphSlot; 2]>,
     /// The head the graphs were captured with.
     graph_head: DraftHeadKey,
+    /// Whole sampled chains, like `graphs`, and the head they were captured with.
+    sampled_graphs: Vec<[GraphSlot; 2]>,
+    sampled_graph_head: DraftHeadKey,
     /// Single steps of sampled chains: `[later, first][dense, sparse]`.
     step_graphs: [[GraphSlot; 2]; 2],
     /// The head the step graphs were captured with. Kept apart from `graph_head`, so that
@@ -600,6 +672,8 @@ impl NemoChonkMtpDrafter {
         Ok(Self {
             graphs: empty_graphs(),
             graph_head: DraftHeadKey::Full,
+            sampled_graphs: empty_graphs(),
+            sampled_graph_head: DraftHeadKey::Full,
             step_graphs: empty_step_graphs(),
             step_graph_head: DraftHeadKey::Full,
             net: Net {
@@ -715,15 +789,14 @@ impl NemoChonkMtpDrafter {
         self.draft_chain_with_head(anchor_token, target_hidden_ptr, depth, head)
     }
 
-    /// [`Self::draft_chain`] with any LM head.
-    pub fn draft_chain_with_head(
+    /// Checks a chain of `depth` after `anchor` and backs its cache rows.
+    fn begin_chain(
         &mut self,
-        anchor_token: u32,
-        target_hidden_ptr: u64,
+        anchor: u32,
         depth: usize,
         head: DraftHeadRef<'_>,
-    ) -> Result<Vec<u32>, String> {
-        self.check(&[anchor_token])?;
+    ) -> Result<DraftHeadKey, String> {
+        self.check(&[anchor])?;
         if let DraftHeadRef::Q4(q4) = head {
             let c = &self.net.layers.cfg;
             if (q4.vocab, q4.dim) != (c.vocab, c.dim) {
@@ -736,17 +809,25 @@ impl NemoChonkMtpDrafter {
             ));
         }
         self.map_rows(self.pos + depth)?;
-        let head = DraftHeadKey::from(head);
+        Ok(DraftHeadKey::from(head))
+    }
+
+    /// [`Self::draft_chain`] with any LM head.
+    pub fn draft_chain_with_head(
+        &mut self,
+        anchor_token: u32,
+        target_hidden_ptr: u64,
+        depth: usize,
+        head: DraftHeadRef<'_>,
+    ) -> Result<Vec<u32>, String> {
+        let head = self.begin_chain(anchor_token, depth, head)?;
         if head != self.graph_head {
             self.graphs = empty_graphs();
             self.graph_head = head;
         }
-        let pos: Vec<u8> = (self.pos..self.pos + depth)
-            .flat_map(|p| (p as i32).to_le_bytes())
-            .collect();
         self.broken = true;
         let end = self.pos + depth;
-        let enqueued = self.enqueue_draft(anchor_token, &pos, target_hidden_ptr, depth, head);
+        let enqueued = self.enqueue_draft(anchor_token, target_hidden_ptr, depth, head, false);
         let stream = &self.net.layers.stream;
         stream.synchronize().map_err(cuda).and(enqueued)?;
         let mut bytes = vec![0u8; depth * 8];
@@ -762,15 +843,18 @@ impl NemoChonkMtpDrafter {
     fn enqueue_draft(
         &mut self,
         anchor: u32,
-        pos: &[u8],
         hidden: u64,
         depth: usize,
         head: DraftHeadKey,
+        sampled: bool,
     ) -> Result<(), String> {
         let (net, end) = (&self.net, self.pos + depth);
         let (st, c) = (&net.layers.stream, &net.layers.cfg);
+        let pos: Vec<u8> = (self.pos..end)
+            .flat_map(|p| (p as i32).to_le_bytes())
+            .collect();
         copy_to_device_sync(net.io.tokens, &anchor.to_le_bytes()).map_err(cuda)?;
-        copy_to_device_sync(net.io.pos, pos).map_err(cuda)?;
+        copy_to_device_sync(net.io.pos, &pos).map_err(cuda)?;
         copy_device_async(net.io.hidden_in, hidden, c.dim * 2, st).map_err(cuda)?;
         let sparse = end > c.topk;
         // A graph's grid must cover every later position too.
@@ -779,9 +863,16 @@ impl NemoChonkMtpDrafter {
         } else {
             end
         };
-        let pass = || net.draft(depth, keys, sparse, head);
+        let pass = || match sampled {
+            true => net.draft_sampled(depth, keys, sparse, head),
+            false => net.draft(depth, keys, sparse, head),
+        };
+        let graphs = match sampled {
+            true => &mut self.sampled_graphs,
+            false => &mut self.graphs,
+        };
         if self.use_graph {
-            self.graphs[depth - 1][usize::from(sparse)].run(st, pass)
+            graphs[depth - 1][usize::from(sparse)].run(st, pass)
         } else {
             pass()
         }
@@ -791,6 +882,9 @@ impl NemoChonkMtpDrafter {
     /// [`Self::draft_chain_with_head`] for a target that samples with `params`: draws each draft
     /// from the drafter's own 16 best tokens with [`sample_topk_proposal`]. Returns the drafts
     /// and the distribution each was drawn from. `history` must hold `anchor_token` already.
+    ///
+    /// Without penalties the chain runs in one go and takes one `u64` from `rng`, which seeds the
+    /// device's generator. Otherwise it is [`Self::draft_chain_sampled_by_step`].
     #[allow(clippy::too_many_arguments)]
     pub fn draft_chain_sampled_with_head(
         &mut self,
@@ -802,20 +896,60 @@ impl NemoChonkMtpDrafter {
         history: &TokenHistory,
         rng: &mut Rng,
     ) -> Result<(Vec<u32>, Vec<Proposal>), String> {
-        self.check(&[anchor_token])?;
-        if let DraftHeadRef::Q4(q4) = head {
-            let c = &self.net.layers.cfg;
-            if (q4.vocab, q4.dim) != (c.vocab, c.dim) {
-                return Err("the Q4 draft head is from a different model".into());
-            }
+        if !device_samples(params) {
+            return self.draft_chain_sampled_by_step(
+                anchor_token,
+                target_hidden_ptr,
+                depth,
+                head,
+                params,
+                history,
+                rng,
+            );
         }
-        if depth == 0 || depth > MAX_DRAFT_DEPTH {
-            return Err(format!(
-                "a draft has 1..={MAX_DRAFT_DEPTH} tokens, not {depth}"
-            ));
+        let head = self.begin_chain(anchor_token, depth, head)?;
+        if head != self.sampled_graph_head {
+            self.sampled_graphs = empty_graphs();
+            self.sampled_graph_head = head;
         }
-        self.map_rows(self.pos + depth)?;
-        let head = DraftHeadKey::from(head);
+        let sampler = DraftSampler {
+            seed: rng.next_u64(),
+            temperature: params.temperature,
+            top_p: params.top_p,
+            min_p: params.min_p,
+            top_k: params.top_k,
+        };
+        self.broken = true;
+        let end = self.pos + depth;
+        let (at, sampler) = (self.net.io.sampler, sampler.to_bytes());
+        copy_to_device_sync(at, &sampler).map_err(cuda)?;
+        let enqueued = self.enqueue_draft(anchor_token, target_hidden_ptr, depth, head, true);
+        // The copy below waits for the chain; after an error, this does.
+        let stream = &self.net.layers.stream;
+        if enqueued.is_err() {
+            stream.synchronize().map_err(cuda).and(enqueued)?;
+        }
+        let mut bytes = vec![0u8; MAX_DRAFT_DEPTH * 8 + depth * TOPK16_OUT_BYTES];
+        copy_from_device_on_stream(&mut bytes, self.net.io.drafts, stream).map_err(cuda)?;
+        self.broken = false;
+        self.pos = end;
+        Ok(sampled_chain(&bytes, depth))
+    }
+
+    /// [`Self::draft_chain_sampled_with_head`] that draws on the host after every step, with
+    /// whatever parameters and `rng` itself.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draft_chain_sampled_by_step(
+        &mut self,
+        anchor_token: u32,
+        target_hidden_ptr: u64,
+        depth: usize,
+        head: DraftHeadRef<'_>,
+        params: &SamplingParams,
+        history: &TokenHistory,
+        rng: &mut Rng,
+    ) -> Result<(Vec<u32>, Vec<Proposal>), String> {
+        let head = self.begin_chain(anchor_token, depth, head)?;
         if head != self.step_graph_head {
             self.step_graphs = empty_step_graphs();
             self.step_graph_head = head;
@@ -894,6 +1028,25 @@ impl NemoChonkMtpDrafter {
             self.pos = self.synced_pos();
         }
         Ok(())
+    }
+
+    /// [`Self::prefill_sync`] for `tokens` whose hidden states are gone, as after batched steps.
+    /// Their rows, and the one that the next token adds, are made from the tokens alone; only the
+    /// first still has the hidden state before it, if the drafter kept that. Such rows draft
+    /// worse, which costs only time.
+    pub(crate) fn sync_without_hiddens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        self.check(tokens)?;
+        self.ctx.set_current().map_err(cuda)?;
+        let rows = tokens.len().min(PREFILL_ROWS);
+        let bytes = rows * self.net.layers.cfg.dim * 2;
+        let mut zeros = DeviceBuffer::alloc(bytes).map_err(cuda)?;
+        zeros.memset_zero(&self.net.layers.stream).map_err(cuda)?;
+        let synced = tokens
+            .chunks(PREFILL_ROWS)
+            .try_for_each(|chunk| self.prefill_sync(chunk, zeros.as_device_ptr()));
+        // Nothing may use the buffer any more when it is freed.
+        let idle = self.net.layers.stream.synchronize().map_err(cuda);
+        synced.and(idle)
     }
 
     fn enqueue_sync(&self, tokens: &[u32], hiddens: u64) -> Result<(), String> {
@@ -1439,6 +1592,48 @@ mod tests {
     }
 
     #[test]
+    fn nemochonk_sampled_chains_are_read_without_padding() {
+        let mut bytes = vec![0u8; MAX_DRAFT_DEPTH * 8 + 2 * TOPK16_OUT_BYTES];
+        let mut put = |at: usize, id: u32, p: f32| {
+            bytes[at..at + 4].copy_from_slice(&id.to_le_bytes());
+            bytes[at + 4..at + 8].copy_from_slice(&p.to_le_bytes());
+        };
+        put(0, 7, 0.25);
+        put(8, 3, 1.0);
+        let steps = MAX_DRAFT_DEPTH * 8;
+        put(steps, 5, 0.75);
+        put(steps + 8, 7, 0.25);
+        put(steps + TOPK16_OUT_BYTES, 3, 1.0);
+        let (drafts, proposals) = sampled_chain(&bytes, 2);
+        assert_eq!(drafts, [7, 3]);
+        assert_eq!(proposals, [vec![(5, 0.75), (7, 0.25)], vec![(3, 1.0)]]);
+    }
+
+    #[test]
+    fn nemochonk_device_samples_unless_the_host_must() {
+        let hermes = SamplingParams {
+            min_p: 0.005,
+            top_p: 0.9,
+            top_k: 40,
+            ..sampled(1.0)
+        };
+        assert!(device_samples(&hermes) && device_samples(&sampled(0.0)));
+        for set in [
+            (|p| p.repetition_penalty = 1.1) as fn(&mut SamplingParams),
+            |p| p.presence_penalty = 0.5,
+            |p| p.presence_penalty = f32::NAN,
+            |p| p.temperature = f32::INFINITY,
+            |p| p.top_p = f32::NAN,
+            |p| p.min_p = f32::NAN,
+            |p| p.min_p = 1.5,
+        ] {
+            let mut params = hermes.clone();
+            set(&mut params);
+            assert!(!device_samples(&params), "{params:?}");
+        }
+    }
+
+    #[test]
     fn nemochonk_shortlists_are_checked() {
         assert!(check_shortlist(&[0, 3, 9], 10).is_ok());
         for bad in [&[][..], &[3, 3], &[4, 3], &[3, 10]] {
@@ -1635,6 +1830,109 @@ mod tests {
                 assert_eq!(a, b, "{label}: step {step}");
                 next = a.unwrap();
             }
+        }
+    }
+
+    /// A fused sampled chain draws what the host draws step by step from the same generator, from
+    /// the same distributions. Its seed alone decides it, and the greedy chain stays as it is.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_mtp_fused_sampled_chain_matches_host_steps_realdims() {
+        let all = [
+            sampled(1.0),
+            sampled(0.3),
+            sampled(0.0),
+            SamplingParams {
+                min_p: 0.005,
+                ..sampled(1.0)
+            },
+            SamplingParams {
+                top_k: 1,
+                ..sampled(1.0)
+            },
+            SamplingParams {
+                top_k: 5,
+                top_p: 0.8,
+                min_p: 0.02,
+                ..sampled(1.5)
+            },
+            SamplingParams {
+                top_p: 0.0,
+                ..sampled(1.0)
+            },
+        ];
+        for graph in [false, true] {
+            let mut target = target(graph, true);
+            let mut mtp = NemoChonkMtpDrafter::load(&realdims_dir(), &target).unwrap();
+            let q4 = mtp.build_q4_head().unwrap();
+            let (mut chains, mut distinct) = (0, std::collections::HashSet::new());
+            // Both sides of the attention top-k of 8, not across it: there the paths choose
+            // between the dense and the sparse attention at different steps.
+            for (n, depth) in [(3, 3), (40, 1), (40, 3), (40, MAX_DRAFT_DEPTH)] {
+                let tokens = prompt(n, target.vocab_size());
+                target.reset_caches().unwrap();
+                mtp.reset().unwrap();
+                let anchor = target.prefill_chunk(&tokens, true).unwrap().unwrap();
+                mtp.prefill_sync(&tokens, target.hiddens_device_ptr())
+                    .unwrap();
+                let (synced, hidden) = (mtp.synced_pos(), target.last_hidden_device_ptr());
+                for head in [DraftHeadRef::Full, DraftHeadRef::Q4(&q4)] {
+                    let greedy = mtp
+                        .draft_chain_with_head(anchor, hidden, depth, head)
+                        .unwrap();
+                    mtp.rewind(synced).unwrap();
+                    for (params, seed) in all
+                        .iter()
+                        .zip(1..)
+                        .flat_map(|(p, i)| (0..8).map(move |seed| (p, 100 * i + seed)))
+                    {
+                        let label = format!("graph={graph} n={n} depth={depth} {params:?} {seed}");
+                        let history = params.history(&tokens);
+                        let mut chain = |fused: bool| {
+                            let mut rng = Rng::from_seed(Some(seed));
+                            let out = if fused {
+                                mtp.draft_chain_sampled_with_head(
+                                    anchor, hidden, depth, head, params, &history, &mut rng,
+                                )
+                            } else {
+                                // What the device makes of the seed.
+                                rng = Rng::from_raw_state(rng.next_u64());
+                                mtp.draft_chain_sampled_by_step(
+                                    anchor, hidden, depth, head, params, &history, &mut rng,
+                                )
+                            };
+                            assert_eq!(mtp.pos(), synced + depth, "{label}");
+                            mtp.rewind(synced).unwrap();
+                            out.unwrap()
+                        };
+                        let (drafts, proposals) = chain(true);
+                        assert_eq!(chain(true), (drafts.clone(), proposals.clone()), "{label}");
+                        let (want, want_proposals) = chain(false);
+                        assert_eq!(drafts, want, "{label}");
+                        assert_eq!(proposals.len(), depth, "{label}");
+                        for (step, (q, want)) in proposals.iter().zip(&want_proposals).enumerate() {
+                            let sum: f64 = q.iter().map(|e| f64::from(e.1)).sum();
+                            assert!((sum - 1.0).abs() < 1e-6, "{label}: {q:?}");
+                            assert!(q.iter().any(|e| e.0 == drafts[step]), "{label}: {q:?}");
+                            assert_eq!(q.len(), want.len(), "{label}: {q:?} for {want:?}");
+                            for &(token, p) in q {
+                                let want = want.iter().find(|e| e.0 == token).unwrap().1;
+                                assert!((p - want).abs() < 1e-6, "{label}: {p} for {want}");
+                            }
+                        }
+                        if params.temperature == 0.0 || params.top_k == 1 {
+                            assert_eq!(drafts, greedy, "{label}");
+                        }
+                        chains += 1;
+                        distinct.insert(drafts);
+                    }
+                }
+            }
+            assert!(
+                distinct.len() > 8,
+                "{} of {chains} chains differ",
+                distinct.len()
+            );
         }
     }
 

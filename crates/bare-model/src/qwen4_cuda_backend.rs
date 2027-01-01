@@ -19,12 +19,13 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use bare_cuda::fp8_kernels::Fp8DenseKernels;
+use bare_cuda::fp8_kernels::{Fp8DenseKernels, Fp8GemmMode};
 use bare_cuda::kernels::InklingKernels;
 use bare_cuda::lora_kernels::{LoraOut, MoeOut};
 use bare_cuda::qwen4_kernels::{
-    DeltaNetIn, Dense, MoeMode, MoeRouting, MoeScratch, NvFp4Experts, PleTable, Pos, QsaCache,
-    QsaIndexer, QsaSelection, Qwen4Kernels, Rows, SharedExpert, DN_CONV_DIM, DN_HEAD_DIM,
+    verify_survivor_bytes, DeltaNetIn, Dense, MoeMode, MoeRouting, MoeScratch, NvFp4Experts,
+    PleTable, Pos, QsaCache, QsaIndexer, QsaSelection, Qwen4Kernels, Rows, SharedExpert,
+    SurvivorCut, VERIFY_SURVIVOR_CAP, VERIFY_SURVIVOR_ROWS, DN_CONV_DIM, DN_HEAD_DIM,
     DN_QK_HEADS, DN_V_HEADS, HC, HC_LOWRANK, HIDDEN, IDX_HEADS, IDX_HEAD_DIM, IDX_RATIO,
     PLE_CONV_STATE, QSA_ATTN_SUBROWS, QSA_HEADS, QSA_HEAD_DIM, QSA_KV_HEADS, QSA_ROT_DIM, RESID,
 };
@@ -51,6 +52,7 @@ use crate::qwen4_engine::{
     ExpertMode, Qwen4Backend, Qwen4Batch, Qwen4DeviceStep, Qwen4PrefillPassStats, Qwen4StepKind,
     Qwen4TapMode,
 };
+use crate::qwen4_spec::SurvivorRows;
 use crate::qwen4_weights::{
     DenseMatrix, Qwen4HcWeights, Qwen4MoeWeights, Qwen4PleWeights, Qwen4StageWeights, Qwen4Weights,
 };
@@ -160,6 +162,36 @@ fn prefill_row_scratch_bytes(d: &Dims, ple_embed_dim: usize) -> Result<usize, St
         per_row = cadd(per_row, term)?;
     }
     Ok(per_row)
+}
+
+fn fp8_gemm_mode(exec: crate::ExecMode, fp8_dense: bool, scratch: u64, rows: usize) -> Fp8GemmMode {
+    if exec == crate::ExecMode::Fast && fp8_dense {
+        Fp8GemmMode::FastW8A8 { scratch, scratch_bytes: rows * RESID * 2 }
+    } else {
+        Fp8GemmMode::Exact
+    }
+}
+
+/// Decodes the survivor block of `m` verify rows: pairs by ascending token id, `None` for a
+/// row that overflowed the cap or held NaN / +Inf.
+fn parse_survivors(raw: &[u8], m: usize) -> Result<SurvivorRows, String> {
+    if m > VERIFY_SURVIVOR_ROWS || raw.len() < verify_survivor_bytes(m) {
+        return Err("Qwen4 survivor block is too small".into());
+    }
+    let word = |i: usize| u32::from_le_bytes([raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]]);
+    Ok((0..m)
+        .map(|row| {
+            let count = word(row) as usize;
+            let base = VERIFY_SURVIVOR_ROWS + row * VERIFY_SURVIVOR_CAP * 2;
+            (count <= VERIFY_SURVIVOR_CAP).then(|| {
+                let mut pairs: Vec<(u32, f32)> = (0..count)
+                    .map(|i| (word(base + 2 * i), f32::from_bits(word(base + 2 * i + 1))))
+                    .collect();
+                pairs.sort_unstable_by_key(|pair| pair.0);
+                pairs
+            })
+        })
+        .collect())
 }
 
 fn tree_depth_span(parents: &[i32]) -> usize {
@@ -587,6 +619,8 @@ struct LayerRt {
 
 /// Activation scratch for up to `PREFILL_ROWS` rows (QSA pieces up to `QSA_ROWS`).
 struct Scratch {
+    /// Activation rows every per-row buffer holds.
+    rows: usize,
     x: u64,
     normed: u64,
     mixed: u64,
@@ -613,6 +647,9 @@ struct Scratch {
     ml: u64,
     tail_s: u64,
     ple_emb: u64,
+    // `[rows, RESID]` BF16 each, live only inside `Net::ple`. Everywhere else `ple_kp` takes
+    // the sampled-verify survivors, and `ple_qn` / `ple_kn` the FAST W8A8 activations of the
+    // main / shared-expert stream. `ple_qn` is also free during the PLE projections.
     ple_kp: u64,
     ple_kn: u64,
     ple_qn: u64,
@@ -1086,6 +1123,7 @@ impl CudaQwen4Backend {
             sh_gate: sbuf(&mut a, r * 2)?,
         };
         let s = Scratch {
+            rows: r,
             x: sbuf(&mut a, r * RESID * 2)?,
             normed: sbuf(&mut a, r * RESID * 2)?,
             mixed: sbuf(&mut a, r * HIDDEN * 2)?,
@@ -2019,6 +2057,14 @@ impl Qwen4Weights {
 }
 
 impl Net {
+    /// Arithmetic of the rowwise-FP8 prefill projections, with W8A8 activations staged in
+    /// `scratch` (`[rows, RESID]` BF16 of dead scratch). The kernels keep `M <= 8`, BF16
+    /// weights and `K % 64 != 0` on their EXACT path. `lm_head` always stays EXACT: serving
+    /// projects a single prefill row, so full-logits scoring must match that.
+    fn fp8_mode(&self, scratch: u64) -> Fp8GemmMode {
+        fp8_gemm_mode(self.exec_mode, self.w.fp8_dense, scratch, self.s.rows)
+    }
+
     /// No row of this pass's last-layer output is read: no logits, and no tap taken at
     /// or after the last layer's attention.
     fn tail_unused(&self, st: &Step) -> bool {
@@ -2315,8 +2361,9 @@ impl Net {
         } else {
             k.ple_hash_gather(s, &table, p(&pr.hist), ids, m, 0, sc.ple_emb, !verify)?;
         }
-        k.dense_linear_grouped(
+        k.dense_linear_grouped_mode(
             s,
+            self.fp8_mode(sc.ple_qn),
             sc.ple_emb,
             HIDDEN,
             m,
@@ -2347,8 +2394,9 @@ impl Net {
             HIDDEN,
             eps,
         )?;
-        k.dense_linear_grouped(
+        k.dense_linear_grouped_mode(
             s,
+            self.fp8_mode(sc.ple_qn),
             sc.ple_emb,
             HIDDEN,
             m,
@@ -2465,8 +2513,9 @@ impl Net {
         } else {
             (sc.dn_pre, sc.dn_post, sc.dn_a, sc.dn_b)
         };
-        k.dense_linear_grouped(
+        k.dense_linear_grouped_mode(
             s,
+            self.fp8_mode(sc.ple_qn),
             sc.mixed,
             HIDDEN,
             m,
@@ -2519,8 +2568,9 @@ impl Net {
             )?,
         }
         k.rmsnorm_gated_sigmoid(s, sc.dn_o, sc.dn_z, p(norm_bf16), sc.dn_y, m, self.d.eps)?;
-        k.dense_linear_grouped(
+        k.dense_linear_grouped_mode(
             s,
+            self.fp8_mode(sc.ple_qn),
             sc.dn_y,
             DN_O,
             m,
@@ -2561,8 +2611,9 @@ impl Net {
             unreachable!("QSA stage")
         };
         let (k, s, sc, m, d) = (&self.k, &self.stream, &self.s, st.m, &self.d);
-        k.dense_linear_grouped(
+        k.dense_linear_grouped_mode(
             s,
+            self.fp8_mode(sc.ple_qn),
             sc.mixed,
             HIDDEN,
             m,
@@ -2725,8 +2776,9 @@ impl Net {
                 }
             }
         }
-        k.dense_linear_grouped(
+        k.dense_linear_grouped_mode(
             s,
+            self.fp8_mode(sc.ple_qn),
             sc.attn,
             ATTN_OUT,
             m,
@@ -2823,7 +2875,16 @@ impl Net {
                 sh_y: sc.moe.sh_y,
                 sh_gate: sc.moe.sh_gate,
             };
-            k.shared_expert(s2, sc.mixed, &shared, &shared_scratch, m)?;
+            k.shared_expert_with(
+                s2,
+                self.fp8_mode(sc.ple_kn),
+                sc.mixed,
+                &shared,
+                &shared_scratch,
+                m,
+                0,
+                &|_, _| Ok(()),
+            )?;
             // Join: the combine must see the finished shared-expert output.
             join.record(s2)?;
             join.wait_on_stream(s)?;
@@ -2950,7 +3011,7 @@ impl Net {
             )
             .map_err(lerr)?;
         }
-        k.shared_expert_with(s, x, &shared, &sc.moe, m, delta, &|g, u| {
+        k.shared_expert_with(s, self.fp8_mode(sc.ple_kn), x, &shared, &sc.moe, m, delta, &|g, u| {
             self.mixed_lora(
                 l,
                 x,
@@ -3325,6 +3386,21 @@ impl Qwen4Backend for CudaQwen4Backend {
         Ok(())
     }
 
+    fn verify_survivors(&mut self, cut: SurvivorCut) -> Result<Option<SurvivorRows>, String> {
+        let m = self.last_verify;
+        if m == 0 {
+            return Err("Qwen4 survivors need a verified block".into());
+        }
+        self.ctx.set_current().map_err(e)?;
+        let (net, v, out) = (&self.net, self.net.d.vocab, self.net.s.ple_kp);
+        net.k
+            .verify_survivors(&net.stream, p(&net.io.work), v, v, m, cut, out)
+            .map_err(e)?;
+        let mut raw = vec![0u8; verify_survivor_bytes(m)];
+        bare_cuda::copy_from_device_on_stream(&mut raw, out, &net.stream).map_err(e)?;
+        parse_survivors(&raw, m).map(Some)
+    }
+
     fn device_resident(&self) -> bool {
         true
     }
@@ -3680,6 +3756,39 @@ mod prefill_budget_tests {
         assert!(checked_token(-1, 100).is_err());
         assert!(checked_token(100, 100).is_err());
         assert_eq!(checked_token(7, 100).unwrap(), 7);
+    }
+
+    #[test]
+    fn fast_w8a8_needs_fast_mode_and_fp8_weights() {
+        use crate::ExecMode::{Exact, Fast};
+        for (exec, fp8) in [(Exact, false), (Exact, true), (Fast, false)] {
+            assert_eq!(fp8_gemm_mode(exec, fp8, 64, MIN_PREFILL_ROWS), Fp8GemmMode::Exact);
+        }
+        assert_eq!(crate::ExecMode::default(), Exact);
+        let rows = MIN_PREFILL_ROWS;
+        let Fp8GemmMode::FastW8A8 { scratch: 64, scratch_bytes } = fp8_gemm_mode(Fast, true, 64, rows) else {
+            panic!("FAST FP8 must select W8A8");
+        };
+        // The borrowed PLE scratch holds the widest activations and the survivor block.
+        for k in [HIDDEN, DN_O, ATTN_OUT] {
+            assert!(bare_cuda::fp8_kernels::w8a8_scratch_bytes(rows, k) <= scratch_bytes);
+        }
+        assert!(verify_survivor_bytes(MAX_VERIFY_B) <= scratch_bytes);
+        assert_eq!(VERIFY_SURVIVOR_ROWS, MAX_VERIFY_B);
+    }
+
+    #[test]
+    fn survivor_blocks_decode_sorted_rows_and_overflow() {
+        let mut words = vec![0u32; verify_survivor_bytes(4) / 4];
+        words[..4].copy_from_slice(&[2, VERIFY_SURVIVOR_CAP as u32 + 1, u32::MAX, 0]);
+        let row0 = VERIFY_SURVIVOR_ROWS;
+        words[row0..row0 + 4].copy_from_slice(&[9, 1.5f32.to_bits(), 4, (-2.0f32).to_bits()]);
+        let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(
+            parse_survivors(&raw, 4).unwrap(),
+            vec![Some(vec![(4, -2.0), (9, 1.5)]), None, None, Some(vec![])]
+        );
+        assert!(parse_survivors(&raw, 5).is_err());
     }
 
     const GRANULE: usize = 2 << 20;
@@ -4365,6 +4474,65 @@ mod lora_tests {
 
     fn bits(v: &[f32]) -> Vec<u32> {
         v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// FAST (W8A8 projections plus the reordered kernels) against EXACT on the FP8 engine: the
+    /// scratch borrowed from the PLE block must not corrupt anything, and EXACT must be
+    /// restored bit for bit afterwards.
+    #[test]
+    #[ignore = "GB10: run with --ignored --nocapture under the GPU lock"]
+    fn gb10_qwen4_fast_w8a8_engine_parity() {
+        let _g = GPU.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = synthetic().expect("needs a GPU and the synthetic checkpoint");
+        let mut e = engine(&dir, true).expect("needs GPU memory headroom");
+        let exact = run(&mut e);
+        e.reset_caches().unwrap();
+        e.set_exec_mode(crate::ExecMode::Fast).unwrap();
+        let fast = run(&mut e);
+        let again = run(&mut e);
+        assert_eq!((bits(&fast.0), bits(&fast.1)), (bits(&again.0), bits(&again.1)), "FAST is not repeatable");
+        assert_ne!(bits(&exact.0), bits(&fast.0), "FAST was not exercised");
+        let (pre, dec) = (cosine(&exact.0, &fast.0), cosine(&exact.1, &fast.1));
+        println!("qwen4 FAST W8A8 vs EXACT logits: cosine prefill {pre:.7} decode {dec:.7}");
+        assert!(pre >= 0.998 && dec >= 0.998, "cosine {pre} / {dec}");
+        e.reset_caches().unwrap();
+        e.set_exec_mode(crate::ExecMode::Exact).unwrap();
+        let back = run(&mut e);
+        assert_eq!((bits(&exact.0), bits(&exact.1)), (bits(&back.0), bits(&back.1)), "EXACT changed");
+    }
+
+    /// Survivors extracted on the GPU give the target distribution of the full logits, and
+    /// leave the verified block committable.
+    #[test]
+    #[ignore = "GB10: run with --ignored under the GPU lock"]
+    fn gb10_qwen4_verify_survivors_match_full_logits() {
+        use crate::qwen4_spec::Qwen4SpecTarget;
+        let _g = GPU.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = synthetic().expect("needs a GPU and the synthetic checkpoint");
+        let mut e = engine(&dir, true).expect("needs GPU memory headroom");
+        let v = e.vocab_size();
+        e.reset_caches().unwrap();
+        e.prefill(&prompt()).unwrap();
+        assert!(e.verify_survivors(SurvivorCut::TopK(20)).is_err(), "nothing is verified yet");
+        for m in [2usize, 6, MAX_VERIFY_B] {
+            let block: Vec<u32> = FEED.iter().cycle().take(m).copied().collect();
+            e.verify_block_argmax(&block).unwrap();
+            let rows = e.verify_survivors(SurvivorCut::TopK(20)).unwrap().expect("device backend");
+            assert_eq!(rows.len(), m);
+            let logits = e.logits().to_vec();
+            for (row, got) in rows.iter().enumerate() {
+                let l = &logits[row * v..(row + 1) * v];
+                let mut sorted = l.to_vec();
+                sorted.sort_by(|a, b| b.total_cmp(a));
+                let want: Vec<(u32, f32)> = (0u32..).zip(l.iter().copied()).filter(|t| t.1 >= sorted[19]).collect();
+                match got {
+                    Some(got) => assert_eq!(got, &want, "m={m} row={row}"),
+                    None => assert!(want.len() > VERIFY_SURVIVOR_CAP, "m={m} row={row}"),
+                }
+            }
+            e.commit_verified(1).unwrap();
+            assert_eq!(bits(e.logits()), bits(&logits[..v]), "commit after survivors, m={m}");
+        }
     }
 
     #[test]

@@ -127,6 +127,31 @@ pub fn render_nemochonk_prompt_tokens(
     messages: &[NemoChonkChatMessage],
     opts: &NemoChonkChatOptions,
 ) -> Result<Vec<u32>, String> {
+    Ok(render_nemochonk_prompt_tokens_with_system_prefix_len(tok, messages, opts)?.0)
+}
+
+/// [`render_nemochonk_prompt_tokens`] plus the length of the leading system+tools prefix.
+///
+/// The prefix covers BOS, every leading system message, and tool definitions rendered
+/// before the first user turn. It is `0` when the conversation has neither leading
+/// system messages nor tools. Conversations that share that leading text and the same
+/// tools produce identical `tokens[..leading_system_prefix_tokens]`.
+pub fn render_nemochonk_prompt_tokens_with_system_prefix_len(
+    tok: &TekkenTokenizer,
+    messages: &[NemoChonkChatMessage],
+    opts: &NemoChonkChatOptions,
+) -> Result<(Vec<u32>, usize), String> {
+    render_nemochonk_prompt_tokens_reusing_system_prefix(tok, messages, opts, None)
+}
+
+/// Same as [`render_nemochonk_prompt_tokens_with_system_prefix_len`], but reuse
+/// `cached_prefix` for the leading system+tools tokens when it is supplied.
+pub fn render_nemochonk_prompt_tokens_reusing_system_prefix(
+    tok: &TekkenTokenizer,
+    messages: &[NemoChonkChatMessage],
+    opts: &NemoChonkChatOptions,
+    cached_prefix: Option<&[u32]>,
+) -> Result<(Vec<u32>, usize), String> {
     let bos = tok.encode_special("<s>")?;
     let eos = tok.encode_special("</s>")?;
     let begin_inst = tok.encode_special("[INST]")?;
@@ -144,24 +169,46 @@ pub fn render_nemochonk_prompt_tokens(
     let begin_results = tok.encode_special("[TOOL_RESULTS]")?;
     let end_results = tok.encode_special("[/TOOL_RESULTS]")?;
 
-    let mut ids = vec![bos];
     let first_user = messages
         .iter()
         .position(|m| matches!(m, NemoChonkChatMessage::User(_)));
+    let leading_systems = messages
+        .iter()
+        .take_while(|m| matches!(m, NemoChonkChatMessage::System(_)))
+        .count();
+    let has_tools = opts.tools.as_ref().is_some_and(|t| !t.is_empty()) && first_user.is_some();
+    let has_prefix = leading_systems > 0 || has_tools;
+    let reuse = cached_prefix.filter(|prefix| has_prefix && !prefix.is_empty());
+
+    let mut ids = match reuse {
+        Some(prefix) => prefix.to_vec(),
+        None => vec![bos],
+    };
+    let mut prefix_len = reuse.map_or(0, <[u32]>::len);
+    let mut leading_open = true;
 
     for (i, msg) in messages.iter().enumerate() {
         match msg {
             NemoChonkChatMessage::System(text) => {
+                if leading_open && reuse.is_some() {
+                    continue;
+                }
                 ids.push(begin_sys);
                 ids.extend(tok.encode(text, false)?);
                 ids.push(end_sys);
+                if leading_open {
+                    prefix_len = ids.len();
+                }
             }
             NemoChonkChatMessage::User(text) => {
+                leading_open = false;
                 if Some(i) == first_user {
-                    if let Some(tools) = opts.tools.as_ref().filter(|t| !t.is_empty()) {
+                    if has_tools && reuse.is_none() {
+                        let tools = opts.tools.as_ref().expect("has_tools");
                         ids.push(begin_tools);
                         ids.extend(tok.encode(&dumps_list(tools), false)?);
                         ids.push(end_tools);
+                        prefix_len = ids.len();
                     }
                     ids.push(begin_settings);
                     ids.extend(tok.encode(&model_settings_json(opts)?, false)?);
@@ -176,6 +223,7 @@ pub fn render_nemochonk_prompt_tokens(
                 reasoning,
                 tool_calls: calls,
             } => {
+                leading_open = false;
                 if let Some(think) = reasoning.as_ref().filter(|s| !s.is_empty()) {
                     ids.push(begin_think);
                     ids.extend(tok.encode(think, false)?);
@@ -197,11 +245,17 @@ pub fn render_nemochonk_prompt_tokens(
                 ids.push(eos);
             }
             NemoChonkChatMessage::Tool { content, .. } => {
+                leading_open = false;
                 ids.push(begin_results);
                 ids.extend(tok.encode(content, false)?);
                 ids.push(end_results);
             }
         }
+    }
+    if !has_prefix {
+        prefix_len = 0;
+    } else if reuse.is_none() && prefix_len == 0 {
+        prefix_len = ids.len();
     }
     if opts.add_generation_prompt
         && opts.reasoning_effort == NemoChonkReasoningEffort::None
@@ -214,7 +268,7 @@ pub fn render_nemochonk_prompt_tokens(
         ids.push(begin_think);
         ids.push(end_think);
     }
-    Ok(ids)
+    Ok((ids, prefix_len))
 }
 
 fn model_settings_json(opts: &NemoChonkChatOptions) -> Result<String, String> {
@@ -762,6 +816,118 @@ mod tests {
             assert!(!history.contains(&34), "{effort:?}");
             assert!(!history.contains(&35), "{effort:?}");
         }
+    }
+
+    fn tool(name: &str) -> ChatValue {
+        chat(&format!(
+            r#"{{"type": "function", "function": {{"name": "{name}", "description": "d"}}}}"#
+        ))
+    }
+
+    #[test]
+    fn shared_system_and_tools_keep_an_identical_leading_prefix() {
+        let Some(tok) = tok() else {
+            return;
+        };
+        let opts = NemoChonkChatOptions {
+            tools: Some(vec![tool("search")]),
+            ..NemoChonkChatOptions::default()
+        };
+        let first = [
+            NemoChonkChatMessage::System("You are helpful.".into()),
+            NemoChonkChatMessage::User("Weather in Paris?".into()),
+        ];
+        let second = [
+            NemoChonkChatMessage::System("You are helpful.".into()),
+            NemoChonkChatMessage::User("Write a haiku.".into()),
+        ];
+        let (a, a_len) =
+            render_nemochonk_prompt_tokens_with_system_prefix_len(&tok, &first, &opts).unwrap();
+        let (b, b_len) =
+            render_nemochonk_prompt_tokens_with_system_prefix_len(&tok, &second, &opts).unwrap();
+        assert!(a_len > 0);
+        assert_eq!(a_len, b_len);
+        assert_eq!(&a[..a_len], &b[..b_len]);
+        assert_ne!(a, b);
+        let reused = render_nemochonk_prompt_tokens_reusing_system_prefix(
+            &tok,
+            &second,
+            &opts,
+            Some(&a[..a_len]),
+        )
+        .unwrap();
+        assert_eq!(reused, (b, b_len));
+    }
+
+    #[test]
+    fn changing_system_or_tools_changes_the_leading_prefix() {
+        let Some(tok) = tok() else {
+            return;
+        };
+        let base_opts = NemoChonkChatOptions {
+            tools: Some(vec![tool("search")]),
+            ..NemoChonkChatOptions::default()
+        };
+        let base_msgs = [
+            NemoChonkChatMessage::System("You are helpful.".into()),
+            NemoChonkChatMessage::User("Hi".into()),
+        ];
+        let (base, base_len) =
+            render_nemochonk_prompt_tokens_with_system_prefix_len(&tok, &base_msgs, &base_opts)
+                .unwrap();
+        let changed_system = [
+            NemoChonkChatMessage::System("You are terse.".into()),
+            NemoChonkChatMessage::User("Hi".into()),
+        ];
+        let (sys, sys_len) = render_nemochonk_prompt_tokens_with_system_prefix_len(
+            &tok,
+            &changed_system,
+            &base_opts,
+        )
+        .unwrap();
+        assert_ne!(&base[..base_len], &sys[..sys_len]);
+        let tool_opts = NemoChonkChatOptions {
+            tools: Some(vec![tool("lookup")]),
+            ..NemoChonkChatOptions::default()
+        };
+        let (tools, tools_len) =
+            render_nemochonk_prompt_tokens_with_system_prefix_len(&tok, &base_msgs, &tool_opts)
+                .unwrap();
+        assert_ne!(&base[..base_len], &tools[..tools_len]);
+    }
+
+    #[test]
+    fn no_leading_system_or_tools_reports_a_zero_prefix() {
+        let Some(tok) = tok() else {
+            return;
+        };
+        let (ids, prefix) = render_nemochonk_prompt_tokens_with_system_prefix_len(
+            &tok,
+            &[NemoChonkChatMessage::User("Hi".into())],
+            &NemoChonkChatOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(prefix, 0);
+        assert_eq!(
+            ids,
+            render_nemochonk_prompt_tokens(
+                &tok,
+                &[NemoChonkChatMessage::User("Hi".into())],
+                &NemoChonkChatOptions::default(),
+            )
+            .unwrap()
+        );
+        let tools = NemoChonkChatOptions {
+            tools: Some(vec![tool("search")]),
+            ..NemoChonkChatOptions::default()
+        };
+        let (_, tools_prefix) = render_nemochonk_prompt_tokens_with_system_prefix_len(
+            &tok,
+            &[NemoChonkChatMessage::User("Hi".into())],
+            &tools,
+        )
+        .unwrap();
+        assert!(tools_prefix > 0);
     }
 
     /// Text, or a control token.

@@ -2,6 +2,8 @@
 
 use std::time::Instant;
 
+use bare_cuda::qwen4_kernels::{SurvivorCut, VERIFY_SURVIVOR_MAX_TOP_K};
+
 use crate::dflash2::{DFlash2Engine, DraftTree};
 use crate::dspark::DraftLenController;
 use crate::engine::{GenOutput, MAX_VERIFY_B};
@@ -10,6 +12,18 @@ use crate::model_engine::SpecTargetEngine;
 use crate::sampling::{Rng, SamplingParams, SamplingScratch, SparseProposal, TargetProbs, TokenHistory};
 use crate::structured::{StructuredEvent, StructuredSampler};
 use crate::xray::{Proposal, Source, Tap};
+
+/// Per verified row, every logit that passed a [`SurvivorCut`] as `(token id, logit)` by
+/// ascending id. `None` marks a row that needs its full logits.
+pub type SurvivorRows = Vec<Option<Vec<(u32, f32)>>>;
+
+/// A speculation target that can report which logits of a sampled verify step can carry
+/// probability, which spares the host a copy of `[rows, vocab]` logits.
+pub trait Qwen4SpecTarget: SpecTargetEngine {
+    /// Survivors of the block last passed to `verify_block_argmax` and not yet committed.
+    /// `None` when the target has no sparse path; `logits()` stays valid either way.
+    fn verify_survivors(&mut self, cut: SurvivorCut) -> Result<Option<SurvivorRows>, String>;
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct SpecOptions {
@@ -93,7 +107,7 @@ impl DflashOutput {
 }
 
 pub fn generate_dflash2_greedy(
-    target: &mut dyn SpecTargetEngine,
+    target: &mut dyn Qwen4SpecTarget,
     drafter: &mut DFlash2Engine,
     prompt: &[u32],
     options: SpecOptions,
@@ -103,7 +117,7 @@ pub fn generate_dflash2_greedy(
 }
 
 pub fn generate_dflash2_stream(
-    target: &mut dyn SpecTargetEngine,
+    target: &mut dyn Qwen4SpecTarget,
     drafter: &mut DFlash2Engine,
     prompt: &[u32],
     options: SpecOptions,
@@ -121,7 +135,7 @@ pub fn generate_dflash2_stream(
 }
 
 pub fn generate_dflash2_sampled_stream(
-    target: &mut dyn SpecTargetEngine,
+    target: &mut dyn Qwen4SpecTarget,
     drafter: &mut DFlash2Engine,
     prompt: &[u32],
     options: SpecOptions,
@@ -135,7 +149,7 @@ pub fn generate_dflash2_sampled_stream(
 
 /// Reuse the caller's verified history index for fixed proposals.
 pub fn generate_dflash2_sampled_with_lookup(
-    target: &mut dyn SpecTargetEngine,
+    target: &mut dyn Qwen4SpecTarget,
     drafter: &mut DFlash2Engine,
     prompt: &[u32],
     options: SpecOptions,
@@ -154,7 +168,7 @@ pub fn generate_dflash2_sampled_with_lookup(
 }
 
 pub fn generate_dflash2_structured_stream<'schema>(
-    target: &mut dyn SpecTargetEngine,
+    target: &mut dyn Qwen4SpecTarget,
     drafter: &mut DFlash2Engine,
     prompt: &[u32],
     options: SpecOptions,
@@ -187,6 +201,51 @@ struct Policy<'a, 'schema> {
     history: TokenHistory,
     /// Reused target-distribution buffers: no vocabulary-sized allocation per verify row.
     scratch: SamplingScratch,
+    /// Survivor logits of one row, and its distribution over vocabulary ids.
+    compact: Vec<f32>,
+    sparse: Vec<(u32, f32)>,
+}
+
+/// Draws the token of a verified row whose target distribution is `p`.
+fn draw(
+    p: TargetProbs<'_>,
+    proposal: Option<(u32, Option<&SparseProposal>)>,
+    rng: &mut Rng,
+) -> Result<u32, String> {
+    Ok(match proposal {
+        Some((candidate, None)) => {
+            if candidate as usize >= p.len() {
+                return Err("lookup token outside Qwen4 vocabulary".into());
+            }
+            p.sample_fixed(candidate, rng)
+        }
+        Some((candidate, Some(q))) => p.verify(candidate, q, rng),
+        None => p.sample(rng),
+    })
+}
+
+/// The cutoff that keeps every token `sampling` can give probability to, or `None` when only
+/// the full logits will do.
+///
+/// A `top_k` cutoff is used whenever it fits: the softmax then runs over those `k` tokens
+/// alone, so a later `min_p` / `top_p` sees exactly the values of the dense path. A `min_p`
+/// cutoff compares the FP32 softmax exponent with `ln(min_p)`, lowered by more than the
+/// rounding of `exp` and `ln`; the host then applies the exact `min_p` rule to the survivors.
+fn survivor_cut(sampling: &SamplingParams, structured: bool) -> Option<SurvivorCut> {
+    if sampling.is_greedy() || structured || sampling.has_penalties() {
+        return None;
+    }
+    if (1..=VERIFY_SURVIVOR_MAX_TOP_K).contains(&sampling.top_k) {
+        return Some(SurvivorCut::TopK(sampling.top_k as u32));
+    }
+    // `min_p > 1` rejects even the most likely token; leave that to the dense path.
+    (sampling.min_p > 0.0 && sampling.min_p <= 1.0).then(|| {
+        let ln = sampling.min_p.ln();
+        SurvivorCut::MinP {
+            inv_t: 1.0 / sampling.temperature.max(1e-6),
+            log_cut: ln - 1e-5 * (1.0 + ln.abs()),
+        }
+    })
 }
 
 impl<'a, 'schema> Policy<'a, 'schema> {
@@ -203,7 +262,39 @@ impl<'a, 'schema> Policy<'a, 'schema> {
             tap: Tap::default(),
             history: TokenHistory::default(),
             scratch: SamplingScratch::default(),
+            compact: Vec::new(),
+            sparse: Vec::new(),
         }
+    }
+
+    fn survivor_cut(&self) -> Option<SurvivorCut> {
+        survivor_cut(self.sampling, self.structured.is_some())
+    }
+
+    /// [`Self::select`] from the survivors of [`Self::survivor_cut`] instead of full logits.
+    /// Runs the shared sampling arithmetic on the survivors in token order, then restores their
+    /// ids. Bit-identical to the dense path for a `top_k` cutoff. For a `min_p` cutoff the
+    /// distribution is the same, but the dense softmax first divides by the mass of the tokens
+    /// `min_p` drops, so probabilities can differ from it by FP32 summation rounding.
+    fn select_survivors(
+        &mut self,
+        vocab: usize,
+        survivors: &[(u32, f32)],
+        proposal: Option<(u32, Option<&SparseProposal>)>,
+    ) -> Result<u32, String> {
+        self.compact.clear();
+        self.compact.extend(survivors.iter().map(|s| s.1));
+        self.sparse.clear();
+        let id = |i: usize| survivors[i].0;
+        match self.scratch.target_probs(self.sampling, &self.compact, survivors.len(), &self.history, &[]) {
+            TargetProbs::Sparse { entries, .. } => {
+                self.sparse.extend(entries.iter().map(|&(i, p)| (id(i as usize), p)))
+            }
+            TargetProbs::Dense(p) => self
+                .sparse
+                .extend(p.iter().enumerate().filter(|e| *e.1 > 0.0).map(|(i, &p)| (id(i), p))),
+        }
+        draw(TargetProbs::Sparse { n: vocab, entries: &self.sparse }, proposal, &mut self.rng)
     }
 
     /// Seeds the penalty context with the full prompt; free when penalties are off.
@@ -244,16 +335,7 @@ impl<'a, 'schema> Policy<'a, 'schema> {
             }
             None => self.scratch.target_probs(self.sampling, logits, vocab, &self.history, &[]),
         };
-        Ok(match proposal {
-            Some((candidate, None)) => {
-                if candidate as usize >= p.len() {
-                    return Err("lookup token outside Qwen4 vocabulary".into());
-                }
-                p.sample_fixed(candidate, &mut self.rng)
-            }
-            Some((candidate, Some(q))) => p.verify(candidate, q, &mut self.rng),
-            None => p.sample(&mut self.rng),
-        })
+        draw(p, proposal, &mut self.rng)
     }
 
     /// Shows a proposal before the target's verdict. An unstructured callback gets an empty
@@ -278,7 +360,7 @@ impl<'a, 'schema> Policy<'a, 'schema> {
 }
 
 fn prefill(
-    target: &mut dyn SpecTargetEngine,
+    target: &mut dyn Qwen4SpecTarget,
     drafter: &mut DFlash2Engine,
     tokens: &[u32],
 ) -> Result<u32, String> {
@@ -292,7 +374,7 @@ fn prefill(
 fn draft_length(
     lengths: &DraftLenController,
     model: &str,
-    needs_logits: bool,
+    structured: bool,
     accepted: usize,
     examined: usize,
 ) -> usize {
@@ -306,11 +388,13 @@ fn draft_length(
     }
     // With per-token acceptance p, five drafts yield roughly (1 + p^3)
     // times as many tokens as two. On GB10 a five-draft step costs about
-    // 20% more. Only shorten greedy, unconstrained steps near break-even.
+    // 20% more. Only shorten unconstrained steps near break-even, greedy or
+    // sampled: speculative sampling keeps the target distribution for any K,
+    // though a seeded request draws different random numbers when K changes.
     // Wait for 16 comparisons and require low acceptance across the request
     // as well as the recent draft window. Successful suffix matches count
     // toward request predictability, but never train the draft window.
-    if !needs_logits
+    if !structured
         && k == 5
         && examined >= 16
         && accepted * 5 <= examined * 3
@@ -542,8 +626,8 @@ impl AdaptiveDraftLen {
 
     /// Choose the next step's K from the acceptance accumulated so far. This is
     /// a pure host decision; no device query is involved.
-    fn decide(&self, model: &str, needs_logits: bool, accepted: usize, examined: usize) -> usize {
-        draft_length(&self.controller, model, needs_logits, accepted, examined)
+    fn decide(&self, model: &str, structured: bool, accepted: usize, examined: usize) -> usize {
+        draft_length(&self.controller, model, structured, accepted, examined)
     }
 
     /// Record the just-completed step, advancing the one-step-ahead history.
@@ -572,7 +656,7 @@ impl AdaptiveDraftLen {
 }
 
 fn generate(
-    target: &mut dyn SpecTargetEngine,
+    target: &mut dyn Qwen4SpecTarget,
     drafter: &mut DFlash2Engine,
     prompt: &[u32],
     options: SpecOptions,
@@ -662,7 +746,7 @@ fn generate(
         let (request_accepted, request_examined) = lengths.request();
         let adapted_k = lengths.decide(
             target.model_type(),
-            policy.needs_logits(),
+            policy.structured.is_some(),
             request_accepted,
             request_examined,
         );
@@ -804,20 +888,40 @@ fn generate(
                 if greedy.len() != draft.len() {
                     return Err("target returned the wrong number of verify rows".into());
                 }
-                let has_rows = target.logits().len() == draft.len() * vocab;
-                has_rows.then_some((greedy, taps))
+                let survivors = match policy.survivor_cut() {
+                    Some(cut) => target.verify_survivors(cut)?,
+                    None => None,
+                };
+                if survivors.as_ref().is_some_and(|rows| rows.len() != draft.len()) {
+                    return Err("target returned the wrong number of survivor rows".into());
+                }
+                // `logits()` copies every row to the host, so only ask without survivors.
+                let has_rows =
+                    survivors.is_some() || target.logits().len() == draft.len() * vocab;
+                has_rows.then_some((greedy, taps, survivors))
             };
-            if let Some((greedy, taps)) = verification {
-                let all_logits = target.logits();
+            if let Some((greedy, taps, survivors)) = verification {
                 for (row, &top) in greedy.iter().enumerate() {
-                    let logits = &all_logits[row * vocab..(row + 1) * vocab];
+                    let sparse = survivors.as_ref().and_then(|rows| rows[row].as_deref());
                     let candidate = draft.get(row + 1).copied();
                     let proposal = if from_lookup {
                         candidate.map(|id| (id, None))
                     } else {
                         candidate.zip(q.get(row).map(Some))
                     };
-                    let token = policy.select(vocab, logits, top, proposal)?;
+                    let token = match sparse {
+                        Some(pairs) if !pairs.is_empty() => {
+                            policy.select_survivors(vocab, pairs, proposal)?
+                        }
+                        // No sparse path, or this row overflowed it: full logits.
+                        _ => {
+                            let logits = target
+                                .logits()
+                                .get(row * vocab..(row + 1) * vocab)
+                                .ok_or("target returned no logits for a verify row")?;
+                            policy.select(vocab, logits, top, proposal)?
+                        }
+                    };
                     let matched = candidate == Some(token);
                     examined += usize::from(candidate.is_some());
                     accepted += usize::from(matched);
@@ -891,7 +995,7 @@ mod draft_length_tests {
     use super::*;
 
     #[test]
-    fn only_auto_greedy_qwen4_uses_shorter_drafts() {
+    fn only_auto_unstructured_qwen4_uses_shorter_drafts() {
         let mut lengths = DraftLenController::new(0);
         for _ in 0..4 {
             lengths.observe(3, 5);
@@ -913,6 +1017,31 @@ mod draft_length_tests {
     }
 
     #[test]
+    fn greedy_and_sampled_back_off_but_structured_does_not() {
+        let greedy = SamplingParams::default();
+        let sampled = SamplingParams { temperature: 0.7, top_k: 20, ..Default::default() };
+        let mut lengths = DraftLenController::new(0);
+        (0..4).for_each(|_| lengths.observe(3, 5));
+        assert_eq!(lengths.current(), 5);
+        for sampling in [&greedy, &sampled] {
+            let mut on_tokens = |_: &[u32]| true;
+            let policy = Policy::new(sampling, None, &mut on_tokens);
+            assert_eq!(policy.needs_logits(), !sampling.is_greedy());
+            let k = |a, e| draft_length(&lengths, "qwen4_moe", policy.structured.is_some(), a, e);
+            assert_eq!(k(12, 20), 2);
+            assert_eq!(k(9, 15), 5, "needs 16 examined rows");
+            assert_eq!(k(85, 100), 5, "the request is predictable");
+        }
+        // Structured requests, sampled or greedy, keep K = 5 until the controller drops it.
+        assert_eq!(draft_length(&lengths, "qwen4_moe", true, 12, 20), 5);
+        // A recent window at or above 70% keeps K for everyone.
+        let mut recent = DraftLenController::new(0);
+        (0..4).for_each(|_| recent.observe(3, 4));
+        assert_eq!(recent.current(), 5);
+        assert_eq!(draft_length(&recent, "qwen4_moe", false, 12, 20), 5);
+    }
+
+    #[test]
     fn preserves_warmup_low_acceptance_and_recovery() {
         let mut lengths = DraftLenController::new(0);
         for _ in 0..3 {
@@ -930,6 +1059,133 @@ mod draft_length_tests {
             lengths.observe(7, 7);
         }
         assert_eq!(draft_length(&lengths, "qwen4_moe", false, 40, 60), 7);
+    }
+}
+
+#[cfg(test)]
+mod survivor_tests {
+    use super::*;
+
+    /// What the GPU kernel returns for one row, without the cap.
+    fn extract(logits: &[f32], cut: SurvivorCut) -> Vec<(u32, f32)> {
+        let mut sorted = logits.to_vec();
+        sorted.sort_by(|a, b| b.total_cmp(a));
+        let keep = |v: f32| match cut {
+            SurvivorCut::TopK(k) => v >= sorted[(k as usize).min(sorted.len()) - 1],
+            SurvivorCut::MinP { inv_t, log_cut } => (v - sorted[0]) * inv_t >= log_cut,
+        };
+        (0u32..).zip(logits.iter().copied()).filter(|e| e.1.is_finite() && keep(e.1)).collect()
+    }
+
+    fn logits(rng: &mut Rng, n: usize, case: usize) -> Vec<f32> {
+        let mut l: Vec<f32> = (0..n).map(|_| rng.next_f32() * 16.0 - 8.0).collect();
+        match case % 4 {
+            1 => l.iter_mut().for_each(|v| *v = v.round()), // ties across the cutoff
+            2 => l.iter_mut().step_by(3).for_each(|v| *v = f32::NEG_INFINITY),
+            3 => l.iter_mut().skip(5).for_each(|v| *v = f32::NEG_INFINITY),
+            _ => {}
+        }
+        l
+    }
+
+    fn proposal(rng: &mut Rng, n: usize) -> (u32, SparseProposal) {
+        let ids: Vec<u32> = (0..3).map(|_| (rng.next_u64() % n as u64) as u32).collect();
+        let mut q = SparseProposal::default();
+        ids.iter().zip([0.5, 0.3, 0.2]).for_each(|(&id, p)| assert!(q.push(id, p)));
+        (ids[0], q)
+    }
+
+    #[test]
+    fn cut_is_limited_to_unpenalized_unstructured_sampling() {
+        let base = SamplingParams { temperature: 0.7, top_k: 20, ..Default::default() };
+        assert_eq!(survivor_cut(&base, false), Some(SurvivorCut::TopK(20)));
+        assert_eq!(survivor_cut(&base, true), None);
+        let with = |f: &dyn Fn(&mut SamplingParams)| {
+            let mut s = base.clone();
+            f(&mut s);
+            survivor_cut(&s, false)
+        };
+        assert_eq!(with(&|s| s.temperature = 0.0), None);
+        assert_eq!(with(&|s| s.presence_penalty = 0.5), None);
+        assert_eq!(with(&|s| s.repetition_penalty = 1.1), None);
+        assert_eq!(with(&|s| s.top_k = 0), None);
+        assert_eq!(with(&|s| s.top_k = 65), None);
+        assert_eq!(with(&|s| s.top_k = 64), Some(SurvivorCut::TopK(64)));
+        // A small top_k decides alone, since min_p applies to its softmax.
+        assert_eq!(with(&|s| s.min_p = 0.1), Some(SurvivorCut::TopK(20)));
+        for top_k in [0, 65] {
+            let Some(SurvivorCut::MinP { inv_t, log_cut }) =
+                with(&|s| (s.top_k, s.min_p) = (top_k, 0.1))
+            else {
+                panic!("min_p cutoff expected");
+            };
+            assert_eq!(inv_t, 1.0 / 0.7);
+            assert!(log_cut < 0.1f32.ln() && log_cut > 0.1f32.ln() - 1e-4);
+        }
+        assert_eq!(with(&|s| (s.top_k, s.min_p) = (0, 1.5)), None);
+    }
+
+    /// With a `top_k` cutoff the survivors reproduce the dense path bit for bit: the same
+    /// probabilities, tokens and random-number use for every kind of proposal.
+    #[test]
+    fn top_k_survivors_match_full_logits_bitwise() {
+        let mut gen = Rng::from_seed(Some(7));
+        for case in 0..600 {
+            let n = 40 + case % 300;
+            let sampling = SamplingParams {
+                temperature: [0.3, 0.7, 1.0, 1.9][case % 4],
+                top_k: [1, 5, 20, 64][case / 4 % 4],
+                top_p: [1.0, 0.9, 0.4][case % 3],
+                min_p: [0.0, 0.05][case / 2 % 2],
+                seed: Some(case as u64),
+                ..Default::default()
+            };
+            let l = logits(&mut gen, n, case / 7);
+            let survivors = extract(&l, survivor_cut(&sampling, false).unwrap());
+            let (mut cb_a, mut cb_b) = (|_: &[u32]| true, |_: &[u32]| true);
+            let mut dense = Policy::new(&sampling, None, &mut cb_a);
+            let mut sparse = Policy::new(&sampling, None, &mut cb_b);
+            let (candidate, q) = proposal(&mut gen, n);
+            for p in [None, Some((candidate, None)), Some((candidate, Some(&q)))] {
+                let want = dense.select(n, &l, 0, p).unwrap();
+                let got = sparse.select_survivors(n, &survivors, p).unwrap();
+                assert_eq!(got, want, "case {case}");
+                assert_eq!(sparse.rng.raw_state(), dense.rng.raw_state(), "case {case}");
+            }
+            let full = sampling.probs(&l, n, &TokenHistory::default(), &[]);
+            let sparse_p = TargetProbs::Sparse { n, entries: &sparse.sparse }.to_dense();
+            let bits = |p: &[f32]| p.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&sparse_p), bits(&full), "case {case}");
+        }
+    }
+
+    /// With a `min_p` cutoff the support is the same and probabilities agree to FP32 rounding.
+    #[test]
+    fn min_p_survivors_match_full_logits_to_rounding() {
+        let mut gen = Rng::from_seed(Some(11));
+        for case in 0..600 {
+            let n = 40 + case % 300;
+            let sampling = SamplingParams {
+                temperature: [0.3, 0.7, 1.0, 1.9][case % 4],
+                top_k: [0, 100][case / 4 % 2],
+                min_p: [0.02, 0.1, 0.5, 1.0][case / 8 % 4],
+                seed: Some(case as u64),
+                ..Default::default()
+            };
+            let l = logits(&mut gen, n, case / 7);
+            let survivors = extract(&l, survivor_cut(&sampling, false).unwrap());
+            let mut on_tokens = |_: &[u32]| true;
+            let mut sparse = Policy::new(&sampling, None, &mut on_tokens);
+            sparse.select_survivors(n, &survivors, None).unwrap();
+            let full = sampling.probs(&l, n, &TokenHistory::default(), &[]);
+            let got = TargetProbs::Sparse { n, entries: &sparse.sparse }.to_dense();
+            // Sequential FP32 sums of the kept mass: at most one rounding per term.
+            let tol = (survivors.len() + 4) as f32 * f32::EPSILON;
+            for (i, (&a, &b)) in full.iter().zip(&got).enumerate() {
+                assert_eq!(a > 0.0, b > 0.0, "case {case} token {i}: {a} vs {b}");
+                assert!((a - b).abs() <= tol * a, "case {case} token {i}: {a} vs {b}");
+            }
+        }
     }
 }
 
@@ -1128,7 +1384,7 @@ mod adaptive_draft_len_tests {
         }
         assert_eq!(len.recent.len(), AdaptiveDraftLen::WINDOW);
         assert_eq!(len.recent_accept(), Some(0.5));
-        // Only greedy, unconstrained Qwen4 steps use the shortened K.
+        // Only unstructured Qwen4 steps use the shortened K.
         for _ in 0..4 {
             len.observe(3, 5);
         }

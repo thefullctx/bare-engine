@@ -1,9 +1,10 @@
 //! CLI and server routes for the official Muse Glimmer 1.5 ModelOpt checkpoint.
 use std::{
+    collections::VecDeque,
     fs::File,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    sync::{atomic::AtomicUsize, Arc, Mutex},
+    sync::{atomic::AtomicUsize, Arc, Mutex, OnceLock},
     time::Instant,
 };
 
@@ -612,9 +613,11 @@ fn request_prompt(
             options.truncate(options.len() - 1);
             options.push_str(&format!(",\"tools\":{declared}}}"));
         }
-        let rendered = render_chat_json(&messages_json(p, wire)?, &options)?;
+        let messages = messages_json(p, wire)?;
+        let rendered = render_chat_json(&messages, &options)?;
         let images = p.image_urls.iter().map(|src| image(src)).collect::<Result<Vec<_>, _>>()?;
-        let (ids, starts) = expand_images(&tok.encode(&rendered, false)?, &images)?;
+        let ids = muse_tokenize_with_prefix_cache(tok, &messages, &options, &rendered, images.is_empty())?;
+        let (ids, starts) = expand_images(&ids, &images)?;
         (ids, starts.into_iter().zip(images).collect())
     } else if !p.image_urls.is_empty() || !tools.is_empty() || schema.is_some() {
         return Err("images, tools and structured output require a chat prompt".into());
@@ -1982,6 +1985,105 @@ fn request_stats(
     }
 }
 
+const MUSE_PREFIX_TOKEN_CACHE_CAP: usize = 16;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MusePrefixTokenCacheKey {
+    json: Vec<u8>,
+    options: Vec<u8>,
+}
+
+#[derive(Default)]
+struct MusePrefixTokenCache {
+    entries: VecDeque<(MusePrefixTokenCacheKey, Vec<u32>)>,
+}
+
+impl MusePrefixTokenCache {
+    fn get(&mut self, key: &MusePrefixTokenCacheKey) -> Option<Vec<u32>> {
+        let index = self.entries.iter().position(|(held, _)| held == key)?;
+        let entry = self.entries.remove(index).expect("just found");
+        let tokens = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(tokens)
+    }
+
+    fn put(&mut self, key: MusePrefixTokenCacheKey, tokens: Vec<u32>) {
+        if let Some(index) = self.entries.iter().position(|(held, _)| held == &key) {
+            self.entries.remove(index);
+        }
+        if self.entries.len() == MUSE_PREFIX_TOKEN_CACHE_CAP {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, tokens));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+fn muse_prefix_token_cache() -> &'static Mutex<MusePrefixTokenCache> {
+    static CACHE: OnceLock<Mutex<MusePrefixTokenCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(MusePrefixTokenCache::default()))
+}
+
+/// Byte offset just after the opening system turn, which already holds tools.
+fn muse_system_prefix_end(rendered: &str) -> Option<usize> {
+    rendered.find("<|eot|>").map(|at| at + "<|eot|>".len())
+}
+
+fn muse_leading_json(messages_json: &str, options_json: &str) -> MusePrefixTokenCacheKey {
+    let leading = serde_json::from_str::<Value>(messages_json)
+        .ok()
+        .and_then(|value| value.as_array().cloned())
+        .map(|messages| {
+            let leading: Vec<Value> = messages
+                .into_iter()
+                .take_while(|message| {
+                    matches!(message["role"].as_str(), Some("system" | "developer"))
+                })
+                .collect();
+            serde_json::to_vec(&leading).unwrap_or_else(|_| messages_json.as_bytes().to_vec())
+        })
+        .unwrap_or_else(|| messages_json.as_bytes().to_vec());
+    MusePrefixTokenCacheKey {
+        json: leading,
+        options: options_json.as_bytes().to_vec(),
+    }
+}
+
+fn muse_tokenize_with_prefix_cache(
+    tok: &BareTokenizer,
+    messages_json: &str,
+    options_json: &str,
+    rendered: &str,
+    cacheable: bool,
+) -> Result<Vec<u32>, String> {
+    let Some(prefix_end) = muse_system_prefix_end(rendered).filter(|_| cacheable) else {
+        return tok.encode(rendered, false);
+    };
+    let key = muse_leading_json(messages_json, options_json);
+    if let Some(prefix) = muse_prefix_token_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+    {
+        let mut ids = prefix;
+        ids.extend(tok.encode(&rendered[prefix_end..], false)?);
+        return Ok(ids);
+    }
+    let ids = tok.encode(rendered, false)?;
+    let prefix = tok.encode(&rendered[..prefix_end], false)?;
+    if ids.starts_with(&prefix) {
+        muse_prefix_token_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .put(key, prefix);
+    }
+    Ok(ids)
+}
+
 /// Render and tokenize a request, keeping its decoded images for the generation.
 fn validator(tok: Arc<BareTokenizer>, cap: usize, decoded: DecodedImages) -> RequestValidator {
     Arc::new(move |p| {
@@ -2541,6 +2643,46 @@ mod verify_width_tests {
         assert_eq!(resolve_verify_width(None, Some(" ")), Ok(None));
         assert_eq!(resolve_verify_width(None, None), Ok(None));
         assert!(resolve_verify_width(None, Some("7")).unwrap_err().contains(VERIFY_WIDTH_ENV));
+    }
+
+    #[test]
+    fn muse_prefix_token_cache_hits_evicts_and_misses_on_one_byte() {
+        let mut cache = MusePrefixTokenCache::default();
+        let key = MusePrefixTokenCacheKey {
+            json: br#"[{"role":"system","content":"A"}]"#.to_vec(),
+            options: br#"{"reasoning_effort":"high"}"#.to_vec(),
+        };
+        cache.put(key.clone(), vec![1, 2, 3]);
+        assert_eq!(cache.get(&key), Some(vec![1, 2, 3]));
+        let mut json = key.json.clone();
+        json[2] ^= 1;
+        assert_eq!(
+            cache.get(&MusePrefixTokenCacheKey {
+                json,
+                options: key.options.clone()
+            }),
+            None
+        );
+        let mut options = key.options.clone();
+        options[2] ^= 1;
+        assert_eq!(
+            cache.get(&MusePrefixTokenCacheKey {
+                json: key.json.clone(),
+                options
+            }),
+            None
+        );
+        for i in 0..MUSE_PREFIX_TOKEN_CACHE_CAP {
+            cache.put(
+                MusePrefixTokenCacheKey {
+                    json: format!("k{i}").into_bytes(),
+                    options: b"{}".to_vec(),
+                },
+                vec![i as u32],
+            );
+        }
+        assert_eq!(cache.len(), MUSE_PREFIX_TOKEN_CACHE_CAP);
+        assert_eq!(cache.get(&key), None);
     }
 
     #[test]

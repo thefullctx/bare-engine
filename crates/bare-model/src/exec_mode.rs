@@ -1,42 +1,51 @@
 //! Execution modes: BARE EXACT (the default) and BARE FAST (opt-in).
 //!
 //! **EXACT** is BARE's guarantee: for the same weights and flags, greedy output is
-//! bit-for-bit identical to the pinned reference hashes. Every EXACT kernel is
-//! checked byte for byte against the kernel it replaces.
+//! bit-for-bit identical to the pinned reference hashes. It never lowers precision or
+//! approximates. Every EXACT kernel is checked byte for byte against the kernel it
+//! replaces.
 //!
-//! **FAST** may run kernels that sum in a different order (for example tensor-core
-//! prefill), at the same precision: identical weight and activation formats, FP32
-//! or wider accumulation wherever EXACT accumulates in FP32, and no fast-math or
-//! approximate functions. FAST never lowers precision. It is deterministic run to
-//! run and pinned by its own reference hashes. An operation with no FAST kernel
-//! runs its EXACT kernel, and EXACT never runs a FAST kernel.
+//! **FAST** may run deterministic tensor-core kernels that sum in a different order,
+//! and may quantize activations with dynamic block or row scales to match native
+//! `sm_121a` weight formats (`W8A8` FP8/MXFP8, `W4A4` MXFP4). It accumulates in FP32
+//! or wider wherever EXACT accumulates in FP32, and uses no fast-math or approximate
+//! functions. It is deterministic run to run and pinned by its own reference hashes.
+//! An operation with no FAST kernel runs its EXACT kernel, and EXACT never runs a
+//! FAST kernel.
 
 use std::fmt;
 
-/// Which kernels may run: byte-identical only, or also same-precision reorderings.
+/// Which kernels may run: byte-identical only, or also reordered and activation-quantized ones.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ExecMode {
     /// Bit-for-bit identical to the reference. The default.
     #[default]
     Exact,
-    /// Same precision; operations may sum in a different order. Opt-in only.
+    /// Operations may sum in a different order or quantize activations to the format of their
+    /// weights. Opt-in only.
     Fast,
 }
 
-/// Operations that have a FAST (reordered, same-precision) kernel in this build.
+/// Operations that have a FAST (reordered or activation-quantized) kernel in this build.
 pub const FAST_OPS: &[&str] = &[
     "hc_down_silu_prefill",
     "hc_up_mix_prefill",
     "deltanet_wy_prefill",
+    "qwen4_dense_w8a8_prefill",
 ];
 
 /// Operations reordered by [`ExecMode::Fast`] in the Muse Glimmer engine. The
 /// MMA kernels serve prefill, decode, verification and drafting.
 pub const MUSE_FAST_OPS: &[&str] = &["muse_w4a16_mma", "muse_nvfp4_mlp_mma", "muse_flash_prefill"];
 
-/// Operations reordered by [`ExecMode::Fast`] in the NemoChonk engine: the DSA indexer of
-/// prefill passes from 16 tokens on.
-pub const NEMOCHONK_FAST_OPS: &[&str] = &["dsa-indexer-tc"];
+/// Operations changed by [`ExecMode::Fast`] in the NemoChonk engine, all in prefill passes: the
+/// DSA indexer on tensor cores, W8A8 dense layers, W4A4 routed experts, and 8-warp sparse MQA.
+pub const NEMOCHONK_FAST_OPS: &[&str] = &[
+    "dsa-indexer-tc",
+    "mxfp8-w8a8-mma",
+    "mxfp4-w4a4-moe",
+    "dsa-mqa-fast",
+];
 
 impl ExecMode {
     /// Parses a `--mode` value: `exact` or `fast` (case-insensitive).
@@ -111,7 +120,7 @@ mod tests {
             "mode=exact; dense=fp8; reordered-ops=none"
         );
         let fast = ExecMode::Fast.execution_label(false);
-        assert_eq!(fast, "mode=fast; dense=bf16; reordered-ops=hc_down_silu_prefill,hc_up_mix_prefill,deltanet_wy_prefill");
+        assert_eq!(fast, "mode=fast; dense=bf16; reordered-ops=hc_down_silu_prefill,hc_up_mix_prefill,deltanet_wy_prefill,qwen4_dense_w8a8_prefill");
         assert_eq!(ExecMode::Fast.reordered_ops(), FAST_OPS);
     }
 }

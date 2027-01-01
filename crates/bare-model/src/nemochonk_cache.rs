@@ -8,6 +8,8 @@
 //! prompt. Attention rows are append-only, so the recurrent state is enough for the model. DFlash-2
 //! keeps its context in a ring that decoding overwrites, so a [`NemoChonkDflash2Ring`] goes along if
 //! it is loaded. Clients that leave the reasoning out of the next prompt continue from there.
+//!
+//! A host snapshot can carry such a ring too. Checkpoints on disk do not.
 
 use std::cmp::Reverse;
 use std::collections::VecDeque;
@@ -83,7 +85,7 @@ pub fn checkpoint_fingerprint(
         hash.update(b"fp8-gdp");
     }
     if fast_indexer {
-        hash.update(b"fast-indexer");
+        hash.update(b"fast-indexer-w6");
     }
     hash.finalize().into()
 }
@@ -95,6 +97,8 @@ pub struct NemoChonkSnapshot {
     pub fingerprint: [u8; 32],
     pub kv_planes: Vec<Vec<u8>>,
     pub gdp: NemoChonkGdpSnapshot,
+    /// The context of DFlash-2 after `tokens`, if it followed the sequence up to there.
+    pub dflash2: Option<NemoChonkDflash2Ring>,
 }
 
 impl NemoChonkSnapshot {
@@ -102,13 +106,16 @@ impl NemoChonkSnapshot {
         self.tokens.len() * 4
             + self.kv_planes.iter().map(Vec::len).sum::<usize>()
             + self.gdp.host_bytes()
+            + self.dflash2.as_ref().map_or(0, NemoChonkDflash2Ring::host_bytes)
     }
 
-    /// Captures `pos` tokens of every KV/indexer plane plus GDP state.
+    /// Captures `pos` tokens of every KV/indexer plane plus GDP state, and keeps `dflash2`, the
+    /// context that DFlash-2 has after them.
     pub fn capture<D: NemoChonkStateDevice>(
         device: &D,
         tokens: &[u32],
         fingerprint: [u8; 32],
+        dflash2: Option<NemoChonkDflash2Ring>,
     ) -> Result<Self, String> {
         if tokens.is_empty() {
             return Err("NemoChonk snapshot is empty".into());
@@ -135,11 +142,16 @@ impl NemoChonkSnapshot {
             fingerprint,
             kv_planes,
             gdp: device.snapshot_gdp()?,
+            dflash2,
         })
     }
 
-    /// Writes the snapshot back after mapping the restored prefix.
-    pub fn restore<D: NemoChonkStateDevice>(&self, device: &mut D) -> Result<(), String> {
+    /// Writes the snapshot back after mapping the restored prefix. Returns the context of
+    /// DFlash-2, which is not part of `device`, for the drafter to take back.
+    pub fn restore<D: NemoChonkStateDevice>(
+        &self,
+        device: &mut D,
+    ) -> Result<Option<&NemoChonkDflash2Ring>, String> {
         if self.fingerprint != device.fingerprint() {
             return Err("NemoChonk restore fingerprint mismatch".into());
         }
@@ -158,7 +170,8 @@ impl NemoChonkSnapshot {
             }
             device.write_plane(plane, 0, self.tokens.len(), bytes)?;
         }
-        device.restore_gdp(&self.gdp)
+        device.restore_gdp(&self.gdp)?;
+        Ok(self.dflash2.as_ref())
     }
 }
 
@@ -171,6 +184,10 @@ pub struct NemoChonkDflash2Ring {
 }
 
 impl NemoChonkDflash2Ring {
+    pub fn host_bytes(&self) -> usize {
+        self.planes.iter().map(Vec::len).sum()
+    }
+
     /// Reads `regions`, the address and size of each plane, with `read`. Takes the memory of
     /// `reuse`, an older copy that is not needed any more.
     pub fn capture(
@@ -505,7 +522,8 @@ impl NemoChonkPrefixCache {
         snapshot_bytes_for(layout, tokens) <= self.max_bytes
     }
 
-    /// Keeps `snapshot`, in place of one of the same tokens if there is one.
+    /// Keeps `snapshot`, in place of one of the same tokens if there is one. Leaves the context of
+    /// DFlash-2 out if it only fits without.
     pub fn put(&mut self, snapshot: NemoChonkSnapshot) -> Result<(), String> {
         self.put_with_pages(snapshot, Vec::new())
     }
@@ -513,7 +531,7 @@ impl NemoChonkPrefixCache {
     /// [`Self::put`] with what [`Self::pages`] shall return.
     pub(crate) fn put_with_pages(
         &mut self,
-        snapshot: NemoChonkSnapshot,
+        mut snapshot: NemoChonkSnapshot,
         pages: Vec<PageBackingState>,
     ) -> Result<(), String> {
         if snapshot.fingerprint != self.fingerprint {
@@ -523,6 +541,9 @@ impl NemoChonkPrefixCache {
         if snapshot.tokens.is_empty() {
             self.stats.rejected += 1;
             return Err("NemoChonk snapshot is empty".into());
+        }
+        if snapshot.host_bytes() > self.max_bytes {
+            snapshot.dflash2 = None;
         }
         let bytes = snapshot.host_bytes();
         if bytes > self.max_bytes {
@@ -602,6 +623,11 @@ impl NemoChonkPrefixCache {
         self.stats.l1_restores += 1;
         let restored = tokens.len();
         Ok((tokens, restored))
+    }
+
+    /// The context of DFlash-2 in the snapshot that was stored or restored last.
+    pub(crate) fn latest_dflash2(&self) -> Option<&NemoChonkDflash2Ring> {
+        self.entries.back()?.snapshot.dflash2.as_ref()
     }
 
     /// Where the SSD store had the full pages of the snapshot at `index`.
@@ -909,7 +935,7 @@ pub(crate) mod tests {
         for (own, other) in [(exact, fast), (fast, exact)] {
             let mut cache = NemoChonkPrefixCache::new(1 << 24, own, None).unwrap();
             let tokens: Vec<u32> = (1..=8).collect();
-            let foreign = NemoChonkSnapshot::capture(&device(other, 8, 3), &tokens, other).unwrap();
+            let foreign = NemoChonkSnapshot::capture(&device(other, 8, 3), &tokens, other, None).unwrap();
             assert!(cache.put(foreign).is_err());
         }
     }
@@ -920,8 +946,8 @@ pub(crate) mod tests {
         let fp = checkpoint_fingerprint(&cfg, false, false, false, true);
         let short_tokens: Vec<u32> = (1..=8).collect();
         let long_tokens: Vec<u32> = (1..=20).collect();
-        let short = NemoChonkSnapshot::capture(&device(fp, 8, 1), &short_tokens, fp).unwrap();
-        let long = NemoChonkSnapshot::capture(&device(fp, 20, 2), &long_tokens, fp).unwrap();
+        let short = NemoChonkSnapshot::capture(&device(fp, 8, 1), &short_tokens, fp, None).unwrap();
+        let long = NemoChonkSnapshot::capture(&device(fp, 20, 2), &long_tokens, fp, None).unwrap();
         let budget = short.host_bytes() + long.host_bytes();
         let mut cache = NemoChonkPrefixCache::new(budget, fp, None).unwrap();
         cache.put(short.clone()).unwrap();
@@ -936,7 +962,7 @@ pub(crate) mod tests {
         assert_eq!(cache.best(&shorter), Some((0, 8)));
         assert_eq!(cache.best(&short_tokens), None);
 
-        let extra = NemoChonkSnapshot::capture(&device(fp, 8, 3), &(10..18).collect::<Vec<_>>(), fp)
+        let extra = NemoChonkSnapshot::capture(&device(fp, 8, 3), &(10..18).collect::<Vec<_>>(), fp, None)
             .unwrap();
         cache.put(extra).unwrap();
         assert_eq!(cache.stats().l1_evictions, 1);
@@ -951,7 +977,7 @@ pub(crate) mod tests {
         let other = checkpoint_fingerprint(&cfg, true, false, false, true);
         let tokens: Vec<u32> = (1..=12).collect();
         let source = device(fp, 12, 7);
-        let snap = NemoChonkSnapshot::capture(&source, &tokens, fp).unwrap();
+        let snap = NemoChonkSnapshot::capture(&source, &tokens, fp, None).unwrap();
         let mut cache = NemoChonkPrefixCache::new(snap.host_bytes() + 8, fp, None).unwrap();
         cache.put(snap.clone()).unwrap();
         let foreign = NemoChonkSnapshot {
@@ -1196,7 +1222,7 @@ pub(crate) mod tests {
         let live = turn.into_device();
 
         let end = PromptBoundaryDevice::new(live, &boundary).unwrap();
-        let snapshot = NemoChonkSnapshot::capture(&end, prompt, fp()).unwrap();
+        let snapshot = NemoChonkSnapshot::capture(&end, prompt, fp(), None).unwrap();
         let mut end = adapter(end, prompt, table);
         assert!(cache.spill_l2(&mut end).unwrap());
         assert_eq!(segments(), written, "the pages of the prompt were on disk");
@@ -1255,7 +1281,7 @@ pub(crate) mod tests {
         let tokens: Vec<u32> = (1..=100).collect();
         let mut cache = NemoChonkPrefixCache::new(1 << 24, fp(), Some(dir.open())).unwrap();
         let in_ram = |cache: &mut NemoChonkPrefixCache, n: usize| {
-            let snap = NemoChonkSnapshot::capture(&device(fp(), n, 1), &tokens[..n], fp());
+            let snap = NemoChonkSnapshot::capture(&device(fp(), n, 1), &tokens[..n], fp(), None);
             cache.put(snap.unwrap()).unwrap();
         };
         let on_disk = |cache: &mut NemoChonkPrefixCache, n: usize| {
@@ -1294,7 +1320,7 @@ pub(crate) mod tests {
     #[test]
     fn nemochonk_l1_keeps_one_snapshot_per_prefix_and_its_pages() {
         let tokens: Vec<u32> = (1..=8).collect();
-        let snap = |seed| NemoChonkSnapshot::capture(&device(fp(), 8, seed), &tokens, fp());
+        let snap = |seed| NemoChonkSnapshot::capture(&device(fp(), 8, seed), &tokens, fp(), None);
         let bytes = snap(1).unwrap().host_bytes();
         let mut cache = NemoChonkPrefixCache::new(2 * bytes, fp(), None).unwrap();
         assert!(cache.has_room(&layout(), 8));
@@ -1314,6 +1340,61 @@ pub(crate) mod tests {
         cache.restore(0, &mut target).unwrap();
         assert_eq!(target.snapshot_gdp(), device(fp(), 8, 2).snapshot_gdp());
         assert_eq!(cache.used_bytes(), bytes);
+    }
+
+    fn ring(byte: u8, bytes: usize) -> NemoChonkDflash2Ring {
+        NemoChonkDflash2Ring {
+            context: 2..12,
+            planes: vec![vec![byte; bytes], vec![byte + 1; bytes]],
+        }
+    }
+
+    /// A snapshot gives back the DFlash-2 ring it was made with, and none without one.
+    #[test]
+    fn nemochonk_snapshot_carries_the_dflash2_ring() {
+        let tokens: Vec<u32> = (1..=12).collect();
+        let source = device(fp(), 12, 7);
+        let snap = |ring| NemoChonkSnapshot::capture(&source, &tokens, fp(), ring).unwrap();
+        let (bare, full) = (snap(None), snap(Some(ring(3, 40))));
+        assert_eq!(full.host_bytes(), bare.host_bytes() + 80);
+        assert_ne!(full, bare);
+        let mut target = device(fp(), 0, 0);
+        assert_eq!(bare.restore(&mut target), Ok(None));
+        assert_eq!(full.restore(&mut target), Ok(Some(&ring(3, 40))));
+        assert_eq!(target.plane_bytes(0, 12), source.plane_bytes(0, 12));
+
+        // Restored from the cache, it is the latest one, wherever it was.
+        let mut cache = NemoChonkPrefixCache::new(1 << 20, fp(), None).unwrap();
+        cache.put(full.clone()).unwrap();
+        let other = NemoChonkSnapshot::capture(&device(fp(), 8, 1), &tokens[..8], fp(), None);
+        let other = other.unwrap();
+        let bytes = full.host_bytes() + other.host_bytes();
+        cache.put(other).unwrap();
+        assert_eq!(cache.latest_dflash2(), None);
+        assert_eq!(cache.used_bytes(), bytes);
+        cache.restore(0, &mut target).unwrap();
+        assert_eq!(cache.latest_dflash2(), Some(&ring(3, 40)));
+        cache.restore(0, &mut target).unwrap();
+        assert_eq!(cache.latest_dflash2(), None);
+    }
+
+    /// A ring takes its part of the budget, but never costs the snapshot its place.
+    #[test]
+    fn nemochonk_l1_leaves_out_a_ring_that_does_not_fit() {
+        let tokens: Vec<u32> = (1..=8).collect();
+        let snap = |bytes| {
+            let ring = Some(ring(1, bytes));
+            NemoChonkSnapshot::capture(&device(fp(), 8, 1), &tokens, fp(), ring).unwrap()
+        };
+        let bare = snap(0).host_bytes();
+        let mut cache = NemoChonkPrefixCache::new(bare + 100, fp(), None).unwrap();
+        cache.put(snap(50)).unwrap();
+        assert_eq!(cache.used_bytes(), bare + 100);
+        assert!(cache.latest_dflash2().is_some());
+        cache.put(snap(51)).unwrap();
+        assert_eq!((cache.stored_slots(), cache.used_bytes()), (1, bare));
+        assert_eq!(cache.latest_dflash2(), None);
+        assert_eq!(cache.stats().rejected, 0);
     }
 
     #[test]
@@ -1336,7 +1417,7 @@ pub(crate) mod tests {
         assert!(unknown.iter().all(|p| *p == PageBackingState::Unbacked));
         let other = adapter(device(fp(), 100, 1), &[9; 100], pages());
         assert!(cache.spill_l2_async(&other).is_err(), "one at a time");
-        let snapshot = NemoChonkSnapshot::capture(turn.device(), &tokens, fp()).unwrap();
+        let snapshot = NemoChonkSnapshot::capture(turn.device(), &tokens, fp(), None).unwrap();
         cache.put_with_pages(snapshot, unknown).unwrap();
 
         while !cache.poll_spill(turn.page_meta_table_mut()).unwrap() {

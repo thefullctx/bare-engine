@@ -18,10 +18,10 @@ use std::time::{Duration, Instant};
 use bare_cuda::vmm::VmmSlabStats;
 use bare_model::nemochonk_batch::NemoChonkBatchError;
 use bare_model::nemochonk_batch_sched::{
-    BatchPolicy, BatchStep, LaneId, LaneSpecStep, LaneState, NemoChonkBatchScheduler,
+    solo_prefill_chunk_for_fast, BatchPolicy, BatchStep, LaneId, LaneSpecStep, LaneState,
+    NemoChonkBatchScheduler,
 };
 use bare_model::nemochonk_cache::{longest_first, NemoChonkPrefixSource};
-use bare_model::nemochonk_cuda::PREFILL_ROWS;
 use bare_model::sampling::{Rng, SamplingParams, TokenHistory};
 use bare_model::structured::{Constraints, StructuredEvent, StructuredSampler, TokenVocabulary};
 use bare_model::{
@@ -34,8 +34,9 @@ use bare_server::{
 
 use super::{
     accept_rate_pct, constraints_for, decode_output_token, effort_from_params,
-    render_request_tokens, request_validator, sampling_from_params, structured_allow_thinking,
-    OutputFlow, OutputPiece, OutputStream, TEXT_ONLY_REJECT,
+    render_request_tokens_with_prefix, request_validator, sampling_from_params,
+    should_persist_sys_snap, structured_allow_thinking, sys_snap_len, OutputFlow, OutputPiece,
+    OutputStream, TEXT_ONLY_REJECT,
 };
 
 const IDLE_POLL: Duration = Duration::from_millis(2);
@@ -75,6 +76,10 @@ pub trait NemoChonkLaneRuntime: NemoChonkDrafterState + Send {
     fn max_seq_len(&self) -> usize;
     fn vocab_size(&self) -> usize;
     fn eos_token_id(&self) -> u32;
+    /// Whether prefill runs the BARE FAST kernels, which take larger chunks.
+    fn fast_prefill(&self) -> bool {
+        false
+    }
     fn vmm_stats(&self) -> VmmSlabStats;
     /// Cache growth that the memory budget denied so far.
     fn vmm_denied_total(&self) -> u64;
@@ -129,6 +134,24 @@ pub trait NemoChonkCodec: Send + Sync {
         params: &GenerateParams,
         wire: Option<&WireChat>,
     ) -> Result<Vec<u32>, String>;
+    /// Leading system+tools tokens of this request. `0` when there is no such prefix.
+    fn leading_system_prefix_len(
+        &self,
+        _params: &GenerateParams,
+        _wire: Option<&WireChat>,
+    ) -> Result<usize, String> {
+        Ok(0)
+    }
+    fn encode_request_with_system_prefix(
+        &self,
+        params: &GenerateParams,
+        wire: Option<&WireChat>,
+    ) -> Result<(Vec<u32>, usize), String> {
+        Ok((
+            self.encode_request(params, wire)?,
+            self.leading_system_prefix_len(params, wire)?,
+        ))
+    }
     fn decoder(&self) -> Box<dyn NemoChonkDecoder>;
     /// What structured output needs. A request for it fails if there is none.
     fn vocabulary(&self) -> Result<Arc<TokenVocabulary>, String>;
@@ -165,7 +188,23 @@ impl NemoChonkCodec for TekkenNemoChonkCodec {
         params: &GenerateParams,
         wire: Option<&WireChat>,
     ) -> Result<Vec<u32>, String> {
-        render_request_tokens(&self.tokenizer, params, wire)
+        Ok(self.encode_request_with_system_prefix(params, wire)?.0)
+    }
+
+    fn leading_system_prefix_len(
+        &self,
+        params: &GenerateParams,
+        wire: Option<&WireChat>,
+    ) -> Result<usize, String> {
+        Ok(self.encode_request_with_system_prefix(params, wire)?.1)
+    }
+
+    fn encode_request_with_system_prefix(
+        &self,
+        params: &GenerateParams,
+        wire: Option<&WireChat>,
+    ) -> Result<(Vec<u32>, usize), String> {
+        render_request_tokens_with_prefix(&self.tokenizer, params, wire)
     }
 
     fn decoder(&self) -> Box<dyn NemoChonkDecoder> {
@@ -195,9 +234,10 @@ impl NemoChonkDecoder for TekkenCodecDecoder {
     }
 }
 
-/// Chunks of `policy.prefill_chunk_tokens`, or [`PREFILL_ROWS`] while one lane prefills alone.
-fn new_scheduler(policy: BatchPolicy) -> Result<NemoChonkBatchScheduler, String> {
-    NemoChonkBatchScheduler::new(policy).and_then(|s| s.with_solo_prefill_chunk(PREFILL_ROWS))
+/// Chunks of `policy.prefill_chunk_tokens`, or [`solo_prefill_chunk_for_fast`] while one lane
+/// prefills alone.
+fn new_scheduler(policy: BatchPolicy, fast: bool) -> Result<NemoChonkBatchScheduler, String> {
+    NemoChonkBatchScheduler::new(policy).and_then(|s| s.with_fast_solo_prefill_chunk(fast))
 }
 
 /// Continuous-batching backend driven by [`NemoChonkBatchScheduler`].
@@ -226,7 +266,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
                 runtime.num_lanes()
             ));
         }
-        new_scheduler(policy)?;
+        new_scheduler(policy, runtime.fast_prefill())?;
         Ok(Self {
             runtime,
             codec,
@@ -249,7 +289,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
                 runtime.num_lanes()
             ));
         }
-        new_scheduler(policy)?;
+        new_scheduler(policy, runtime.fast_prefill())?;
         Ok(Self {
             runtime,
             codec,
@@ -273,7 +313,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         jobs: Vec<J>,
         next: &mut dyn FnMut(&Self, Duration) -> Option<J>,
     ) {
-        let mut scheduler = match new_scheduler(self.policy) {
+        let mut scheduler = match new_scheduler(self.policy, self.runtime.fast_prefill()) {
             Ok(scheduler) => scheduler,
             Err(err) => {
                 for job in jobs {
@@ -438,7 +478,8 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         if !params.image_urls.is_empty() {
             return Err(TEXT_ONLY_REJECT.into());
         }
-        let prompt = self.codec.encode_request(&params, job.wire())?;
+        let (prompt, leading_system_prefix_tokens) =
+            self.codec.encode_request_with_system_prefix(&params, job.wire())?;
         if prompt.is_empty() {
             return Err("empty NemoChonk prompt".into());
         }
@@ -466,6 +507,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         Ok(PreparedChoice {
             max_tokens,
             prompt,
+            sys_snap_len: sys_snap_len(leading_system_prefix_tokens),
             sampling,
             sampler,
             output: OutputStream::new(&params),
@@ -567,6 +609,8 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
             choice,
             max_tokens: prepared.max_tokens,
             prompt: prepared.prompt,
+            sys_snap_len: prepared.sys_snap_len,
+            sys_snap_saved: false,
             sampling: prepared.sampling,
             sampler: prepared.sampler,
             history,
@@ -710,6 +754,60 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
             .count()
     }
 
+    fn persist_sys_snap<J: BatchJob>(
+        &mut self,
+        work: &mut LaneWork<J>,
+        lane: usize,
+    ) -> Result<(), String> {
+        if work.sys_snap_saved
+            || work.prefill_done != work.sys_snap_len
+            || !should_persist_sys_snap(work.sys_snap_len, work.prompt.len(), work.cached_tokens)
+        {
+            return Ok(());
+        }
+        if let Err(e) = self.runtime.persist_lane(lane, false) {
+            eprintln!("NemoChonk lane {lane}: cannot save the system prefix: {e}");
+        }
+        work.sys_snap_saved = true;
+        Ok(())
+    }
+
+    fn prefill_lane_span<J: BatchJob>(
+        &mut self,
+        work: &mut LaneWork<J>,
+        lane: usize,
+        end: usize,
+    ) -> Result<(), String> {
+        let snap = work.sys_snap_len;
+        if should_persist_sys_snap(snap, work.prompt.len(), work.cached_tokens)
+            && work.prefill_done < snap
+            && snap < end
+        {
+            let last = false;
+            self.runtime
+                .prefill_lane_chunk(lane, &work.prompt[work.prefill_done..snap], last)?;
+            let _ = work
+                .job
+                .event(work.choice, StreamEvent::PrefillTokens(snap - work.prefill_done));
+            work.prefill_done = snap;
+            self.persist_sys_snap(work, lane)?;
+        }
+        if work.prefill_done < end {
+            let last = end == work.prompt.len();
+            self.runtime
+                .prefill_lane_chunk(lane, &work.prompt[work.prefill_done..end], last)?;
+            let _ = work.job.event(
+                work.choice,
+                StreamEvent::PrefillTokens(end - work.prefill_done),
+            );
+            work.prefill_done = end;
+        }
+        if work.prefill_done == snap {
+            self.persist_sys_snap(work, lane)?;
+        }
+        Ok(())
+    }
+
     fn manual_prefill<J: BatchJob>(
         &mut self,
         work: &mut LaneWork<J>,
@@ -720,20 +818,15 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
             work.prefill_done = 0;
             work.cached_tokens = 0;
             work.ssd_restored = false;
+            work.sys_snap_saved = false;
         }
+        let chunk = solo_prefill_chunk_for_fast(self.runtime.fast_prefill());
         while work.prefill_done < work.prompt.len() {
             if work.job.is_cancelled() {
                 return Err("cancelled".into());
             }
-            let end = (work.prefill_done + PREFILL_ROWS).min(work.prompt.len());
-            let last = end == work.prompt.len();
-            self.runtime
-                .prefill_lane_chunk(lane, &work.prompt[work.prefill_done..end], last)?;
-            let _ = work.job.event(
-                work.choice,
-                StreamEvent::PrefillTokens(end - work.prefill_done),
-            );
-            work.prefill_done = end;
+            let end = (work.prefill_done + chunk).min(work.prompt.len());
+            self.prefill_lane_span(work, lane, end)?;
         }
         Ok(())
     }
@@ -757,18 +850,10 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         if work.prefill_done < work.prompt.len() {
             let take = (work.prompt.len() - work.prefill_done).min(len.max(1));
             let end = work.prefill_done + take;
-            let last = end == work.prompt.len();
-            if let Err(err) =
-                self.runtime
-                    .prefill_lane_chunk(lane.0, &work.prompt[work.prefill_done..end], last)
-            {
+            if let Err(err) = self.prefill_lane_span(&mut work, lane.0, end) {
                 self.fail_owned(scheduler, queued, lane, work, err);
                 return;
             }
-            let _ = work
-                .job
-                .event(work.choice, StreamEvent::PrefillTokens(take));
-            work.prefill_done = end;
         }
         if let Err(err) = scheduler.complete_prefill_chunk(lane, len) {
             self.fail_owned(scheduler, queued, lane, work, err);
@@ -1292,6 +1377,7 @@ struct LaneReuse {
 struct PreparedChoice {
     max_tokens: usize,
     prompt: Vec<u32>,
+    sys_snap_len: usize,
     sampling: SamplingParams,
     sampler: Option<LaneSampler>,
     output: OutputStream,
@@ -1353,6 +1439,8 @@ struct LaneWork<J> {
     choice: usize,
     max_tokens: usize,
     prompt: Vec<u32>,
+    sys_snap_len: usize,
+    sys_snap_saved: bool,
     sampling: SamplingParams,
     /// For structured output. Lives as long as the answer, so that its random numbers go on.
     sampler: Option<LaneSampler>,
@@ -1519,6 +1607,7 @@ mod tests {
         max_seq_len: usize,
         vocab: usize,
         eos: u32,
+        fast: bool,
         resident: Vec<Vec<u32>>,
         logits: Vec<Vec<f32>>,
         log: Vec<Call>,
@@ -1559,6 +1648,7 @@ mod tests {
                 max_seq_len: 128,
                 vocab,
                 eos: 1,
+                fast: false,
                 resident: vec![Vec::new(); lanes],
                 logits: vec![peak_logits(vocab, 10); lanes],
                 log: Vec::new(),
@@ -1674,6 +1764,9 @@ mod tests {
         }
         fn eos_token_id(&self) -> u32 {
             self.eos
+        }
+        fn fast_prefill(&self) -> bool {
+            self.fast
         }
         fn vmm_stats(&self) -> VmmSlabStats {
             self.stats
@@ -2582,12 +2675,16 @@ mod tests {
 
     #[test]
     fn nemochonk_multilane_solo_prefill_uses_full_rows_until_lanes_overlap() {
-        assert_eq!(PREFILL_ROWS, 2048);
-
         let mut solo = backend(2);
         solo.runtime_mut().max_seq_len = 8192;
         drive(&mut solo, vec![TestJob::generate(vec![4; 5000], 2)]);
         assert_eq!(prefill_sizes(solo.runtime(), 4), [2048, 2048, 904]);
+
+        let mut fast = backend(2);
+        fast.runtime_mut().max_seq_len = 8192;
+        fast.runtime_mut().fast = true;
+        drive(&mut fast, vec![TestJob::generate(vec![4; 5000], 2)]);
+        assert_eq!(prefill_sizes(fast.runtime(), 4), [4096, 904]);
 
         let mut shared = backend(2);
         shared.runtime_mut().max_seq_len = 8192;
@@ -3305,5 +3402,110 @@ mod tests {
         assert!(structured_allow_thinking(true, High));
         assert!(structured_allow_thinking(true, Max));
         assert!(!structured_allow_thinking(false, High));
+    }
+
+    struct PrefixCodec {
+        prefix: usize,
+    }
+
+    impl NemoChonkCodec for PrefixCodec {
+        fn encode_request(
+            &self,
+            params: &GenerateParams,
+            wire: Option<&WireChat>,
+        ) -> Result<Vec<u32>, String> {
+            TinyCodec.encode_request(params, wire)
+        }
+        fn leading_system_prefix_len(
+            &self,
+            _params: &GenerateParams,
+            _wire: Option<&WireChat>,
+        ) -> Result<usize, String> {
+            Ok(self.prefix)
+        }
+        fn decoder(&self) -> Box<dyn NemoChonkDecoder> {
+            TinyCodec.decoder()
+        }
+        fn vocabulary(&self) -> Result<Arc<TokenVocabulary>, String> {
+            TinyCodec.vocabulary()
+        }
+    }
+
+    fn prefix_backend(prefix: usize) -> NemoChonkMultiLaneBackend<MockRuntime> {
+        let mut runtime = MockRuntime::new(1);
+        runtime.max_seq_len = 1024;
+        runtime.l1 = Some(Vec::new());
+        NemoChonkMultiLaneBackend::new(
+            runtime,
+            Arc::new(PrefixCodec { prefix }),
+            "nemochonk-test".into(),
+        )
+        .expect("backend")
+    }
+
+    #[test]
+    fn nemochonk_multilane_sys_snap_is_saved_and_reused() {
+        let mut backend = prefix_backend(256);
+        let mut first = vec![7; 300];
+        first[256] = 8;
+        let mut second = vec![7; 310];
+        second[256] = 9;
+        let job1 = TestJob::generate(first.clone(), 2);
+        drive(&mut backend, vec![job1.clone()]);
+        assert_eq!(job1.stats().completion_tokens, 2);
+        let saved: Vec<_> = backend
+            .runtime()
+            .l1
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter(|tokens| tokens.len() == 256)
+            .cloned()
+            .collect();
+        assert_eq!(saved, vec![first[..256].to_vec()]);
+        let persist_mid = backend
+            .runtime()
+            .log
+            .iter()
+            .any(|call| matches!(call, Call::Persist(0, false)));
+        assert!(persist_mid, "{:?}", backend.runtime().log);
+        let boundary = backend.runtime().lane_prompt_boundary_tokens(0);
+        assert_eq!(boundary.map(<[u32]>::len), Some(first.len()));
+
+        backend.runtime_mut().log.clear();
+        let job2 = TestJob::generate(second.clone(), 2);
+        drive(&mut backend, vec![job2.clone()]);
+        assert_eq!(job2.stats().cached_tokens, 256);
+        assert_eq!(job2.stats().prefix_cache_hit, Some(true));
+        let prefills: Vec<_> = backend
+            .runtime()
+            .log
+            .iter()
+            .filter_map(|call| match call {
+                Call::Prefill { tokens } => Some(tokens.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(prefills.concat(), second[256..]);
+        assert_eq!(
+            backend.runtime().lane_prompt_boundary_tokens(0).map(<[u32]>::len),
+            Some(second.len())
+        );
+    }
+
+    #[test]
+    fn nemochonk_multilane_short_sys_prefix_is_not_snapshotted() {
+        let mut backend = prefix_backend(255);
+        let prompt = vec![7; 300];
+        let job = TestJob::generate(prompt, 2);
+        drive(&mut backend, vec![job]);
+        let saved_short = backend
+            .runtime()
+            .l1
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|tokens| tokens.len() == 192);
+        assert!(!saved_short);
     }
 }
