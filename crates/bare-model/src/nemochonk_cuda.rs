@@ -2338,6 +2338,7 @@ impl Layers {
     }
 }
 
+/// Opt-in (`BARE_NEMOCHONK_W2_K32=1`): on GB10 the row-major layout is faster for prefill and decode.
 fn repack_all_w2_k32(
     blocks: &mut [Block],
     cfg: &Config,
@@ -2345,7 +2346,7 @@ fn repack_all_w2_k32(
     stream: &CudaStream,
 ) -> Result<(), String> {
     let m = cfg.moe;
-    if std::env::var("BARE_NEMOCHONK_W2_K32").as_deref() == Ok("0")
+    if std::env::var("BARE_NEMOCHONK_W2_K32").as_deref() != Ok("1")
         || !m.latent.is_multiple_of(4)
         || !m.hidden.is_multiple_of(32)
         || moe_nz_mask_words(m.hidden) > MAX_NZ_MASK_WORDS
@@ -4890,32 +4891,34 @@ pub(crate) mod tests {
             engine
         };
         let mut baseline = load(false, false, false);
+        // Default: row-major W2 with dual-stream MoE overlap. Opt-in: K32xRow4 with sparse W2.
+        let mut default = load(false, false, true);
         let mut opt = load(true, true, true);
         let vocab = baseline.vocab_size() as u32;
         let prompt: Vec<u32> = (0..32).map(|i| (i * 31 + 7) % vocab).collect();
-        assert_eq!(baseline.prefill(&prompt), opt.prefill(&prompt));
-        assert!(
-            baseline.logits() == opt.logits(),
-            "prefill logits must be bit-exact"
-        );
-        for step in 0..8u32 {
-            let tok = (step * 17 + 11) % vocab;
-            assert_eq!(baseline.decode_step(tok).unwrap(), opt.decode_step(tok).unwrap());
-            assert!(
-                baseline.logits() == opt.logits(),
-                "decode step {step} logits must be bit-exact"
-            );
-        }
         let verify_toks = [5, 9, 13, 19, 23];
-        let b_v = baseline.forward_verify_batch(&verify_toks).unwrap();
-        let o_v = opt.forward_verify_batch(&verify_toks).unwrap();
-        assert_eq!(b_v.len(), o_v.len());
-        for (i, (bl, ol)) in b_v.iter().zip(o_v.iter()).enumerate() {
-            assert!(bl == ol, "verify row {i} logits must be bit-exact");
+        let run = |e: &mut NemoChonkCudaEngine| {
+            let mut rows = Vec::new();
+            let mut tokens = vec![e.prefill(&prompt).unwrap()];
+            rows.push(e.logits().to_vec());
+            for step in 0..8u32 {
+                tokens.push(e.decode_step((step * 17 + 11) % vocab).unwrap());
+                rows.push(e.logits().to_vec());
+            }
+            rows.extend(e.forward_verify_batch(&verify_toks).unwrap().iter().map(|r| r.to_vec()));
+            e.commit_verified(0).unwrap();
+            (tokens, rows)
+        };
+        let want = run(&mut baseline);
+        for (label, e) in [("row-major overlap", &mut default), ("k32 sparse overlap", &mut opt)] {
+            let got = run(e);
+            assert_eq!(want.0, got.0, "{label} tokens");
+            assert_eq!(want.1.len(), got.1.len(), "{label} rows");
+            for (i, (w, g)) in want.1.iter().zip(&got.1).enumerate() {
+                assert!(w == g, "{label}: row {i} logits must be bit-exact (0 prefill, 1..=8 decode, then verify)");
+            }
         }
-        baseline.commit_verified(0).unwrap();
-        opt.commit_verified(0).unwrap();
-        // Quick warmed timing comparison (baseline vs sparse K32+overlap, single-pass).
+        // Quick warmed timing comparison (serial baseline vs both overlap paths, single-pass).
         let steps = 40usize;
         let time_decode = |e: &mut NemoChonkCudaEngine, label: &str| -> f64 {
             for i in 0..5u32 {
@@ -4930,8 +4933,10 @@ pub(crate) mod tests {
             ms
         };
         let b_ms = time_decode(&mut baseline, "baseline_rowmajor_serial");
-        let o_ms = time_decode(&mut opt, "k32_sparse_overlap");
-        eprintln!("sparse_w2_overlap delta: {:.2}%", (o_ms - b_ms) / b_ms * 100.0);
+        for (label, e) in [("rowmajor_overlap", &mut default), ("k32_sparse_overlap", &mut opt)] {
+            let ms = time_decode(e, label);
+            eprintln!("sparse_w2_overlap {label} delta: {:.2}%", (ms - b_ms) / b_ms * 100.0);
+        }
     }
 }
 #[path = "nemochonk_lanes_verify.rs"] mod lanes_verify;
