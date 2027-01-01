@@ -344,10 +344,11 @@ device-state components directly through `Qwen4Engine::state_view`.
 
 | Upstream | Routing | Notes |
 | :--- | :--- | :--- |
-| `RadixArk/Qwen4-35B-A3B-NVFP4` | top-8 (`num_experts_per_tok=8`) | Reference checkpoint used above; 256 experts, `moe_intermediate_size=512`. |
+| `RadixArk/Qwen4-35B-A3B-NVFP4` | top-8 (`num_experts_per_tok=8`) | Reference checkpoint used above; 256 experts, `moe_intermediate_size=512`. Standalone recipe: [`thefullctx/qwen4-35b-a3b-bare-dgx-spark`](https://github.com/thefullctx/qwen4-35b-a3b-bare-dgx-spark). |
+| `dealignai/Qwen4-35B-A3B-UNCENSORED-NVFP4` | top-8 (`num_experts_per_tok=8`) | ModelOpt `0.48.0` Hessian-calibrated GPTQ-NVFP4 + FP8 PLE + BF16 dense; bundles lowercase `dflash2/` (pass `--drafter <model_dir>/dflash2` or symlink `Dflash2 -> dflash2`). Pinned GB10 reference manifest: [`benchmarks/reference/qwen4-35b-a3b-uncensored-nvfp4.json`](../benchmarks/reference/qwen4-35b-a3b-uncensored-nvfp4.json). Standalone recipe: [`thefullctx/qwen4-35b-a3b-uncensored-nvfp4-bare-dgx-spark`](https://github.com/thefullctx/qwen4-35b-a3b-uncensored-nvfp4-bare-dgx-spark). |
 | `piconv/Qwen4-35B-A3B-NVFP4-DGX-Spark` | top-4 (`num_experts_per_tok=4`) | Same tensor names/layout; `bare inspect` reports top-4 and the loader uses `num_experts_per_tok` from `config.json` for routing metadata. |
 
-Both use untied `embed_tokens` / `lm_head`, `vocab_size=248320`, `hidden_size=2048`,
+All three use untied `embed_tokens` / `lm_head`, `vocab_size=248320`, `hidden_size=2048`,
 `max_position_embeddings=1048576` and NVFP4 group-16 experts. A fingerprint mismatch
 between the model used to create a `.bssd` entry and the model being served causes
 the entry to be ignored (or removed by `bare cache prune`), never silently restored.
