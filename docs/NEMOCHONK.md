@@ -144,7 +144,7 @@ parses each run's `--json-out` JSON with `python3`, and prints a summary
 table (`Prompt | Mode | TTFT (ms) | Prefill (tok/s) | Decode (tok/s) |
 Acc/Rd | Hash`). Prompts are deterministic synthetic text passed via
 `--prompt` (the word `hello ` repeated the requested number of times);
-`bare bench` has no `--prompt-file`, `--raw`, or `--max-tokens`, and the
+the script uses no `--prompt-file`, and the
 actual `prompt_tokens` is taken from the bench JSON output. Execute mode
 serialises behind `/tmp/bare-gpu.lock` and refuses to run while a live
 `bare serve` holds the GPU unless `--allow-live-serve` is given.
@@ -631,7 +631,120 @@ Measured on `d381` (GB10) on 2027-01-01 with `--drafter mtp --fp8-trunk --fp8-gd
 - In both builds the MTP drafter can stay with the other lane after unrelated
   long requests. `chat_temp1` run after the other suites on the same server
   decoded at 33.0 tok/s before Wave 6 and 33.4 tok/s with it, with only the
-  co-drafter drafting (`Mean K` 7.00). Wave 6 does not fix this.
+  co-drafter drafting (`Mean K` 7.00). Wave 6 does not fix this; Wave 7 does.
+
+### Wave 7: MTP Drafter Hand-Over, NLL Gate & Reference Pins
+
+#### MTP drafter across lanes
+
+Before Wave 7, an idle conversation kept the MTP drafter from every prompt under
+a quarter of its length, for as long as it idled. Now:
+
+- It keeps the drafter only from prompts under `SHORT_INTERLEAVED_PROMPT_MAX =
+  2048` tokens, and for `MAX_CONSECUTIVE_SHIELDS = 1` request in a row.
+- A lane that started without the drafter gets it in the middle of its answer,
+  once all other lanes are idle and if it holds at most 32,768 tokens. The drafter
+  reads the earlier tokens without their hidden states.
+
+All numbers in this section are from `d381` (GB10), 2027-01-01, `--drafter mtp
+--mode fast --fp8-trunk --fp8-gdp --codrafter --batch-lanes 2 --vmm-kv
+--max-seq-len 262144`. Before is `7e7314b`.
+
+`--suite chat_temp1`, Turns 2–4 (13.9K-token prompts), on a server where one
+request of 110,629 prompt tokens ran first and its lane stays idle. Three runs,
+seeds 42, 43, 44:
+
+| Build | Run | Latency | TTFT | Decode | Acceptance | `mean_k` |
+|---|---|---:|---:|---:|---:|---:|
+| Before | 1 | 5.86 s | 111 ms | 33.6 tok/s | 25.4% | 7.00 |
+| Before | 2 | 5.05 s | 110 ms | 34.1 tok/s | 26.2% | 7.00 |
+| Before | 3 | 6.12 s | 112 ms | 32.8 tok/s | 30.6% | 6.67 |
+| **Before** | **mean** | **5.68 s** | **111 ms** | **33.5 tok/s** | **27.4%** | **6.89** |
+| Wave 7 | 1 | 3.63 s | 111 ms | 54.3 tok/s | 50.8% | 3.24 |
+| Wave 7 | 2 | 4.09 s | 111 ms | 54.0 tok/s | 50.5% | 3.25 |
+| Wave 7 | 3 | 3.37 s | 111 ms | 51.1 tok/s | 45.7% | 3.31 |
+| **Wave 7** | **mean** | **3.69 s** | **111 ms** | **53.1 tok/s** | **49.0%** | **3.27** |
+
+A `mean_k` near 7 means that only the co-drafter drafts. Replies are sampled, so
+their length differs (178 tokens per turn before, 169 after).
+
+With a shorter idle owner of 55,331 prompt tokens both builds draft with MTP
+(means of three runs: 51.5 tok/s before, 50.9 tok/s with Wave 7). It holds just
+less than four times the chat's prompt, so the old rule did not apply.
+
+Greedy request B (256 tokens) that starts beside a 488-token request A, each on a
+fresh server so that nothing is cached. B alone is from the Wave 7 build:
+
+| B prompt | Case | B decode | Acceptance | `mean_k` | Longest pause between chunks |
+|---:|---|---:|---:|---:|---:|
+| 5,945 | alone | 47.1 tok/s | 42.6% | 3.05 | 59 ms |
+| 5,945 | beside A (160 tokens), before | 30.6 tok/s | 10.7% | 7.00 | 82 ms |
+| 5,945 | beside A (160 tokens), Wave 7 | 35.8 tok/s | 33.1% | 3.12 | 79 ms |
+| 5,945 | beside A (24 tokens), Wave 7 | 40.2 tok/s | 31.5% | 3.15 | 59 ms |
+| 28,361 | alone | 41.1 tok/s | 34.9% | 2.98 | 53 ms |
+| 28,361 | beside A, before | 32.1 tok/s | 4.8% | 7.00 | 63 ms |
+| 28,361 | beside A, Wave 7 | 33.3 tok/s | 22.3% | 3.03 | 70 ms |
+
+- B's text equals that of B alone in every row.
+- Only in the 5,945-token rows with 160 tokens does A outlast B's prefill, so that
+  B hands over in the middle of its answer, 2.5 s after its first token. In the
+  others A ends during B's prefill and B catches up at its first decode step.
+- Rows without hidden states draft clearly worse: acceptance falls from 42.6% to
+  about 32% at 5.9K tokens and from 34.9% to 22.3% at 28.4K, where the gain over
+  the co-drafter alone is only 4%. The next turn of a chat reads its new tokens
+  with hidden states again.
+
+#### EXACT against FAST: NLL and top-1 agreement
+
+`scripts/eval_nemochonk_nll.py` runs `bare bench --eval-nll` on eight fixed
+prompts, once per mode. Each prefill is teacher-forced: it scores the next token
+at every position. The gate is on the token-weighted aggregate: `|ΔNLL| ≤ 0.03`
+and top-1 agreement of at least 0.94.
+
+```sh
+python3 scripts/eval_nemochonk_nll.py --bare target/release/bare \
+  --model /home/spark/NemoChonk-Nano-95B-A7B-Preview --max-seq-len 65536 \
+  --extra-flag=--vmm-kv --max-abs-delta-nll 0.03 --min-top1-agree 0.94 \
+  --out-md /tmp/nll-8domain.md --out-json /tmp/nll-8domain.json
+```
+
+Write `--extra-flag=--vmm-kv` with the `=`; `--extra-flag --vmm-kv` is an error.
+
+| Domain | Tokens | EXACT NLL | FAST NLL | ΔNLL | Mean abs. token diff. | PPL ratio | EXACT top-1 acc. | FAST top-1 acc. | Top-1 agreement |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `rust_code` | 941 | 0.4636 | 0.4662 | +0.0026 | 0.0596 | 1.0026 | 87.57% | 87.89% | 97.56% |
+| `python_algo` | 862 | 0.5883 | 0.6035 | +0.0152 | 0.0793 | 1.0153 | 84.45% | 83.87% | 95.94% |
+| `math_proof` | 513 | 1.1345 | 1.1631 | +0.0286 | 0.1326 | 1.0290 | 69.01% | 67.06% | 94.35% |
+| `tool_transcript` | 929 | 1.4808 | 1.5051 | +0.0243 | 0.1718 | 1.0246 | 66.74% | 66.20% | 92.46% |
+| `tech_prose` | 642 | 1.4172 | 1.4677 | +0.0505 | 0.2031 | 1.0518 | 63.40% | 61.99% | 87.85% |
+| `copy_code` | 565 | 0.4174 | 0.4067 | −0.0107 | 0.0563 | 0.9894 | 88.50% | 88.14% | 97.88% |
+| `cuda_long_8k` | 9,251 | 0.6006 | 0.6092 | +0.0086 | 0.0701 | 1.0087 | 86.06% | 85.84% | 96.74% |
+| `cuda_long_24k` | 28,318 | 0.5013 | 0.5091 | +0.0079 | 0.0675 | 1.0079 | 87.58% | 87.51% | 97.01% |
+| **Aggregate** | **42,021** | **0.5663** | **0.5754** | **+0.0091** | **0.0731** | **1.0091** | **86.14%** | **85.98%** | **96.68%** |
+
+The gate passes. The two CUDA sources hold 89% of the tokens and so dominate the
+aggregate. Prose is the weakest domain: `tech_prose` alone would miss both limits,
+and `tool_transcript` the one on agreement. Use `--mode exact` where that matters.
+
+#### Reference pins
+
+`scripts/bare_reference.py` takes `--manifest` for the two served checkpoints.
+Both were recorded in EXACT and FAST at `33e352e162e5` and checked again: 14/14
+Qwen4 cases (`plain == dflash2`) and 10/10 NemoChonk cases (`plain == mtp`) match
+in each mode. To check a build:
+
+```sh
+# e9b5
+python3 scripts/bare_reference.py --manifest benchmarks/reference/qwen4-35b-a3b-uncensored-nvfp4.json \
+  --model /home/decapostos/models/Qwen4-35B-A3B-UNCENSORED-NVFP4 --mode exact check --bare target/release/bare
+# d381
+python3 scripts/bare_reference.py --manifest benchmarks/reference/nemochonk-nano-95b.json \
+  --model /home/spark/NemoChonk-Nano-95B-A7B-Preview --mode exact check --bare target/release/bare
+```
+
+Repeat with `--mode fast`. To pin a mode, replace `check` with `record
+--recorded-on <commit>`; EXACT pins change only with `--force --reason`. Both
+scripts take `/tmp/bare-gpu.lock` themselves, so do not wrap them in `flock`.
 
 ## Invariants
 
