@@ -15,12 +15,16 @@ Modes
 -----
 ``http`` (default)
     POSTs ``/v1/chat/completions`` (non-streaming) to an already-running
-    server. The requested scale is sent per request as ``draft_temp_scale``
-    in the JSON body. Note: ``BARE_DRAFT_TEMP_SCALE`` is not yet read by
-    the server in this checkout, so until the server honours the
-    per-request field (or the env var at startup), http mode records the
-    requested scale but the server may ignore it. ``bench`` mode is the
-    authoritative path for varying the env var.
+    server. ``bare-server`` rejects unknown top-level JSON fields, so
+    ``draft_temp_scale`` is only sent when ``--send-draft-temp-field`` is
+    explicitly passed, and ``seed`` only when ``--seed`` is given. Before
+    and after each call, ``GET <url>/metrics`` is scraped best-effort
+    (404 / connection errors ignored) and ``bare_last_decode_tok_s``,
+    ``bare_last_ttft_ms``, and the delta of
+    ``bare_draft_accepted_tokens_total`` /
+    ``bare_draft_proposed_tokens_total`` fill any metric missing from
+    ``usage``. ``--url-map`` routes each scale to its own server URL.
+    ``bench`` mode is the authoritative path for varying the env var.
 
 ``bench``
     Runs ``bare run`` once per scale under ``flock /tmp/bare-gpu.lock``
@@ -60,7 +64,6 @@ from types import SimpleNamespace
 GPU_LOCK = "/tmp/bare-gpu.lock"
 DEFAULT_URL = "http://127.0.0.1:8080"
 DEFAULT_SCALES = "1.0,0.85,0.80"
-SEED = 42
 PROMPT = (
     "Write a detailed technical analysis of speculative decoding in "
     "mixture-of-experts language models, covering draft acceptance, "
@@ -114,6 +117,33 @@ def parse_scales(raw: str) -> list[float]:
     if len(set(scales)) != len(scales):
         raise ValueError(f"duplicate scales: {raw!r}")
     return scales
+
+
+def parse_url_map(raw: str | None) -> dict[float, str]:
+    """Parse ``--url-map`` ``scale=url,...`` into ``{scale: url}``."""
+    if not raw:
+        return {}
+    mapping: dict[float, str] = {}
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            raise ValueError(f"invalid --url-map entry (expected scale=url): {part!r}")
+        key, url = part.split("=", 1)
+        key, url = key.strip(), url.strip()
+        if not url:
+            raise ValueError(f"invalid --url-map entry (empty url): {part!r}")
+        try:
+            scale = float(key)
+        except ValueError:
+            raise ValueError(f"invalid --url-map scale: {key!r}") from None
+        if not (scale > 0) or scale != scale or scale in (float("inf"), float("-inf")):
+            raise ValueError(f"--url-map scale must be a finite positive number: {key!r}")
+        if scale in mapping:
+            raise ValueError(f"duplicate --url-map scale: {key!r}")
+        mapping[scale] = url
+    return mapping
 
 
 def build_order(scales: list[float], reps: int) -> list[float]:
@@ -278,7 +308,8 @@ def render_markdown(report: dict) -> str:
 # Request / command construction
 # ---------------------------------------------------------------------------
 
-def http_payload(family: str, scale: float, max_tokens: int) -> dict:
+def http_payload(family: str, scale: float, max_tokens: int,
+                 seed: int | None = None, send_draft_temp_field: bool = False) -> dict:
     sampling = FAMILIES[family]
     payload: dict = {
         "model": "bare",
@@ -286,10 +317,12 @@ def http_payload(family: str, scale: float, max_tokens: int) -> dict:
         "max_tokens": max_tokens,
         "temperature": sampling["temperature"],
         "top_p": sampling["top_p"],
-        "seed": SEED,
         "stream": False,
-        "draft_temp_scale": scale,
     }
+    if seed is not None:
+        payload["seed"] = seed
+    if send_draft_temp_field:
+        payload["draft_temp_scale"] = scale
     if "top_k" in sampling:
         payload["top_k"] = sampling["top_k"]
     if "min_p" in sampling:
@@ -297,7 +330,9 @@ def http_payload(family: str, scale: float, max_tokens: int) -> dict:
     return payload
 
 
-def bench_cmd(bare_bin: str, model_dir: str, family: str, max_tokens: int) -> list[str]:
+def bench_cmd(bare_bin: str, model_dir: str, family: str, max_tokens: int,
+             seed: int | None = None, no_default_drafter: bool = False,
+             extra_args: list[str] | None = None) -> list[str]:
     sampling = FAMILIES[family]
     cmd = [
         bare_bin, "run", model_dir,
@@ -305,20 +340,88 @@ def bench_cmd(bare_bin: str, model_dir: str, family: str, max_tokens: int) -> li
         "--max-tokens", str(max_tokens),
         "--temperature", str(sampling["temperature"]),
         "--top-p", str(sampling["top_p"]),
-        "--seed", str(SEED),
     ]
+    if seed is not None:
+        cmd.extend(["--seed", str(seed)])
     if "top_k" in sampling:
         cmd.extend(["--top-k", str(sampling["top_k"])])
     if "min_p" in sampling:
         cmd.extend(["--min-p", str(sampling["min_p"])])
+    if not no_default_drafter:
+        if family == "qwen4":
+            cmd.append("--spec")
+        elif family == "nemochonk":
+            cmd.extend(["--drafter", "mtp"])
+    if extra_args:
+        cmd.extend(extra_args)
     return cmd
 
 
 # ---------------------------------------------------------------------------
-# Runners
+# Prometheus /metrics scraping (best-effort)
 # ---------------------------------------------------------------------------
 
+_PROM_LINE_RE = re.compile(
+    r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+"
+    r"([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*(?:#.*)?$"
+)
+
+
+def parse_prometheus_metrics(text: str) -> dict[str, float]:
+    """Parse Prometheus text exposition into ``{metric_name: value}``.
+
+    Labelled samples collapse to their bare metric name (last wins);
+    ``# HELP`` / ``# TYPE`` lines are ignored.
+    """
+    result: dict[str, float] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = _PROM_LINE_RE.match(line)
+        if match:
+            try:
+                result[match.group(1)] = float(match.group(2))
+            except ValueError:
+                continue
+    return result
+
+
+def fetch_metrics(base_url: str, timeout: int = 10) -> dict[str, float] | None:
+    """Best-effort ``GET <base_url>/metrics``; ``None`` on any error."""
+    try:
+        request = urllib.request.Request(
+            base_url.rstrip("/") + "/metrics", method="GET"
+        )
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read()
+    except Exception:
+        return None
+    try:
+        return parse_prometheus_metrics(raw.decode("utf-8", "replace"))
+    except Exception:
+        return None
+
+
+def _accept_pct_from_delta(pre: dict | None, post: dict | None):
+    if not pre or not post:
+        return None
+    if "bare_draft_accepted_tokens_total" not in pre \
+            or "bare_draft_proposed_tokens_total" not in pre \
+            or "bare_draft_accepted_tokens_total" not in post \
+            or "bare_draft_proposed_tokens_total" not in post:
+        return None
+    delta_proposed = post["bare_draft_proposed_tokens_total"] \
+        - pre["bare_draft_proposed_tokens_total"]
+    if delta_proposed <= 0:
+        return None
+    delta_accepted = post["bare_draft_accepted_tokens_total"] \
+        - pre["bare_draft_accepted_tokens_total"]
+    return 100.0 * delta_accepted / delta_proposed
+
+
 def run_http_once(url: str, payload: dict, timeout: int = 600) -> dict:
+    pre_metrics = fetch_metrics(url)
     body = json.dumps(payload).encode()
     request = urllib.request.Request(
         url.rstrip("/") + "/v1/chat/completions",
@@ -339,6 +442,7 @@ def run_http_once(url: str, payload: dict, timeout: int = 600) -> dict:
     except urllib.error.URLError as exc:
         raise RuntimeError(f"HTTP request to {url} failed: {exc.reason}") from exc
     elapsed = time.monotonic() - started
+    post_metrics = fetch_metrics(url)
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -346,7 +450,19 @@ def run_http_once(url: str, payload: dict, timeout: int = 600) -> dict:
     if not isinstance(data, dict) or not isinstance(data.get("usage"), dict):
         raise RuntimeError(f"missing usage in response from {url}")
     metrics = _metrics_from_mapping(data["usage"])
-    return {**metrics, "elapsed_s": round(elapsed, 3)}
+    if post_metrics:
+        if metrics["tok_s"] is None and "bare_last_decode_tok_s" in post_metrics:
+            metrics["tok_s"] = post_metrics["bare_last_decode_tok_s"]
+        if metrics["ttft_ms"] is None and "bare_last_ttft_ms" in post_metrics:
+            metrics["ttft_ms"] = post_metrics["bare_last_ttft_ms"]
+        if metrics["accept_pct"] is None:
+            delta_accept = _accept_pct_from_delta(pre_metrics, post_metrics)
+            if delta_accept is not None:
+                metrics["accept_pct"] = delta_accept
+    if metrics["tok_s"] is None and metrics["completion_tokens"] is not None \
+            and elapsed > 0:
+        metrics["tok_s"] = metrics["completion_tokens"] / elapsed
+    return {**metrics, "elapsed_s": round(elapsed, 6)}
 
 
 def _default_bench_runner(cmd: list[str], env: dict, timeout: int):
@@ -379,21 +495,31 @@ def run_bench_once(cmd: list[str], scale: float, runner=None, timeout: int = 180
         raise RuntimeError(
             f"no throughput found in bench output for scale {format_scale(scale)}"
         )
-    return {**metrics, "elapsed_s": round(elapsed, 3)}
+    return {**metrics, "elapsed_s": round(elapsed, 6)}
 
 
 def run_benchmark(args, bench_runner=None) -> dict:
     scales = parse_scales(args.scales)
     order = build_order(scales, args.reps)
+    url_map = parse_url_map(getattr(args, "url_map", None))
     runs: list[dict] = []
     for index, scale in enumerate(order, start=1):
         if args.mode == "http":
+            target_url = url_map.get(scale, args.url or DEFAULT_URL)
             result = run_http_once(
-                args.url, http_payload(args.model_family, scale, args.max_tokens)
+                target_url,
+                http_payload(args.model_family, scale, args.max_tokens,
+                             seed=getattr(args, "seed", None),
+                             send_draft_temp_field=getattr(
+                                 args, "send_draft_temp_field", False)),
             )
         else:
             result = run_bench_once(
-                bench_cmd(args.bare_bin, args.model_dir, args.model_family, args.max_tokens),
+                bench_cmd(args.bare_bin, args.model_dir, args.model_family,
+                          args.max_tokens, seed=getattr(args, "seed", None),
+                          no_default_drafter=getattr(
+                              args, "no_default_drafter", False),
+                          extra_args=getattr(args, "extra_arg", None) or []),
                 scale, runner=bench_runner,
             )
         runs.append({"index": index, "scale": scale, **result})
@@ -408,6 +534,15 @@ def run_benchmark(args, bench_runner=None) -> dict:
         "model_family": args.model_family,
         "mode": args.mode,
         "url": args.url if args.mode == "http" else None,
+        "url_map": {format_scale(k): v for k, v in url_map.items()}
+        if args.mode == "http" else None,
+        "seed": getattr(args, "seed", None),
+        "send_draft_temp_field": getattr(args, "send_draft_temp_field", False)
+        if args.mode == "http" else None,
+        "no_default_drafter": getattr(args, "no_default_drafter", False)
+        if args.mode == "bench" else None,
+        "extra_arg": list(getattr(args, "extra_arg", None) or [])
+        if args.mode == "bench" else None,
         "bare_bin": args.bare_bin if args.mode == "bench" else None,
         "model_dir": args.model_dir if args.mode == "bench" else None,
         "sampling": dict(FAMILIES[args.model_family]),
@@ -423,6 +558,7 @@ def run_benchmark(args, bench_runner=None) -> dict:
 
 
 def print_dry_run(args, scales: list[float], order: list[float]) -> None:
+    url_map = parse_url_map(getattr(args, "url_map", None))
     print(
         f"model_family={args.model_family} mode={args.mode} "
         f"max_tokens={args.max_tokens} reps={args.reps} "
@@ -432,17 +568,25 @@ def print_dry_run(args, scales: list[float], order: list[float]) -> None:
     print(f"sampling={json.dumps(FAMILIES[args.model_family], sort_keys=True)}")
     for index, scale in enumerate(order, start=1):
         if args.mode == "http":
-            url = args.url or DEFAULT_URL
+            url = url_map.get(scale, args.url or DEFAULT_URL)
             print(
                 f"[{index}/{len(order)}] POST {url.rstrip('/')}/v1/chat/completions "
                 f"BARE_DRAFT_TEMP_SCALE={format_scale(scale)} "
-                f"(draft_temp_scale in payload)"
+                f"(draft_temp_scale in payload: "
+                f"{'yes' if getattr(args, 'send_draft_temp_field', False) else 'no'})"
             )
-            print(json.dumps(http_payload(args.model_family, scale, args.max_tokens)))
+            print(json.dumps(http_payload(
+                args.model_family, scale, args.max_tokens,
+                seed=getattr(args, "seed", None),
+                send_draft_temp_field=getattr(
+                    args, "send_draft_temp_field", False))))
         else:
             cmd = bench_cmd(
                 args.bare_bin or "<bare-bin>", args.model_dir or "<model-dir>",
                 args.model_family, args.max_tokens,
+                seed=getattr(args, "seed", None),
+                no_default_drafter=getattr(args, "no_default_drafter", False),
+                extra_args=getattr(args, "extra_arg", None) or [],
             )
             print(
                 f"[{index}/{len(order)}] BARE_DRAFT_TEMP_SCALE={format_scale(scale)} "
@@ -454,50 +598,105 @@ def print_dry_run(args, scales: list[float], order: list[float]) -> None:
 # Self-test (loopback HTTP server + mocked subprocess runner only)
 # ---------------------------------------------------------------------------
 
+_ALLOWED_HTTP_FIELDS = {
+    "model", "messages", "max_tokens", "temperature", "top_p", "top_k",
+    "min_p", "seed", "stream",
+}
+
+
 class _MockHandler(BaseHTTPRequestHandler):
-    def do_POST(self):  # noqa: N802 - http.server API
-        length = int(self.headers.get("Content-Length") or 0)
-        payload = json.loads(self.rfile.read(length) or b"{}")
-        type(self).seen.append(payload)
-        if type(self).mode == "500":
-            self.send_response(500)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(b'{"error": "boom"}')
-            return
-        if type(self).mode == "no_usage":
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(b'{"choices": [{"message": {"content": "x"}}]}')
-            return
-        scale = payload.get("draft_temp_scale", 1.0)
-        tok_s = {1.0: 100.0, 0.85: 110.0, 0.8: 105.0}.get(float(scale), 100.0)
-        body = {
-            "choices": [{"message": {"content": "mock"}, "finish_reason": "length"}],
-            "usage": {
-                "prompt_tokens": 10,
-                "completion_tokens": payload.get("max_tokens", 0),
-                "decode_tok_s": tok_s,
-                "ttft_ms": 12.5,
-                "accept_rate_pct": 55.0,
-            },
-        }
+    def _send_json(self, code: int, body: dict) -> None:
         encoded = json.dumps(body).encode()
-        self.send_response(200)
+        self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
         self.wfile.write(encoded)
+
+    def do_GET(self):  # noqa: N802 - http.server API
+        state = self.server.mock_state
+        if self.path.rstrip("/") == "/metrics" and state["mode"] == "metrics":
+            text = (
+                "# HELP bare_last_decode_tok_s Last decode throughput\n"
+                "# TYPE bare_last_decode_tok_s gauge\n"
+                "bare_last_decode_tok_s 77.7\n"
+                "# TYPE bare_last_ttft_ms gauge\n"
+                "bare_last_ttft_ms 33.3\n"
+                "# TYPE bare_draft_accepted_tokens_total counter\n"
+                f"bare_draft_accepted_tokens_total {state['accepted']}\n"
+                "# TYPE bare_draft_proposed_tokens_total counter\n"
+                f"bare_draft_proposed_tokens_total {state['proposed']}\n"
+            )
+            encoded = text.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_POST(self):  # noqa: N802 - http.server API
+        state = self.server.mock_state
+        length = int(self.headers.get("Content-Length") or 0)
+        payload = json.loads(self.rfile.read(length) or b"{}")
+        state["seen"].append(payload)
+        unknown = sorted(set(payload) - _ALLOWED_HTTP_FIELDS)
+        if unknown:
+            self._send_json(400, {"error": f"unknown field(s): {', '.join(unknown)}"})
+            return
+        if state["mode"] == "500":
+            self._send_json(500, {"error": "boom"})
+            return
+        if state["mode"] == "no_usage":
+            self._send_json(200, {"choices": [{"message": {"content": "x"}}]})
+            return
+        if state["mode"] == "metrics":
+            # Each request advances the draft counters by 8 accepted / 10
+            # proposed, so the pre/post /metrics delta is 80%.
+            state["accepted"] += 8
+            state["proposed"] += 10
+            self._send_json(200, {
+                "choices": [{"message": {"content": "mock"},
+                             "finish_reason": "length"}],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": payload.get("max_tokens", 0),
+                },
+            })
+            return
+        if state["mode"] == "bare_usage":
+            self._send_json(200, {
+                "choices": [{"message": {"content": "mock"},
+                             "finish_reason": "length"}],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": payload.get("max_tokens", 0),
+                },
+            })
+            return
+        self._send_json(200, {
+            "choices": [{"message": {"content": "mock"}, "finish_reason": "length"}],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": payload.get("max_tokens", 0),
+                "decode_tok_s": 100.0,
+                "ttft_ms": 12.5,
+                "accept_rate_pct": 55.0,
+            },
+        })
 
     def log_message(self, *args):  # keep self-test output short
         pass
 
 
 def _start_mock_server(mode: str):
-    _MockHandler.mode = mode
-    _MockHandler.seen = []
     server = ThreadingHTTPServer(("127.0.0.1", 0), _MockHandler)
+    server.mock_state = {
+        "mode": mode, "seen": [], "accepted": 100.0, "proposed": 200.0,
+    }
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, f"http://127.0.0.1:{server.server_address[1]}"
@@ -544,6 +743,61 @@ def run_self_test() -> int:
     check(parsed["tok_s"] == 50.0 and parsed["ttft_ms"] == 12.0
           and parsed["accept_pct"] == 33.3, "text parse")
 
+    # Payload / bench_cmd schema: no seed or draft_temp_scale by default.
+    payload = http_payload("qwen4", 0.85, 4)
+    check("draft_temp_scale" not in payload and "seed" not in payload,
+          "http_payload omits draft_temp_scale and seed by default")
+    check(http_payload("qwen4", 0.85, 4, seed=7)["seed"] == 7,
+          "http_payload includes seed only when given")
+    check(http_payload("qwen4", 0.85, 4, send_draft_temp_field=True)
+          ["draft_temp_scale"] == 0.85,
+          "http_payload includes draft_temp_scale only with flag")
+    qwen_cmd = bench_cmd("/bin/bare", "/tmp/m", "qwen4", 4)
+    check("--spec" in qwen_cmd and "--seed" not in qwen_cmd,
+          "qwen4 bench_cmd defaults to --spec, no seed")
+    chonk_cmd = bench_cmd("/bin/bare", "/tmp/m", "nemochonk", 4,
+                          extra_args=["--mode", "fast"])
+    check(chonk_cmd[-4:] == ["--drafter", "mtp", "--mode", "fast"],
+          "nemochonk bench_cmd defaults to --drafter mtp, extra args last")
+    check("--drafter" not in bench_cmd("/bin/bare", "/tmp/m", "nemochonk", 4,
+                                       no_default_drafter=True),
+          "--no-default-drafter suppresses drafter args")
+    check(bench_cmd("/bin/bare", "/tmp/m", "qwen4", 4, seed=3)
+          .index("--seed") >= 0, "bench_cmd includes --seed only when given")
+
+    # --url-map parsing and Prometheus parsing.
+    check(parse_url_map("1.0=http://a,0.85=http://b")
+          == {1.0: "http://a", 0.85: "http://b"}, "parse_url_map")
+    check(parse_url_map(None) == {} and parse_url_map("") == {},
+          "parse_url_map empty")
+    try:
+        parse_url_map("bogus")
+        check(False, "parse_url_map rejects entry without =")
+    except ValueError:
+        check(True, "parse_url_map rejects entry without =")
+    prom = parse_prometheus_metrics(
+        "# HELP x help\n# TYPE x gauge\nbare_last_decode_tok_s 77.7\n"
+        "bare_last_ttft_ms 33.3\n"
+        'bare_draft_accepted_tokens_total{model="bare"} 108\n'
+        "bare_draft_proposed_tokens_total 210\n"
+    )
+    check(prom == {"bare_last_decode_tok_s": 77.7, "bare_last_ttft_ms": 33.3,
+                   "bare_draft_accepted_tokens_total": 108.0,
+                   "bare_draft_proposed_tokens_total": 210.0},
+          "parse_prometheus_metrics")
+    check(_accept_pct_from_delta(
+        {"bare_draft_accepted_tokens_total": 100.0,
+         "bare_draft_proposed_tokens_total": 200.0},
+        {"bare_draft_accepted_tokens_total": 108.0,
+         "bare_draft_proposed_tokens_total": 210.0}) == 80.0,
+        "accept pct from /metrics delta")
+    check(_accept_pct_from_delta(
+        {"bare_draft_accepted_tokens_total": 100.0,
+         "bare_draft_proposed_tokens_total": 200.0},
+        {"bare_draft_accepted_tokens_total": 108.0,
+         "bare_draft_proposed_tokens_total": 200.0}) is None,
+        "accept pct delta requires proposed > 0")
+
     # HTTP success path against a loopback server.
     server, url = _start_mock_server("ok")
     try:
@@ -561,20 +815,63 @@ def run_self_test() -> int:
         check(all(set(s) == {"scale", "reps", "mean_tok_s", "mean_accept_pct",
                              "mean_ttft_ms", "delta_tok_s_pct"}
                   for s in report["summary"]), "summary schema")
-        check(report["summary"][1]["delta_tok_s_pct"] is not None
-              and abs(report["summary"][1]["delta_tok_s_pct"] - 10.0) < 1e-9,
-              "http delta %")
-        check([p.get("draft_temp_scale") for p in _MockHandler.seen]
-              == [1.0, 0.85, 0.8, 0.8, 0.85, 1.0], "server saw ABBA scales")
+        check(report["summary"][1]["delta_tok_s_pct"] == 0.0,
+              "http delta % (mock returns fixed tok_s)")
+        seen = server.mock_state["seen"]
+        check(all("draft_temp_scale" not in p and "seed" not in p for p in seen),
+              "default run sends no draft_temp_scale or seed")
         check(all(p.get("temperature") == 0.4 and p.get("top_p") == 0.85
-                  and p.get("top_k") == 12 for p in _MockHandler.seen),
+                  and p.get("top_k") == 12 for p in seen),
               "qwen4 sampling in payload")
+        # Strict schema: draft_temp_scale must be rejected with HTTP 400.
+        try:
+            run_http_once(url, http_payload("qwen4", 0.85, 4,
+                                            send_draft_temp_field=True))
+            check(False, "draft_temp_scale rejected with HTTP 400")
+        except RuntimeError as exc:
+            check("HTTP 400" in str(exc), "draft_temp_scale rejected with HTTP 400")
         # JSON report round-trip.
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "report.json"
             path.write_text(json.dumps(report, indent=2))
             check(json.loads(path.read_text())["summary"][0]["scale"] == 1.0,
                   "json-out round-trip")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # /metrics scraping + --url-map routing: each scale hits its own server,
+    # and tok_s / ttft_ms / accept_pct come from /metrics, not usage.
+    server_a, url_a = _start_mock_server("metrics")
+    server_b, url_b = _start_mock_server("metrics")
+    try:
+        args = build_parser().parse_args([
+            "--model-family", "qwen4", "--mode", "http", "--url", url_a,
+            "--url-map", f"1.0={url_a},0.85={url_b}",
+            "--scales", "1.0,0.85", "--reps", "1", "--max-tokens", "4",
+        ])
+        report = run_benchmark(args)
+        check(len(server_a.mock_state["seen"]) == 1
+              and len(server_b.mock_state["seen"]) == 1,
+              "--url-map routes each scale to its own server")
+        check(all(r["tok_s"] == 77.7 and r["ttft_ms"] == 33.3
+                  and r["accept_pct"] == 80.0 for r in report["runs"]),
+              "/metrics fills tok_s, ttft_ms, accept_pct delta")
+        check(report["url_map"] == {"1.0": url_a, "0.85": url_b},
+              "report records url_map")
+    finally:
+        server_a.shutdown(); server_a.server_close()
+        server_b.shutdown(); server_b.server_close()
+
+    # Fallback: no /metrics (404) and no tok_s in usage -> completion/elapsed.
+    server, url = _start_mock_server("bare_usage")
+    try:
+        result = run_http_once(url, http_payload("qwen4", 1.0, 4))
+        check(result["tok_s"] is not None and result["tok_s"] > 0
+              and result["elapsed_s"] > 0,
+              "tok_s falls back to completion_tokens / elapsed_s")
+        check(abs(result["tok_s"] * result["elapsed_s"] - 4.0) < 0.05,
+              "fallback tok_s matches completion_tokens / elapsed_s")
     finally:
         server.shutdown()
         server.server_close()
@@ -603,6 +900,9 @@ def run_self_test() -> int:
     check(report["summary"][0]["mean_tok_s"] == 80.0, "bench parse into summary")
     check("--min-p" in calls[0][0] and "--top-k" not in calls[0][0],
           "nemochonk bench sampling flags")
+    check(calls[0][0][-2:] == ["--drafter", "mtp"]
+          and "--seed" not in calls[0][0],
+          "nemochonk bench defaults to --drafter mtp, no seed")
 
     # Negative controls: HTTP 500 and missing usage must exit non-zero.
     script = str(Path(__file__).resolve())
@@ -644,6 +944,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--reps", type=int, default=2,
                         help="reps per scale, interleaved ABBA (default: 2)")
     parser.add_argument("--max-tokens", type=int, default=256)
+    parser.add_argument("--seed", type=int, default=None,
+                        help="seed for http payload / bench --seed (default: unset)")
+    parser.add_argument("--send-draft-temp-field", action="store_true",
+                        help="include draft_temp_scale in http payload "
+                             "(rejected by strict bare-server schema)")
+    parser.add_argument("--url-map", default=None,
+                        help="comma-separated scale=url pairs for http mode "
+                             "(falls back to --url)")
+    parser.add_argument("--no-default-drafter", action="store_true",
+                        help="suppress default bench drafter args "
+                             "(--spec for qwen4, --drafter mtp for nemochonk)")
+    parser.add_argument("--extra-arg", action="append", default=[],
+                        dest="extra_arg",
+                        help="extra argument appended to bare run (repeatable)")
     parser.add_argument("--json-out", help="optional JSON report path")
     parser.add_argument("--dry-run", action="store_true",
                         help="print planned commands/requests and exit 0")
@@ -669,6 +983,10 @@ def main(argv=None) -> int:
         parser.error("--max-tokens must be >= 1")
     try:
         scales = parse_scales(args.scales)
+    except ValueError as exc:
+        parser.error(str(exc))
+    try:
+        parse_url_map(args.url_map)
     except ValueError as exc:
         parser.error(str(exc))
     if args.mode == "bench" and not args.dry_run and (not args.bare_bin or not args.model_dir):
