@@ -2273,6 +2273,8 @@ fn bench_output(args: &[String]) -> Result<String, String> {
     let mut draft_steps: usize = DRAFT_STEPS_AUTO;
     let mut prompt = String::from("The capital of France is");
     let mut prompt_set = false;
+    let mut prompt_file: Option<PathBuf> = None;
+    let mut eval_nll = false;
     let mut chat = false;
     let mut reasoning_raw: Option<String> = None;
     let mut prefill_chunk: Option<usize> = None;
@@ -2408,6 +2410,13 @@ fn bench_output(args: &[String]) -> Result<String, String> {
                 prompt = parse_str_flag(args, &mut i, "--prompt")?;
                 prompt_set = true;
             }
+            "--prompt-file" => {
+                if prompt_file.is_some() {
+                    return Err("--prompt-file may be specified only once".into());
+                }
+                prompt_file = Some(PathBuf::from(parse_str_flag(args, &mut i, "--prompt-file")?));
+            }
+            "--eval-nll" => eval_nll = true,
             "--chat" => chat = true,
             "--reasoning-effort" => {
                 reasoning_raw = Some(parse_str_flag(args, &mut i, "--reasoning-effort")?);
@@ -2436,6 +2445,12 @@ fn bench_output(args: &[String]) -> Result<String, String> {
         no_color,
     };
     if model_dir.is_none() {
+        if eval_nll {
+            return Err("--eval-nll requires a local NemoChonk model path".into());
+        }
+        if prompt_file.is_some() {
+            return Err("--prompt-file requires a local model path".into());
+        }
         if let Some(flag) = local_only {
             return Err(format!(
                 "usage: bare bench <model_dir_or_hf_repo> is required for {flag}. Live-server bare bench benchmarks the running server as configured; pass a model path to run a standalone engine benchmark."
@@ -2523,8 +2538,18 @@ fn bench_output(args: &[String]) -> Result<String, String> {
         .map(parse_reasoning_effort_str)
         .transpose()?
         .unwrap_or(0.9);
+    if prompt_set && prompt_file.is_some() {
+        return Err("--prompt and --prompt-file cannot be combined".into());
+    }
+    if let Some(path) = &prompt_file {
+        prompt = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read --prompt-file {}: {e}", path.display()))?;
+    }
     let model_spec = model_dir.expect("model path is set");
     let (dir, kind) = resolve_decode_model(&model_spec, &drafter_choice, use_spec, mtp)?;
+    if eval_nll && kind != ModelKind::NemoChonk {
+        return Err("--eval-nll requires NemoChonk".into());
+    }
     check_model_flags(kind, draft_steps, adapter.as_deref())?;
     check_qwen4_shortlist(kind, shortlist.len, shortlist.disabled)?;
     if fp8_trunk && kind != ModelKind::NemoChonk {
@@ -2646,7 +2671,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
         } else {
             bare_model::NemoChonkReasoningEffort::None
         };
-        let opts = nemochonk_opts(
+        let mut opts = nemochonk_opts(
             max_seq_len,
             &mem_cfg,
             modes,
@@ -2660,6 +2685,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
             shortlist.len,
             shortlist.disabled,
         );
+        opts.eval_nll = eval_nll;
         let req = nemochonk_cli::RunRequest {
             prompt: &prompt,
             raw: !chat,

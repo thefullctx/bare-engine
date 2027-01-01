@@ -558,6 +558,7 @@ pub struct NemoChonkCliOptions {
     pub iters: usize,
     pub shortlist_len: Option<usize>,
     pub no_shortlist: bool,
+    pub eval_nll: bool,
 }
 
 impl Default for NemoChonkCliOptions {
@@ -583,6 +584,7 @@ impl Default for NemoChonkCliOptions {
             iters: 1,
             shortlist_len: None,
             no_shortlist: false,
+            eval_nll: false,
         }
     }
 }
@@ -1864,6 +1866,43 @@ pub fn bench_nemochonk(
 ) -> Result<String, String> {
     let mut loaded = Loaded::load(dir, opts)?;
     let prompt = render_run_prompt(&loaded.tokenizer, req.prompt, req.raw, opts)?;
+    if opts.eval_nll {
+        let modes = loaded.modes();
+        let t = Instant::now();
+        let nll = loaded.engine.eval_prefill_nll(&prompt)?;
+        let eval_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let json = serde_json::json!({
+            "model": dir.to_string_lossy(),
+            "prompt_tokens": prompt.len(),
+            "cold_load_ms": loaded.load_ms,
+            "eval_ms": eval_ms,
+            "execution": modes.execution_json(),
+            "nll": {
+                "evaluated_tokens": nll.evaluated_tokens,
+                "mean_nll": nll.mean_nll,
+                "perplexity": nll.perplexity,
+                "target_top1_matches": nll.target_top1_matches,
+                "target_top1_acc": nll.target_top1_acc,
+                "top1_ids": nll.top1_ids,
+                "token_nlls": nll.token_nlls,
+            },
+        });
+        let prefix = format!(
+            "Execution: {}\nEval NLL: {:.6} (ppl {:.4}, top1 {:.2}% over {} tokens, {:.1} ms)\n",
+            modes.execution_label(),
+            nll.mean_nll,
+            nll.perplexity,
+            nll.target_top1_acc * 100.0,
+            nll.evaluated_tokens,
+            eval_ms,
+        );
+        let line = format!("BARE_BENCH_JSON {json}\n");
+        if let Some(path) = json_out {
+            std::fs::write(path, serde_json::to_string_pretty(&json).unwrap_or_else(|_| json.to_string()))
+                .map_err(|e| format!("failed to write {path}: {e}"))?;
+        }
+        return Ok(prefix + &line);
+    }
     let sampling = SamplingParams::default();
     for _ in 0..opts.warmup {
         loaded.reset()?;

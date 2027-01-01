@@ -952,6 +952,18 @@ impl NemoChonkEngine {
         &mut self.target
     }
 
+    /// Evaluates teacher-forced prefill NLL and greedy top-1 predictions over `tokens`.
+    pub fn eval_prefill_nll(
+        &mut self,
+        tokens: &[u32],
+    ) -> Result<crate::nemochonk_cuda::PrefillNllStats, String> {
+        self.settle()?;
+        self.prefix.clear();
+        self.boundary = None;
+        self.pages.reset_all();
+        self.target.eval_prefill_nll(tokens)
+    }
+
     /// Whether `tokens` can be appended now, without changing anything.
     pub(crate) fn check(&self, tokens: &[u32]) -> Result<(), String> {
         if self.broken {
