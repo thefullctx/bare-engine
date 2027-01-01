@@ -161,6 +161,7 @@ fn main() {
         "lora",
         "muse_glimmer",
         "nemochonk",
+        "pca_head",
     ] {
         compile_kernel(
             &nvcc,

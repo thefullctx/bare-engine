@@ -12,6 +12,7 @@ pub mod kernels;
 pub mod lora_kernels;
 pub mod muse_glimmer_kernels;
 pub mod nemochonk_kernels;
+pub mod pca_head;
 pub mod qwen4_kernels;
 pub mod qwen_kernels;
 pub mod qwen35_kernels;
