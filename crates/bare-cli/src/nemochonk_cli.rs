@@ -3,9 +3,10 @@
 //! Built against [`NemoChonkEngine`]: built-in MTP (`depth=3`) speculative decoding,
 //! Tekken [`DraftShortlist`], L1 prefix reuse, and zero-reprefill `.bssd` v2 checkpoints.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bare_cuda::vmm::VmmSlabStats;
@@ -18,7 +19,8 @@ use bare_model::nemochonk_cache::NemoChonkPrefixSource;
 use bare_model::exec_mode::{ExecMode, NEMOCHONK_FAST_OPS};
 use bare_model::nemochonk_cuda::{NemoChonkCudaOptions, EXACT_VERIFY_ROWS};
 use bare_model::nemochonk_protocol::{
-    chat_field, chat_list, chat_str, chat_value, NemoChonkControl,
+    chat_field, chat_list, chat_str, chat_value,
+    render_nemochonk_prompt_tokens_reusing_system_prefix, NemoChonkControl,
 };
 use bare_model::prefix_cache::ssd_cache::{
     format::{CkptId, FormatError, GuaranteeTier},
@@ -1087,36 +1089,172 @@ fn schema_value(format: &ResponseFormat) -> Result<Option<Value>, String> {
     }
 }
 
+/// `.bssd` v2 pages are 64 tokens, so a shared snapshot is stored on that grid.
+pub(crate) const SYS_SNAP_ALIGN: usize = 64;
+/// Snapshots shorter than this are not worth an extra persist.
+pub(crate) const SYS_SNAP_MIN: usize = 256;
+const PREFIX_TOKEN_CACHE_CAP: usize = 16;
+
+/// Align a leading system+tools prefix down to a `.bssd` page.
+pub(crate) fn sys_snap_len(leading_system_prefix_tokens: usize) -> usize {
+    (leading_system_prefix_tokens / SYS_SNAP_ALIGN) * SYS_SNAP_ALIGN
+}
+
+/// Whether HTTP serving should persist a shared system+tools snapshot.
+pub(crate) fn should_persist_sys_snap(
+    sys_snap_len: usize,
+    prompt_len: usize,
+    matched_prefix_len: usize,
+) -> bool {
+    sys_snap_len >= SYS_SNAP_MIN && sys_snap_len < prompt_len && matched_prefix_len < sys_snap_len
+}
+
+/// Exact-byte key for the leading system+tools tokenization cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PrefixTokenCacheKey {
+    json: Vec<u8>,
+    effort: NemoChonkReasoningEffort,
+    json_schema: Option<Vec<u8>>,
+    add_generation_prompt: bool,
+}
+
+impl PrefixTokenCacheKey {
+    pub(crate) fn new(
+        json: Vec<u8>,
+        effort: NemoChonkReasoningEffort,
+        json_schema: Option<&Value>,
+        add_generation_prompt: bool,
+    ) -> Self {
+        Self {
+            json,
+            effort,
+            json_schema: json_schema.map(|schema| schema.to_string().into_bytes()),
+            add_generation_prompt,
+        }
+    }
+}
+
+/// 16-entry LRU of leading system+tools tokens. Equality is the full key bytes.
+#[derive(Debug, Default)]
+pub(crate) struct PrefixTokenCache {
+    entries: VecDeque<(PrefixTokenCacheKey, Vec<u32>)>,
+}
+
+impl PrefixTokenCache {
+    pub(crate) fn get(&mut self, key: &PrefixTokenCacheKey) -> Option<Vec<u32>> {
+        let index = self.entries.iter().position(|(held, _)| held == key)?;
+        let entry = self.entries.remove(index).expect("just found");
+        let tokens = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(tokens)
+    }
+
+    pub(crate) fn put(&mut self, key: PrefixTokenCacheKey, tokens: Vec<u32>) {
+        if let Some(index) = self.entries.iter().position(|(held, _)| held == &key) {
+            self.entries.remove(index);
+        }
+        if self.entries.len() == PREFIX_TOKEN_CACHE_CAP {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, tokens));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+fn prefix_token_cache() -> &'static Mutex<PrefixTokenCache> {
+    static CACHE: OnceLock<Mutex<PrefixTokenCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PrefixTokenCache::default()))
+}
+
+fn leading_system_tools_json(
+    messages: &[ChatValue],
+    tools: Option<&[ChatValue]>,
+) -> Vec<u8> {
+    let mut leading = Vec::new();
+    for message in messages {
+        match chat_str(chat_field(message, "role").unwrap_or(&ChatValue::Null)).unwrap_or("user") {
+            "system" | "developer" => leading.push(message.clone()),
+            _ => break,
+        }
+    }
+    let tools = tools.unwrap_or(&[]);
+    dumps_python(&ChatValue::Array({
+        let mut items = leading;
+        items.push(ChatValue::Array(tools.to_vec()));
+        items
+    }))
+    .into_bytes()
+}
+
+fn chat_options_from_params(
+    params: &GenerateParams,
+    tools: Option<Vec<ChatValue>>,
+) -> Result<NemoChonkChatOptions, String> {
+    Ok(NemoChonkChatOptions {
+        reasoning_effort: effort_from_params(params),
+        json_schema: schema_value(&params.response_format)?,
+        tools,
+        add_generation_prompt: true,
+    })
+}
+
+/// Tokenize one serve request and report the leading system+tools prefix length.
+pub(crate) fn render_request_tokens_with_prefix(
+    tokenizer: &TekkenTokenizer,
+    params: &GenerateParams,
+    wire: Option<&WireChat>,
+) -> Result<(Vec<u32>, usize), String> {
+    if !params.image_urls.is_empty() {
+        return Err(TEXT_ONLY_REJECT.into());
+    }
+    reject_multimodal_inputs(params.image_urls.len(), 0).map_err(|_| TEXT_ONLY_REJECT.to_string())?;
+    if let Some(ids) = &params.prompt_ids {
+        return Ok((ids.clone(), 0));
+    }
+    if params.is_chat {
+        let messages = messages_from_params(params, wire)?;
+        let chat = chat_messages_from_wire(&messages)?;
+        let tools = tools_from_params(params, wire)?;
+        let opts = chat_options_from_params(params, tools.clone())?;
+        let key = PrefixTokenCacheKey::new(
+            leading_system_tools_json(&messages, tools.as_deref()),
+            opts.reasoning_effort,
+            opts.json_schema.as_ref(),
+            opts.add_generation_prompt,
+        );
+        let cached = prefix_token_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key);
+        let (tokens, prefix_len) = render_nemochonk_prompt_tokens_reusing_system_prefix(
+            tokenizer,
+            &chat,
+            &opts,
+            cached.as_deref(),
+        )?;
+        if cached.is_none() && prefix_len > 0 {
+            prefix_token_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put(key, tokens[..prefix_len].to_vec());
+        }
+        Ok((tokens, prefix_len))
+    } else {
+        Ok((tokenizer.encode(&params.prompt, true)?, 0))
+    }
+}
+
 /// Tokenize one serve request the same way the single-lane NemoChonk backend does.
 pub(crate) fn render_request_tokens(
     tokenizer: &TekkenTokenizer,
     params: &GenerateParams,
     wire: Option<&WireChat>,
 ) -> Result<Vec<u32>, String> {
-    if !params.image_urls.is_empty() {
-        return Err(TEXT_ONLY_REJECT.into());
-    }
-    reject_multimodal_inputs(params.image_urls.len(), 0).map_err(|_| TEXT_ONLY_REJECT.to_string())?;
-    if let Some(ids) = &params.prompt_ids {
-        return Ok(ids.clone());
-    }
-    if params.is_chat {
-        let messages = messages_from_params(params, wire)?;
-        let chat = chat_messages_from_wire(&messages)?;
-        let tools = tools_from_params(params, wire)?;
-        render_nemochonk_prompt_tokens(
-            tokenizer,
-            &chat,
-            &NemoChonkChatOptions {
-                reasoning_effort: effort_from_params(params),
-                json_schema: schema_value(&params.response_format)?,
-                tools,
-                add_generation_prompt: true,
-            },
-        )
-    } else {
-        tokenizer.encode(&params.prompt, true)
-    }
+    Ok(render_request_tokens_with_prefix(tokenizer, params, wire)?.0)
 }
 
 pub(crate) fn constraints_for(format: &ResponseFormat) -> Result<Option<Constraints>, String> {
@@ -2006,6 +2144,14 @@ impl NemoChonkBackend {
         render_request_tokens(&self.loaded.tokenizer, params, wire)
     }
 
+    fn request_tokens_with_prefix(
+        &self,
+        params: &GenerateParams,
+        wire: Option<&WireChat>,
+    ) -> Result<(Vec<u32>, usize), String> {
+        render_request_tokens_with_prefix(&self.loaded.tokenizer, params, wire)
+    }
+
     fn run_wire(
         &mut self,
         params: &GenerateParams,
@@ -2013,7 +2159,8 @@ impl NemoChonkBackend {
         on_event: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<GenerateStats, String> {
         let t_request = Instant::now();
-        let prompt = self.request_tokens(params, wire)?;
+        let (prompt, leading_system_prefix_tokens) =
+            self.request_tokens_with_prefix(params, wire)?;
         if prompt.is_empty() {
             return Err("empty NemoChonk prompt".into());
         }
@@ -2024,6 +2171,7 @@ impl NemoChonkBackend {
                 self.loaded.engine.max_seq_len()
             ));
         }
+        let sys_snap = sys_snap_len(leading_system_prefix_tokens);
         // Refuse the request before it changes anything.
         let constraints = constraints_for(&params.response_format)?;
         if constraints.is_some() {
@@ -2034,7 +2182,7 @@ impl NemoChonkBackend {
         // For callers that do not call `after_turn`.
         let ssd_spilled = self.after_turn();
         let restores = self.ssd_restores();
-        let reuse = self.loaded.engine.prepare_prompt(&prompt)?;
+        let mut reuse = self.loaded.engine.prepare_prompt(&prompt)?;
         let mut stats = GenerateStats {
             ssd_spilled,
             ssd_restored: reuse > 0 && self.ssd_restores() > restores,
@@ -2056,6 +2204,22 @@ impl NemoChonkBackend {
         let allow_thinking = structured_allow_thinking(params.is_chat, effort);
         // A client that leaves during a long prompt is noticed after each pass.
         let mut connected = true;
+        if should_persist_sys_snap(sys_snap, prompt.len(), reuse) {
+            // `prefill` records a boundary at the snapshot. The rest of the prompt
+            // recaptures the Turn-2 boundary after the full prefill.
+            self.loaded
+                .engine
+                .prefill(&prompt[reuse..sys_snap])?;
+            if let Err(e) = self.loaded.engine.persist_prefix(false) {
+                eprintln!("NemoChonk: cannot save the system prefix: {e}");
+            }
+            connected = on_event(StreamEvent::PrefillTokens(sys_snap - reuse));
+            if !connected {
+                stats.finish_reason = "cancelled".into();
+                return Ok(stats);
+            }
+            reuse = sys_snap;
+        }
         let ran = self.loaded.engine.prefill_ahead(&prompt[reuse..], &mut |tokens| {
             connected = on_event(StreamEvent::PrefillTokens(tokens));
             connected
@@ -3634,5 +3798,75 @@ pub(crate) mod tests {
         let tok = tiny_tokenizer();
         assert!(cached_vocabulary(&mut slot, || TokenVocabulary::from_tekken(&tok)).is_ok());
         assert!(cached_vocabulary(&mut slot, || panic!("built twice")).is_ok());
+    }
+
+    #[test]
+    fn sys_snap_len_aligns_down_to_a_page() {
+        assert_eq!(sys_snap_len(0), 0);
+        assert_eq!(sys_snap_len(63), 0);
+        assert_eq!(sys_snap_len(64), 64);
+        assert_eq!(sys_snap_len(255), 192);
+        assert_eq!(sys_snap_len(256), 256);
+        assert_eq!(sys_snap_len(319), 256);
+        assert_eq!(sys_snap_len(320), 320);
+    }
+
+    #[test]
+    fn sys_snap_skips_short_or_complete_prefixes() {
+        assert!(!should_persist_sys_snap(192, 400, 0));
+        assert!(!should_persist_sys_snap(256, 256, 0));
+        assert!(!should_persist_sys_snap(256, 200, 0));
+        assert!(!should_persist_sys_snap(256, 400, 256));
+        assert!(!should_persist_sys_snap(256, 400, 300));
+        assert!(should_persist_sys_snap(256, 400, 0));
+        assert!(should_persist_sys_snap(256, 400, 255));
+    }
+
+    #[test]
+    fn sys_snap_does_not_replace_the_turn_two_prompt_boundary() {
+        // The snapshot length stays strictly inside the prompt, so the later
+        // full-prompt boundary remains the Turn-2 rewind point.
+        let prompt_len = 400;
+        let snap = sys_snap_len(300);
+        assert_eq!(snap, 256);
+        assert!(should_persist_sys_snap(snap, prompt_len, 0));
+        assert!(snap < prompt_len);
+        let turn_two_boundary = prompt_len;
+        assert_ne!(snap, turn_two_boundary);
+    }
+
+    fn cache_key(json: &[u8], effort: NemoChonkReasoningEffort) -> PrefixTokenCacheKey {
+        PrefixTokenCacheKey::new(json.to_vec(), effort, None, true)
+    }
+
+    #[test]
+    fn prefix_token_cache_hits_evicts_and_misses_on_one_byte() {
+        let mut cache = PrefixTokenCache::default();
+        let key = cache_key(br#"[{"role":"system","content":"A"}]"#, NemoChonkReasoningEffort::High);
+        cache.put(key.clone(), vec![1, 2, 3]);
+        assert_eq!(cache.get(&key), Some(vec![1, 2, 3]));
+
+        let mut changed = key.json.clone();
+        changed[2] ^= 1;
+        let miss = PrefixTokenCacheKey::new(changed, NemoChonkReasoningEffort::High, None, true);
+        assert_eq!(cache.get(&miss), None);
+
+        let effort_miss = cache_key(&key.json, NemoChonkReasoningEffort::Low);
+        assert_eq!(cache.get(&effort_miss), None);
+
+        for i in 0..PREFIX_TOKEN_CACHE_CAP {
+            let json = format!("k{i}").into_bytes();
+            cache.put(
+                cache_key(&json, NemoChonkReasoningEffort::High),
+                vec![i as u32],
+            );
+        }
+        assert_eq!(cache.len(), PREFIX_TOKEN_CACHE_CAP);
+        assert_eq!(cache.get(&key), None);
+        let newest = cache_key(
+            format!("k{}", PREFIX_TOKEN_CACHE_CAP - 1).as_bytes(),
+            NemoChonkReasoningEffort::High,
+        );
+        assert_eq!(cache.get(&newest), Some(vec![(PREFIX_TOKEN_CACHE_CAP - 1) as u32]));
     }
 }
