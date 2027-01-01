@@ -72,12 +72,15 @@ server-wide `min_p` floor; per-request values still override it. The
 recommended defaults match the checkpoint's published sampling
 (`temp=1.0, top_p=1.0, min_p=0.005`).
 
-By default the MTP drafter builds a GPU-quantized symmetric group-32 Q4 copy
-of the full 262,144-token LM head (~432 MiB) while the target still verifies
-with untouched BF16 `output.weight` (**100% lossless**). Overrides:
-`--shortlist-len <N>`, `BARE_NEMOCHONK_Q4_MTP_HEAD=0` (65,536 BF16 shortlist
-fallback), `BARE_NEMOCHONK_FULL_MTP_HEAD=1` or `--no-shortlist` (full BF16
-head), and `--drafter none` (plain decode).
+By default the MTP drafter builds a GPU two-stage `PCA-256 -> Top-2048` head
+and rescores the shortlist in BF16 against the target `output.weight`. The
+PCA basis is cached as a `BAREPCA1` `.bpca` file under `BARE_PCA_CACHE_DIR`
+(default `$HOME/.cache/bare/pca`). Overrides: `BARE_NEMOCHONK_PCA_MTP_HEAD=0`
+(Q4 fallback), `BARE_NEMOCHONK_Q4_MTP_HEAD=1` (force Q4),
+`BARE_NEMOCHONK_FULL_MTP_HEAD=1` or `--no-shortlist` (full BF16 head),
+`--shortlist-len <N>`, and `--drafter none` (plain decode).
+`--draft-temp-scale` (`BARE_DRAFT_TEMP_SCALE`) defaults to `0.85` on
+unseeded requests at `T > 0` and `1.0` when a seed is set.
 
 HTTP `X-Bare-Execution` on this path reports
 `mode=exact; dense=…; reordered-ops=none`.
@@ -108,9 +111,13 @@ restores the other's RAM or SSD prefixes.
 | :--- | :--- |
 | `--mode exact` (default) | `mode=exact; dense=…; reordered-ops=none` |
 | `--mode fast` | `mode=fast; dense=…; reordered-ops=dsa-indexer-tc,mxfp8-w8a8-mma,mxfp4-w4a4-moe,dsa-mqa-fast` |
+| `--mode fast` with FP8 LM head | the FAST list above, plus `mxfp8-lm-head` |
 
-`--fp8-trunk` is opt-in Option A FP8 (LM head stays BF16). `--fp8-gdp` is
-experimental opt-in. The FP8 quality gate (`scripts/verify_nemochonk_fp8_quality.sh`)
+`--fp8-trunk` is opt-in Option A FP8. The LM head stays BF16 unless
+`--fp8-lm-head` is set, `BARE_NEMOCHONK_FP8_LM_HEAD=1`, or the default
+`--mode fast --fp8-trunk` path turns the MXFP8 head on;
+`--no-fp8-lm-head` or `BARE_NEMOCHONK_FP8_LM_HEAD=0` keeps BF16.
+`--fp8-gdp` is experimental opt-in. The FP8 quality gate (`scripts/verify_nemochonk_fp8_quality.sh`)
 reports `WARN` against a strict `max |diff| < 0.25` threshold; both modes keep
 `3/3` first-step top-1, `100%` needle recall (`ZEBRA-QUARTZ-7391`), and
 coherent math/Rust completions.
@@ -163,10 +170,17 @@ bare serve mistralai/NemoChonk-Nano-95B-A7B-Preview --batch-lanes 4 \
 
 When a single request is active (`C=1`), the server runs the single-lane
 speculative fast path (MTP-3 / DFlash-2 / Co-Drafter). When 2–4 requests
-overlap (`C=2..=4`), it switches to weight-shared batched decode: all linear,
-MoE, and LM-head reads happen once across the active lanes while each lane
-runs its own GDP recurrence and DSA attention inside a cached
-`(lane_mask, sparse_mask)` CUDA graph.
+overlap (`C=2..=4`), every ready MTP lane keeps drafting from its own
+`MtpLane` cache and position, swapped on the host with no device copy.
+`multi_lane_spec_step` then verifies those drafts in one pass of at most
+`EXACT_VERIFY_ROWS = 8`: `3+3` drafts for two lanes, `2+2+1` for three, and
+`1+1+1+1` for four. Only DFlash-2 still has a single drafter owner. If fewer
+than two lanes can draft, the server uses weight-shared batched decode: all
+linear, MoE, and LM-head reads happen once across the active lanes while each
+lane runs its own GDP recurrence and DSA attention inside a cached CUDA graph.
+`BARE_NEMOCHONK_MOE_OVERLAP` defaults on; set it to `0` to keep MoE on one
+stream. Sparse `W2` is opt-in through `BARE_NEMOCHONK_W2_K32=1`, because the
+default row-major layout is faster on GB10.
 
 A solo request prefills in 2048-token chunks in `--mode exact` (4096 in `--mode fast`). When 2–4 lanes interleave,
 chunks drop to 512 so decode stays responsive while the long prompt fills.
@@ -471,3 +485,121 @@ running server and does not take the lock.
 - [ ] `scripts/verify_nemochonk_gpu.sh --dry-run` prints the planned checks and exits 0.
 - [ ] `scripts/bench_nemochonk_longctx.sh --dry-run` prints the plan and exits 0.
 - [ ] Tables in section 3 list the GB10 host (`d381`) and the prompts used.
+
+## 8. Wave 8: Sparse `ReLU²` MoE `W2`, Two-Stage `PCA-256` MTP Head, Cooled-Draft Rejection & Multi-Lane Batched MTP
+
+Wave 8 targets the decode path on `d381` (GB10). Measured results
+follow the list.
+
+- **Sparse `ReLU²` MoE `W2` (opt-in):** `BARE_NEMOCHONK_W2_K32=1`
+  enables the K32xRow4 `W2` layout and, with it, skipping of all-zero
+  activation blocks in decode (`BARE_NEMOCHONK_SPARSE_W2=0` disables
+  the mask). The default row-major `W2` was 3.4% faster on prefill and
+  5.7% faster on decode on GB10, with identical output.
+- **Dual-stream MoE overlap:** on by default.
+  `BARE_NEMOCHONK_MOE_OVERLAP=0` keeps routed experts and the shared
+  expert MLP on one stream.
+- **Two-stage `PCA-256` MTP head:** default MTP head. PCA-256 then
+  Top-2048, with BF16 rescoring of those rows. Cached as `BAREPCA1`
+  `.bpca`. Overrides: `BARE_NEMOCHONK_PCA_MTP_HEAD=0`,
+  `BARE_NEMOCHONK_Q4_MTP_HEAD=1`, `BARE_NEMOCHONK_FULL_MTP_HEAD=1`.
+- **FP8 LM head:** `--fp8-lm-head` / `--no-fp8-lm-head`
+  (`BARE_NEMOCHONK_FP8_LM_HEAD`). Default on in `--mode fast` with
+  `--fp8-trunk`, otherwise BF16. The MTP head still rescores against
+  BF16 `output.weight`.
+- **Cooled-draft rejection:** `--draft-temp-scale`
+  (`BARE_DRAFT_TEMP_SCALE`) defaults to `0.85` for unseeded requests
+  at `T > 0`, and `1.0` for seeded requests.
+- **Multi-lane batched MTP:** every lane owns its own demand-paged
+  MTP KV cache and position (`MtpLane`), swapped on the host with
+  zero device copy, so concurrent lanes (`C=2..=4`) all keep
+  drafting. Only DFlash-2 still has a single drafter owner. Shared
+  verify (`multi_lane_spec_step`) is capped at `EXACT_VERIFY_ROWS = 8`
+  (`GEMV_ROWS = 8`): `3+3` drafts (`8` rows including anchors) for
+  `2` lanes, `2+2+1` (`8` rows) for `3` lanes, and `1+1+1+1`
+  (`8` rows) for `4` lanes. The `concurrent_c2` and `concurrent_c4`
+  suites measure this directly.
+
+```sh
+# Plan only, no HTTP requests:
+scripts/bench_nemochonk_longctx.sh --suite concurrent_c2 --dry-run
+scripts/bench_nemochonk_longctx.sh --suite concurrent_c4 --dry-run
+
+# Live runs against a running server on d381:
+scripts/bench_nemochonk_longctx.sh --suite concurrent_c2
+scripts/bench_nemochonk_longctx.sh --suite concurrent_c4
+```
+
+Each suite fires `N` distinct, non-identical streaming requests in
+parallel (`stream: true`, `stream_options: {"include_usage": true}`,
+`temperature: 1.0`, `top_p: 1.0`, `min_p: 0.005`,
+`reasoning_effort: "low"`, `max_tokens: 256`) and reports per-stream
+TTFT (ms), wall time (s), `completion_tokens`, and decode tok/s, plus
+the wall-clock aggregate decode tok/s
+(`total_completion_tokens / max_stream_wall_s`) and the sum of
+per-stream decode tok/s.
+
+### Before / after on `d381`
+
+Measured 2027-01-02. Before is the Wave 7 production binary with
+`--batch-lanes 2`; After is the final Wave 8 binary with
+`--batch-lanes 4`. Both ran `--mode fast --fp8-trunk --fp8-gdp
+--drafter mtp --codrafter`. Values are means over the runs listed.
+
+| Metric | Before | After | Status |
+| --- | ---: | ---: | --- |
+| `concurrent_c2` wall-clock aggregate decode tok/s | 52.57 | **72.55** (+38.0%) | 2 runs each |
+| `concurrent_c2` sum decode tok/s | 55.79 | 77.66 (+39.2%) | 2 runs each |
+| `concurrent_c2` mean TTFT (ms) | 304.9 | 282.9 | 2 runs each |
+| `concurrent_c4` wall-clock aggregate decode tok/s | 52.20 | **95.38** (+82.7%) | 2 runs each |
+| `concurrent_c4` sum decode tok/s | 109.51 | 115.69 (+5.6%) | 2 runs each |
+| `concurrent_c4` mean TTFT (ms) | 5,050.9 | 568.7 | 2 runs each |
+| `chat_temp1` decode tok/s, turns 2-4 (`C=1`) | 51.28 | **57.90** (+12.9%) | 3 runs each |
+| `chat_temp1` mean TTFT (ms), turns 2-4 | 114.7 | 111.9 | 3 runs each |
+| `chat_temp1` draft acceptance, turns 2-4 | 46.69% | 42.73% | 3 runs each |
+
+Wave 7 had two lanes, so at `C=4` two of its streams queued for about
+10 s. Most of the `C=4` aggregate and TTFT gain is that queue going
+away: per-stream decode is 28.9 against 27.4 tok/s. Chat replies are
+sampled and differ between runs.
+
+Single-request `bare bench`, interleaved A B B A (A = Wave 7, B = final
+Wave 8), 2 runs per binary:
+
+| Metric | Wave 7 | Wave 8 | Change |
+| --- | ---: | ---: | ---: |
+| Cold prefill TTFT, 28,335 tokens, `--drafter none` | 7,294.7 ms | 7,322.4 ms | +0.4% (within noise) |
+| Prose decode, 256 tokens, `--drafter mtp` | 40.27 tok/s | **47.88 tok/s** | +18.9% |
+
+The prose texts differ between the binaries because Wave 8 uses the
+MXFP8 LM head in this mode, so that row also holds a difference in
+draft acceptance. Load takes 20.3-20.6 s with MTP and a cached `.bpca`
+(Wave 7: 20.4-20.5 s).
+
+#### Why K32 is opt-in
+
+| `BARE_NEMOCHONK_W2_K32` | Cold prefill TTFT, 28,335 tokens | Prose decode, MTP |
+| --- | ---: | ---: |
+| `1` (K32xRow4, sparse mask on) | 7,553.6 ms | 45.43 tok/s |
+| unset (row-major, default) | **7,295.8 ms** (-3.4%) | **48.03 tok/s** (+5.7%) |
+
+Interleaved 1, 0, 0, 1 on `d381`, 2 runs per setting, identical output
+hashes. With K32 on, turning the sparse mask off gave 44.80 tok/s in one
+control run.
+
+Quality and memory gates:
+
+- EXACT pins 10/10 unchanged. FAST pins were re-recorded for the MXFP8
+  LM head, then matched 10/10; the final binary was rechecked on
+  `fp8/long24k/mtp` only.
+- NLL, FAST against EXACT over 42,021 tokens: `+0.0098` (Wave 7
+  `+0.0091`), top-1 agreement 96.52% (Wave 7 96.68%). `tech_prose`
+  alone is weakest at `+0.0499` and 87.23%.
+- `--draft-temp-scale 0.85` against `1.0` at `T=1.0`, unseeded, with K32
+  on: +7.8% decode in the first A B B A (2 runs each) and +2.9% in a
+  second (4 runs each). Runs ranged from 41.7 to 51.5 tok/s, so treat
+  the size of the gain as uncertain. Qwen4 at `T=0.4` was neutral
+  (+0.27%, 3 runs each).
+- Four concurrent 18.6K-token prompts on 4 lanes, with K32 on: all
+  returned 200, lowest `MemAvailable` 58.30 GiB. TTFT was 38.8-40.0 s,
+  because overlapping lanes prefill in 512-token chunks. One run.

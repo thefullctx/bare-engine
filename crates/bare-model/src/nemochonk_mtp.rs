@@ -41,10 +41,12 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::pca_head::PcaDraftHead;
 use bare_cuda::nemochonk_kernels::{
     q4_head_bytes, DenseOut, DraftSampler, ARGMAX_SCRATCH_BYTES, DRAFT_SAMPLER_BYTES,
     TOPK16_OUT_BYTES, TOPK16_SCRATCH_BYTES,
 };
+use bare_cuda::pca_head::{Buffers, PcaKernels, Shape, RANK, SHORTLIST};
 use bare_cuda::vmm::VmmSlabStats;
 use bare_cuda::{
     copy_device_async, copy_from_device_on_stream, copy_to_device_sync, CudaContext, CudaDevice,
@@ -328,13 +330,56 @@ impl Parts {
     }
 }
 
-/// The target's LM head in symmetric Q4 with a BF16 scale per 32 weights, from
-/// [`NemoChonkMtpDrafter::build_q4_head`]. Only drafts read it; the target keeps its BF16 head.
-pub struct Q4DraftHead {
-    packed: DeviceBuffer,
-    scales: DeviceBuffer,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Builtin {
+    Full,
+    Q4,
+    Pca(Shape),
+}
+
+fn select_head(
     vocab: usize,
     dim: usize,
+    full: bool,
+    q4: Option<&str>,
+    pca: Option<&str>,
+) -> Builtin {
+    if full {
+        return Builtin::Full;
+    }
+    if pca != Some("0") && q4 != Some("1") {
+        if let Ok(shape) = Shape::new(vocab, dim, RANK, SHORTLIST) {
+            return Builtin::Pca(shape);
+        }
+    }
+    Builtin::Q4
+}
+
+fn builtin(vocab: usize, dim: usize) -> Builtin {
+    let flag = |name| std::env::var(format!("BARE_NEMOCHONK_{name}_MTP_HEAD")).ok();
+    select_head(
+        vocab,
+        dim,
+        flag("FULL").as_deref() == Some("1"),
+        flag("Q4").as_deref(),
+        flag("PCA").as_deref(),
+    )
+}
+
+/// Compatibility slot for the engine's built-in draft head. The CLI routes
+/// its default here. Explicit Full and Shortlist bypass this slot entirely.
+pub struct Q4DraftHead {
+    storage: BuiltinStorage,
+    vocab: usize,
+    dim: usize,
+}
+
+enum BuiltinStorage {
+    Packed {
+        packed: DeviceBuffer,
+        scales: DeviceBuffer,
+    },
+    Pca(PcaDraftHead),
 }
 
 impl Q4DraftHead {
@@ -346,19 +391,35 @@ impl Q4DraftHead {
         self.dim
     }
 
-    /// `[vocab, dim / 2]`: two weights per byte, the first in the low nibble.
+    /// The dynamic shortlist when this slot holds PCA instead of packed Q4.
+    pub fn pca(&self) -> Option<&PcaDraftHead> {
+        match &self.storage {
+            BuiltinStorage::Pca(h) => Some(h),
+            BuiltinStorage::Packed { .. } => None,
+        }
+    }
+
+    /// [vocab, dim / 2] Q4, or zero when this slot holds PCA.
     pub fn packed_ptr(&self) -> u64 {
-        self.packed.as_device_ptr()
+        match &self.storage {
+            BuiltinStorage::Packed { packed, .. } => packed.as_device_ptr(),
+            BuiltinStorage::Pca(_) => 0,
+        }
     }
 
-    /// `[vocab, dim / 32]` BF16.
+    /// [vocab, dim / 32] BF16, or zero when this slot holds PCA.
     pub fn scales_ptr(&self) -> u64 {
-        self.scales.as_device_ptr()
+        match &self.storage {
+            BuiltinStorage::Packed { scales, .. } => scales.as_device_ptr(),
+            BuiltinStorage::Pca(_) => 0,
+        }
     }
 
-    /// Device memory it takes.
     pub fn bytes(&self) -> usize {
-        self.packed.len_bytes() + self.scales.len_bytes()
+        match &self.storage {
+            BuiltinStorage::Packed { packed, scales } => packed.len_bytes() + scales.len_bytes(),
+            BuiltinStorage::Pca(h) => h.bytes(),
+        }
     }
 }
 
@@ -369,7 +430,9 @@ pub enum DraftHeadRef<'a> {
     Full,
     /// Its rows of these tokens, from [`NemoChonkMtpDrafter::upload_shortlist`].
     Shortlist(&'a DeviceBuffer),
-    /// The whole vocabulary in Q4.
+    /// Dynamic PCA shortlist followed by exact BF16 rescoring.
+    Pca(&'a PcaDraftHead),
+    /// The engine's built-in head (packed Q4 or PCA).
     Q4(&'a Q4DraftHead),
 }
 
@@ -381,6 +444,7 @@ enum DraftHeadKey {
     Shortlist(u64, usize),
     /// Packed weights and scales.
     Q4(u64, u64),
+    Pca(Buffers),
 }
 
 impl From<DraftHeadRef<'_>> for DraftHeadKey {
@@ -390,7 +454,11 @@ impl From<DraftHeadRef<'_>> for DraftHeadKey {
             DraftHeadRef::Shortlist(ids) => {
                 Self::Shortlist(ids.as_device_ptr(), ids.len_bytes() / 4)
             }
-            DraftHeadRef::Q4(head) => Self::Q4(head.packed_ptr(), head.scales_ptr()),
+            DraftHeadRef::Pca(head) => Self::Pca(head.buffers()),
+            DraftHeadRef::Q4(head) => match head.pca() {
+                Some(pca) => Self::Pca(pca.buffers()),
+                None => Self::Q4(head.packed_ptr(), head.scales_ptr()),
+            },
         }
     }
 }
@@ -407,6 +475,7 @@ fn empty_step_graphs() -> [[GraphSlot; 2]; 2] {
 
 /// The launches of the drafter, apart from its sequence state so that graphs can borrow both.
 struct Net {
+    pca: PcaKernels,
     layers: Layers,
     w: Weights,
     io: Io,
@@ -485,6 +554,9 @@ impl Net {
         l.mlp(&w.moe.shared, 1)?;
         add((s.routed, s.ffn_out), w.norm, s.hidden)?;
         Ok(match head {
+            DraftHeadKey::Pca(buffers) => {
+                PcaDraftHead::score(&self.pca, k, st, buffers, s.hidden, self.output, s.logits)?
+            }
             DraftHeadKey::Shortlist(ids, n) => {
                 k.lm_head_shortlist(st, s.hidden, self.output, ids, s.logits, n, c.dim)?;
                 (ids, n)
@@ -604,6 +676,7 @@ pub struct NemoChonkMtpDrafter {
     /// The head the step graphs were captured with. Kept apart from `graph_head`, so that
     /// neither kind of draft leaves the other with graphs of an older head.
     step_graph_head: DraftHeadKey,
+    direct_head: Option<Q4DraftHead>,
     net: Net,
     planes: CachePlanes,
     state: Arena,
@@ -624,7 +697,7 @@ pub struct NemoChonkMtpDrafter {
 }
 
 impl NemoChonkMtpDrafter {
-    /// Device memory that [`Self::load`] will take, without touching the device. `paged` caches
+    /// Resident device memory including the default built-in head, without touching the device. `paged` caches
     /// are not counted: they grow with the sequence. `fp8_trunk` is the target's.
     pub fn planned_bytes(
         model_dir: &Path,
@@ -637,7 +710,15 @@ impl NemoChonkMtpDrafter {
         let parts = Parts::build(&store, &cfg, max_seq_len, fp8_trunk, true)?;
         let planes = plane_bytes(cfg.cache_row_bytes(), 1, max_seq_len);
         let eager = if paged { 0 } else { planes.iter().sum() };
-        Ok(parts.bytes() + eager as u64)
+        let head = match builtin(cfg.vocab, cfg.dim) {
+            Builtin::Full => 0,
+            Builtin::Pca(shape) => shape.bytes(),
+            Builtin::Q4 => {
+                let (w, s) = q4_head_bytes(cfg.vocab, cfg.dim);
+                w + s
+            }
+        };
+        Ok(parts.bytes() + eager as u64 + head as u64)
     }
 
     /// Loads the drafter of the checkpoint `target` came from. It keeps the target's weights
@@ -676,7 +757,9 @@ impl NemoChonkMtpDrafter {
             sampled_graph_head: DraftHeadKey::Full,
             step_graphs: empty_step_graphs(),
             step_graph_head: DraftHeadKey::Full,
+            direct_head: None,
             net: Net {
+                pca: PcaKernels::load().map_err(cuda)?,
                 layers: Layers {
                     kernels: share.kernels,
                     stream,
@@ -731,7 +814,7 @@ impl NemoChonkMtpDrafter {
     }
 
     /// FP32 logits of the last draft step over the whole vocabulary, approximate after a draft
-    /// from a Q4 head. Not meaningful after a draft from a shortlist.
+    /// from a Q4 head. Only the first k entries apply after a static or PCA shortlist.
     pub fn logits(&self) -> Result<Vec<f32>, String> {
         self.ctx.set_current().map_err(cuda)?;
         let l = &self.net.layers;
@@ -748,9 +831,33 @@ impl NemoChonkMtpDrafter {
         Ok(buffer)
     }
 
+    /// Legacy engine entry point for the built-in head. Q4=1 forces packed Q4.
+    pub fn build_q4_head(&self) -> Result<Q4DraftHead, String> {
+        let c = &self.net.layers.cfg;
+        if let Builtin::Pca(shape) = builtin(c.vocab, c.dim) {
+            return Ok(Q4DraftHead {
+                storage: BuiltinStorage::Pca(self.build_pca_head(shape)?),
+                vocab: c.vocab,
+                dim: c.dim,
+            });
+        }
+        self.build_full_q4_head()
+    }
+
+    pub fn build_pca_head(&self, shape: Shape) -> Result<PcaDraftHead, String> {
+        let l = &self.net.layers;
+        if (shape.vocab(), shape.dim()) != (l.cfg.vocab, l.cfg.dim) {
+            return Err("PCA shape differs from target".into());
+        }
+        self.ctx.set_current().map_err(cuda)?;
+        PcaDraftHead::build_guarded(&self.net.pca, &l.stream, self.net.output, shape, |bytes| {
+            check_budget(bytes as u64, "NemoChonk PCA draft head")
+        })
+    }
+
     /// Quantizes the target's LM head on the GPU, for [`DraftHeadRef::Q4`]. The target's own
     /// head is only read.
-    pub fn build_q4_head(&self) -> Result<Q4DraftHead, String> {
+    pub fn build_full_q4_head(&self) -> Result<Q4DraftHead, String> {
         let l = &self.net.layers;
         let (vocab, dim) = (l.cfg.vocab, l.cfg.dim);
         if !dim.is_multiple_of(32) {
@@ -760,8 +867,10 @@ impl NemoChonkMtpDrafter {
         check_budget((packed + scales) as u64, "NemoChonk Q4 draft head")?;
         self.ctx.set_current().map_err(cuda)?;
         let head = Q4DraftHead {
-            packed: DeviceBuffer::alloc(packed).map_err(cuda)?,
-            scales: DeviceBuffer::alloc(scales).map_err(cuda)?,
+            storage: BuiltinStorage::Packed {
+                packed: DeviceBuffer::alloc(packed).map_err(cuda)?,
+                scales: DeviceBuffer::alloc(scales).map_err(cuda)?,
+            },
             vocab,
             dim,
         };
@@ -785,8 +894,24 @@ impl NemoChonkMtpDrafter {
         depth: usize,
         shortlist_ids: Option<&DeviceBuffer>,
     ) -> Result<Vec<u32>, String> {
-        let head = shortlist_ids.map_or(DraftHeadRef::Full, DraftHeadRef::Shortlist);
-        self.draft_chain_with_head(anchor_token, target_hidden_ptr, depth, head)
+        let c = &self.net.layers.cfg;
+        if shortlist_ids.is_some() || builtin(c.vocab, c.dim) == Builtin::Full {
+            let head = shortlist_ids.map_or(DraftHeadRef::Full, DraftHeadRef::Shortlist);
+            return self.draft_chain_with_head(anchor_token, target_hidden_ptr, depth, head);
+        }
+        let head = match self.direct_head.take() {
+            Some(h) => h,
+            None => self.build_q4_head()?,
+        };
+        let result = self.draft_chain_with_head(
+            anchor_token,
+            target_hidden_ptr,
+            depth,
+            head.pca()
+                .map_or(DraftHeadRef::Q4(&head), DraftHeadRef::Pca),
+        );
+        self.direct_head = Some(head);
+        result
     }
 
     /// Checks a chain of `depth` after `anchor` and backs its cache rows.
@@ -797,11 +922,14 @@ impl NemoChonkMtpDrafter {
         head: DraftHeadRef<'_>,
     ) -> Result<DraftHeadKey, String> {
         self.check(&[anchor])?;
-        if let DraftHeadRef::Q4(q4) = head {
-            let c = &self.net.layers.cfg;
-            if (q4.vocab, q4.dim) != (c.vocab, c.dim) {
-                return Err("the Q4 draft head is from a different model".into());
-            }
+        let c = &self.net.layers.cfg;
+        let shape = match head {
+            DraftHeadRef::Pca(h) => (h.shape().vocab(), h.shape().dim()),
+            DraftHeadRef::Q4(h) => (h.vocab(), h.dim()),
+            _ => (c.vocab, c.dim),
+        };
+        if shape != (c.vocab, c.dim) {
+            return Err("draft head dimensions differ from target".into());
         }
         if depth == 0 || depth > MAX_DRAFT_DEPTH {
             return Err(format!(
@@ -1260,6 +1388,17 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn nemochonk_pca_head_selection() {
+        let choose = |full, q4, pca| select_head(262144, 3072, full, q4, pca);
+        let default = Builtin::Pca(Shape::new(262144, 3072, 256, 2048).unwrap());
+        assert_eq!(choose(false, None, None), default);
+        assert_eq!(choose(false, Some("0"), Some("1")), default);
+        assert_eq!(choose(false, None, Some("0")), Builtin::Q4);
+        assert_eq!(choose(false, Some("1"), Some("1")), Builtin::Q4);
+        assert_eq!(choose(true, Some("1"), None), Builtin::Full);
+    }
+
+    #[test]
     fn nemochonk_accepts_drafts_up_to_the_first_mismatch() {
         assert_eq!(accepted_drafts(&[5, 6, 7], &[5, 6, 7, 8]), 3);
         assert_eq!(accepted_drafts(&[5, 9, 7], &[5, 6, 7, 8]), 1);
@@ -1712,7 +1851,14 @@ mod tests {
     /// sparse (40) history.
     fn logits_match_the_reference(graph: bool, vmm: bool) {
         let dir = realdims_dir();
-        let mut reference = NemoChonkRefEngine::load(&dir, RefOptions { load_mtp: true, ..Default::default() }).unwrap();
+        let mut reference = NemoChonkRefEngine::load(
+            &dir,
+            RefOptions {
+                load_mtp: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let target = target(graph, vmm);
         let mut mtp = NemoChonkMtpDrafter::load(&dir, &target).unwrap();
         for n in [4, 40] {
@@ -1745,7 +1891,7 @@ mod tests {
                 let synced = mtp.synced_pos();
                 mtp.rewind(synced).unwrap();
                 let drafts = mtp
-                    .draft_chain(anchor, at(tokens.len() - 1), depth, None)
+                    .draft_chain_with_head(anchor, at(tokens.len() - 1), depth, DraftHeadRef::Full)
                     .unwrap();
                 let (want, next) = reference.mtp_draft_step(token, &hidden).unwrap();
                 let label = format!("graph={graph} vmm={vmm} n={n} draft {depth}");
@@ -1768,7 +1914,10 @@ mod tests {
                 let synced = mtp.synced_pos();
                 mtp.rewind(synced).unwrap();
                 let ids = ids.map(|ids| mtp.upload_shortlist(ids).unwrap());
-                mtp.draft_chain(anchor, last, 3, ids.as_ref()).unwrap()
+                let head = ids
+                    .as_ref()
+                    .map_or(DraftHeadRef::Full, DraftHeadRef::Shortlist);
+                mtp.draft_chain_with_head(anchor, last, 3, head).unwrap()
             };
             assert_eq!(draft(Some(&all)), draft(None));
             assert!(draft(Some(&odd)).iter().all(|t| t % 2 == 1));
@@ -1864,7 +2013,7 @@ mod tests {
         for graph in [false, true] {
             let mut target = target(graph, true);
             let mut mtp = NemoChonkMtpDrafter::load(&realdims_dir(), &target).unwrap();
-            let q4 = mtp.build_q4_head().unwrap();
+            let q4 = mtp.build_full_q4_head().unwrap();
             let (mut chains, mut distinct) = (0, std::collections::HashSet::new());
             // Both sides of the attention top-k of 8, not across it: there the paths choose
             // between the dense and the sparse attention at different steps.
@@ -1975,3 +2124,4 @@ mod tests {
         assert!(stats.rounds > 0 && stats.drafted_tokens >= stats.accepted_tokens);
     }
 }
+#[path = "nemochonk_mtp_lanes.rs"] mod mtp_lanes;

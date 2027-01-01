@@ -12,6 +12,7 @@ pub mod kernels;
 pub mod lora_kernels;
 pub mod muse_glimmer_kernels;
 pub mod nemochonk_kernels;
+pub mod pca_head;
 pub mod qwen4_kernels;
 pub mod qwen_kernels;
 pub mod qwen35_kernels;
@@ -252,6 +253,18 @@ impl CudaContext {
         check(unsafe { cuCtxSynchronize() }, "cuCtxSynchronize")
     }
 
+    /// Returns `(least_priority, greatest_priority)` stream priorities for the current context.
+    /// Lower numeric values represent higher scheduling priority.
+    pub fn stream_priority_range(&self) -> Result<(i32, i32), CudaError> {
+        self.set_current()?;
+        let (mut least, mut greatest) = (0i32, 0i32);
+        check(
+            unsafe { cuCtxGetStreamPriorityRange(&mut least, &mut greatest) },
+            "cuCtxGetStreamPriorityRange",
+        )?;
+        Ok((least, greatest))
+    }
+
     pub fn raw(&self) -> CUcontext {
         self.ctx
     }
@@ -294,6 +307,17 @@ impl CudaStream {
         check(
             unsafe { cuStreamCreate(&mut stream, CU_STREAM_NON_BLOCKING) },
             "cuStreamCreate(NON_BLOCKING)",
+        )?;
+        Ok(Self { stream })
+    }
+
+    /// Creates a non-blocking stream with an explicit CUDA scheduling priority from
+    /// [`CudaContext::stream_priority_range`].
+    pub fn new_non_blocking_with_priority(priority: i32) -> Result<Self, CudaError> {
+        let mut stream: CUstream = ptr::null_mut();
+        check(
+            unsafe { cuStreamCreateWithPriority(&mut stream, CU_STREAM_NON_BLOCKING, priority) },
+            "cuStreamCreateWithPriority",
         )?;
         Ok(Self { stream })
     }
@@ -344,6 +368,17 @@ impl CudaEvent {
         check(
             unsafe { cuEventCreate(&mut event, CU_EVENT_DEFAULT) },
             "cuEventCreate",
+        )?;
+        Ok(Self { event })
+    }
+
+    /// Creates a lightweight ordering event with timing disabled (`CU_EVENT_DISABLE_TIMING`),
+    /// ideal for stream fork/join dependencies and CUDA Graph capture.
+    pub fn new_disable_timing() -> Result<Self, CudaError> {
+        let mut event: CUevent = ptr::null_mut();
+        check(
+            unsafe { cuEventCreate(&mut event, CU_EVENT_DISABLE_TIMING) },
+            "cuEventCreate(DISABLE_TIMING)",
         )?;
         Ok(Self { event })
     }

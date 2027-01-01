@@ -9,15 +9,16 @@
 //! lane had at the end of its last prompt, or the prefix cache has in RAM or on SSD. After its
 //! turn, the lane is saved for later requests, and restarts of the server.
 //!
-//! The lanes share one set of GPU drafters, which know the sequence of one lane only. A long idle
-//! conversation keeps them, and its lane, while a short unrelated request runs in another one, but
-//! not for a second one in a row. A lane that started without them gets them once it is alone.
+//! The MTP drafter knows the sequences of all lanes. While two or more of them can draft, each step
+//! verifies the drafts of all in one pass over the weights; see [`MultiLaneStep`]. DFlash-2 knows the
+//! sequence of one lane only, its owner. A long idle conversation keeps it, and its lane, while a
+//! short unrelated request runs in another one, but not for a second one in a row.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bare_cuda::vmm::VmmSlabStats;
-use bare_model::nemochonk_batch::NemoChonkBatchError;
+use bare_model::nemochonk_batch::{LaneChoice, LaneSpecRequest, NemoChonkBatchError};
 use bare_model::nemochonk_batch_sched::{
     solo_prefill_chunk_for_fast, BatchPolicy, BatchStep, LaneId, LaneSpecStep, LaneState,
     NemoChonkBatchScheduler,
@@ -54,14 +55,36 @@ const MAX_CONSECUTIVE_SHIELDS: usize = 1;
 pub trait NemoChonkDrafterState {
     /// Whether there are any.
     fn has_gpu_drafter(&self) -> bool;
-    /// The lane whose sequence they follow.
+    /// The lane whose sequence those follow that know only one.
     fn drafter_owner(&self) -> Option<usize>;
     /// Whether they follow `lane` once it is back at its prompt boundary.
     fn boundary_reclaims_drafters(&self, lane: usize) -> bool;
-    /// Lets the MTP drafter join `lane` in the middle of its sequence, also if it follows another
-    /// lane. All other lanes must be idle. Returns whether it did; then the next step of `lane` has
-    /// to be a plain one. After an error the drafters follow no lane, and `lane` is as before.
+    /// Lets the drafters join `lane` in the middle of its sequence, also those that follow another
+    /// lane. All other lanes must be idle. Returns whether one did; then the next step of `lane`
+    /// should be a plain one. After an error `lane` is as before, without the drafters.
     fn catch_up_drafters(&mut self, lane: usize) -> Result<bool, String>;
+    /// Whether a drafter that knows all lanes at once follows `lane`.
+    fn lane_has_mtp(&self, _lane: usize) -> bool {
+        false
+    }
+    /// Whether that drafter can draft for the next step of `lane`.
+    fn lane_mtp_ready(&self, _lane: usize) -> bool {
+        false
+    }
+    /// Lets that drafter join `lane` in the middle of its sequence, whatever the other lanes do.
+    /// Returns whether it did. After an error `lane` is as before.
+    fn catch_up_lane_mtp(&mut self, _lane: usize) -> Result<bool, String> {
+        Ok(false)
+    }
+    /// A speculative step of several lanes in one pass, with the tokens of each. Those without
+    /// [`LaneSpecRequest::choose`] get none, only logits. An error that names a lane leaves all of
+    /// them as they were. Only asked for while two or more are [`Self::lane_mtp_ready`].
+    fn multi_lane_spec_step(
+        &mut self,
+        _requests: &mut [LaneSpecRequest<'_>],
+    ) -> Result<Vec<LaneSpecStep>, NemoChonkBatchError> {
+        Err("no drafter for several lanes".to_string().into())
+    }
 }
 
 impl NemoChonkDrafterState for NemoChonkMultiLaneEngine {
@@ -79,6 +102,25 @@ impl NemoChonkDrafterState for NemoChonkMultiLaneEngine {
 
     fn catch_up_drafters(&mut self, lane: usize) -> Result<bool, String> {
         NemoChonkMultiLaneEngine::catch_up_drafters(self, lane)
+    }
+
+    fn lane_has_mtp(&self, lane: usize) -> bool {
+        NemoChonkMultiLaneEngine::lane_has_mtp(self, lane)
+    }
+
+    fn lane_mtp_ready(&self, lane: usize) -> bool {
+        NemoChonkMultiLaneEngine::lane_mtp_ready(self, lane)
+    }
+
+    fn catch_up_lane_mtp(&mut self, lane: usize) -> Result<bool, String> {
+        NemoChonkMultiLaneEngine::catch_up_lane_mtp(self, lane)
+    }
+
+    fn multi_lane_spec_step(
+        &mut self,
+        requests: &mut [LaneSpecRequest<'_>],
+    ) -> Result<Vec<LaneSpecStep>, NemoChonkBatchError> {
+        NemoChonkMultiLaneEngine::multi_lane_spec_step(self, requests)
     }
 }
 
@@ -646,6 +688,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
             accepted: 0,
             rounds: 0,
             undrafted,
+            mtp_tried: false,
         };
 
         if prefix_len == work.prompt.len() {
@@ -735,6 +778,18 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         caught_up
     }
 
+    /// Gets the drafter that knows all lanes for `lane`, if it speculates but started without it.
+    /// Once per answer: every other lane waits for this.
+    fn catch_up_mtp<J>(&mut self, work: &mut LaneWork<J>, lane: usize) {
+        if work.mtp_tried || !work.speculates() || self.runtime.lane_has_mtp(lane) {
+            return;
+        }
+        work.mtp_tried = true;
+        if let Err(e) = self.runtime.catch_up_lane_mtp(lane) {
+            eprintln!("NemoChonk lane {lane}: the MTP drafter cannot catch up: {e}");
+        }
+    }
+
     /// Brings the longest available strict prefix of `prompt` into one of the `idle` lanes. `None`
     /// if there is none, or none that works. `alone` tells that no other lane is in use.
     ///
@@ -761,6 +816,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         let (undrafted, mut candidates): (Vec<_>, Vec<_>) =
             live.into_iter().partition(|&(_, (lane, source))| {
                 let drafted = owner == Some(lane)
+                    || self.runtime.lane_has_mtp(lane)
                     || source == Boundary && self.runtime.boundary_reclaims_drafters(lane);
                 reclaim && !drafted && !self.long_owner_keeps(lane, prompt)
             });
@@ -1016,7 +1072,8 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         };
         let pending_token = work.pending_token.unwrap_or(0);
         let remaining = work.max_tokens.saturating_sub(work.generated.len());
-        let use_spec = work.sampler.is_none() && remaining > 1 && work.sampling.stop.is_empty();
+        let use_spec = work.speculates();
+        self.catch_up_mtp(&mut work, lane.0);
         // Another lane may be in the middle of its prompt.
         let alone = active.iter().all(Option::is_none);
         let caught_up = use_spec && alone && self.catch_up_drafters(&mut work, lane.0);
@@ -1029,48 +1086,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
                 &mut work.history,
                 &mut work.rng,
             ) {
-                Ok(step) => {
-                    work.drafted = work.drafted.saturating_add(step.drafted);
-                    work.accepted = work.accepted.saturating_add(step.accepted);
-                    work.rounds = work.rounds.saturating_add(step.rounds);
-                    if step.tokens.is_empty() {
-                        self.fail_owned(
-                            scheduler,
-                            queued,
-                            lane,
-                            work,
-                            "speculative step returned no tokens".into(),
-                        );
-                        return;
-                    }
-                    for token in step.tokens {
-                        match self.emit_token(&mut work, token, false) {
-                            Ok(SampleOutcome::Continue(token)) => {
-                                if let Err(err) = scheduler.record_decode_token(lane, token, false)
-                                {
-                                    self.fail_owned(scheduler, queued, lane, work, err);
-                                    return;
-                                }
-                                work.pending_token = Some(token);
-                            }
-                            Ok(SampleOutcome::Finished) => {
-                                let last = *work.generated.last().unwrap_or(&token);
-                                let _ = scheduler.record_decode_token(lane, last, true);
-                                self.complete_lane(scheduler, queued, lane, work);
-                                return;
-                            }
-                            Ok(SampleOutcome::Cancelled) => {
-                                self.cancel_owned(scheduler, queued, lane, work);
-                                return;
-                            }
-                            Err(err) => {
-                                self.fail_owned(scheduler, queued, lane, work, err);
-                                return;
-                            }
-                        }
-                    }
-                    active[lane.0] = Some(work);
-                }
+                Ok(step) => self.apply_spec_step(scheduler, queued, active, lane, work, step),
                 Err(err) => self.fail_owned(scheduler, queued, lane, work, err),
             }
             return;
@@ -1094,6 +1110,97 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         }
     }
 
+    /// Emits the tokens of a speculative step of `lane`, as far as the answer goes.
+    fn apply_spec_step<J: BatchJob>(
+        &mut self,
+        scheduler: &mut NemoChonkBatchScheduler,
+        queued: &mut Vec<PendingJob<J>>,
+        active: &mut [Option<LaneWork<J>>],
+        lane: LaneId,
+        mut work: LaneWork<J>,
+        step: LaneSpecStep,
+    ) {
+        work.drafted = work.drafted.saturating_add(step.drafted);
+        work.accepted = work.accepted.saturating_add(step.accepted);
+        work.rounds = work.rounds.saturating_add(step.rounds);
+        if step.tokens.is_empty() {
+            let err = "speculative step returned no tokens".into();
+            self.fail_owned(scheduler, queued, lane, work, err);
+            return;
+        }
+        for token in step.tokens {
+            match self.emit_token(&mut work, token, false) {
+                Ok(SampleOutcome::Continue(token)) => {
+                    if let Err(err) = scheduler.record_decode_token(lane, token, false) {
+                        self.fail_owned(scheduler, queued, lane, work, err);
+                        return;
+                    }
+                    work.pending_token = Some(token);
+                }
+                Ok(SampleOutcome::Finished) => {
+                    let last = *work.generated.last().unwrap_or(&token);
+                    let _ = scheduler.record_decode_token(lane, last, true);
+                    self.complete_lane(scheduler, queued, lane, work);
+                    return;
+                }
+                Ok(SampleOutcome::Cancelled) => {
+                    self.cancel_owned(scheduler, queued, lane, work);
+                    return;
+                }
+                Err(err) => {
+                    self.fail_owned(scheduler, queued, lane, work, err);
+                    return;
+                }
+            }
+        }
+        active[lane.0] = Some(work);
+    }
+
+    /// One step of all `lanes`, two or more in ascending order. Verifies drafts if at least two of
+    /// them have some, and otherwise feeds each one token.
+    fn step_lanes<J: BatchJob>(
+        &mut self,
+        active: &mut [Option<LaneWork<J>>],
+        lanes: &[usize],
+    ) -> Result<Vec<MultiLaneStep>, NemoChonkBatchError> {
+        let drafting = |&&lane: &&usize| {
+            let speculates = active[lane].as_ref().is_some_and(LaneWork::speculates);
+            speculates && self.runtime.lane_mtp_ready(lane)
+        };
+        if lanes.iter().filter(drafting).count() < 2 {
+            let pending = |&lane: &usize| active[lane].as_ref().and_then(|w| w.pending_token);
+            let tokens: Vec<u32> = lanes.iter().map(|l| pending(l).unwrap_or(0)).collect();
+            let logits = self.runtime.decode_lanes_batch(lanes, &tokens)?;
+            return Ok(logits.into_iter().map(MultiLaneStep::Logits).collect());
+        }
+        let works = active.iter_mut().enumerate();
+        let works = works.filter(|(lane, _)| lanes.contains(lane));
+        let mut requests: Vec<_> = works
+            .filter_map(|(lane, work)| {
+                let work = work.as_mut()?;
+                let choose = work.speculates().then(|| LaneChoice {
+                    max_steps: work.max_tokens - work.generated.len(),
+                    sampling: &work.sampling,
+                    history: &mut work.history,
+                    rng: &mut work.rng,
+                });
+                Some(LaneSpecRequest {
+                    lane,
+                    anchor: work.pending_token.unwrap_or(0),
+                    choose,
+                })
+            })
+            .collect();
+        let steps = self.runtime.multi_lane_spec_step(&mut requests)?;
+        let steps = requests.iter().zip(steps);
+        Ok(steps
+            .map(|(request, step)| match &request.choose {
+                Some(_) => MultiLaneStep::Chosen(step),
+                None => MultiLaneStep::Logits(self.runtime.lane_logits(request.lane).to_vec()),
+            })
+            .collect())
+    }
+
     fn run_batched_decode<J: BatchJob>(
         &mut self,
         scheduler: &mut NemoChonkBatchScheduler,
@@ -1106,28 +1213,24 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
             let Some(work) = active[lane.0].take() else {
                 continue;
             };
-            let Some(work) = self.catch_up_decode_lane(scheduler, queued, lane, work) else {
+            let Some(mut work) = self.catch_up_decode_lane(scheduler, queued, lane, work) else {
                 continue;
             };
+            self.catch_up_mtp(&mut work, lane.0);
             active[lane.0] = Some(work);
             live.push(lane);
         }
         live.sort();
         // Again without each lane that alone keeps the batch from running.
-        let logits = loop {
+        let steps = loop {
             match live[..] {
                 [] => return,
                 [lane] => return self.run_single_lane_decode(scheduler, active, queued, lane),
                 _ => {}
             }
             let lane_indices: Vec<usize> = live.iter().map(|lane| lane.0).collect();
-            let pending = |lane: &LaneId| active[lane.0].as_ref().and_then(|w| w.pending_token);
-            let input_tokens: Vec<u32> = live.iter().map(|l| pending(l).unwrap_or(0)).collect();
-            let decoded = self
-                .runtime
-                .decode_lanes_batch(&lane_indices, &input_tokens);
-            let err = match decoded {
-                Ok(logits) => break logits,
+            let err = match self.step_lanes(active, &lane_indices) {
+                Ok(steps) => break steps,
                 Err(err) => err,
             };
             let at_fault = live.iter().position(|lane| Some(lane.0) == err.lane);
@@ -1141,7 +1244,9 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
                 }
             }
         };
-        for (offset, lane) in live.into_iter().enumerate() {
+        let mut steps = steps.into_iter();
+        for lane in live {
+            let step = steps.next();
             let Some(work) = active[lane.0].take() else {
                 continue;
             };
@@ -1149,17 +1254,18 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
                 self.cancel_owned(scheduler, queued, lane, work);
                 continue;
             }
-            let Some(lane_logits) = logits.get(offset).cloned() else {
-                self.fail_owned(
-                    scheduler,
-                    queued,
-                    lane,
-                    work,
-                    "missing batched logits for lane".into(),
-                );
-                continue;
-            };
-            self.apply_sampled_logits(scheduler, queued, active, lane, work, &lane_logits);
+            match step {
+                Some(MultiLaneStep::Chosen(step)) => {
+                    self.apply_spec_step(scheduler, queued, active, lane, work, step);
+                }
+                Some(MultiLaneStep::Logits(logits)) => {
+                    self.apply_sampled_logits(scheduler, queued, active, lane, work, &logits);
+                }
+                None => {
+                    let err = "missing batched logits for lane".into();
+                    self.fail_owned(scheduler, queued, lane, work, err);
+                }
+            }
         }
     }
 
@@ -1528,6 +1634,25 @@ struct LaneWork<J> {
     rounds: u64,
     /// Leaves the drafters to the idle lane that they follow, or failed to get them.
     undrafted: bool,
+    /// Has asked the drafter of all lanes to join. Once is enough.
+    mtp_tried: bool,
+}
+
+impl<J> LaneWork<J> {
+    /// Whether the lane may take several tokens in a step. Structured output chooses each from its
+    /// logits, and a stop string may end the answer at any of them.
+    fn speculates(&self) -> bool {
+        let remaining = self.max_tokens.saturating_sub(self.generated.len());
+        self.sampler.is_none() && remaining > 1 && self.sampling.stop.is_empty()
+    }
+}
+
+/// What one lane got from a step of several.
+enum MultiLaneStep {
+    /// It drafted, or could have: its tokens are chosen.
+    Chosen(LaneSpecStep),
+    /// It was fed one token. The next one is chosen from these logits.
+    Logits(Vec<f32>),
 }
 
 enum SampleOutcome {
@@ -1660,6 +1785,11 @@ mod tests {
         Spec {
             lane: usize,
         },
+        /// A shared speculative step, and which of its lanes choose their tokens in it.
+        SharedSpec {
+            lanes: Vec<usize>,
+            choosing: Vec<usize>,
+        },
         Rewind(usize),
         Restore(usize, NemoChonkPrefixSource),
         Persist(usize, bool),
@@ -1708,6 +1838,9 @@ mod tests {
         detached: Option<(usize, usize)>,
         /// Saved sequences that came with the rows of the drafter.
         drafter_rows: Vec<Vec<u32>>,
+        /// Whether there is a drafter that knows all lanes, and which it follows.
+        mtp: bool,
+        mtp_follows: Vec<bool>,
         /// What each lane says before it repeats `emit`.
         script: Vec<VecDeque<u32>>,
     }
@@ -1748,6 +1881,8 @@ mod tests {
                 owner: None,
                 detached: None,
                 drafter_rows: Vec::new(),
+                mtp: false,
+                mtp_follows: vec![false; lanes],
                 script: vec![VecDeque::new(); lanes],
             }
         }
@@ -1841,6 +1976,64 @@ mod tests {
             self.owner = Some(lane);
             Ok(true)
         }
+        fn lane_has_mtp(&self, lane: usize) -> bool {
+            self.mtp && self.mtp_follows[lane]
+        }
+        fn lane_mtp_ready(&self, lane: usize) -> bool {
+            self.lane_has_mtp(lane)
+        }
+        fn catch_up_lane_mtp(&mut self, lane: usize) -> Result<bool, String> {
+            if !self.mtp || self.mtp_follows[lane] {
+                return Ok(false);
+            }
+            self.log.push(Call::CatchUp(lane));
+            if self.fail_catch_up {
+                return Err("no memory".into());
+            }
+            self.mtp_follows[lane] = true;
+            Ok(true)
+        }
+        /// Every lane that chooses takes up to three tokens.
+        fn multi_lane_spec_step(
+            &mut self,
+            requests: &mut [LaneSpecRequest<'_>],
+        ) -> Result<Vec<LaneSpecStep>, NemoChonkBatchError> {
+            let lanes: Vec<usize> = requests.iter().map(|r| r.lane).collect();
+            assert!(lanes.len() > 1 && lanes.is_sorted(), "{lanes:?}");
+            if let Some(lane) = self.full_lane.filter(|lane| lanes.contains(lane)) {
+                return Err(NemoChonkBatchError {
+                    lane: Some(lane),
+                    message: "no memory".into(),
+                });
+            }
+            let choosing = requests.iter().filter(|r| r.choose.is_some());
+            self.log.push(Call::SharedSpec {
+                choosing: choosing.map(|r| r.lane).collect(),
+                lanes,
+            });
+            let mut steps = Vec::new();
+            for request in requests {
+                let lane = request.lane;
+                self.resident[lane].push(request.anchor);
+                let Some(choice) = &mut request.choose else {
+                    let next = self.next_token(lane);
+                    self.logits[lane] = peak_logits(self.vocab, next);
+                    steps.push(LaneSpecStep::default());
+                    continue;
+                };
+                let count = choice.max_steps.min(3);
+                let tokens: Vec<u32> = (0..count).map(|_| self.next_token(lane)).collect();
+                choice.history.extend(&tokens);
+                self.resident[lane].extend(&tokens[..count - 1]);
+                steps.push(LaneSpecStep {
+                    tokens,
+                    drafted: 3,
+                    accepted: count as u64 - 1,
+                    rounds: 1,
+                });
+            }
+            Ok(steps)
+        }
     }
 
     /// Drafter ownership changes as in `NemoChonkMultiLaneEngine`.
@@ -1873,6 +2066,7 @@ mod tests {
             self.log.push(Call::Reset(lane));
             self.broken[lane] = false;
             self.drafters_lose(lane);
+            self.mtp_follows[lane] = false;
             self.resident[lane].clear();
             self.boundary[lane] = None;
             Ok(())
@@ -1929,6 +2123,7 @@ mod tests {
         ) -> Result<usize, String> {
             self.log.push(Call::Restore(lane, source));
             self.drafters_lose(lane);
+            self.mtp_follows[lane] = false;
             if self.refuse_restore {
                 return Err("refused".into());
             }
@@ -2003,6 +2198,7 @@ mod tests {
             if self.gpu_drafter && self.owner.is_none() && self.resident[lane].is_empty() {
                 self.drafters_follow(lane);
             }
+            self.mtp_follows[lane] |= self.mtp && self.resident[lane].is_empty();
             self.resident[lane].extend_from_slice(tokens);
             if predict {
                 let next = self.next_token(lane);
@@ -2308,6 +2504,157 @@ mod tests {
             "expected sorted batched decode, log={:?}",
             backend.runtime().log
         );
+    }
+
+    /// Steps of several lanes at once, in order.
+    fn joint_steps(runtime: &MockRuntime) -> Vec<Call> {
+        let joint = |call: &&Call| match call {
+            Call::Decode { lanes } => lanes.len() > 1,
+            Call::SharedSpec { .. } => true,
+            _ => false,
+        };
+        runtime.log.iter().filter(joint).cloned().collect()
+    }
+
+    fn mtp_backend(lanes: usize) -> NemoChonkMultiLaneBackend<MockRuntime> {
+        let mut backend = backend(lanes);
+        backend.runtime_mut().mtp = true;
+        backend
+    }
+
+    /// Tokens of an answer that is not over before the other lanes have read their prompts.
+    const LONG_ANSWER: usize = 60;
+
+    fn shared(lanes: &[usize], choosing: &[usize]) -> Call {
+        Call::SharedSpec {
+            lanes: lanes.to_vec(),
+            choosing: choosing.to_vec(),
+        }
+    }
+
+    /// The answers of 2 to 4 lanes are those of each alone, and joint steps are speculative but for
+    /// the last token of an answer.
+    #[test]
+    fn nemochonk_multilane_lanes_share_speculative_steps() {
+        for lanes in 2..=4 {
+            let answer =
+                |lane: usize| (0..LONG_ANSWER).map(move |i| (2 + (i * 7 + lane * 3) % 24) as u32);
+            let job = |lane: usize| TestJob::generate(vec![2 + lane as u32; 3 + lane], LONG_ANSWER);
+            let text = |lane: usize, mtp: bool| {
+                let mut backend = backend(1);
+                backend.runtime_mut().mtp = mtp;
+                backend.runtime_mut().script[0] = answer(lane).collect();
+                let job = job(lane);
+                drive(&mut backend, vec![job.clone()]);
+                job.text()
+            };
+            let mut backend = mtp_backend(lanes);
+            for lane in 0..lanes {
+                backend.runtime_mut().script[lane] = answer(lane).collect();
+            }
+            let jobs: Vec<TestJob> = (0..lanes).map(job).collect();
+            drive(&mut backend, jobs.clone());
+            for (lane, job) in jobs.iter().enumerate() {
+                assert_eq!(job.text(), text(lane, false), "lane {lane} of {lanes}");
+                assert_eq!(job.stats().completion_tokens, LONG_ANSWER);
+            }
+            let steps = joint_steps(backend.runtime());
+            assert!(!steps.is_empty());
+            // A lane with one token left has no use for drafts, and then another one may be alone.
+            let plain = steps.iter().filter(|s| matches!(s, Call::Decode { .. }));
+            assert!(plain.count() < lanes, "{steps:?}");
+            let all: Vec<usize> = (0..lanes).collect();
+            assert!(steps.contains(&shared(&all, &all)), "{steps:?}");
+        }
+    }
+
+    /// Without two lanes that can draft, joint steps are plain: no drafter, or all but one have a
+    /// stop string.
+    #[test]
+    fn nemochonk_multilane_falls_back_to_plain_batches() {
+        for (mtp, stops) in [(false, 0), (true, 1), (true, 2)] {
+            let mut backend = backend(2);
+            backend.runtime_mut().mtp = mtp;
+            let jobs = [0, 1].map(|lane| {
+                let mut job = TestJob::generate(vec![2, 3, 4 + lane], LONG_ANSWER);
+                if (lane as usize) < stops {
+                    job.params.stop = vec!["#".into()];
+                }
+                job
+            });
+            drive(&mut backend, jobs.to_vec());
+            for job in &jobs {
+                assert_eq!(job.stats().completion_tokens, LONG_ANSWER);
+            }
+            let steps = joint_steps(backend.runtime());
+            let plain = Call::Decode { lanes: vec![0, 1] };
+            assert!(!steps.is_empty());
+            assert!(
+                steps.iter().all(|s| *s == plain),
+                "{mtp} {stops}: {steps:?}"
+            );
+        }
+    }
+
+    /// A lane that chooses token by token is fed in the shared pass of the others, and its stop
+    /// string still cuts at the right place.
+    #[test]
+    fn nemochonk_multilane_stop_lane_shares_the_pass() {
+        let mut backend = mtp_backend(3);
+        let script = (0..20).map(|_| 3).chain([4, 5, 6, 7]);
+        backend.runtime_mut().script[1] = script.collect();
+        let jobs = [0, 1, 2].map(|lane| TestJob::generate(vec![2, 3, 4 + lane], LONG_ANSWER));
+        let mut jobs = jobs.to_vec();
+        jobs[1].params.stop = vec!["ef".into()];
+        drive(&mut backend, jobs.clone());
+        assert_eq!(jobs[1].text(), "c".repeat(20) + "d");
+        for lane in [0, 2] {
+            assert_eq!(jobs[lane].stats().completion_tokens, LONG_ANSWER);
+        }
+        let steps = joint_steps(backend.runtime());
+        assert!(steps.contains(&shared(&[0, 1, 2], &[0, 2])), "{steps:?}");
+    }
+
+    /// A lane that cannot take another token fails alone; the others go on drafting.
+    #[test]
+    fn nemochonk_multilane_shared_step_fails_only_the_lane_at_fault() {
+        let mut backend = mtp_backend(3);
+        backend.runtime_mut().full_lane = Some(1);
+        let jobs = [0, 1, 2].map(|lane| TestJob::generate(vec![2, 3, 4 + lane], LONG_ANSWER));
+        drive(&mut backend, jobs.to_vec());
+        let failed = jobs[1].result.lock().unwrap().clone().unwrap();
+        assert!(failed.unwrap_err().contains("no memory"));
+        for lane in [0, 2] {
+            assert_eq!(jobs[lane].stats().completion_tokens, LONG_ANSWER);
+        }
+        assert!(joint_steps(backend.runtime()).contains(&shared(&[0, 2], &[0, 2])));
+    }
+
+    /// A lane that the drafter does not know, as after a restore without its rows, gets it once,
+    /// while the other goes on. If that fails, both decode plainly, and it is not tried again.
+    #[test]
+    fn nemochonk_multilane_lane_without_mtp_catches_up_beside_others() {
+        for fails in [false, true] {
+            let mut backend = mtp_backend(2);
+            backend.runtime_mut().fail_catch_up = fails;
+            // Continues what the lane holds, which the drafter never saw.
+            backend.runtime_mut().seed_resident(1, vec![9, 8, 7]);
+            let jobs = [vec![9, 8, 7, 6], vec![2, 3, 4]].map(|p| TestJob::generate(p, 12));
+            drive(&mut backend, jobs.to_vec());
+            for job in &jobs {
+                assert_eq!(job.stats().completion_tokens, 12);
+            }
+            let runtime = backend.runtime();
+            let catch_ups = runtime.log.iter().filter(|c| matches!(c, Call::CatchUp(_)));
+            assert_eq!(
+                catch_ups.collect::<Vec<_>>(),
+                [&Call::CatchUp(1)],
+                "{fails}"
+            );
+            let steps = joint_steps(runtime);
+            let speculative = steps.contains(&shared(&[0, 1], &[0, 1]));
+            assert_eq!(speculative, !fails, "{steps:?}");
+        }
     }
 
     #[test]

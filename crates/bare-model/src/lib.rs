@@ -25,6 +25,7 @@ pub mod nemochonk_protocol;
 pub mod nemochonk_ref;
 pub mod nemochonk_v2;
 pub mod nemochonk_weights;
+pub mod pca_head;
 pub mod prefix_cache;
 pub mod qwen3_moe;
 pub mod qwen3_moe_v2;

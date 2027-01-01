@@ -637,3 +637,403 @@ extern "C" __global__ void __launch_bounds__(256) nemochonk_mxfp4_moe_w2_w4a4_tc
     mxfp4_job_w4a4_tc<false>(h_q, h_s, 1, jobs, n_jobs, order, packed, scales, reinterpret_cast<uint8_t*>(y), nullptr,
                              D, H, 0.0f);
 }
+
+// =======================================================================================
+// Wave 8: Sector-aligned K32xRow4 W2 layout (0 B extra VRAM) + ReLU^2 activation-sparse
+// W2 block skipping (0 ULP exact: skipped blocks have all 32 BF16 activations == 0.0).
+// =======================================================================================
+#define NC_MAX_NZ_WORDS 8 // supports K <= 8192 (32 * 32 * 8)
+
+__device__ __forceinline__ const uint8_t* w2_k32_packed_ptr(const uint8_t* base, int e, int row, int s, int rows,
+                                                            int steps) {
+    const int rg = row >> 2, ri = row & 3;
+    return base + (((long long)e * (rows >> 2) + rg) * steps + s) * 64 + ri * 16;
+}
+
+__device__ __forceinline__ const uint8_t* w2_k32_scale_ptr(const uint8_t* base, int e, int row, int s, int rows,
+                                                           int steps) {
+    const int rg = row >> 2, ri = row & 3;
+    return base + (((long long)e * (rows >> 2) + rg) * steps + s) * 4 + ri;
+}
+
+// Repacks `e_count` experts of W2 from row-major ([e_count, D, K/2] + [e_count, D, K/32]) into
+// K32xRow4 ([e_count, D/4, S, 4, 16] + [e_count, D/4, S, 4]) where S = K/32 and D % 4 == 0.
+// grid (ceil(S / 32), e_count * (D / 4)), block 128.
+extern "C" __global__ void __launch_bounds__(128) nemochonk_repack_moe_w2_k32(
+    const uint8_t* __restrict__ src_packed, const uint8_t* __restrict__ src_scales,
+    uint8_t* __restrict__ dst_packed, uint8_t* __restrict__ dst_scales, int e_count, int D, int S) {
+    const int rg_global = blockIdx.y;
+    const int row_groups = D >> 2;
+    if (rg_global >= e_count * row_groups) return;
+    const int tid = threadIdx.x;
+    const int s = blockIdx.x * 32 + (tid >> 2);
+    const int ri = tid & 3;
+    if (s >= S) return;
+    const int e = rg_global / row_groups;
+    const int rg = rg_global - e * row_groups;
+    const int row = (rg << 2) + ri;
+    const long long src_p_off = ((long long)e * D + row) * (S * 16) + s * 16;
+    const long long dst_p_off = ((long long)rg_global * S + s) * 64 + ri * 16;
+    *reinterpret_cast<uint4*>(dst_packed + dst_p_off) = *reinterpret_cast<const uint4*>(src_packed + src_p_off);
+    const long long src_s_off = ((long long)e * D + row) * S + s;
+    const long long dst_s_off = ((long long)rg_global * S + s) * 4 + ri;
+    dst_scales[dst_s_off] = src_scales[src_s_off];
+}
+
+// Builds per-pair 32-column nonzero bitmasks over BF16 `h [P, H]`. A block is marked live iff any
+// of its 32 BF16 values has magnitude bits != 0 (handles +0.0 and -0.0 as exact zero).
+// `mask_words = (H + 1023) / 1024`. grid (P, 1), block 256.
+extern "C" __global__ void __launch_bounds__(256) nemochonk_moe_nz_mask(
+    const bf16* __restrict__ h, uint32_t* __restrict__ nz_mask, int P, int H, int mask_words) {
+    const int p = blockIdx.x;
+    if (p >= P) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const bf16* row = h + (long long)p * H;
+    for (int w = warp; w < mask_words; w += 8) {
+        const int s = w * 32 + lane;
+        const int k0 = s * 32;
+        bool nz = false;
+        if (k0 < H) {
+            const uint4* ptr = reinterpret_cast<const uint4*>(row + k0);
+            uint32_t any = 0u;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const uint4 u = ptr[c];
+                any |= (u.x | u.y | u.z | u.w) & 0x7FFF7FFFu;
+            }
+            nz = any != 0u;
+        }
+        const uint32_t word = __ballot_sync(0xFFFFFFFFu, nz);
+        if (lane == 0) nz_mask[(long long)p * mask_words + w] = word;
+    }
+}
+
+template <int R>
+__device__ __forceinline__ void mxfp4_dots_w2_k32(const uint8_t* packed, const uint8_t* scales, int row0, int rows,
+                                                  int K, const bf16* const (&x)[R], int nr,
+                                                  const uint32_t* job_mask, float (&acc)[4][R]) {
+    if (R == 1) nr = 1;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int r = 0; r < R; ++r) acc[i][r] = 0.0f;
+    const int steps = K >> 5;
+    const int rg = row0 >> 2;
+    for (int s = threadIdx.x & 31; s < steps; s += 32) {
+        if (((job_mask[s >> 5] >> (s & 31)) & 1u) == 0u) continue;
+        const uint8_t* p_blk = packed + ((long long)rg * steps + s) * 64;
+        const uint32_t sc_word = __ldg(reinterpret_cast<const uint32_t*>(scales + ((long long)rg * steps + s) * 4));
+        uint32_t w[4][4] = {};
+        float scale[4] = {};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (row0 + i >= rows) continue;
+            const uint4 u = __ldg(reinterpret_cast<const uint4*>(p_blk + i * 16));
+            w[i][0] = u.x, w[i][1] = u.y, w[i][2] = u.z, w[i][3] = u.w;
+            scale[i] = ue8m0_to_f32((uint8_t)((sc_word >> (8 * i)) & 0xFFu));
+        }
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            float wf[4][8];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) e2m1x8_to_f32(w[i][g], scale[i], wf[i]);
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                if (r >= nr) continue;
+                float xf[8];
+                load8(x[r] + s * 32 + g * 8, xf);
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int c = 0; c < 8; ++c) acc[i][r] = fmaf(wf[i][c], xf[c], acc[i][r]);
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            if (r < nr) acc[i][r] = warp_sum(acc[i][r]);
+}
+
+template <int R>
+__device__ __forceinline__ void mxfp4_job_w2_k32(const bf16* x, const uint8_t* packed, const uint8_t* scales,
+                                                 const NcJob job, const int* order, const uint32_t* job_mask, bf16* y,
+                                                 int rows, int K) {
+    const int row0 = expert_row0(), count = R == 1 ? 1 : job.count;
+    if (row0 >= rows) return;
+    int pair[R];
+    const bf16* xr[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        pair[r] = r < count ? (order ? order[job.start + r] : job.start) : 0;
+        xr[r] = x + (long long)pair[r] * K;
+    }
+    float acc[4][R];
+    mxfp4_dots_w2_k32<R>(packed + (long long)job.expert * rows * (K / 2),
+                         scales + (long long)job.expert * rows * (K / 32), row0, rows, K, xr, count, job_mask, acc);
+    if ((threadIdx.x & 31) != 0) return;
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            if (r < count && row0 + i < rows) y[(long long)pair[r] * rows + row0 + i] = f2bf(acc[i][r]);
+}
+
+template <int R>
+__device__ __forceinline__ void mxfp4_jobs_w2_k32(const bf16* h, const int* ids, const NcJob* jobs, const int* n_jobs,
+                                                  const int* order, const uint8_t* packed, const uint8_t* scales,
+                                                  const uint32_t* nz_mask, int mask_words, bf16* y, int D, int H) {
+    __shared__ uint32_t job_mask[NC_MAX_NZ_WORDS];
+    const int j = blockIdx.y;
+    NcJob job;
+    if (R == 1) {
+        job = {ids[j], j, 1, 0};
+    } else {
+        if (j >= *n_jobs) return;
+        job = jobs[j];
+    }
+    if (threadIdx.x < mask_words) {
+        uint32_t m = 0u;
+        if (nz_mask == nullptr) {
+            m = 0xFFFFFFFFu;
+        } else {
+            const int count = (R == 1) ? 1 : job.count;
+            for (int r = 0; r < count; ++r) {
+                const int pair = order ? order[job.start + r] : job.start;
+                m |= nz_mask[(long long)pair * mask_words + threadIdx.x];
+            }
+        }
+        job_mask[threadIdx.x] = m;
+    }
+    __syncthreads();
+    if (R == 1 || job.count == 1)
+        mxfp4_job_w2_k32<1>(h, packed, scales, job, (R == 1) ? nullptr : order, job_mask, y, D, H);
+    else
+        mxfp4_job_w2_k32<R>(h, packed, scales, job, order, job_mask, y, D, H);
+}
+
+#define NC_MXFP4_MOE_W2_K32(R, SM_BLOCKS)                                                                           \
+    extern "C" __global__ void __launch_bounds__(256, SM_BLOCKS) nemochonk_mxfp4_moe_w2_k32_r##R(                   \
+        const bf16* h, const int* ids, const NcJob* jobs, const int* n_jobs, const int* order,                      \
+        const uint8_t* packed, const uint8_t* scales, const uint32_t* nz_mask, int mask_words, bf16* y, int D,      \
+        int H) {                                                                                                    \
+        mxfp4_jobs_w2_k32<R>(h, ids, jobs, n_jobs, order, packed, scales, nz_mask, mask_words, y, D, H);            \
+    }
+NC_MXFP4_MOE_W2_K32(1, 3)
+NC_MXFP4_MOE_W2_K32(4, 2)
+NC_MXFP4_MOE_W2_K32(8, 2)
+#undef NC_MXFP4_MOE_W2_K32
+
+// Prefill W2 tensor-core kernels reading sector-aligned K32xRow4 layout.
+__device__ __forceinline__ void mxfp4_job_tc_k32(const bf16* x, const NcJob* jobs, const int* n_jobs, const int* order,
+                                                 const uint8_t* packed, const uint8_t* scales, bf16* y, int rows,
+                                                 int K) {
+    __shared__ __align__(16) bf16 As[2][NC_PREFILL_JOB_PAIRS * NC_TS];
+    __shared__ __align__(16) bf16 Ws[2][NC_TR * NC_TS];
+    const int j = blockIdx.y, n0 = blockIdx.x * NC_TR;
+    if (n0 >= rows || j >= *n_jobs) return;
+    const NcJob job = jobs[j];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = (warp >> 2) * 32, wn = (warp & 3) * 16;
+    const int tr = tid >> 2, tc = tid & 3;
+    const bool has_x = tr < job.count, has_w = n0 + tr < rows;
+    const bf16* xr = has_x ? x + (long long)order[job.start + tr] * K + tc * 8 : nullptr;
+    const int steps = K / NC_TK;
+
+    uint4 a;
+    uint32_t w;
+    float scale;
+    auto fetch = [&](int s) {
+        a = has_x ? *reinterpret_cast<const uint4*>(xr + s * NC_TK) : make_uint4(0, 0, 0, 0);
+        w = has_w ? __ldg(reinterpret_cast<const uint32_t*>(w2_k32_packed_ptr(packed, job.expert, n0 + tr, s, rows,
+                                                                              steps)) +
+                          tc)
+                  : 0u;
+        scale = has_w ? ue8m0_to_f32(__ldg(w2_k32_scale_ptr(scales, job.expert, n0 + tr, s, rows, steps))) : 0.0f;
+    };
+    auto stage = [&](int buf) {
+        *reinterpret_cast<uint4*>(&As[buf][tr * NC_TS + tc * 8]) = a;
+        float f[8];
+        e2m1x8_to_f32(w, scale, f);
+        auto pair = [&](int i) { return __byte_perm(__float_as_uint(f[i]), __float_as_uint(f[i + 1]), 0x7632); };
+        *reinterpret_cast<uint4*>(&Ws[buf][tr * NC_TS + tc * 8]) = make_uint4(pair(0), pair(2), pair(4), pair(6));
+    };
+
+    float acc[2][2][4] = {};
+    fetch(0);
+    stage(0);
+    __syncthreads();
+    for (int s = 0; s < steps; ++s) {
+        const int buf = s & 1;
+        if (s + 1 < steps) fetch(s + 1);
+        if (wm < job.count) {
+#pragma unroll
+            for (int k = 0; k < NC_TK; k += 16) {
+                uint32_t wf[4];
+                ldmatrix_x4(wf, &Ws[buf][(wn + (lane & 7) + (lane >> 4) * 8) * NC_TS + k + ((lane >> 3) & 1) * 8]);
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    if (wm + i * 16 >= job.count) continue;
+                    uint32_t af[4];
+                    ldmatrix_x4(af, &As[buf][(wm + i * 16 + (lane & 15)) * NC_TS + k + (lane >> 4) * 8]);
+#pragma unroll
+                    for (int c = 0; c < 2; ++c) mma_bf16(acc[i][c], af, wf[c * 2], wf[c * 2 + 1]);
+                }
+            }
+        }
+        if (s + 1 < steps) stage(buf ^ 1);
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int r = wm + i * 16 + half * 8 + (lane >> 2);
+            if (r >= job.count) continue;
+            bf16* yr = y + (long long)order[job.start + r] * rows;
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const int n = n0 + wn + c * 8 + (lane & 3) * 2;
+                if (n < rows)
+                    *reinterpret_cast<uint32_t*>(yr + n) =
+                        (uint32_t)f2bf(acc[i][c][half * 2]) | ((uint32_t)f2bf(acc[i][c][half * 2 + 1]) << 16);
+            }
+        }
+}
+
+extern "C" __global__ void __launch_bounds__(256) nemochonk_mxfp4_moe_w2_tc_k32(
+    const bf16* h, const int* ids, const NcJob* jobs, const int* n_jobs, const int* order, const uint8_t* packed,
+    const uint8_t* scales, bf16* y, int D, int H) {
+    (void)ids;
+    mxfp4_job_tc_k32(h, jobs, n_jobs, order, packed, scales, y, D, H);
+}
+
+extern "C" __global__ void __launch_bounds__(256) nemochonk_mxfp4_moe_w2_w4a4_tc_k32(
+    const uint8_t* h_q, const uint8_t* h_s, const int* ids, const NcJob* jobs, const int* n_jobs, const int* order,
+    const uint8_t* packed, const uint8_t* scales, bf16* y, int D, int H) {
+    (void)ids;
+    __shared__ __align__(16) uint8_t As[NC_W4_STAGES][NC_W4_BM * NC_W4_ROWB];
+    __shared__ __align__(16) uint8_t Ws[NC_W4_STAGES][NC_W4_BN * NC_W4_ROWB];
+    __shared__ __align__(16) uint8_t Ss[NC_W4_STAGES][(NC_W4_BM + NC_W4_BN) * 4];
+    const int j = blockIdx.y, n0 = blockIdx.x * NC_W4_BN;
+    if (n0 >= D || j >= *n_jobs) return;
+    const NcJob job = jobs[j];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = (warp & 1) * 32;
+    const int wn = (warp >> 1) * 32;
+    const int row_bytes = H >> 1;
+    const int spr = H >> 5;
+    const int nk = row_bytes / NC_W4_ROWB;
+
+    auto issue = [&](int stage, int kb) {
+        const int k0_b = kb * NC_W4_ROWB;
+        {
+            const int r = tid >> 2, c = tid & 3;
+            const bool a_in = r < job.count;
+            const uint8_t* a_src =
+                a_in ? h_q + (long long)order[job.start + r] * row_bytes + k0_b + (c << 4) : h_q;
+            nc_cp_async16(&As[stage][nc_w4_off(r, c)], a_src, a_in ? 16 : 0);
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int idx = tid + i * 256;
+            const int rg = idx >> 4;
+            const int c = (idx >> 2) & 3;
+            const int ri = idx & 3;
+            const int r = (rg << 2) | ri;
+            const bool b_in = n0 + r < D;
+            const uint8_t* b_src =
+                b_in ? w2_k32_packed_ptr(packed, job.expert, n0 + r, kb * 4 + c, D, spr) : packed;
+            nc_cp_async16(&Ws[stage][nc_w4_off(r, c)], b_src, b_in ? 16 : 0);
+        }
+        if (tid < NC_W4_BM) {
+            const uint32_t s =
+                tid < job.count
+                    ? __ldg(reinterpret_cast<const uint32_t*>(h_s + (long long)order[job.start + tid] * spr + kb * 4))
+                    : 0u;
+            *reinterpret_cast<uint32_t*>(&Ss[stage][tid * 4]) = s;
+        } else if (tid < NC_W4_BM + (NC_W4_BN >> 2)) {
+            // One 16-byte load holds 4 steps x 4 rows; transpose it into one 4-step word per row.
+            const int rg = tid - NC_W4_BM;
+            const int r0 = rg << 2;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (n0 + r0 < D) {
+                v = __ldg(reinterpret_cast<const uint4*>(
+                    w2_k32_scale_ptr(scales, job.expert, n0 + r0, kb * 4, D, spr)));
+            }
+            const uint32_t p01_lo = __byte_perm(v.x, v.y, 0x5140);
+            const uint32_t p23_lo = __byte_perm(v.z, v.w, 0x5140);
+            const uint32_t p01_hi = __byte_perm(v.x, v.y, 0x7362);
+            const uint32_t p23_hi = __byte_perm(v.z, v.w, 0x7362);
+            uint32_t* s_dst = reinterpret_cast<uint32_t*>(&Ss[stage][(NC_W4_BM + r0) * 4]);
+            s_dst[0] = __byte_perm(p01_lo, p23_lo, 0x5410);
+            s_dst[1] = __byte_perm(p01_lo, p23_lo, 0x7632);
+            s_dst[2] = __byte_perm(p01_hi, p23_hi, 0x5410);
+            s_dst[3] = __byte_perm(p01_hi, p23_hi, 0x7632);
+        }
+    };
+
+    float acc[2][4][4] = {};
+    issue(0, 0);
+    nc_cp_async_commit();
+
+    const int ld_row = lane & 15;
+    const int ld_chk = lane >> 4;
+    const int gid = lane >> 2;
+    const int tq = lane & 3;
+    const int sa_row = gid + (tq & 1) * 8;
+    const int my_mi = min(max((job.count - wm + 15) / 16, 0), 2);
+
+    for (int kb = 0; kb < nk; ++kb) {
+        nc_cp_async_wait<0>();
+        __syncthreads();
+        const int next = kb + 1;
+        if (next < nk) issue(next & 1, next);
+        nc_cp_async_commit();
+
+        const int st = kb & 1;
+        if (my_mi == 0) continue;
+#pragma unroll
+        for (int j2 = 0; j2 < 2; ++j2) {
+            uint32_t bf[2][4];
+            ldmatrix_x4(bf[0], &Ws[st][nc_w4_off(wn + ld_row, 2 * j2 + ld_chk)]);
+            ldmatrix_x4(bf[1], &Ws[st][nc_w4_off(wn + 16 + ld_row, 2 * j2 + ld_chk)]);
+            uint32_t sb[4];
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni)
+                sb[ni] = *reinterpret_cast<const uint16_t*>(&Ss[st][(NC_W4_BM + wn + ni * 8 + gid) * 4 + j2 * 2]);
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                if (mi >= my_mi) continue;
+                const int arow0 = wm + mi * 16;
+                uint32_t af[4];
+                ldmatrix_x4(af, &As[st][nc_w4_off(arow0 + ld_row, 2 * j2 + ld_chk)]);
+                const uint32_t sa = *reinterpret_cast<const uint16_t*>(&Ss[st][(arow0 + sa_row) * 4 + j2 * 2]);
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni)
+                    nc_mma_mxfp4(acc[mi][ni], af, bf[ni >> 1][ni & 1], bf[ni >> 1][2 + (ni & 1)], sa, sb[ni]);
+            }
+        }
+    }
+    nc_cp_async_wait<0>();
+    if (my_mi == 0) return;
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        if (mi >= my_mi) continue;
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            const int r = wm + mi * 16 + gid + hh * 8;
+            if (r >= job.count) continue;
+            bf16* yr = y + (long long)order[job.start + r] * D;
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const int col = n0 + wn + ni * 8 + tq * 2;
+                if (col < D)
+                    *reinterpret_cast<uint32_t*>(yr + col) =
+                        (uint32_t)f2bf(acc[mi][ni][2 * hh]) | ((uint32_t)f2bf(acc[mi][ni][2 * hh + 1]) << 16);
+            }
+        }
+    }
+}

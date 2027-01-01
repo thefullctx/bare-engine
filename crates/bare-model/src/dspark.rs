@@ -800,11 +800,12 @@ impl DsparkEngine {
             };
             bare_cuda::copy_from_device_sync(host_bytes, self.step_logits_f32)
                 .map_err(|e| e.to_string())?;
+            let draft_sampling = sampling.draft_proposal_params();
             let q = crate::sampling::logits_to_probs(
                 &host_logits,
                 self.unpadded_vocab_size,
-                sampling.temperature,
-                sampling.top_p,
+                draft_sampling.temperature,
+                draft_sampling.top_p,
             );
             let next_tok = crate::sampling::sample_from_probs(&q, rng);
             unsafe {
@@ -2086,5 +2087,67 @@ mod adaptive_k_tests {
         }
         assert_eq!(c.current(), 7);
         assert_eq!(c.switches(), 1);
+    }
+}
+
+#[cfg(test)]
+mod cooled_draft_tests {
+    use crate::sampling::{
+        assert_cooled_draft_rejection_exactness, configured_draft_temp_scale, draft_temp_scale_test_lock,
+        parse_draft_temp_scale, validate_draft_temp_scale_env, DraftTempScaleEnvGuard, SamplingParams,
+        DEFAULT_DRAFT_TEMP_SCALE, DRAFT_TEMP_SCALE_ENV,
+    };
+
+    #[test]
+    fn dspark_draft_temp_scale_env_and_proposal_params() {
+        assert_eq!(parse_draft_temp_scale("0.85").unwrap(), 0.85);
+        assert_eq!(parse_draft_temp_scale("2.0").unwrap(), 2.0);
+        for bad in ["0.0", "-0.5", "2.01", "NaN", "inf", ""] {
+            assert!(parse_draft_temp_scale(bad).is_err(), "expected parse error for {bad:?}");
+        }
+
+        let _lock = draft_temp_scale_test_lock();
+        {
+            let _env = DraftTempScaleEnvGuard::set(None);
+            assert_eq!(validate_draft_temp_scale_env().unwrap(), None);
+            assert_eq!(configured_draft_temp_scale(false), DEFAULT_DRAFT_TEMP_SCALE);
+            assert_eq!(configured_draft_temp_scale(true), 1.0);
+
+            let unseeded = SamplingParams {
+                temperature: 1.0,
+                top_p: 0.95,
+                top_k: 20,
+                seed: None,
+                ..Default::default()
+            };
+            let draft = unseeded.draft_proposal_params();
+            assert!((draft.temperature - 0.85).abs() < 1e-6);
+            assert_eq!(draft.top_p, 0.95);
+            assert_eq!(draft.top_k, 20);
+            assert_eq!(draft.seed, None);
+
+            let seeded = SamplingParams { temperature: 1.0, seed: Some(42), top_p: 0.9, ..Default::default() };
+            let seeded_draft = seeded.draft_proposal_params();
+            assert_eq!(seeded_draft.temperature, 1.0);
+            assert_eq!(seeded_draft.top_p, 0.9);
+            assert_eq!(seeded_draft.seed, Some(42));
+
+            let greedy = SamplingParams { temperature: 0.0, seed: None, ..Default::default() };
+            assert_eq!(greedy.draft_proposal_params().temperature, 0.0);
+        }
+        {
+            let _env = DraftTempScaleEnvGuard::set(Some(""));
+            assert_eq!(validate_draft_temp_scale_env().unwrap(), None);
+        }
+        for bad in ["0.0", "-1", "2.01", "NaN", "inf"] {
+            let _env = DraftTempScaleEnvGuard::set(Some(bad));
+            assert!(validate_draft_temp_scale_env().is_err(), "{DRAFT_TEMP_SCALE_ENV}={bad}");
+        }
+    }
+
+    #[test]
+    fn dspark_cooled_draft_rejection_sampling_is_lossless() {
+        let _lock = draft_temp_scale_test_lock();
+        assert_cooled_draft_rejection_exactness("dspark");
     }
 }
