@@ -1,4 +1,4 @@
-# Recipe: `<org>/<checkpoint>` on NVIDIA DGX Spark (BARE v0.9)
+# Recipe: `<org>/<checkpoint>` on NVIDIA DGX Spark
 
 <!--
 Copy this file to recipes/<checkpoint-slug>.md and replace every <placeholder>.
@@ -31,7 +31,7 @@ bare serve <org>/<checkpoint> \
 ```
 - Cold load: `<s>` · 2K prefill: `<ms>` (`<tok/s>`) · decode (`temperature 0`): `<tok/s>` per prompt class
 
-### Mode B: Concurrent agents (Inkling only, `--batch-lanes 2..=8`)
+### Mode B: Concurrent agents (`--batch-lanes`: `1..=16` Qwen4, `1..=8` Muse Glimmer, `2..=8` Inkling, `1..=4` NemoChonk)
 ```bash
 bare serve <org>/<checkpoint> --batch-lanes 8 --port 8080
 ```

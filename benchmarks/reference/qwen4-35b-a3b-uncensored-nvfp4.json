@@ -1,5 +1,5 @@
 {
-  "about": "Live checkpoint reference manifest for Qwen4-35B-A3B-UNCENSORED-NVFP4. EXACT and FAST pins are recorded separately on GB10 via scripts/bare_reference.py record; expected.exact and expected.fast stay empty until that recording. benchmarks/reference/qwen4-35b-a3b.json remains untouched for the original Qwen4-35B-A3B checkpoint. Prompts are the same frozen set as that original manifest.",
+  "about": "Live checkpoint reference manifest for Qwen4-35B-A3B-UNCENSORED-NVFP4. EXACT (14 cases) and FAST (14 cases) pins are recorded on GB10 via scripts/bare_reference.py record. benchmarks/reference/qwen4-35b-a3b.json remains untouched for the original Qwen4-35B-A3B checkpoint. Prompts are the same frozen set as that original manifest.",
   "model": "Qwen4-35B-A3B-UNCENSORED-NVFP4",
   "base_flags": [
     "--chat",

@@ -9,10 +9,10 @@
 #
 # Verified against crates/bare-cli/src/main.rs (bench_output) and
 # crates/bare-cli/src/nemochonk_cli.rs (bench_nemochonk):
-#   - `bare bench` accepts --prompt <text> only. It has NO --prompt-file,
-#     NO --raw, NO --max-tokens, and NO token-ID input. Generation length
-#     is --tokens <N>. --warmup / --iters, --max-seq-len and --json-out
-#     <file> are supported.
+#   - `bare bench` accepts --prompt <text> and --prompt-file <path> (this
+#     script passes --prompt <text> directly). It has NO --raw, NO
+#     --max-tokens, and NO token-ID input. Generation length is --tokens <N>.
+#     --warmup / --iters, --max-seq-len and --json-out <file> are supported.
 #   - Without --chat, bench passes raw: !chat (i.e. raw=true) to
 #     render_run_prompt, which does a raw Tekken encode
 #     (tok.encode(prompt, true)) with no chat template. Repeated words

@@ -1,10 +1,10 @@
 # `.bssd` v2 Checkpoints
 
-Grounded in the Wave 5 `.bssd` v2 adapters:
+Grounded in the `.bssd` v2 adapters:
 `crates/bare-model/src/qwen4_v2.rs`, `crates/bare-model/src/muse_glimmer/v2_adapter.rs`,
 `crates/bare-model/src/qwen35/v2_adapter.rs`, `crates/bare-model/src/qwen3_moe_v2.rs`,
-`crates/bare-model/src/inkling2_v2.rs`, `scripts/bare_checkpoint.py`, and
-`scripts/verify_bssd_v2_gpu.sh`.
+`crates/bare-model/src/inkling2_v2.rs`, `crates/bare-model/src/nemochonk_v2.rs`,
+`scripts/bare_checkpoint.py`, and `scripts/verify_bssd_v2_gpu.sh`.
 
 ## 1. Architecture & Guarantees
 
@@ -62,7 +62,7 @@ requires the exact execution mode (`--mode exact`) and a matching runtime build.
 | Qwen3.5 | single-lane | FP8 E4M3 (calibrated) + GDN/MTP mutable state | `crates/bare-model/src/qwen35/v2_adapter.rs` | live |
 | Qwen3-MoE | single-lane | BF16 | `crates/bare-model/src/qwen3_moe_v2.rs` | live |
 | Inkling-2 Loop | single-lane (`--batch-lanes 1`, target-only and DSpark) | BF16 | `crates/bare-model/src/inkling2_v2.rs` | live |
-| NemoChonk-Nano-95B-A7B | single-lane | 64-token immutable pages over 8 DSA FP8 KV + 8 FP8 indexer planes (`337,920 B/page` raw); mutable 32-layer GDP conv+SSM state (`~27.1 MiB`) + optional MTP state + sampler state | `crates/bare-model/src/nemochonk_v2.rs` | live |
+| NemoChonk-Nano-95B-A7B | single-lane admin routes (`/v1/bare/checkpoints*`); automatic `.bssd` v2 prefix spill/restore across `--batch-lanes 1..=4` | 64-token immutable pages over 8 DSA FP8 KV + 8 FP8 indexer planes (`337,920 B/page` raw); mutable 32-layer GDP conv+SSM state (`~27.1 MiB`) + optional MTP state + sampler state | `crates/bare-model/src/nemochonk_v2.rs` | live |
 
 All six model families implement `HybridPageSource` and `V2Store`. NemoChonk
 restore calls `commit_through` before scatter under `--vmm-shrink`
@@ -326,8 +326,10 @@ bare cache prune-legacy [--dir <path>]              delete top-level legacy .bss
 
 ## 7. GB10 GPU Verification
 
-`scripts/verify_bssd_v2_gpu.sh` runs the ignored `.bssd` v2 GPU tests for all five
-model families (qwen4, muse, qwen35, inkling2, qwen3_moe). Use `--dry-run` to print
+`scripts/verify_bssd_v2_gpu.sh` runs the ignored `.bssd` v2 GPU tests for five
+model families (`qwen4`, `muse`, `qwen35`, `inkling2`, `qwen3_moe`).
+NemoChonk's `.bssd` v2 GPU test runs via
+`scripts/verify_nemochonk_gpu.sh --only checkpoints`. Use `--dry-run` to print
 the planned commands without taking the lock or running cargo, and `--only <name>`
 to run a single target. Real runs serialize GPU work behind
 `flock -x /tmp/bare-gpu.lock` and refuse to touch the GPU while a live `bare serve`

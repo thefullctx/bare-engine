@@ -222,7 +222,7 @@ Targets:
   `BARE_DISABLE_VMM=1`), needs `QWEN4_SYNTH_DIR` (default `/tmp/qwen4-synth`)
 - `muse` -> `muse_glimmer::v2_adapter::tests::muse_hybrid_adapter_gpu_roundtrip` twice
   (VMM on, then `BARE_DISABLE_VMM=1`), needs `MUSE_GLIMMER_DIR`
-- `qwen35` / `inkling2` / `qwen3_moe` -> optional Wave 2 runner targets; skipped in
+- `qwen35` / `inkling2` / `qwen3_moe` -> skipped in
   `all` when `BARE_QWEN35_MODEL`, `BARE_MODEL_DIR`, or `BARE_QWEN3_MODEL_DIR` is unset
 
 Every executed command runs under `flock -x /tmp/bare-gpu.lock`, so the runner coexists

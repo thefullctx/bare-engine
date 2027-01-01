@@ -1,4 +1,4 @@
-# Recipe: `nvidia/Qwen3-30B-A3B-NVFP4` on NVIDIA DGX Spark (BARE v0.8)
+# Recipe: `nvidia/Qwen3-30B-A3B-NVFP4` on NVIDIA DGX Spark
 
 Turnkey single-node playbook for serving **`nvidia/Qwen3-30B-A3B-NVFP4`** (30B MoE, 3B active, ModelOpt NVFP4) on 1× NVIDIA GB10 (`sm_121a`).
 

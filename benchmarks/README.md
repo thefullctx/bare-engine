@@ -1,14 +1,16 @@
 ## Latest Benchmark Suites
 
+- **NemoChonk-Nano-95B-A7B (`v0.14.0`, Waves 1–7):** [../docs/NEMOCHONK.md](../docs/NEMOCHONK.md) · [reference/nemochonk-nano-95b.json](reference/nemochonk-nano-95b.json)
 - **Muse Glimmer 1.5 30B NVFP4 (`v0.10.0`, current):** [v0.10.0-muse-glimmer/README.md](v0.10.0-muse-glimmer/README.md) · [bare-v0.10.0-muse-glimmer-benchmark.png](bare-v0.10.0-muse-glimmer-benchmark.png)
 - **Muse Glimmer 1.5 30B NVFP4 (`v0.9.5`):** [v0.9.5-muse-glimmer/README.md](v0.9.5-muse-glimmer/README.md) [raw A/B JSON](v0.9.5-muse-glimmer/muse-decode-f017472-ab.json)
-- **Qwen4-35B-A3B (`v0.9.5`, current):** [v0.9.5-qwen4/README.md](v0.9.5-qwen4/README.md) [raw report](v0.9.5-qwen4/bench.json)
+- **Qwen4-35B-A3B (`v0.9.5`, current):** [v0.9.5-qwen4/README.md](v0.9.5-qwen4/README.md) · [summary](v0.9.5-qwen4/summary.md) · [raw report](v0.9.5-qwen4/bench.json)
 - **Muse Glimmer 1.5 30B NVFP4 (`v0.9.3`):** [v0.9.3-muse-glimmer/README.md](v0.9.3-muse-glimmer/README.md) · [bare-muse-glimmer-1.5-benchmark.png](bare-muse-glimmer-1.5-benchmark.png) · [reference/muse-glimmer-1.5-30b-nvfp4.json](reference/muse-glimmer-1.5-30b-nvfp4.json)
 - **Qwen4-35B-A3B (`v0.9.1`):** [v0.9-qwen4/README.md](v0.9-qwen4/README.md) · [bare-qwen4-decode-benchmark.png](bare-qwen4-decode-benchmark.png) · [bare-qwen4-prefill-benchmark.png](bare-qwen4-prefill-benchmark.png)
+- **Historical `v0.1 → v0.4` progression:** [v0.1-dgx-spark.md](v0.1-dgx-spark.md)
 
 ---
 
-# BARE v0.4 Benchmark Guide (DGX Spark / GB10)
+# Historical: BARE v0.4 Benchmark Guide (DGX Spark / GB10)
 
 `scripts/bench_compare.py` benchmarks any OpenAI-compatible `/v1/chat/completions` server using only Python 3's standard library across three 2K-token workloads (`PROSE_2K_PROMPT`, `CODE_2K_PROMPT`, and `CODE_RUST_IMPL_PROMPT`), measuring:
 - **Cold Boot Time (s)** until `GET /health` returns 200
