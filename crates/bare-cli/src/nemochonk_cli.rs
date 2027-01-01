@@ -16,7 +16,7 @@ use bare_model::nemochonk_batch::{
 };
 use bare_model::nemochonk_batch_sched::LaneSpecStep;
 use bare_model::nemochonk_cache::NemoChonkPrefixSource;
-use bare_model::exec_mode::{ExecMode, NEMOCHONK_FAST_OPS};
+use bare_model::exec_mode::{nemochonk_fast_ops, ExecMode};
 use bare_model::nemochonk_cuda::{NemoChonkCudaOptions, EXACT_VERIFY_ROWS};
 use bare_model::nemochonk_protocol::{
     chat_field, chat_list, chat_str, chat_value,
@@ -195,11 +195,12 @@ fn format_mtp_stats(stats: NemoChonkMtpStats) -> String {
     )
 }
 
-/// Operations that run a reordered kernel in `mode`.
-fn reordered_ops(mode: ExecMode) -> &'static [&'static str] {
+/// Operations that run a reordered kernel in `mode`. BARE EXACT has none, so there an FP8 LM head
+/// shows only as `fp8_lm_head` in the benchmark JSON.
+fn reordered_ops(mode: ExecMode, fp8_lm_head: bool) -> &'static [&'static str] {
     match mode {
         ExecMode::Exact => &[],
-        ExecMode::Fast => NEMOCHONK_FAST_OPS,
+        ExecMode::Fast => nemochonk_fast_ops(fp8_lm_head),
     }
 }
 
@@ -214,9 +215,9 @@ fn dense_label(fp8_trunk: bool, fp8_gdp: bool) -> &'static str {
 }
 
 /// The `X-Bare-Execution` value.
-fn execution_label(mode: ExecMode, fp8_trunk: bool, fp8_gdp: bool) -> String {
-    // W8-C2: include fp8-lm-head in dense_label / reordered_ops once W8-A0 merges.
-    mode.execution_label_with_ops(dense_label(fp8_trunk, fp8_gdp), reordered_ops(mode))
+fn execution_label(mode: ExecMode, fp8_trunk: bool, fp8_gdp: bool, fp8_lm_head: bool) -> String {
+    let ops = reordered_ops(mode, fp8_lm_head);
+    mode.execution_label_with_ops(dense_label(fp8_trunk, fp8_gdp), ops)
 }
 
 /// Execution mode, precision and drafters the engine was loaded with.
@@ -225,6 +226,7 @@ struct ActiveModes {
     exec_mode: ExecMode,
     fp8_trunk: bool,
     fp8_gdp: bool,
+    fp8_lm_head: bool,
     codrafter: bool,
     mtp: bool,
     dflash2: bool,
@@ -265,7 +267,7 @@ impl ActiveModes {
     }
 
     fn execution_label(self) -> String {
-        execution_label(self.exec_mode, self.fp8_trunk, self.fp8_gdp)
+        execution_label(self.exec_mode, self.fp8_trunk, self.fp8_gdp, self.fp8_lm_head)
     }
 
     /// `execution` object of the `bare bench` JSON.
@@ -273,7 +275,7 @@ impl ActiveModes {
         serde_json::json!({
             "mode": self.exec_mode.as_str(),
             "dense": dense_label(self.fp8_trunk, self.fp8_gdp),
-            "reordered_ops": reordered_ops(self.exec_mode),
+            "reordered_ops": reordered_ops(self.exec_mode, self.fp8_lm_head),
             "label": self.execution_label(),
         })
     }
@@ -283,6 +285,7 @@ impl ActiveModes {
         let fields = serde_json::json!({
             "fp8_trunk": self.fp8_trunk,
             "fp8_gdp": self.fp8_gdp,
+            "fp8_lm_head": self.fp8_lm_head,
             "codrafter": self.codrafter,
             "drafter_kind": self.drafter_kind(),
             "dflash2_mean_accepted": stats.dflash2.mean_accepted_per_round(),
@@ -297,10 +300,11 @@ impl ActiveModes {
 
     fn summary(self, stats: SpecStats) -> String {
         format!(
-            "nemochonk stats: fp8_trunk={} fp8_gdp={} codrafter={} drafter_kind={} \
-             dflash2_mean_accepted={:.2} codrafter_hits={} codrafter_accepted={}",
+            "nemochonk stats: fp8_trunk={} fp8_gdp={} fp8_lm_head={} codrafter={} \
+             drafter_kind={} dflash2_mean_accepted={:.2} codrafter_hits={} codrafter_accepted={}",
             self.fp8_trunk,
             self.fp8_gdp,
+            self.fp8_lm_head,
             self.codrafter,
             self.drafter_kind(),
             stats.dflash2.mean_accepted_per_round(),
@@ -559,7 +563,7 @@ impl NemoChonkModes {
 
     /// The `X-Bare-Execution` value.
     pub fn execution_label(&self) -> String {
-        execution_label(self.exec_mode, self.fp8_trunk, self.fp8_gdp)
+        execution_label(self.exec_mode, self.fp8_trunk, self.fp8_gdp, self.fp8_lm_head)
     }
 }
 
@@ -672,8 +676,7 @@ impl NemoChonkCliOptions {
                 max_mem_gb: self.max_mem_gb,
                 fp8_trunk: self.fp8_trunk,
                 fp8_gdp: self.fp8_gdp,
-                // W8-C2: wire self.fp8_lm_head into NemoChonkCudaOptions::fp8_lm_head
-                // and nemochonk_fast_ops(fp8_lm_head) after W8-A0 merges.
+                fp8_lm_head: self.fp8_lm_head,
                 fast_indexer: self.exec_mode == ExecMode::Fast,
                 fast_prefill: self.exec_mode == ExecMode::Fast,
                 ..NemoChonkCudaOptions::default()
@@ -760,6 +763,7 @@ impl Loaded {
             },
             fp8_trunk: self.engine.fp8_trunk(),
             fp8_gdp: self.engine.fp8_gdp(),
+            fp8_lm_head: self.engine.fp8_lm_head(),
             codrafter: self.opts.codrafter,
             mtp: self.engine.has_mtp(),
             dflash2: self.engine.has_dflash2(),
@@ -3300,7 +3304,7 @@ pub(crate) mod tests {
     fn modes_reach_the_engine_and_default_to_exact() {
         let engine = NemoChonkCliOptions::default().engine_options(64).unwrap();
         assert!(!engine.cuda.fp8_trunk && !engine.cuda.fp8_gdp && !engine.cuda.fast_indexer);
-        assert!(!engine.cuda.fast_prefill);
+        assert!(!engine.cuda.fast_prefill && !engine.cuda.fp8_lm_head);
         assert!(engine.codrafter.is_none() && engine.dflash2_dir.is_none());
         assert!(engine.dflash2_active_block_size.is_none() && engine.load_mtp);
 
@@ -3479,11 +3483,13 @@ pub(crate) mod tests {
     #[test]
     fn nemochonk_mode_flag_reaches_the_engine_and_the_label() {
         use crate::DrafterChoice::Auto;
-        let flags = NemoChonkFlags { fp8_gdp: true, ..Default::default() };
-        for (list, fast, label) in [
-            (&[][..], false, "mode=exact; dense=fp8-trunk+fp8-gdp; reordered-ops=none"),
-            (&["--mode", "exact"], false, "mode=exact; dense=fp8-trunk+fp8-gdp; reordered-ops=none"),
-            (&["--mode", "fast"], true, "mode=fast; dense=fp8-trunk+fp8-gdp; reordered-ops=dsa-indexer-tc,mxfp8-w8a8-mma,mxfp4-w4a4-moe,dsa-mqa-fast"),
+        for (list, fast, lm_head, label) in [
+            (&[][..], false, false, "mode=exact; dense=fp8-trunk+fp8-gdp; reordered-ops=none"),
+            (&["--mode", "exact"], false, false, "mode=exact; dense=fp8-trunk+fp8-gdp; reordered-ops=none"),
+            (&["--mode", "exact", "--fp8-lm-head"], false, true, "mode=exact; dense=fp8-trunk+fp8-gdp; reordered-ops=none"),
+            // FAST with an FP8 trunk turns the FP8 LM head on by itself.
+            (&["--mode", "fast"], true, true, "mode=fast; dense=fp8-trunk+fp8-gdp; reordered-ops=dsa-indexer-tc,mxfp8-w8a8-mma,mxfp4-w4a4-moe,dsa-mqa-fast,mxfp8-lm-head"),
+            (&["--mode", "fast", "--no-fp8-lm-head"], true, false, "mode=fast; dense=fp8-trunk+fp8-gdp; reordered-ops=dsa-indexer-tc,mxfp8-w8a8-mma,mxfp4-w4a4-moe,dsa-mqa-fast"),
         ] {
             // As `serve` and `chat` parse them.
             let list = args(&[&["--fp8-trunk", "--fp8-gdp"], list].concat());
@@ -3495,6 +3501,15 @@ pub(crate) mod tests {
             }
             let modes = engine.nemochonk_modes().unwrap();
             // As `run` and `bench` do.
+            let flags = NemoChonkFlags {
+                fp8_gdp: true,
+                fp8_lm_head: match list.last().map(String::as_str) {
+                    Some("--fp8-lm-head") => Some(true),
+                    Some("--no-fp8-lm-head") => Some(false),
+                    _ => None,
+                },
+                ..Default::default()
+            };
             let direct = crate::nemochonk_modes(
                 engine.exec_mode, &flags, &Auto, false, true, false, crate::DRAFT_STEPS_AUTO,
             );
@@ -3504,20 +3519,22 @@ pub(crate) mod tests {
             opts.set_modes(modes);
             let cuda = opts.engine_options(64).unwrap().cuda;
             assert_eq!((cuda.fast_indexer, cuda.fast_prefill), (fast, fast), "{list:?}");
+            assert_eq!(cuda.fp8_lm_head, lm_head, "{list:?}");
         }
         assert_eq!(
             NemoChonkModes::default().execution_label(),
             "mode=exact; dense=bf16; reordered-ops=none"
         );
-        let active = |exec_mode| ActiveModes {
+        let active = |exec_mode, fp8_lm_head| ActiveModes {
             exec_mode,
             fp8_trunk: false,
             fp8_gdp: false,
+            fp8_lm_head,
             codrafter: false,
             mtp: true,
             dflash2: false,
         };
-        let exact = active(ExecMode::Exact);
+        let exact = active(ExecMode::Exact, false);
         assert_eq!(
             exact.execution_json(),
             serde_json::json!({
@@ -3526,12 +3543,20 @@ pub(crate) mod tests {
             })
         );
         assert_eq!(
-            active(ExecMode::Fast).execution_json(),
+            active(ExecMode::Fast, false).execution_json(),
             serde_json::json!({
                 "mode": "fast", "dense": "bf16", "reordered_ops": ["dsa-indexer-tc", "mxfp8-w8a8-mma", "mxfp4-w4a4-moe", "dsa-mqa-fast"],
                 "label": "mode=fast; dense=bf16; reordered-ops=dsa-indexer-tc,mxfp8-w8a8-mma,mxfp4-w4a4-moe,dsa-mqa-fast",
             })
         );
+        assert_eq!(
+            active(ExecMode::Fast, true).execution_json(),
+            serde_json::json!({
+                "mode": "fast", "dense": "bf16", "reordered_ops": ["dsa-indexer-tc", "mxfp8-w8a8-mma", "mxfp4-w4a4-moe", "dsa-mqa-fast", "mxfp8-lm-head"],
+                "label": "mode=fast; dense=bf16; reordered-ops=dsa-indexer-tc,mxfp8-w8a8-mma,mxfp4-w4a4-moe,dsa-mqa-fast,mxfp8-lm-head",
+            })
+        );
+        assert_eq!(active(ExecMode::Exact, true).execution_json(), exact.execution_json());
     }
 
     #[test]
@@ -3557,6 +3582,7 @@ pub(crate) mod tests {
             exec_mode: ExecMode::Exact,
             fp8_trunk: true,
             fp8_gdp: false,
+            fp8_lm_head: true,
             codrafter: true,
             mtp: false,
             dflash2: true,
@@ -3565,7 +3591,7 @@ pub(crate) mod tests {
         assert_eq!(
             json,
             serde_json::json!({
-                "fp8_trunk": true, "fp8_gdp": false, "codrafter": true,
+                "fp8_trunk": true, "fp8_gdp": false, "fp8_lm_head": true, "codrafter": true,
                 "drafter_kind": "dflash2", "dflash2_mean_accepted": 2.5,
                 "codrafter_hits": 2, "codrafter_accepted": 6,
             })

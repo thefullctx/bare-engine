@@ -258,6 +258,14 @@ pub(crate) struct DraftSampling<'a> {
     pub(crate) rng: &'a mut Rng,
 }
 
+impl DraftSampling<'_> {
+    /// What MTP proposals are drawn with: `params` at the cooled draft temperature. The target
+    /// verifies with `params` itself, so its distribution stays exact.
+    fn proposal_params(&self) -> SamplingParams {
+        self.params.draft_proposal_params()
+    }
+}
+
 /// The token after one verified row, distributed exactly as the target's `p`, given a `draft`
 /// that was sampled from `q`: speculative rejection sampling, as in [`verify_row`] for a `q` with
 /// all its mass on one token.
@@ -1173,6 +1181,11 @@ impl NemoChonkEngine {
         self.target.fp8_gdp()
     }
 
+    /// Whether the target LM head runs from an MXFP8 copy of `output.weight`.
+    pub fn fp8_lm_head(&self) -> bool {
+        self.target.fp8_lm_head()
+    }
+
     /// Whether prefill scores the DSA indexer on tensor cores (BARE FAST).
     pub fn fast_indexer(&self) -> bool {
         self.target.fast_indexer()
@@ -1428,8 +1441,9 @@ impl NemoChonkEngine {
         let drafter = self.drafter.as_mut().ok_or("no MTP drafter")?;
         let hidden = self.target.last_hidden_device_ptr();
         let head = draft_head(&self.q4_head, &self.shortlist);
+        let params = s.proposal_params();
         drafter
-            .draft_chain_sampled_with_head(anchor, hidden, depth, head, s.params, s.history, s.rng)
+            .draft_chain_sampled_with_head(anchor, hidden, depth, head, &params, s.history, s.rng)
     }
 
     /// Makes the MTP drafter, whatever it followed before, follow this sequence from its first
@@ -2591,6 +2605,44 @@ pub(crate) mod tests {
         let regular = file["vocab"].as_array().unwrap().len();
         file["config"]["num_vocab_tokens"] = (specials + regular).into();
         TekkenTokenizer::from_json(&file.to_string()).unwrap()
+    }
+
+    /// Only the proposals are cooled, and only for unseeded sampling.
+    #[test]
+    fn nemochonk_mtp_proposals_cool_but_the_target_does_not() {
+        use crate::sampling::{draft_temp_scale_test_lock, DraftTempScaleEnvGuard};
+        let _lock = draft_temp_scale_test_lock();
+        let history = TokenHistory::default();
+        let proposal = |params: &SamplingParams| {
+            let before = params.temperature;
+            let mut rng = Rng::from_seed(Some(1));
+            let with = DraftSampling {
+                params,
+                history: &history,
+                rng: &mut rng,
+            };
+            let cooled = with.proposal_params();
+            assert_eq!(with.params.temperature, before, "the target was cooled");
+            assert_eq!((cooled.top_p, cooled.top_k), (params.top_p, params.top_k));
+            assert_eq!((cooled.min_p, cooled.seed), (params.min_p, params.seed));
+            cooled.temperature
+        };
+        let params = |temperature, seed| SamplingParams {
+            temperature,
+            seed,
+            top_p: 0.9,
+            top_k: 20,
+            min_p: 0.05,
+            ..Default::default()
+        };
+        let _env = DraftTempScaleEnvGuard::set(None);
+        assert!((proposal(&params(0.8, None)) - 0.8 * 0.85).abs() < 1e-6);
+        assert_eq!(proposal(&params(0.8, Some(7))), 0.8);
+        assert_eq!(proposal(&params(0.0, None)), 0.0);
+        assert_eq!(proposal(&params(0.0, Some(7))), 0.0);
+        let _env = DraftTempScaleEnvGuard::set(Some("0.5"));
+        assert!((proposal(&params(0.8, None)) - 0.4).abs() < 1e-6);
+        assert_eq!(proposal(&params(0.0, None)), 0.0);
     }
 
     #[test]
