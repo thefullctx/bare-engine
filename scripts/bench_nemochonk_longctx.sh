@@ -8,9 +8,11 @@
 #   chat_temp1  Hermes-realistic multi-turn chat at temperature=1.0
 #   shared_sys  two distinct conversations behind one shared system+tools prefix
 #   fast_quality  pass/fail needle, arithmetic, code, and tool-call checks
+#   concurrent_c2  two parallel streaming requests (C=2)
+#   concurrent_c4  four parallel streaming requests (C=4)
 #
-# --suite all stays cold+strip+prose. chat_temp1, shared_sys, and
-# fast_quality are opt-in.
+# --suite all stays cold+strip+prose. chat_temp1, shared_sys,
+# fast_quality, concurrent_c2, and concurrent_c4 are opt-in.
 #
 # The client is bash plus inline python3 (stdlib only). Execute mode talks
 # HTTP to --url and never takes /tmp/bare-gpu.lock, never spawns `bare`,
@@ -39,7 +41,7 @@ USAGE
                                      [--model <NemoChonk-Nano-95B-A7B-Preview>]
                                      [--lengths <4096,16384,32768,65536>]
                                      [--prose-tokens <256>]
-                                     [--suite <all|cold|strip|prose|chat_temp1|shared_sys|fast_quality>]
+                                     [--suite <all|cold|strip|prose|chat_temp1|shared_sys|fast_quality|concurrent_c2|concurrent_c4>]
                                      [--chat-temp <1.0>]
                                      [--chat-effort <low|high|none>]
                                      [--chat-seed <42>]
@@ -60,7 +62,8 @@ FLAGS
                         reports the server's actual prompt_tokens.
   --prose-tokens <n>    max_tokens for the prose suite (default: 256).
   --suite <name>        all (default: cold+strip+prose), cold, strip,
-                        prose, chat_temp1, shared_sys, or fast_quality.
+                        prose, chat_temp1, shared_sys, fast_quality,
+                        concurrent_c2, or concurrent_c4.
   --chat-temp <float>   Sampling temperature for --suite chat_temp1
                         (default: 1.0). Must be a finite number in 0..=2.
   --chat-effort <name>  reasoning_effort for --suite chat_temp1:
@@ -174,8 +177,22 @@ SUITES
           then the same results as one JSON line. Exits 1 if any check fails,
           after writing --json-out.
 
+  concurrent_c2 / concurrent_c4
+          Parallel streaming load. Not included in --suite all. Fires 2
+          (concurrent_c2) or 4 (concurrent_c4) distinct, non-identical
+          prompts at the same time against POST /v1/chat/completions with
+          stream=true, stream_options={"include_usage": true},
+          temperature=1.0, top_p=1.0, min_p=0.005,
+          reasoning_effort="low", and max_tokens=256. The Authorization
+          header is sent when --api-key / $BARE_API_KEY is set. Prints
+          per-stream TTFT (ms), wall time (s), completion_tokens, and
+          decode tok/s, plus the wall-clock aggregate decode tok/s
+          (total completion_tokens / max stream wall s) and the sum of
+          per-stream decode tok/s. --json-out includes the full results.
+
 NOTES
-  Requests are sequential. The server must already be running with a
+  Requests are sequential except in concurrent_c2 / concurrent_c4, where
+  the N streams run in parallel. The server must already be running with a
   max_seq_len large enough for the longest prompt plus generation.
   This script does not take /tmp/bare-gpu.lock and does not start or
   stop `bare serve`.
@@ -336,8 +353,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$SUITE" in
-  all|cold|strip|prose|chat_temp1|shared_sys|fast_quality) ;;
-  *) die "--suite must be one of all, cold, strip, prose, chat_temp1, shared_sys, fast_quality (got: $SUITE)" ;;
+  all|cold|strip|prose|chat_temp1|shared_sys|fast_quality|concurrent_c2|concurrent_c4) ;;
+  *) die "--suite must be one of all, cold, strip, prose, chat_temp1, shared_sys, fast_quality, concurrent_c2, concurrent_c4 (got: $SUITE)" ;;
 esac
 
 is_positive_int "$PROSE_TOKENS" || die "--prose-tokens must be a positive integer (got: $PROSE_TOKENS)"
@@ -386,6 +403,8 @@ run_prose=0
 run_chat_temp1=0
 run_shared_sys=0
 run_fast_quality=0
+run_concurrent_c2=0
+run_concurrent_c4=0
 case "$SUITE" in
   all) run_cold=1; run_strip=1; run_prose=1 ;;
   cold) run_cold=1 ;;
@@ -394,6 +413,8 @@ case "$SUITE" in
   chat_temp1) run_chat_temp1=1 ;;
   shared_sys) run_shared_sys=1 ;;
   fast_quality) run_fast_quality=1 ;;
+  concurrent_c2) run_concurrent_c2=1 ;;
+  concurrent_c4) run_concurrent_c4=1 ;;
 esac
 
 if [[ "$DRY_RUN" == "1" ]]; then
@@ -472,6 +493,30 @@ if [[ "$DRY_RUN" == "1" ]]; then
     echo "    json: one line with the same results"
     echo "    exit 1 if any check fails"
   fi
+  if [[ $run_concurrent_c2 -eq 1 || $run_concurrent_c4 -eq 1 ]]; then
+    if [[ $run_concurrent_c2 -eq 1 ]]; then
+      conc_n=2
+    else
+      conc_n=4
+    fi
+    echo "  suite $SUITE:"
+    echo "    $conc_n parallel streaming requests against $URL/v1/chat/completions"
+    echo "    sampling: stream=true stream_options={\"include_usage\": true} temperature=1.0 top_p=1.0 min_p=0.005 reasoning_effort=low max_tokens=256"
+    if [[ -n "$API_KEY" ]]; then
+      echo "    auth: Authorization: Bearer <set via --api-key / BARE_API_KEY>"
+    else
+      echo "    auth: none (no --api-key / BARE_API_KEY set)"
+    fi
+    echo "    prompts (distinct, non-identical):"
+    echo "      1: Explain how a lighthouse works, in three short paragraphs."
+    echo "      2: Write a haiku about a train crossing a desert at dawn."
+    if [[ $conc_n -eq 4 ]]; then
+      echo "      3: Summarise the plot of a classic fairy tale in one paragraph."
+      echo "      4: List five tips for packing a small suitcase for a week away."
+    fi
+    echo "    table: Stream | TTFT (ms) | Wall (s) | Completion Tok | Decode (tok/s)"
+    echo "    aggregate: wall-clock aggregate decode tok/s (total completion_tokens / max stream wall s) and sum decode tok/s"
+  fi
   if [[ -n "$JSON_OUT" ]]; then
     echo "  write JSON report to $JSON_OUT"
   fi
@@ -513,6 +558,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 PROSE_PROMPT = (
     "Write a clear 400-word explanation of how deep-sea hydrothermal vents "
@@ -526,6 +572,12 @@ CHAT_TURN3 = "Give me a quick 3-bullet summary of Rust ownership."
 CHAT_TURN4 = "Thanks, keep the next answer to one sentence."
 SHARED_QUESTION_A = "What is the capital of France?"
 SHARED_QUESTION_B = "Name three primary colors."
+CONCURRENT_PROMPTS = (
+    "Explain how a lighthouse works, in three short paragraphs.",
+    "Write a haiku about a train crossing a desert at dawn.",
+    "Summarise the plot of a classic fairy tale in one paragraph.",
+    "List five tips for packing a small suitcase for a week away.",
+)
 NEEDLE = "ZEBRA-QUARTZ-7391"
 NEEDLE_WORDS = 16000
 ARITHMETIC_PROMPT = "What is %d * %d? Work it out and give the final number."
@@ -1121,6 +1173,164 @@ def run_fast_quality_suite(base, model, nonce, min_arithmetic):
     return result
 
 
+def stream_chat(base, model, prompt, index):
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": 256,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "min_p": 0.005,
+        "reasoning_effort": "low",
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        base.rstrip("/") + "/v1/chat/completions",
+        data=body,
+        headers=auth_headers(
+            base.rstrip("/") + "/v1/chat/completions",
+            {"Content-Type": "application/json"},
+        ),
+        method="POST",
+    )
+    started = time.monotonic()
+    ttft_ms = None
+    usage = {}
+    delta_count = 0
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if not data or data == "[DONE]":
+                    continue
+                try:
+                    chunk = json.loads(data)
+                except ValueError:
+                    continue
+                if isinstance(chunk.get("usage"), dict):
+                    usage = chunk["usage"]
+                for choice in chunk.get("choices") or []:
+                    delta = choice.get("delta") or {}
+                    if delta.get("content") or delta.get("reasoning_content"):
+                        delta_count += 1
+                        if ttft_ms is None:
+                            ttft_ms = (time.monotonic() - started) * 1000.0
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = exc.read().decode("utf-8", "replace")
+        except Exception:
+            detail = ""
+        raise RuntimeError("HTTP %s from %s: %s" % (exc.code, req.full_url, detail))
+    except urllib.error.URLError as exc:
+        raise RuntimeError("request to %s failed: %s" % (req.full_url, exc))
+    wall_s = time.monotonic() - started
+    completion_tokens = usage.get("completion_tokens")
+    if completion_tokens is None:
+        completion_tokens = delta_count if delta_count else None
+    decode_tok_s = None
+    if completion_tokens is not None and ttft_ms is not None:
+        decode_s = wall_s - (ttft_ms / 1000.0)
+        if decode_s > 0:
+            decode_tok_s = float(completion_tokens) / decode_s
+    elif completion_tokens is not None and wall_s > 0:
+        decode_tok_s = float(completion_tokens) / wall_s
+    return {
+        "id": index + 1,
+        "prompt": prompt,
+        "ttft_ms": ttft_ms,
+        "wall_s": wall_s,
+        "completion_tokens": completion_tokens,
+        "decode_tok_s": decode_tok_s,
+        "prompt_tokens": usage.get("prompt_tokens"),
+        "usage": usage,
+    }
+
+
+def run_concurrent_suite(base, model, concurrency, nonce):
+    print()
+    print("suite concurrent_c%d" % (concurrency,))
+    print("Stream | TTFT (ms) | Wall (s) | Completion Tok | Decode (tok/s)")
+    prompts = list(CONCURRENT_PROMPTS[:concurrency])
+    records = [None] * concurrency
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        futures = {
+            pool.submit(stream_chat, base, model, prompt, idx): idx
+            for idx, prompt in enumerate(prompts)
+        }
+        for future, idx in futures.items():
+            try:
+                records[idx] = future.result()
+            except (RuntimeError, OSError) as exc:
+                records[idx] = {
+                    "id": idx + 1,
+                    "prompt": prompts[idx],
+                    "ttft_ms": None,
+                    "wall_s": None,
+                    "completion_tokens": None,
+                    "decode_tok_s": None,
+                    "prompt_tokens": None,
+                    "error": str(exc),
+                }
+    for record in records:
+        print(
+            "%s | %s | %s | %s | %s"
+            % (
+                record["id"],
+                fmt_num(record.get("ttft_ms")),
+                fmt_num(record.get("wall_s"), 3),
+                fmt_int(record.get("completion_tokens")),
+                fmt_num(record.get("decode_tok_s")),
+            )
+        )
+        if record.get("error"):
+            print("  error: %s" % (record["error"],))
+    walls = [r["wall_s"] for r in records if r.get("wall_s") is not None]
+    max_wall_s = max(walls) if walls else None
+    total_completion = sum(
+        int(r["completion_tokens"])
+        for r in records
+        if r.get("completion_tokens") is not None
+    )
+    aggregate_tok_s = None
+    if max_wall_s and total_completion:
+        aggregate_tok_s = total_completion / max_wall_s
+    decodes = [r["decode_tok_s"] for r in records if r.get("decode_tok_s") is not None]
+    sum_decode_tok_s = sum(decodes) if decodes else None
+    print(
+        "aggregate: total_completion_tokens=%s max_wall_s=%s "
+        "wall-clock aggregate decode tok/s=%s sum decode tok/s=%s"
+        % (
+            fmt_int(total_completion),
+            fmt_num(max_wall_s, 3),
+            fmt_num(aggregate_tok_s),
+            fmt_num(sum_decode_tok_s),
+        )
+    )
+    result = {
+        "concurrency": concurrency,
+        "nonce": nonce,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "min_p": 0.005,
+        "reasoning_effort": "low",
+        "max_tokens": 256,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "streams": records,
+        "total_completion_tokens": total_completion,
+        "max_wall_s": max_wall_s,
+        "aggregate_decode_tok_s": aggregate_tok_s,
+        "sum_decode_tok_s": sum_decode_tok_s,
+    }
+    print("json: %s" % (json.dumps({"concurrent_c%d" % (concurrency,): result}),))
+    return result
+
+
 def main():
     if len(sys.argv) < 13:
         die("internal: missing benchmark arguments", 2)
@@ -1158,6 +1368,8 @@ def main():
         "strip": None,
         "prose": [],
         "chat_temp1": None,
+        "concurrent_c2": None,
+        "concurrent_c4": None,
     }
 
     try:
@@ -1448,6 +1660,12 @@ def main():
             report["fast_quality"] = run_fast_quality_suite(
                 base, model, nonce, min_arithmetic
             )
+
+        if suite == "concurrent_c2":
+            report["concurrent_c2"] = run_concurrent_suite(base, model, 2, nonce)
+
+        if suite == "concurrent_c4":
+            report["concurrent_c4"] = run_concurrent_suite(base, model, 4, nonce)
     except RuntimeError as exc:
         die(str(exc))
 

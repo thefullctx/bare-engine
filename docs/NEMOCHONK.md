@@ -756,3 +756,62 @@ scripts take `/tmp/bare-gpu.lock` themselves, so do not wrap them in `flock`.
   stay clean.
 - No new Cargo dependencies; `bare-server` stays CUDA- and
   `bare-model`-free.
+
+## Wave 8: Sparse `ReLU²` MoE `W2`, Two-Stage `PCA-256` MTP Head, Cooled-Draft Rejection & Multi-Lane Batched MTP
+
+Wave 8 targets the decode path for NemoChonk-Nano-95B on `d381` (GB10).
+The mechanisms below are the Wave 8 scope; the before/after numbers are
+not measured yet, so every result cell is `pending` until a run on `d381`
+fills it in. Do not copy numbers from other waves or other hosts into
+this table.
+
+- **Sparse `ReLU²` MoE `W2`:** the MoE second projection (`W2`) is
+  evaluated only for the routed experts selected for a token, with the
+  squared-ReLU activation applied on the sparse path. The point is to
+  avoid dense work over experts that a token did not route to.
+- **Two-stage `PCA-256` MTP head:** the MTP draft head projects its
+  hidden state into a 256-dimensional PCA space in a first stage, then a
+  second stage expands that projection back to draft logits. The PCA
+  basis and projections are cached on disk under `BARE_PCA_CACHE_DIR`
+  so repeated runs reuse the same basis instead of rebuilding it.
+- **Cooled-draft rejection:** draft sampling temperature is scaled by
+  `BARE_DRAFT_TEMP_SCALE` before rejection sampling against the target
+  distribution. The default is `0.85` for unseeded requests at
+  `T > 0`, and `1.0` for seeded requests, where reproducibility matters
+  more than draft cooling. Set `BARE_DRAFT_TEMP_SCALE` explicitly to
+  override the default.
+- **Multi-lane batched MTP:** concurrent streams are verified in
+  batched MTP passes across lanes instead of one stream at a time, so
+  `C=2` and `C=4` load share draft verification work. The
+  `concurrent_c2` and `concurrent_c4` suites in
+  `scripts/bench_nemochonk_longctx.sh` measure this directly.
+
+```sh
+# Plan only, no HTTP requests:
+scripts/bench_nemochonk_longctx.sh --suite concurrent_c2 --dry-run
+scripts/bench_nemochonk_longctx.sh --suite concurrent_c4 --dry-run
+
+# Live runs against a running server on d381:
+scripts/bench_nemochonk_longctx.sh --suite concurrent_c2
+scripts/bench_nemochonk_longctx.sh --suite concurrent_c4
+```
+
+Each suite fires `N` distinct, non-identical streaming requests in
+parallel (`stream: true`, `stream_options: {"include_usage": true}`,
+`temperature: 1.0`, `top_p: 1.0`, `min_p: 0.005`,
+`reasoning_effort: "low"`, `max_tokens: 256`) and reports per-stream
+TTFT (ms), wall time (s), `completion_tokens`, and decode tok/s, plus
+the wall-clock aggregate decode tok/s
+(`total_completion_tokens / max_stream_wall_s`) and the sum of
+per-stream decode tok/s.
+
+### Before / after on `d381`
+
+| Metric | Before | After | Status |
+| --- | --- | --- | --- |
+| `concurrent_c2` wall-clock aggregate decode tok/s | pending | pending | pending |
+| `concurrent_c2` sum decode tok/s | pending | pending | pending |
+| `concurrent_c2` mean TTFT (ms) | pending | pending | pending |
+| `concurrent_c4` wall-clock aggregate decode tok/s | pending | pending | pending |
+| `concurrent_c4` sum decode tok/s | pending | pending | pending |
+| `concurrent_c4` mean TTFT (ms) | pending | pending | pending |
