@@ -66,6 +66,12 @@ pub const SURVIVOR_ROW_BYTES: usize = 8 + MAX_SURVIVORS * 8;
 pub const SURVIVOR_ROW_SCRATCH_BYTES: usize = SURVIVOR_BLOCKS * MAX_SURVIVOR_TOPK * 8;
 /// Bytes of [`MoeJobs::jobs`] per job.
 pub const MOE_JOB_BYTES: usize = 16;
+pub const MAX_NZ_MASK_WORDS: usize = 8;
+
+/// `u32` words needed for one pair's 32-column nonzero activation bitmask.
+pub const fn moe_nz_mask_words(hidden: usize) -> usize {
+    hidden.div_ceil(1024)
+}
 
 /// Most pairs per job of the scalar expert kernels, and of the tensor-core ones.
 const MOE_JOB_PAIRS: usize = 8;
@@ -551,6 +557,11 @@ pub struct NemoChonkKernels {
     moe_w2: [*mut c_void; 3],
     moe_w2_tc: *mut c_void,
     moe_w2_w4a4: *mut c_void,
+    repack_moe_w2_k32: *mut c_void,
+    moe_nz_mask: *mut c_void,
+    moe_w2_k32: [*mut c_void; 3],
+    moe_w2_tc_k32: *mut c_void,
+    moe_w2_w4a4_k32: *mut c_void,
     quantize_act_mxfp4: *mut c_void,
     moe_reduce: *mut c_void,
     mtp_concat_norm: *mut c_void,
@@ -632,6 +643,11 @@ impl NemoChonkKernels {
             moe_w2: sizes("mxfp4_moe_w2")?,
             moe_w2_tc: get("mxfp4_moe_w2_tc")?,
             moe_w2_w4a4: get("mxfp4_moe_w2_w4a4_tc")?,
+            repack_moe_w2_k32: get("repack_moe_w2_k32")?,
+            moe_nz_mask: get("moe_nz_mask")?,
+            moe_w2_k32: sizes("mxfp4_moe_w2_k32")?,
+            moe_w2_tc_k32: get("mxfp4_moe_w2_tc_k32")?,
+            moe_w2_w4a4_k32: get("mxfp4_moe_w2_w4a4_tc_k32")?,
             quantize_act_mxfp4: get("quantize_act_mxfp4_bf16")?,
             moe_reduce: get("moe_reduce_bf16")?,
             mtp_concat_norm: get("mtp_concat_norm_bf16")?,
@@ -2043,6 +2059,181 @@ impl NemoChonkKernels {
                 int(shape.hidden),
                 int(shape.latent),
                 Arg::F(clamp),
+            ],
+        )
+    }
+
+    /// Repacks `e_count` experts of W2 from row-major into sector-aligned `K32xRow4` layout.
+    pub fn repack_moe_w2_k32(
+        &self,
+        stream: &CudaStream,
+        src: MxExperts,
+        dst: MxExperts,
+        e_count: usize,
+        shape: MoeShape,
+    ) -> Result<(), CudaError> {
+        ensure(
+            e_count > 0 && shape.latent.is_multiple_of(4) && shape.hidden.is_multiple_of(32),
+            || format!("repack_moe_w2_k32: e_count={e_count}, {shape:?}"),
+        )?;
+        let steps = shape.hidden / 32;
+        let grid = (blocks(steps, 32), (e_count * (shape.latent / 4)) as u32);
+        self.launch(
+            stream,
+            self.repack_moe_w2_k32,
+            grid,
+            128,
+            0,
+            [
+                Arg::P(src.packed),
+                Arg::P(src.scales),
+                Arg::P(dst.packed),
+                Arg::P(dst.scales),
+                int(e_count),
+                int(shape.latent),
+                int(steps),
+            ],
+        )
+    }
+
+    /// Computes per-pair 32-column nonzero bitmasks over `h [rows * topk, hidden]` BF16.
+    pub fn moe_nz_mask(
+        &self,
+        stream: &CudaStream,
+        h: u64,
+        nz_mask: u64,
+        rows: usize,
+        shape: MoeShape,
+    ) -> Result<(), CudaError> {
+        let words = moe_nz_mask_words(shape.hidden);
+        ensure(
+            rows > 0 && shape.hidden.is_multiple_of(32) && words <= MAX_NZ_MASK_WORDS,
+            || format!("moe_nz_mask: rows={rows}, {shape:?}"),
+        )?;
+        let pairs = rows * shape.topk;
+        self.launch(
+            stream,
+            self.moe_nz_mask,
+            (pairs as u32, 1),
+            256,
+            0,
+            [
+                Arg::P(h),
+                Arg::P(nz_mask),
+                int(pairs),
+                int(shape.hidden),
+                int(words),
+            ],
+        )
+    }
+
+    /// Sector-aligned `K32xRow4` W2 with optional activation-sparse block skipping (`nz_mask = 0`
+    /// runs all blocks for A/B comparison).
+    pub fn moe_w2_k32(
+        &self,
+        stream: &CudaStream,
+        h: u64,
+        ids: u64,
+        jobs: Option<MoeJobs>,
+        w2: MxExperts,
+        nz_mask: u64,
+        y: u64,
+        rows: usize,
+        shape: MoeShape,
+    ) -> Result<(), CudaError> {
+        let tensor_cores = moe_on_tensor_cores(rows, shape);
+        let words = moe_nz_mask_words(shape.hidden);
+        ensure(
+            shape.latent.is_multiple_of(4)
+                && shape.hidden.is_multiple_of(32)
+                && words <= MAX_NZ_MASK_WORDS,
+            || format!("moe_w2_k32: {shape:?}"),
+        )?;
+        let launch = MoeLaunch::new(jobs, rows, shape, tensor_cores);
+        let jobs = launch.jobs;
+        if tensor_cores {
+            let (_, grid) = launch.kernel(&self.moe_w2_k32, self.moe_w2_tc_k32, shape.latent);
+            return self.launch(
+                stream,
+                self.moe_w2_tc_k32,
+                grid,
+                256,
+                0,
+                [
+                    Arg::P(h),
+                    Arg::P(ids),
+                    Arg::P(jobs.jobs),
+                    Arg::P(jobs.n_jobs),
+                    Arg::P(jobs.order),
+                    Arg::P(w2.packed),
+                    Arg::P(w2.scales),
+                    Arg::P(y),
+                    int(shape.latent),
+                    int(shape.hidden),
+                ],
+            );
+        }
+        let (func, grid) = launch.kernel(&self.moe_w2_k32, self.moe_w2_tc_k32, shape.latent);
+        self.launch(
+            stream,
+            func,
+            grid,
+            256,
+            0,
+            [
+                Arg::P(h),
+                Arg::P(ids),
+                Arg::P(jobs.jobs),
+                Arg::P(jobs.n_jobs),
+                Arg::P(jobs.order),
+                Arg::P(w2.packed),
+                Arg::P(w2.scales),
+                Arg::P(nz_mask),
+                int(words),
+                Arg::P(y),
+                int(shape.latent),
+                int(shape.hidden),
+            ],
+        )
+    }
+
+    /// Opt-in BARE FAST W4A4 MXFP4 `w2` reading sector-aligned `K32xRow4` weights.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_w2_w4a4_k32(
+        &self,
+        stream: &CudaStream,
+        (h_q, h_s): (u64, u64),
+        ids: u64,
+        jobs: MoeJobs,
+        w2: MxExperts,
+        y: u64,
+        rows: usize,
+        shape: MoeShape,
+    ) -> Result<(), CudaError> {
+        ensure(
+            shape.latent.is_multiple_of(128) && shape.hidden.is_multiple_of(128),
+            || format!("moe_w2_w4a4_k32: {shape:?}"),
+        )?;
+        let pairs = rows * shape.topk;
+        let grid_jobs = pairs.min(shape.experts + pairs / MOE_PREFILL_JOB_PAIRS) as u32;
+        self.launch(
+            stream,
+            self.moe_w2_w4a4_k32,
+            (blocks(shape.latent, 128), grid_jobs),
+            256,
+            0,
+            [
+                Arg::P(h_q),
+                Arg::P(h_s),
+                Arg::P(ids),
+                Arg::P(jobs.jobs),
+                Arg::P(jobs.n_jobs),
+                Arg::P(jobs.order),
+                Arg::P(w2.packed),
+                Arg::P(w2.scales),
+                Arg::P(y),
+                int(shape.latent),
+                int(shape.hidden),
             ],
         )
     }

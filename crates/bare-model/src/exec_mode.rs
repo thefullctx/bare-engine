@@ -47,6 +47,24 @@ pub const NEMOCHONK_FAST_OPS: &[&str] = &[
     "dsa-mqa-fast",
 ];
 
+/// [`NEMOCHONK_FAST_OPS`] plus `mxfp8-lm-head` when `fp8_lm_head` is enabled in `FAST` mode.
+pub const NEMOCHONK_FAST_OPS_FP8_LM_HEAD: &[&str] = &[
+    "dsa-indexer-tc",
+    "mxfp8-w8a8-mma",
+    "mxfp4-w4a4-moe",
+    "dsa-mqa-fast",
+    "mxfp8-lm-head",
+];
+
+/// Returns the reordered-op list for NemoChonk in `FAST` mode.
+pub const fn nemochonk_fast_ops(fp8_lm_head: bool) -> &'static [&'static str] {
+    if fp8_lm_head {
+        NEMOCHONK_FAST_OPS_FP8_LM_HEAD
+    } else {
+        NEMOCHONK_FAST_OPS
+    }
+}
+
 impl ExecMode {
     /// Parses a `--mode` value: `exact` or `fast` (case-insensitive).
     pub fn parse(value: &str) -> Result<Self, String> {

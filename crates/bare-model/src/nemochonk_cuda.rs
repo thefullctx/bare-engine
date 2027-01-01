@@ -35,18 +35,18 @@ use std::sync::{Arc, OnceLock};
 use bare_cuda::ffi::memory::RegisteredStagingBuffer;
 use bare_cuda::kernels::InklingKernels;
 use bare_cuda::nemochonk_kernels::{
-    fp8_kv_row_bytes, indexer_block_max_cols, indexer_row_bytes, max_moe_jobs, DenseOut, GdpIn,
-    GdpShape, IndexerQuery, MoeJobs, MoeShape, MqaIn, MxExperts, NemoChonkKernels, RowNllTop1,
-    WideRead, WideWrite, ARGMAX_SCRATCH_BYTES, GDP_CONV, GEMV_ROWS, INDEX_TC_MIN_ROWS, MAX_EXPERTS,
-    MAX_GDP_K_DIM, MAX_GDP_V_DIM, MAX_HEAD_DIM, MAX_INDEX_DIM, MAX_INDEX_HEADS, MAX_STREAMS,
-    MOE_JOB_BYTES, ROW_NLL_BYTES,
+    fp8_kv_row_bytes, indexer_block_max_cols, indexer_row_bytes, max_moe_jobs, moe_nz_mask_words,
+    DenseOut, GdpIn, GdpShape, IndexerQuery, MoeJobs, MoeShape, MqaIn, MxExperts, NemoChonkKernels,
+    RowNllTop1, WideRead, WideWrite, ARGMAX_SCRATCH_BYTES, GDP_CONV, GEMV_ROWS, INDEX_TC_MIN_ROWS,
+    MAX_EXPERTS, MAX_GDP_K_DIM, MAX_GDP_V_DIM, MAX_HEAD_DIM, MAX_INDEX_DIM, MAX_INDEX_HEADS,
+    MAX_NZ_MASK_WORDS, MAX_STREAMS, MOE_JOB_BYTES, ROW_NLL_BYTES,
 };
 use bare_cuda::vmm::{
     vmm_disabled_by_env, vmm_shrink_enabled_by_env, VmmSlabStats, DEFAULT_VMM_GRANULARITY_BYTES,
 };
 use bare_cuda::{
     copy_device_async, copy_from_device_on_stream, copy_to_device_async, copy_to_device_sync,
-    current_context_raw, set_current_context_raw, CudaContext, CudaDevice, CudaError,
+    current_context_raw, set_current_context_raw, CudaContext, CudaDevice, CudaError, CudaEvent,
     CudaGraphExec, CudaStream, DeviceBuffer,
 };
 use bare_runtime::mem_guard::{HostMemInfo, MemoryGuard, MemoryGuardConfig};
@@ -129,6 +129,9 @@ pub struct NemoChonkCudaOptions {
     /// Experimental: keep the projections of the Gated DeltaProduct layers in MXFP8 too. The
     /// checkpoint has no scales for them, so they are computed at load.
     pub fp8_gdp: bool,
+    /// Opt-in: keep a dynamic MXFP8 copy of `output.weight` for the target LM head while
+    /// retaining BF16 `output.weight` for draft/shortlist consumers.
+    pub fp8_lm_head: bool,
     /// BARE FAST: prefill scores the DSA indexer on tensor cores, at the same precision but in
     /// another order. Past `topk` cached tokens this can change the output.
     pub fast_indexer: bool,
@@ -156,6 +159,7 @@ impl Default for NemoChonkCudaOptions {
             extra_resident_bytes: 0,
             fp8_trunk: false,
             fp8_gdp: false,
+            fp8_lm_head: false,
             fast_indexer: false,
             fast_prefill: false,
             tap_layers: Vec::new(),
@@ -1294,6 +1298,7 @@ pub(crate) struct Moe {
     down: u64,
     w1: MxExperts,
     w2: MxExperts,
+    w2_k32: bool,
     norm: u64,
     up: u64,
     pub(crate) shared: Mlp,
@@ -1313,6 +1318,7 @@ impl Moe {
             down: l.matrix(at, c.dim, &[("routed_expert_down_proj", latent)])?,
             w1: l.experts(at, "w1", experts, hidden, latent)?,
             w2: l.experts(at, "w2", experts, latent, hidden)?,
+            w2_k32: false,
             norm: l.floats(at, &[("routed_expert_norm.weight", &[latent])])?,
             up: l.matrix(at, latent, &[("routed_expert_up_proj", c.dim)])?,
             shared: Mlp::load(l, at, "shared_experts", c.shared_hidden, c)?,
@@ -1406,6 +1412,7 @@ pub(crate) struct Scratch {
     latent_in: u64,
     /// `[rows * topk, hidden]` and `[rows * topk, latent]`.
     pair_hidden: u64,
+    nz_mask: u64,
     pair_out: u64,
     latent_out: u64,
     latent_normed: u64,
@@ -1476,6 +1483,7 @@ impl Scratch {
             ffn_out: bf16(rows * c.dim)?,
             hidden: bf16(c.dim)?,
             hiddens: bf16(rows * c.dim)?,
+            nz_mask: a.alloc(pairs * moe_nz_mask_words(c.moe.hidden) * 4)?,
             scores: a.alloc(index_rows * ld_scores * 4)?,
             ld_scores,
             index_rows,
@@ -1573,6 +1581,12 @@ struct Net {
     layers: Layers,
     embeddings: u64,
     output: u64,
+    output_weight: LinearWeight,
+    moe_stream: Option<CudaStream>,
+    ev_moe_fork: Option<CudaEvent>,
+    ev_moe_join: Option<CudaEvent>,
+    moe_overlap: bool,
+    sparse_w2: bool,
     readout: Read,
     blocks: Vec<Block>,
     verify: VerifyOut,
@@ -1666,7 +1680,14 @@ impl Net {
             }
         })?;
         let shape = (l.cfg.vocab, l.cfg.dim);
-        l.dense(rows, l.s.hiddens, self.output, shape, logits, DenseOut::F32)
+        l.dense(
+            rows,
+            l.s.hiddens,
+            self.output_weight,
+            shape,
+            logits,
+            DenseOut::F32,
+        )
     }
 
     /// The pass around the mixers. `mixer` takes `s.mixer_in` to `s.mixer_out`.
@@ -1719,8 +1740,37 @@ impl Net {
                 }
                 Ffn::Moe(connection, _, moe) => {
                     wide(pending, connection.read.to(s.ffn_in), None)?;
-                    l.routed_checked(moe, rows, self.router_error.as_device_ptr())?;
-                    l.mlp(&moe.shared, rows)?;
+                    // Skip overlap during W8A8/W4A4 prefill because both paths share fast_act_{q,s}.
+                    let overlap = self.moe_overlap
+                        && self.moe_stream.is_some()
+                        && (rows <= GEMV_ROWS
+                            || (!s.fast_prefill.w8a8 && !s.fast_prefill.w4a4));
+                    if overlap {
+                        let moe_st = self.moe_stream.as_ref().unwrap();
+                        let ev_fork = self.ev_moe_fork.as_ref().unwrap();
+                        let ev_join = self.ev_moe_join.as_ref().unwrap();
+                        ev_fork.record(st)?;
+                        ev_fork.wait_on_stream(moe_st)?;
+                        l.routed_checked_on(
+                            moe_st,
+                            moe,
+                            rows,
+                            self.router_error.as_device_ptr(),
+                            self.sparse_w2,
+                        )?;
+                        ev_join.record(moe_st)?;
+                        l.mlp(&moe.shared, rows)?;
+                        ev_join.wait_on_stream(st)?;
+                    } else {
+                        l.routed_checked_on(
+                            st,
+                            moe,
+                            rows,
+                            self.router_error.as_device_ptr(),
+                            self.sparse_w2,
+                        )?;
+                        l.mlp(&moe.shared, rows)?;
+                    }
                     pending = write(connection, s.routed, s.ffn_out);
                 }
             }
@@ -1752,7 +1802,7 @@ impl Net {
         self.tap(c.sublayers(), hidden, count)?;
         let head = |hidden, logits, rows| {
             let weight = (c.vocab, c.dim);
-            l.dense(rows, hidden, self.output, weight, logits, DenseOut::F32)
+            l.dense(rows, hidden, self.output_weight, weight, logits, DenseOut::F32)
         };
         match pass.readout {
             Readout::Hiddens { predict: false } | Readout::Nothing => return Ok(()),
@@ -1787,7 +1837,21 @@ impl Layers {
         y: u64,
         out: DenseOut,
     ) -> Launch {
-        self.linear(rows, (x, k), w.into(), (y, n), (n, k), out)
+        self.dense_on(&self.stream, rows, x, w, (n, k), y, out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dense_on(
+        &self,
+        st: &CudaStream,
+        rows: usize,
+        x: u64,
+        w: impl Into<LinearWeight>,
+        (n, k): (usize, usize),
+        y: u64,
+        out: DenseOut,
+    ) -> Launch {
+        self.linear_on(st, rows, (x, k), w.into(), (y, n), (n, k), out)
     }
 
     /// [`Self::dense`] with strides.
@@ -1800,7 +1864,20 @@ impl Layers {
         (n, k): (usize, usize),
         out: DenseOut,
     ) -> Launch {
-        let st = &self.stream;
+        self.linear_on(&self.stream, rows, x, w, y, (n, k), out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn linear_on(
+        &self,
+        st: &CudaStream,
+        rows: usize,
+        x: (u64, usize),
+        w: LinearWeight,
+        y: (u64, usize),
+        (n, k): (usize, usize),
+        out: DenseOut,
+    ) -> Launch {
         match w {
             LinearWeight::Bf16(w) => self.kernels.dense(st, x, w, y, rows, n, k, out),
             LinearWeight::MxFp8 { data, scales } => {
@@ -2137,19 +2214,21 @@ impl Layers {
     /// Routed experts: `s.shortcut_in` to `s.routed`.
     pub(crate) fn routed(&self, w: &Moe, rows: usize) -> Launch {
         // The separate MTP drafter has no target pass status buffer.
-        self.routed_checked(w, rows, 0)
+        self.routed_checked_on(&self.stream, w, rows, 0, false)
     }
 
-    fn routed_checked(&self, w: &Moe, rows: usize, error_flag: u64) -> Launch {
-        let (k, st, c, s, m) = (
-            &self.kernels,
-            &self.stream,
-            &self.cfg,
-            &self.s,
-            self.cfg.moe,
-        );
+    fn routed_checked_on(
+        &self,
+        st: &CudaStream,
+        w: &Moe,
+        rows: usize,
+        error_flag: u64,
+        sparse_w2: bool,
+    ) -> Launch {
+        let (k, c, s, m) = (&self.kernels, &self.cfg, &self.s, self.cfg.moe);
         let (ids, weights) = (s.expert_ids, s.expert_weights);
-        self.dense(
+        self.dense_on(
+            st,
             rows,
             s.shortcut_in,
             w.gate,
@@ -2168,7 +2247,8 @@ impl Layers {
             c.routed_scale,
             error_flag,
         )?;
-        self.dense(
+        self.dense_on(
+            st,
             rows,
             s.shortcut_in,
             w.down,
@@ -2199,10 +2279,24 @@ impl Layers {
             let h_buf = (h, h + h_s_off as u64);
             k.quantize_act_mxfp4(st, (s.latent_in, m.latent), x_buf, rows, m.latent)?;
             k.moe_w1_w4a4(st, x_buf, ids, jobs, w.w1, h_buf, rows, m, c.clamp)?;
-            k.moe_w2_w4a4(st, h_buf, ids, jobs, w.w2, s.pair_out, rows, m)?;
+            if w.w2_k32 {
+                k.moe_w2_w4a4_k32(st, h_buf, ids, jobs, w.w2, s.pair_out, rows, m)?;
+            } else {
+                k.moe_w2_w4a4(st, h_buf, ids, jobs, w.w2, s.pair_out, rows, m)?;
+            }
         } else {
             k.moe_w1(st, s.latent_in, ids, jobs, w.w1, h, rows, m, c.clamp)?;
-            k.moe_w2(st, h, ids, jobs, w.w2, s.pair_out, rows, m)?;
+            if w.w2_k32 {
+                let nz_mask = if sparse_w2 && rows <= GEMV_ROWS {
+                    k.moe_nz_mask(st, h, s.nz_mask, rows, m)?;
+                    s.nz_mask
+                } else {
+                    0
+                };
+                k.moe_w2_k32(st, h, ids, jobs, w.w2, nz_mask, s.pair_out, rows, m)?;
+            } else {
+                k.moe_w2(st, h, ids, jobs, w.w2, s.pair_out, rows, m)?;
+            }
         }
         k.moe_reduce(st, s.pair_out, weights, s.latent_out, rows, m)?;
         let packed = |ptr| (ptr, m.latent);
@@ -2215,7 +2309,8 @@ impl Layers {
             m.latent,
             c.eps,
         )?;
-        self.dense(
+        self.dense_on(
+            st,
             rows,
             s.latent_normed,
             w.up,
@@ -2224,6 +2319,66 @@ impl Layers {
             DenseOut::Bf16,
         )
     }
+}
+
+fn effective_fp8_lm_head(opt: bool) -> bool {
+    match std::env::var("BARE_NEMOCHONK_FP8_LM_HEAD").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => opt,
+    }
+}
+
+fn repack_all_w2_k32(
+    blocks: &mut [Block],
+    cfg: &Config,
+    kernels: &NemoChonkKernels,
+    stream: &CudaStream,
+) -> Result<(), String> {
+    let m = cfg.moe;
+    if std::env::var("BARE_NEMOCHONK_W2_K32").as_deref() == Ok("0")
+        || !m.latent.is_multiple_of(4)
+        || !m.hidden.is_multiple_of(32)
+        || moe_nz_mask_words(m.hidden) > MAX_NZ_MASK_WORDS
+    {
+        return Ok(());
+    }
+    if !blocks.iter().any(|b| matches!(&b.ffn, Ffn::Moe(..))) {
+        return Ok(());
+    }
+    const CHUNK_EXPERTS: usize = 32;
+    let chunk = CHUNK_EXPERTS.min(m.experts);
+    let packed_per_expert = m.latent * (m.hidden / 2);
+    let scales_per_expert = m.latent * (m.hidden / MX_BLOCK);
+    let dst_packed = DeviceBuffer::alloc(chunk * packed_per_expert).map_err(cuda)?;
+    let dst_scales = DeviceBuffer::alloc(chunk * scales_per_expert).map_err(cuda)?;
+    for block in blocks {
+        let Ffn::Moe(_, _, moe) = &mut block.ffn else {
+            continue;
+        };
+        for e0 in (0..m.experts).step_by(chunk) {
+            let count = chunk.min(m.experts - e0);
+            let p_off = (e0 * packed_per_expert) as u64;
+            let s_off = (e0 * scales_per_expert) as u64;
+            let src = MxExperts {
+                packed: moe.w2.packed + p_off,
+                scales: moe.w2.scales + s_off,
+            };
+            let dst = MxExperts {
+                packed: dst_packed.as_device_ptr(),
+                scales: dst_scales.as_device_ptr(),
+            };
+            kernels
+                .repack_moe_w2_k32(stream, src, dst, count, m)
+                .map_err(cuda)?;
+            copy_device_async(src.packed, dst.packed, count * packed_per_expert, stream)
+                .map_err(cuda)?;
+            copy_device_async(src.scales, dst.scales, count * scales_per_expert, stream)
+                .map_err(cuda)?;
+        }
+        moe.w2_k32 = true;
+    }
+    stream.synchronize().map_err(cuda)
 }
 
 /// Weights, state and scratch of a model, before it is bound to kernels.
@@ -2235,6 +2390,7 @@ struct Parts {
     scratch: Arena,
     embeddings: u64,
     output: u64,
+    output_weight: LinearWeight,
     readout: Read,
     blocks: Vec<Block>,
     s: Scratch,
@@ -2304,9 +2460,16 @@ impl Parts {
         let rows = prefill_cap.min(max_seq_len);
         let mut s = Scratch::new(&mut scratch, c, rows, max_seq_len)?;
         s.enable_fast_prefill(&mut scratch, c, opts.fast_prefill)?;
+        let output = l.matrix(&top, c.dim, &[("output", c.vocab)])?;
+        let output_weight = if effective_fp8_lm_head(opts.fp8_lm_head) {
+            l.mxfp8(&top, c.dim, &[("output", c.vocab)], Fp8Scales::Dynamic)?
+        } else {
+            LinearWeight::Bf16(output)
+        };
         Ok(Self {
             embeddings: l.matrix(&top, c.dim, &[("tok_embeddings", c.vocab)])?,
-            output: l.matrix(&top, c.dim, &[("output", c.vocab)])?,
+            output,
+            output_weight,
             readout: Read::load(
                 &mut l,
                 &top,
@@ -2691,6 +2854,7 @@ pub struct NemoChonkCudaEngine {
     fingerprint: [u8; 32],
     fp8_trunk: bool,
     fp8_gdp: bool,
+    fp8_lm_head: bool,
     pos: usize,
     /// A pass failed after it may have advanced the recurrent state.
     broken: bool,
@@ -2802,7 +2966,21 @@ impl NemoChonkCudaEngine {
         let mut parts = Parts::build(&store, &cfg, &opts, false)?;
         upload(&store, std::mem::take(&mut parts.copies), &ctx)?;
         quantize(&store, &parts.quantize, &kernels, &stream, &ctx)?;
+        repack_all_w2_k32(&mut parts.blocks, &cfg, &kernels, &stream)?;
         drop(store);
+        let moe_overlap = std::env::var("BARE_NEMOCHONK_MOE_OVERLAP").as_deref() != Ok("0");
+        let sparse_w2 = std::env::var("BARE_NEMOCHONK_SPARSE_W2").as_deref() != Ok("0");
+        let (moe_stream, ev_moe_fork, ev_moe_join) = if moe_overlap {
+            let (_least, greatest) = ctx.stream_priority_range().map_err(cuda)?;
+            (
+                Some(CudaStream::new_non_blocking_with_priority(greatest).map_err(cuda)?),
+                Some(CudaEvent::new_disable_timing().map_err(cuda)?),
+                Some(CudaEvent::new_disable_timing().map_err(cuda)?),
+            )
+        } else {
+            (None, None, None)
+        };
+        let fp8_lm_head = effective_fp8_lm_head(opts.fp8_lm_head);
         let common = OnceLock::new();
         if !opts.tap_layers.is_empty() {
             let _ = common.set(InklingKernels::load().map_err(cuda)?);
@@ -2845,6 +3023,12 @@ impl NemoChonkCudaEngine {
                 },
                 embeddings: parts.embeddings,
                 output: parts.output,
+                output_weight: parts.output_weight,
+                moe_stream,
+                ev_moe_fork,
+                ev_moe_join,
+                moe_overlap,
+                sparse_w2,
                 readout: parts.readout,
                 blocks: parts.blocks,
                 verify: parts.verify,
@@ -2876,6 +3060,7 @@ impl NemoChonkCudaEngine {
             ),
             fp8_trunk: opts.fp8_trunk,
             fp8_gdp: opts.fp8_gdp,
+            fp8_lm_head,
             model,
             layout,
             pos: 0,
@@ -3025,6 +3210,11 @@ impl NemoChonkCudaEngine {
     /// Whether the Gated DeltaProduct projections are MXFP8.
     pub fn fp8_gdp(&self) -> bool {
         self.fp8_gdp
+    }
+
+    /// Whether the target LM head runs from an MXFP8 copy of `output.weight`.
+    pub fn fp8_lm_head(&self) -> bool {
+        self.fp8_lm_head
     }
 
     /// Whether prefill scores the DSA indexer on tensor cores (BARE FAST).
@@ -3208,7 +3398,7 @@ impl NemoChonkCudaEngine {
                     let h = bf16_at(self.net.layers.s.hiddens, r0 * dim);
                     self.net
                         .layers
-                        .dense(b, h, self.net.output, (vocab, dim), tmp_logits.as_device_ptr(), DenseOut::F32)
+                        .dense(b, h, self.net.output_weight, (vocab, dim), tmp_logits.as_device_ptr(), DenseOut::F32)
                         .map_err(cuda)?;
                     tmp_targets.copy_from_host(&tgt_bytes, st).map_err(cuda)?;
                     k.row_nll_top1(
@@ -3729,6 +3919,9 @@ impl Drop for NemoChonkCudaEngine {
         // The fields free device memory, so finish its users first. Nothing to do on failure.
         let _ = self.ctx.set_current();
         let _ = self.net.layers.stream.synchronize();
+        if let Some(moe_st) = &self.net.moe_stream {
+            let _ = moe_st.synchronize();
+        }
     }
 }
 
@@ -4669,5 +4862,70 @@ pub(crate) mod tests {
             let step = device_bf16(tapped.taps_device_ptr(), 2 * dim);
             assert!(step == verified[i * 2 * dim..][..2 * dim], "taps of row {i}");
         }
+    }
+
+    #[test]
+    #[ignore = "requires a GPU and the synthetic real-dims checkpoint"]
+    fn nemochonk_sparse_w2_and_moe_overlap_are_bitexact_realdims() {
+        let dir = realdims_dir();
+        let load = |w2_k32: bool, sparse_w2: bool, moe_overlap: bool| {
+            std::env::set_var("BARE_NEMOCHONK_W2_K32", if w2_k32 { "1" } else { "0" });
+            std::env::set_var("BARE_NEMOCHONK_SPARSE_W2", if sparse_w2 { "1" } else { "0" });
+            std::env::set_var(
+                "BARE_NEMOCHONK_MOE_OVERLAP",
+                if moe_overlap { "1" } else { "0" },
+            );
+            let opts = NemoChonkCudaOptions {
+                max_seq_len: 1024,
+                verify_rows: EXACT_VERIFY_ROWS,
+                ..Default::default()
+            };
+            let engine = NemoChonkCudaEngine::load(&dir, opts).unwrap();
+            std::env::remove_var("BARE_NEMOCHONK_W2_K32");
+            std::env::remove_var("BARE_NEMOCHONK_SPARSE_W2");
+            std::env::remove_var("BARE_NEMOCHONK_MOE_OVERLAP");
+            engine
+        };
+        let mut baseline = load(false, false, false);
+        let mut opt = load(true, true, true);
+        let vocab = baseline.vocab_size() as u32;
+        let prompt: Vec<u32> = (0..32).map(|i| (i * 31 + 7) % vocab).collect();
+        assert_eq!(baseline.prefill(&prompt), opt.prefill(&prompt));
+        assert!(
+            baseline.logits() == opt.logits(),
+            "prefill logits must be bit-exact"
+        );
+        for step in 0..8u32 {
+            let tok = (step * 17 + 11) % vocab;
+            assert_eq!(baseline.decode_step(tok).unwrap(), opt.decode_step(tok).unwrap());
+            assert!(
+                baseline.logits() == opt.logits(),
+                "decode step {step} logits must be bit-exact"
+            );
+        }
+        let verify_toks = [5, 9, 13, 19, 23];
+        let b_v = baseline.forward_verify_batch(&verify_toks).unwrap();
+        let o_v = opt.forward_verify_batch(&verify_toks).unwrap();
+        assert_eq!(b_v.len(), o_v.len());
+        for (i, (bl, ol)) in b_v.iter().zip(o_v.iter()).enumerate() {
+            assert!(bl == ol, "verify row {i} logits must be bit-exact");
+        }
+        // Quick warmed timing comparison (baseline vs sparse K32+overlap, single-pass).
+        let steps = 40usize;
+        let time_decode = |e: &mut NemoChonkCudaEngine, label: &str| -> f64 {
+            for i in 0..5u32 {
+                let _ = e.decode_step((i * 13 + 3) % vocab).unwrap();
+            }
+            let t0 = std::time::Instant::now();
+            for i in 0..steps as u32 {
+                let _ = e.decode_step((i * 19 + 5) % vocab).unwrap();
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / steps as f64;
+            eprintln!("sparse_w2_overlap {label}: {ms:.3} ms/step ({steps} steps)");
+            ms
+        };
+        let b_ms = time_decode(&mut baseline, "baseline_rowmajor_serial");
+        let o_ms = time_decode(&mut opt, "k32_sparse_overlap");
+        eprintln!("sparse_w2_overlap delta: {:.2}%", (o_ms - b_ms) / b_ms * 100.0);
     }
 }

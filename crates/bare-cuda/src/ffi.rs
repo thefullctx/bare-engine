@@ -41,6 +41,7 @@ pub const CU_MEMHOSTREGISTER_READ_ONLY: c_uint = 0x08;
 pub const CU_STREAM_DEFAULT: c_uint = 0;
 pub const CU_STREAM_NON_BLOCKING: c_uint = 1;
 pub const CU_EVENT_DEFAULT: c_uint = 0;
+pub const CU_EVENT_DISABLE_TIMING: c_uint = 0x2;
 pub const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
 
 pub const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
@@ -161,6 +162,15 @@ extern "C" {
     pub fn cuCtxSynchronize() -> CUresult;
 
     pub fn cuStreamCreate(phStream: *mut CUstream, flags: c_uint) -> CUresult;
+    pub fn cuStreamCreateWithPriority(
+        phStream: *mut CUstream,
+        flags: c_uint,
+        priority: c_int,
+    ) -> CUresult;
+    pub fn cuCtxGetStreamPriorityRange(
+        leastPriority: *mut c_int,
+        greatestPriority: *mut c_int,
+    ) -> CUresult;
     pub fn cuStreamDestroy_v2(hStream: CUstream) -> CUresult;
     pub fn cuStreamSynchronize(hStream: CUstream) -> CUresult;
 
