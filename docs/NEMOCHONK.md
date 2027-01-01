@@ -317,8 +317,7 @@ prefill so outputs match single-lane serving byte-for-byte.
 
 Those Wave 3 rows were measured when `C=2..=4` dropped MTP and used plain
 weight-shared decode. Wave 8 keeps per-lane MTP drafting under the same
-concurrency; the Wave 8 `concurrent_c2` / `concurrent_c4` cells below stay
-`pending` until a `d381` run fills them. At `C=3` and `C=4` in the Wave 3
+concurrency; see the Wave 8 `concurrent_c2` / `concurrent_c4` results below. At `C=3` and `C=4` in the Wave 3
 table, aggregate throughput pulled ahead of solo MTP-3 (`+37.6%` BF16 /
 `+36.8%` FP8 at `C=4`). GB10 GPU verification also passed
 `nemochonk_batch::tests` (`2/2`, bitwise parity + lossless spec) and
@@ -784,18 +783,18 @@ scripts take `/tmp/bare-gpu.lock` themselves, so do not wrap them in `flock`.
 ## Wave 8: Sparse `ReLU²` MoE `W2`, Two-Stage `PCA-256` MTP Head, Cooled-Draft Rejection & Multi-Lane Batched MTP
 
 Wave 8 targets the decode path for NemoChonk-Nano-95B on `d381` (GB10).
-The mechanisms below are the Wave 8 scope; the before/after numbers are
-not measured yet, so every result cell is `pending` until a run on `d381`
-fills it in. Do not copy numbers from other waves or other hosts into
-this table.
+The mechanisms below are the Wave 8 scope; measured results follow them.
 
-- **Sparse `ReLU²` MoE `W2`:** on the K32 decode path, `W2` skips
-  hidden lanes whose squared-ReLU activations are zero, using a
-  non-zero mask. `BARE_NEMOCHONK_SPARSE_W2=0` turns the mask off;
-  any other value, including unset, leaves it on. Dual-stream MoE
-  overlap runs routed experts on a second stream while the shared
-  expert MLP runs on the main stream. `BARE_NEMOCHONK_MOE_OVERLAP=0`
-  keeps both on the main stream.
+- **Sparse `ReLU²` MoE `W2` (opt-in):** `BARE_NEMOCHONK_W2_K32=1`
+  repacks `W2` into the K32xRow4 layout at load. On that path decode
+  skips hidden blocks whose squared-ReLU activations are all zero;
+  `BARE_NEMOCHONK_SPARSE_W2=0` turns the mask off, and the variable
+  does nothing without K32. The default is row-major `W2`, which was
+  3.4% faster on prefill and 5.7% faster on decode on GB10. Output is
+  bit-identical either way.
+- **Dual-stream MoE overlap:** routed experts run on a second stream
+  while the shared expert MLP runs on the main stream. On by default;
+  `BARE_NEMOCHONK_MOE_OVERLAP=0` keeps both on the main stream.
 - **Two-stage `PCA-256` MTP head:** this is the default MTP head.
   Stage 1 projects the hidden state into PCA-256 and keeps the top
   2048 tokens; stage 2 rescores those rows in BF16 against the
@@ -847,11 +846,65 @@ per-stream decode tok/s.
 
 ### Before / after on `d381`
 
+Measured 2027-01-02. Before is the Wave 7 production binary with
+`--batch-lanes 2`; After is the final Wave 8 binary with
+`--batch-lanes 4`. Both ran `--mode fast --fp8-trunk --fp8-gdp
+--drafter mtp --codrafter`. Values are means over the runs listed.
+
 | Metric | Before | After | Status |
-| --- | --- | --- | --- |
-| `concurrent_c2` wall-clock aggregate decode tok/s | pending | pending | pending |
-| `concurrent_c2` sum decode tok/s | pending | pending | pending |
-| `concurrent_c2` mean TTFT (ms) | pending | pending | pending |
-| `concurrent_c4` wall-clock aggregate decode tok/s | pending | pending | pending |
-| `concurrent_c4` sum decode tok/s | pending | pending | pending |
-| `concurrent_c4` mean TTFT (ms) | pending | pending | pending |
+| --- | ---: | ---: | --- |
+| `concurrent_c2` wall-clock aggregate decode tok/s | 52.57 | **72.55** (+38.0%) | 2 runs each |
+| `concurrent_c2` sum decode tok/s | 55.79 | 77.66 (+39.2%) | 2 runs each |
+| `concurrent_c2` mean TTFT (ms) | 304.9 | 282.9 | 2 runs each |
+| `concurrent_c4` wall-clock aggregate decode tok/s | 52.20 | **95.38** (+82.7%) | 2 runs each |
+| `concurrent_c4` sum decode tok/s | 109.51 | 115.69 (+5.6%) | 2 runs each |
+| `concurrent_c4` mean TTFT (ms) | 5,050.9 | 568.7 | 2 runs each |
+| `chat_temp1` decode tok/s, turns 2-4 (`C=1`) | 51.28 | **57.90** (+12.9%) | 3 runs each |
+| `chat_temp1` mean TTFT (ms), turns 2-4 | 114.7 | 111.9 | 3 runs each |
+| `chat_temp1` draft acceptance, turns 2-4 | 46.69% | 42.73% | 3 runs each |
+
+Wave 7 had two lanes, so at `C=4` two of its streams queued for about
+10 s. Most of the `C=4` aggregate and TTFT gain is that queue going
+away: per-stream decode is 28.9 against 27.4 tok/s. Chat replies are
+sampled and differ between runs.
+
+Single-request `bare bench`, interleaved A B B A (A = Wave 7, B = final
+Wave 8), 2 runs per binary:
+
+| Metric | Wave 7 | Wave 8 | Change |
+| --- | ---: | ---: | ---: |
+| Cold prefill TTFT, 28,335 tokens, `--drafter none` | 7,294.7 ms | 7,322.4 ms | +0.4% (within noise) |
+| Prose decode, 256 tokens, `--drafter mtp` | 40.27 tok/s | **47.88 tok/s** | +18.9% |
+
+The prose texts differ between the binaries because Wave 8 uses the
+MXFP8 LM head in this mode, so that row also holds a difference in
+draft acceptance. Load takes 20.3-20.6 s with MTP and a cached `.bpca`
+(Wave 7: 20.4-20.5 s).
+
+#### Why K32 is opt-in
+
+| `BARE_NEMOCHONK_W2_K32` | Cold prefill TTFT, 28,335 tokens | Prose decode, MTP |
+| --- | ---: | ---: |
+| `1` (K32xRow4, sparse mask on) | 7,553.6 ms | 45.43 tok/s |
+| unset (row-major, default) | **7,295.8 ms** (-3.4%) | **48.03 tok/s** (+5.7%) |
+
+Interleaved 1, 0, 0, 1 on `d381`, 2 runs per setting, identical output
+hashes. With K32 on, turning the sparse mask off gave 44.80 tok/s in one
+control run.
+
+Quality and memory gates:
+
+- EXACT pins 10/10 unchanged. FAST pins were re-recorded for the MXFP8
+  LM head, then matched 10/10; the final binary was rechecked on
+  `fp8/long24k/mtp` only.
+- NLL, FAST against EXACT over 42,021 tokens: `+0.0098` (Wave 7
+  `+0.0091`), top-1 agreement 96.52% (Wave 7 96.68%). `tech_prose`
+  alone is weakest at `+0.0499` and 87.23%.
+- `--draft-temp-scale 0.85` against `1.0` at `T=1.0`, unseeded, with K32
+  on: +7.8% decode in the first A B B A (2 runs each) and +2.9% in a
+  second (4 runs each). Runs ranged from 41.7 to 51.5 tok/s, so treat
+  the size of the gain as uncertain. Qwen4 at `T=0.4` was neutral
+  (+0.27%, 3 runs each).
+- Four concurrent 18.6K-token prompts on 4 lanes, with K32 on: all
+  returned 200, lowest `MemAvailable` 58.30 GiB. TTFT was 38.8-40.0 s,
+  because overlapping lanes prefill in 512-token chunks. One run.
