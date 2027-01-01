@@ -1637,6 +1637,17 @@ impl Net {
         router_status(unsafe { self.router_error.as_host_slice::<i32>()[0] })
     }
 
+    /// Waits for the pass stream, and on error also drains `moe_stream`.
+    pub(crate) fn finish_pass(&self, enqueued: Launch) -> Result<(), String> {
+        let sync = self.layers.stream.synchronize();
+        if enqueued.is_err() || sync.is_err() {
+            if let Some(moe_st) = &self.moe_stream {
+                let _ = moe_st.synchronize();
+            }
+        }
+        sync.and(enqueued).map_err(cuda)
+    }
+
     /// Enqueues one pass. Every launch depends only on `pass`, so it can be captured.
     fn forward(&self, pass: Pass) -> Launch {
         let l = &self.layers;
@@ -1751,16 +1762,22 @@ impl Net {
                         let ev_join = self.ev_moe_join.as_ref().unwrap();
                         ev_fork.record(st)?;
                         ev_fork.wait_on_stream(moe_st)?;
-                        l.routed_checked_on(
-                            moe_st,
-                            moe,
-                            rows,
-                            self.router_error.as_device_ptr(),
-                            self.sparse_w2,
-                        )?;
-                        ev_join.record(moe_st)?;
-                        l.mlp(&moe.shared, rows)?;
-                        ev_join.wait_on_stream(st)?;
+                        let forked: Launch = (|| {
+                            l.routed_checked_on(
+                                moe_st,
+                                moe,
+                                rows,
+                                self.router_error.as_device_ptr(),
+                                self.sparse_w2,
+                            )?;
+                            ev_join.record(moe_st)?;
+                            l.mlp(&moe.shared, rows)
+                        })();
+                        if forked.is_err() {
+                            let _ = ev_join.record(moe_st);
+                        }
+                        let joined = ev_join.wait_on_stream(st);
+                        forked.and(joined)?;
                     } else {
                         l.routed_checked_on(
                             st,
@@ -3169,7 +3186,7 @@ impl NemoChonkCudaEngine {
         let enqueued = enqueue();
         // `ids` and `positions` must outlive the copies, so wait even after an error.
         let stream = &self.net.layers.stream;
-        stream.synchronize().and(enqueued).map_err(cuda)?;
+        self.net.finish_pass(enqueued)?;
         self.net.check_router()?;
         let all = download_f32(logits, rows.len() * vocab, stream)?;
         Ok(all.chunks(vocab).map(<[f32]>::to_vec).collect())
@@ -3702,12 +3719,7 @@ impl NemoChonkCudaEngine {
         let pos = (self.pos as i32).to_le_bytes();
         let enqueued = self.enqueue(&ids, &pos, pass, graph);
         // `ids` and `pos` must outlive the copies, so wait even after an error.
-        self.net
-            .layers
-            .stream
-            .synchronize()
-            .and(enqueued)
-            .map_err(cuda)?;
+        self.net.finish_pass(enqueued)?;
         self.net.check_router()?;
         self.broken = false;
         if verify {

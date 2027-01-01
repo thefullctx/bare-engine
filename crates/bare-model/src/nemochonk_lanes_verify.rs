@@ -179,8 +179,7 @@ impl NemoChonkCudaEngine {
         };
         let enqueued = enqueue();
         // `ids` and `positions` must outlive the copies, so wait even after an error.
-        let stream = &self.net.layers.stream;
-        stream.synchronize().and(enqueued).map_err(cuda)?;
+        self.net.finish_pass(enqueued)?;
         self.net.check_router()
     }
 
