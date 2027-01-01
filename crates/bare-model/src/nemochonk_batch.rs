@@ -62,6 +62,14 @@ const SPILL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// without hidden states draft worse, and nothing mends them.
 const MAX_RESYNC_TOKENS: usize = 64;
 
+/// Most tokens of a lane that the MTP drafter reads from the start to join it halfway. More would
+/// hold up its answer for too long.
+const MAX_COLD_CATCH_UP_TOKENS: usize = 32_768;
+
+/// A lane with fewer tokens does not join halfway if that costs another lane at least this many
+/// rows, which that one could still return to.
+const LONG_DETACHED_ROWS: usize = 2048;
+
 pub struct NemoChonkMultiLaneOptions {
     /// `cuda.max_seq_len` holds for each lane. The lanes share the prefix cache and its store.
     pub engine: NemoChonkEngineOptions,
@@ -196,6 +204,25 @@ fn resync_from(
     let (of, synced) = detached.filter(|_| owner.is_none())?;
     let missed = pos.checked_sub(synced)?;
     (lanes == [of] && synced > 0 && (1..=MAX_RESYNC_TOKENS).contains(&missed)).then_some(synced)
+}
+
+/// Whether the MTP drafter may leave what it knows and read all `pos` tokens of `lane`, which
+/// decodes while every other lane is idle. Not if it has rows of `lane`: those have hidden states,
+/// and [`resync_from`] or the prompt boundary brings them back.
+fn catches_up_cold(
+    owner: Option<usize>,
+    detached: Option<(usize, usize)>,
+    lane: usize,
+    pos: usize,
+) -> bool {
+    let free = match (owner, detached) {
+        (Some(owner), _) => owner != lane,
+        (None, Some((of, synced))) => {
+            of != lane && (pos >= LONG_DETACHED_ROWS || synced < LONG_DETACHED_ROWS)
+        }
+        (None, None) => true,
+    };
+    free && (1..=MAX_COLD_CATCH_UP_TOKENS).contains(&pos)
 }
 
 /// Whether a prompt chunk of `lane`, which holds `pos` tokens, goes to the drafters too.
@@ -586,6 +613,41 @@ impl NemoChonkMultiLaneEngine {
         }
         self.drafter_owner = Some(lane);
         true
+    }
+
+    /// Gives the MTP drafter to `lane`, which has tokens that it did not see, also if it follows
+    /// another lane. Every other lane must be idle. Returns whether it did; then the next step of
+    /// the lane has to be [`Self::decode_lanes_batch`] of it alone, since a batch leaves no hidden
+    /// state to draft from.
+    ///
+    /// It does not for a lane that is too long, or that can have its own rows back, nor while a
+    /// turn is being saved, perhaps with the rows that this would replace. After an error the
+    /// drafters follow no lane. No lane changes in any case.
+    pub fn catch_up_drafters(&mut self, lane: usize) -> Result<bool, String> {
+        check_lane(lane, self.num_lanes())?;
+        let pos = self.lane_resident_tokens(lane).len();
+        if !self.has_mtp()
+            || !self.lane_is_valid(lane)
+            || self.pending_spill.is_some()
+            || !catches_up_cold(self.drafter_owner, self.detached_owner, lane, pos)
+        {
+            return Ok(false);
+        }
+        self.release_drafters();
+        self.activate(lane)?;
+        self.reset_drafters()?;
+        self.attach_drafters(true);
+        let synced = self.engine.sync_mtp_cold();
+        if let Err(e) = synced {
+            self.attach_drafters(false);
+            let reset = self.reset_drafters();
+            return Err(match reset {
+                Ok(()) => e,
+                Err(reset) => format!("{e}; no reset either: {reset}"),
+            });
+        }
+        self.drafter_owner = Some(lane);
+        Ok(true)
     }
 
     /// Notes that the sequence of `lane` ends or changes, if it is one that the drafters know.
@@ -1195,6 +1257,40 @@ mod tests {
         }
     }
 
+    /// A lane that the drafters never saw gets them halfway, if it is worth it.
+    #[test]
+    fn nemochonk_drafters_join_a_lane_halfway() {
+        for (pos, want) in [(0, false), (1, true), (32_768, true), (32_769, false)] {
+            // Free drafters, and those of an idle lane.
+            for owner in [None, Some(0)] {
+                let joins = catches_up_cold(owner, None, 1, pos);
+                assert_eq!(joins, want, "{owner:?} {pos}");
+            }
+            assert!(!catches_up_cold(Some(1), None, 1, pos), "has them already");
+        }
+        // After a batch they still know the other lane. Only a short lane leaves long rows alone.
+        for (synced, pos, want) in [
+            (110_000, 14_000, true),
+            (110_000, 2048, true),
+            (110_000, 2047, false),
+            (2048, 400, false),
+            (2047, 400, true),
+        ] {
+            let detached = detached_after_batch(Some(0), None, &[0, 1], &[synced, pos - 1]);
+            let owner = owner_after_decode(Some(0), &[0, 1]);
+            let joins = catches_up_cold(owner, detached, 1, pos);
+            assert_eq!(joins, want, "{synced} {pos}");
+            // Nothing that they could resume.
+            assert_eq!(resync_from(owner, detached, &[1], pos), None);
+        }
+        // Their own rows of a lane are better, after a gap of any length.
+        for pos in [901, 964, 965, 5000] {
+            let short = (pos <= 964).then_some(900);
+            assert_eq!(resync_from(None, Some((1, 900)), &[1], pos), short);
+            assert!(!catches_up_cold(None, Some((1, 900)), 1, pos), "{pos}");
+        }
+    }
+
     /// Steps of any length bring a lane to its limit, with one unfed token at any time.
     #[test]
     fn nemochonk_spec_steps_leave_one_pending_token() {
@@ -1636,6 +1732,72 @@ mod tests {
                 }
                 assert_eq!(out, want, "{label}");
             }
+        }
+    }
+
+    /// A lane whose prompt the drafters never saw gets them in the middle of its answer, from an
+    /// idle owner or after a batch with it, and drafts after one plain step. Its logits and tokens
+    /// are those of plain decoding.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_cold_mtp_catchup_is_lossless_realdims() {
+        let cuda = NemoChonkCudaOptions {
+            max_seq_len: 2304,
+            ..Default::default()
+        };
+        let mut single = NemoChonkCudaEngine::load(&realdims_dir(), cuda.clone()).unwrap();
+        let mut lanes = load(cuda, true, false);
+        let (first, greedy) = (prompt(12, 9), SamplingParams::default());
+        // One token makes no row, and the last takes more than one pass of the drafter.
+        for (n, batches) in [(1, 0), (30, 0), (30, 5), (30, 70), (2100, 5)] {
+            let label = format!("{n} tokens, {batches} batches");
+            let chat = prompt(n, 5);
+            for lane in 0..2 {
+                lanes.reset_lane(lane).unwrap();
+            }
+            lanes.prefill_lane_chunk(0, &first, true).unwrap();
+            lanes.prefill_lane_chunk(1, &chat, true).unwrap();
+            let mut out = vec![argmax(lanes.lane_logits(1))];
+            for _ in 0..batches {
+                let tokens = [0, 1].map(|lane| argmax(lanes.lane_logits(lane)));
+                lanes.decode_lanes_batch(&[0, 1], &tokens).unwrap();
+                out.push(argmax(lanes.lane_logits(1)));
+            }
+            assert_eq!(lanes.drafter_owner(), (batches == 0).then_some(0));
+            let idle = lanes.lane_resident_tokens(0).to_vec();
+
+            assert_eq!(lanes.catch_up_drafters(1), Ok(true), "{label}");
+            assert_eq!(lanes.drafter_owner(), Some(1), "{label}");
+            assert_eq!(lanes.detached_owner, None, "{label}");
+            assert_eq!(lanes.catch_up_drafters(1), Ok(false), "{label}: again");
+            let anchor = out[out.len() - 1];
+            let logits = lanes.decode_lanes_batch(&[1], &[anchor]).unwrap();
+            out.push(argmax(&logits[0]));
+            let plain = out.len();
+
+            let mut history = greedy.history(&chat);
+            let (mut rng, mut rounds) = (Rng::from_seed(Some(1)), 0);
+            while out.len() < plain + 24 {
+                let (anchor, most) = (out[out.len() - 1], plain + 24 - out.len());
+                let step = lanes
+                    .single_lane_spec_step(1, anchor, most, &greedy, &mut history, &mut rng)
+                    .unwrap();
+                rounds += step.rounds;
+                out.extend(step.tokens);
+            }
+            assert!(rounds > 0, "{label}: nothing was drafted");
+            assert_eq!(lanes.drafter_owner(), Some(1), "{label}");
+            assert_eq!(lanes.lane_resident_tokens(0), idle, "{label}");
+
+            single.reset_caches().unwrap();
+            let mut want = vec![single.prefill(&chat).unwrap()];
+            while want.len() < out.len() {
+                want.push(single.decode_step(want[want.len() - 1]).unwrap());
+                if want.len() == plain {
+                    assert!(single.logits() == logits[0], "{label}: logits");
+                }
+            }
+            assert_eq!(out, want, "{label}");
         }
     }
 

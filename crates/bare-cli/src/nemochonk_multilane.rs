@@ -10,7 +10,8 @@
 //! turn, the lane is saved for later requests, and restarts of the server.
 //!
 //! The lanes share one set of GPU drafters, which know the sequence of one lane only. A long idle
-//! conversation keeps them, and its lane, while a short unrelated request runs in another one.
+//! conversation keeps them, and its lane, while a short unrelated request runs in another one, but
+//! not for a second one in a row. A lane that started without them gets them once it is alone.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -42,8 +43,12 @@ use super::{
 const IDLE_POLL: Duration = Duration::from_millis(2);
 /// An idle conversation of at least this many tokens can keep the drafters from a new request...
 const LONG_OWNER_TOKENS: usize = 2048;
-/// ...whose prompt is less than one part in this many of it.
+/// ...whose prompt is less than one part in this many of it...
 const LONG_OWNER_RATIO: usize = 4;
+/// ...and shorter than this, like one for a title. A longer one is a conversation of its own.
+const SHORT_INTERLEAVED_PROMPT_MAX: usize = 2048;
+/// For how many requests in a row it can do so before it has a turn itself.
+const MAX_CONSECUTIVE_SHIELDS: usize = 1;
 
 /// What the serve loop needs to know of the GPU drafters, MTP and DFlash-2.
 pub trait NemoChonkDrafterState {
@@ -53,6 +58,10 @@ pub trait NemoChonkDrafterState {
     fn drafter_owner(&self) -> Option<usize>;
     /// Whether they follow `lane` once it is back at its prompt boundary.
     fn boundary_reclaims_drafters(&self, lane: usize) -> bool;
+    /// Lets the MTP drafter join `lane` in the middle of its sequence, also if it follows another
+    /// lane. All other lanes must be idle. Returns whether it did; then the next step of `lane` has
+    /// to be a plain one. After an error the drafters follow no lane, and `lane` is as before.
+    fn catch_up_drafters(&mut self, lane: usize) -> Result<bool, String>;
 }
 
 impl NemoChonkDrafterState for NemoChonkMultiLaneEngine {
@@ -66,6 +75,10 @@ impl NemoChonkDrafterState for NemoChonkMultiLaneEngine {
 
     fn boundary_reclaims_drafters(&self, lane: usize) -> bool {
         NemoChonkMultiLaneEngine::boundary_reclaims_drafters(self, lane)
+    }
+
+    fn catch_up_drafters(&mut self, lane: usize) -> Result<bool, String> {
+        NemoChonkMultiLaneEngine::catch_up_drafters(self, lane)
     }
 }
 
@@ -246,6 +259,8 @@ pub struct NemoChonkMultiLaneBackend<R> {
     codec: Arc<dyn NemoChonkCodec>,
     model_id: String,
     policy: BatchPolicy,
+    /// How many requests in a row the idle drafter owner has kept the drafters from.
+    drafter_shield_uses: usize,
 }
 
 impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
@@ -272,6 +287,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
             codec,
             model_id,
             policy,
+            drafter_shield_uses: 0,
         })
     }
 
@@ -295,6 +311,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
             codec,
             model_id,
             policy,
+            drafter_shield_uses: 0,
         })
     }
 
@@ -562,7 +579,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
             None if prefix_len == 0 => {
                 let reset = self.runtime.reset_lane(lane_idx);
                 if reset.is_ok() && alone && !self.long_owner_keeps(lane_idx, &prepared.prompt) {
-                    self.runtime.release_drafters();
+                    self.release_drafters();
                 }
                 reset
             }
@@ -602,6 +619,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
             return None;
         }
 
+        let undrafted = self.count_shield(lane_idx, alone, &prepared.prompt);
         let history = prepared.sampling.history(&prepared.prompt);
         let rng = Rng::from_seed(prepared.sampling.seed);
         let mut work = LaneWork {
@@ -627,6 +645,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
             drafted: 0,
             accepted: 0,
             rounds: 0,
+            undrafted,
         };
 
         if prefix_len == work.prompt.len() {
@@ -660,14 +679,60 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
     }
 
     /// Whether the drafters stay with the long conversation of another lane instead of going to
-    /// `lane` for `prompt`, which is tiny next to it. They would have to see all of it again.
-    /// Only meaningful while every lane is idle.
+    /// `lane` for `prompt`, which is short and tiny next to it. They would have to see all of it
+    /// again. Only meaningful while every other lane is idle. Changes nothing, so that all who ask
+    /// about one request get the same answer; [`Self::count_shield`] counts it.
     fn long_owner_keeps(&self, lane: usize, prompt: &[u32]) -> bool {
         let owner = self.runtime.drafter_owner().filter(|&owner| owner != lane);
         owner.is_some_and(|owner| {
             let held = self.held_tokens(owner);
-            held >= LONG_OWNER_TOKENS && held > prompt.len().saturating_mul(LONG_OWNER_RATIO)
+            held >= LONG_OWNER_TOKENS
+                && prompt.len() < SHORT_INTERLEAVED_PROMPT_MAX
+                && held > prompt.len().saturating_mul(LONG_OWNER_RATIO)
+                && self.drafter_shield_uses < MAX_CONSECUTIVE_SHIELDS
         })
+    }
+
+    /// Notes who has the drafters when the request of `prompt` starts in `lane`, or is `alone` from
+    /// now on. Call it once for each of the two, after the last [`Self::long_owner_keeps`]. Returns
+    /// whether the request has to do without them for the sake of an idle owner.
+    fn count_shield(&mut self, lane: usize, alone: bool, prompt: &[u32]) -> bool {
+        let owner = self.runtime.drafter_owner();
+        if owner.is_none_or(|owner| owner == lane) {
+            self.drafter_shield_uses = 0;
+            return false;
+        }
+        let shielded = alone && self.long_owner_keeps(lane, prompt);
+        self.drafter_shield_uses += usize::from(shielded);
+        shielded
+    }
+
+    fn release_drafters(&mut self) {
+        self.runtime.release_drafters();
+        self.drafter_shield_uses = 0;
+    }
+
+    /// Gets the drafters for `lane`, which is about to draft while all others are idle, if it
+    /// started without them: beside their owner, or from a prefix that was saved without their
+    /// rows. Returns whether it did, and a plain step is due.
+    fn catch_up_drafters<J>(&mut self, work: &mut LaneWork<J>, lane: usize) -> bool {
+        if work.undrafted || self.runtime.drafter_owner() == Some(lane) {
+            return false;
+        }
+        work.undrafted = self.count_shield(lane, true, &work.prompt);
+        if work.undrafted {
+            return false;
+        }
+        let caught_up = self.runtime.catch_up_drafters(lane).unwrap_or_else(|e| {
+            eprintln!("NemoChonk lane {lane}: the drafters cannot catch up: {e}");
+            // Not again at every step.
+            work.undrafted = true;
+            false
+        });
+        if caught_up || work.undrafted {
+            self.drafter_shield_uses = 0;
+        }
+        caught_up
     }
 
     /// Brings the longest available strict prefix of `prompt` into one of the `idle` lanes. `None`
@@ -721,7 +786,7 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
                 Boundary => self.runtime.rewind_lane_to_prompt_boundary(lane, prompt),
                 stored => {
                     if alone && !self.long_owner_keeps(lane, prompt) {
-                        self.runtime.release_drafters();
+                        self.release_drafters();
                     }
                     self.runtime.restore_lane(lane, stored).map(Some)
                 }
@@ -952,7 +1017,10 @@ impl<R: NemoChonkLaneRuntime> NemoChonkMultiLaneBackend<R> {
         let pending_token = work.pending_token.unwrap_or(0);
         let remaining = work.max_tokens.saturating_sub(work.generated.len());
         let use_spec = work.sampler.is_none() && remaining > 1 && work.sampling.stop.is_empty();
-        if use_spec {
+        // Another lane may be in the middle of its prompt.
+        let alone = active.iter().all(Option::is_none);
+        let caught_up = use_spec && alone && self.catch_up_drafters(&mut work, lane.0);
+        if use_spec && !caught_up {
             match self.runtime.single_lane_spec_step(
                 lane.0,
                 pending_token,
@@ -1458,6 +1526,8 @@ struct LaneWork<J> {
     drafted: u64,
     accepted: u64,
     rounds: u64,
+    /// Leaves the drafters to the idle lane that they follow, or failed to get them.
+    undrafted: bool,
 }
 
 enum SampleOutcome {
@@ -1580,6 +1650,7 @@ mod tests {
     enum Call {
         Reset(usize),
         ReleaseDrafters,
+        CatchUp(usize),
         Prefill {
             tokens: Vec<u32>,
         },
@@ -1631,6 +1702,7 @@ mod tests {
         /// Fails restores before they touch the lane.
         refuse_restore: bool,
         gpu_drafter: bool,
+        fail_catch_up: bool,
         owner: Option<usize>,
         /// The lane that lost the drafters to a batch, and its tokens that they know.
         detached: Option<(usize, usize)>,
@@ -1672,6 +1744,7 @@ mod tests {
                 fail_restore: false,
                 refuse_restore: false,
                 gpu_drafter: false,
+                fail_catch_up: false,
                 owner: None,
                 detached: None,
                 drafter_rows: Vec::new(),
@@ -1748,6 +1821,25 @@ mod tests {
             let rows = self.detached.filter(|&(of, _)| of == lane);
             let covered = rows.is_some_and(|(_, synced)| boundary.is_some_and(|b| b <= synced));
             self.owner == Some(lane) || self.owner.is_none() && covered
+        }
+        fn catch_up_drafters(&mut self, lane: usize) -> Result<bool, String> {
+            let tokens = self.resident[lane].len();
+            let free = match (self.owner, self.detached) {
+                (Some(owner), _) => owner != lane,
+                (None, Some((of, rows))) => of != lane && (tokens >= 2048 || rows < 2048),
+                (None, None) => true,
+            };
+            let fits = (1..=32_768).contains(&tokens);
+            if !self.gpu_drafter || self.spilling.is_some() || !free || !fits {
+                return Ok(false);
+            }
+            self.log.push(Call::CatchUp(lane));
+            (self.owner, self.detached) = (None, None);
+            if self.fail_catch_up {
+                return Err("no memory".into());
+            }
+            self.owner = Some(lane);
+            Ok(true)
         }
     }
 
@@ -3084,22 +3176,208 @@ mod tests {
         assert!(!runtime.log.contains(&Call::ReleaseDrafters));
         assert_eq!(runtime.drafter_owner(), Some(0));
 
-        // Nor does it take them when it continues, live or restored.
+        // Nor does it take them when it continues after another turn of the chat, live or restored.
+        let second = next_prompt(&first);
+        reasoning_turn(&mut backend, 0, &second);
         let again = [&backend.runtime().resident[1][..], &[9]].concat();
         let job = solo(&mut backend, again.clone());
         assert_eq!(job.stats().cached_tokens, again.len() - 1);
         assert!(restores(backend.runtime()).is_empty());
         assert_eq!(backend.runtime().drafter_owner(), Some(0));
+        let third = next_prompt(&second);
+        reasoning_turn(&mut backend, 0, &third);
         backend.runtime_mut().reset_lane(1).unwrap();
         solo(&mut backend, again);
         assert_eq!(restores(backend.runtime()), [1]);
         assert_eq!(backend.runtime().drafter_owner(), Some(0));
 
-        let next = reasoning_turn(&mut backend, 0, &next_prompt(&first));
-        assert_eq!(next.stats().cached_tokens, LONG);
+        let next = reasoning_turn(&mut backend, 0, &next_prompt(&third));
+        assert_eq!(next.stats().cached_tokens, third.len());
         let runtime = backend.runtime();
         assert_eq!(runtime.log[0], Call::Rewind(0));
         assert_eq!(runtime.drafter_owner(), Some(0));
+    }
+
+    /// Lane 0 with an idle chat of `n` tokens that has the drafters.
+    fn idle_owner(n: usize) -> (NemoChonkMultiLaneBackend<MockRuntime>, Vec<u32>) {
+        let mut backend = drafted_backend();
+        backend.runtime_mut().max_seq_len = 131_072;
+        let prompt = chat_prompt(3, n);
+        reasoning_turn(&mut backend, 0, &prompt);
+        assert_eq!(backend.runtime().drafter_owner(), Some(0));
+        (backend, prompt)
+    }
+
+    fn catch_ups(runtime: &MockRuntime) -> usize {
+        let caught_up = |c: &&Call| matches!(c, Call::CatchUp(_));
+        runtime.log.iter().filter(caught_up).count()
+    }
+
+    #[test]
+    fn nemochonk_multilane_idle_giant_does_not_keep_the_drafters_from_a_chat() {
+        for giant in [55_000, 110_000] {
+            let (mut backend, _) = idle_owner(giant);
+            solo(&mut backend, chat_prompt(4, 14_000));
+            let runtime = backend.runtime();
+            assert!(runtime.log.contains(&Call::ReleaseDrafters));
+            assert_eq!(runtime.drafter_owner(), Some(1), "turn 1 beside {giant}");
+            for turn in 2..=4 {
+                let next = [&backend.runtime().resident[1][..], &[9]].concat();
+                let job = solo(&mut backend, next.clone());
+                assert_eq!(job.stats().cached_tokens, next.len() - 1);
+                let runtime = backend.runtime();
+                assert_eq!(runtime.drafter_owner(), Some(1), "turn {turn}");
+                // They were there from the first token on.
+                assert_eq!(catch_ups(runtime), 0);
+            }
+            assert!(backend.runtime().resident[0].len() > giant);
+        }
+    }
+
+    /// Later turns of a chat whose first one ran without the drafters, live or restored.
+    #[test]
+    fn nemochonk_multilane_idle_giant_gives_up_the_drafters_to_a_later_turn() {
+        for stored in [false, true] {
+            let (mut backend, _) = idle_owner(110_000);
+            let chat = chat_prompt(4, 14_000);
+            let runtime = backend.runtime_mut();
+            runtime.l1 = stored.then(|| vec![chat.clone()]);
+            if !stored {
+                runtime.seed_resident(1, chat.clone());
+            }
+            let job = solo(&mut backend, [&chat[..], &[9]].concat());
+            assert_eq!(job.stats().cached_tokens, chat.len());
+            let runtime = backend.runtime();
+            assert_eq!(runtime.drafter_owner(), Some(1), "stored={stored}");
+            let at = at(runtime, Call::CatchUp(1));
+            assert_eq!(runtime.log[at + 1], Call::Decode { lanes: vec![1] });
+            assert_eq!(runtime.log[at + 2], Call::Spec { lane: 1 });
+        }
+    }
+
+    #[test]
+    fn nemochonk_multilane_idle_owner_shields_the_drafters_once_per_turn() {
+        let (mut backend, mut chat) = idle_owner(14_000);
+        assert_eq!(backend.drafter_shield_uses, 0);
+        for turn in 0..3 {
+            solo(&mut backend, chat_prompt(4 + turn, 400));
+            assert_eq!(backend.runtime().drafter_owner(), Some(0));
+            assert_eq!(backend.drafter_shield_uses, 1);
+            // The chat goes on with them, and can shield them again.
+            chat = next_prompt(&chat);
+            reasoning_turn(&mut backend, 0, &chat);
+            assert_eq!(backend.runtime().log[0], Call::Rewind(0));
+            assert_eq!(backend.runtime().drafter_owner(), Some(0));
+            assert_eq!(backend.drafter_shield_uses, 0);
+        }
+        solo(&mut backend, chat_prompt(20, 400));
+        solo(&mut backend, chat_prompt(21, 400));
+        let runtime = backend.runtime();
+        assert!(runtime.log.contains(&Call::ReleaseDrafters));
+        assert_eq!(runtime.drafter_owner(), Some(1));
+        assert_eq!(backend.drafter_shield_uses, 0);
+        // The chat was saved with the rows of the drafter.
+        reasoning_turn(&mut backend, 0, &next_prompt(&chat));
+        assert_eq!(restores(backend.runtime()), [0]);
+        assert_eq!(backend.runtime().drafter_owner(), Some(0));
+    }
+
+    /// However many places ask about a request, it counts once.
+    #[test]
+    fn nemochonk_multilane_shield_counts_a_request_once() {
+        let title = chat_prompt(4, 400);
+        let next = [&title[..], &[9]].concat();
+        // Nothing to reuse, the live lane, and a stored prefix.
+        for (live, stored) in [(false, false), (true, false), (false, true)] {
+            let (mut backend, _) = idle_owner(14_000);
+            let runtime = backend.runtime_mut();
+            runtime.l1 = stored.then(|| vec![title.clone()]);
+            if live {
+                runtime.seed_resident(1, title.clone());
+            }
+            for _ in 0..3 {
+                // Asking changes nothing.
+                assert!(backend.long_owner_keeps(1, &next));
+            }
+            let job = TestJob::generate(next.clone(), 12);
+            backend.runtime_mut().log.clear();
+            drive(&mut backend, vec![job.clone()]);
+            let reused = if live || stored { title.len() } else { 0 };
+            assert_eq!(job.stats().cached_tokens, reused);
+            let runtime = backend.runtime();
+            assert_eq!(restores(runtime).len(), usize::from(stored));
+            let steps = runtime.log.iter().filter(|c| **c == Call::Spec { lane: 1 });
+            assert!(steps.count() > 1);
+            assert_eq!(catch_ups(runtime), 0);
+            assert_eq!(runtime.drafter_owner(), Some(0));
+            assert_eq!(backend.drafter_shield_uses, 1, "{live} {stored}");
+            assert!(!backend.long_owner_keeps(1, &next));
+        }
+    }
+
+    /// Runs `first` in lane 0, and `second` from its first token on in lane 1.
+    fn overlap(
+        backend: &mut NemoChonkMultiLaneBackend<MockRuntime>,
+        first: (usize, usize),
+        second: (usize, usize),
+    ) -> [TestJob; 2] {
+        backend.runtime_mut().max_seq_len = 131_072;
+        let first = TestJob::generate(chat_prompt(3, first.0), first.1);
+        let second = TestJob::generate(chat_prompt(4, second.0), second.1);
+        let mut queued = Some(second.clone());
+        backend.drive(vec![first.clone()], &mut |_, _| {
+            let events = first.events.lock().unwrap();
+            let decodes = |e: &StreamEvent| matches!(e, StreamEvent::OutputTokens(_));
+            events.iter().any(decodes).then(|| queued.take())?
+        });
+        for job in [&first, &second] {
+            assert_eq!(job.stats().completion_tokens, job.params.max_tokens);
+        }
+        [first, second]
+    }
+
+    #[test]
+    fn nemochonk_multilane_chat_gets_the_drafters_once_it_is_alone() {
+        let both = Call::Decode { lanes: vec![0, 1] };
+        // With a batch of both, and with an owner that ends while the other reads its prompt.
+        for (first, batched) in [(400, true), (4, false)] {
+            let mut backend = drafted_backend();
+            overlap(&mut backend, (14_000, first), (14_000, 200));
+            let runtime = backend.runtime();
+            assert_eq!(runtime.log.contains(&both), batched);
+            let at = at(runtime, Call::CatchUp(1));
+            let idle = |c: &Call| matches!(c, Call::PersistAsync(0, _));
+            assert!(runtime.log[..at].iter().any(idle), "lane 0 was not done");
+            assert!(!runtime.log[at..].contains(&both));
+            assert_eq!(runtime.log[at + 1], Call::Decode { lanes: vec![1] });
+            assert_eq!(runtime.log[at + 2], Call::Spec { lane: 1 });
+            assert_eq!(runtime.drafter_owner(), Some(1));
+        }
+    }
+
+    #[test]
+    fn nemochonk_multilane_some_lanes_stay_without_the_drafters() {
+        // A title that outlives a long chat leaves it the rows, after a batch and without one.
+        let mut backend = drafted_backend();
+        overlap(&mut backend, (14_000, 40), (400, 200));
+        assert_eq!(catch_ups(backend.runtime()), 0);
+        assert!(backend.runtime().boundary_reclaims_drafters(0));
+        let mut backend = drafted_backend();
+        overlap(&mut backend, (14_000, 3), (1500, 200));
+        assert_eq!(catch_ups(backend.runtime()), 0);
+        assert_eq!(backend.runtime().drafter_owner(), Some(0));
+        assert_eq!(backend.drafter_shield_uses, 1);
+        // So does a lane that is too long to read again.
+        let mut backend = drafted_backend();
+        overlap(&mut backend, (14_000, 4), (33_000, 200));
+        assert_eq!(catch_ups(backend.runtime()), 0);
+        assert_eq!(backend.runtime().drafter_owner(), Some(0));
+        // A failure costs the answer nothing, and is not repeated.
+        let mut backend = drafted_backend();
+        backend.runtime_mut().fail_catch_up = true;
+        overlap(&mut backend, (14_000, 40), (14_000, 200));
+        assert_eq!(catch_ups(backend.runtime()), 1);
+        assert_eq!(backend.runtime().drafter_owner(), None);
     }
 
     #[test]
@@ -3111,6 +3389,9 @@ mod tests {
             (4000, 999, true),
             (2048, 100, true),
             (2047, 100, false),
+            // Long in itself, however much the owner holds.
+            (15_000, 2047, true),
+            (15_000, 2048, false),
         ] {
             let mut backend = drafted_backend();
             backend.runtime_mut().seed_resident(0, vec![3; held]);
@@ -3208,7 +3489,8 @@ mod tests {
         }
     }
 
-    /// The boundary is no better than a stored prefix once the drafters know less of it.
+    /// The boundary is no better than a stored prefix once the drafters know less of it. Either
+    /// way, they have to read the whole prompt again.
     #[test]
     fn nemochonk_multilane_boundary_past_the_drafter_rows_does_not_regain_them() {
         let first = chat_prompt(3, LONG);
@@ -3220,7 +3502,8 @@ mod tests {
             assert_eq!(next.stats().cached_tokens, LONG);
             let runtime = backend.runtime();
             assert_eq!(restores(runtime).is_empty(), rewinds, "{synced}");
-            assert_eq!(runtime.drafter_owner(), rewinds.then_some(0), "{synced}");
+            assert_eq!(catch_ups(runtime), usize::from(!rewinds), "{synced}");
+            assert_eq!(runtime.drafter_owner(), Some(0), "{synced}");
         }
     }
 
@@ -3235,7 +3518,8 @@ mod tests {
         let next = reasoning_turn(&mut backend, 0, &next_prompt(&first));
         assert_eq!(next.stats().cached_tokens, LONG);
         assert_eq!(restores(backend.runtime()), [0]);
-        assert_eq!(backend.runtime().drafter_owner(), None);
+        assert_eq!(catch_ups(backend.runtime()), 1);
+        assert_eq!(backend.runtime().drafter_owner(), Some(0));
     }
 
     #[test]

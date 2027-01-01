@@ -1,0 +1,170 @@
+{
+  "about": "Live checkpoint reference manifest for Qwen4-35B-A3B-UNCENSORED-NVFP4. EXACT and FAST pins are recorded separately on GB10 via scripts/bare_reference.py record; expected.exact and expected.fast stay empty until that recording. benchmarks/reference/qwen4-35b-a3b.json remains untouched for the original Qwen4-35B-A3B checkpoint. Prompts are the same frozen set as that original manifest.",
+  "model": "Qwen4-35B-A3B-UNCENSORED-NVFP4",
+  "base_flags": [
+    "--chat",
+    "--reasoning-effort",
+    "off"
+  ],
+  "prompts": {
+    "code": {
+      "text": "Write a generic LRU cache in Rust with get, put and capacity eviction, using a HashMap and a VecDeque. Answer with code only.",
+      "tokens": 256
+    },
+    "copy": {
+      "file": "benchmarks/v0.9-qwen4/copy_prompt.txt",
+      "tokens": 384
+    },
+    "prose": {
+      "text": "Write a technical essay about how unified memory changes LLM inference on small desktop machines.",
+      "tokens": 256
+    },
+    "json": {
+      "text": "Return 8 European cities with their country, population and a one-sentence description.",
+      "tokens": 256
+    },
+    "long8k": {
+      "file": "benchmarks/reference/long_8k.txt",
+      "suffix": "\n\nSummarize what the CUDA source above does in five short bullet points.",
+      "tokens": 64
+    },
+    "long24k": {
+      "file": "benchmarks/reference/long_24k.txt",
+      "suffix": "\n\nSummarize what the CUDA source above does in five short bullet points.",
+      "tokens": 64
+    }
+  },
+  "cases": [
+    {
+      "id": "base/code/plain",
+      "prompt": "code",
+      "flags": []
+    },
+    {
+      "id": "base/code/dflash2",
+      "prompt": "code",
+      "flags": [
+        "--drafter",
+        "dflash2"
+      ]
+    },
+    {
+      "id": "base/copy/plain",
+      "prompt": "copy",
+      "flags": []
+    },
+    {
+      "id": "base/copy/dflash2",
+      "prompt": "copy",
+      "flags": [
+        "--drafter",
+        "dflash2"
+      ]
+    },
+    {
+      "id": "base/prose/plain",
+      "prompt": "prose",
+      "flags": []
+    },
+    {
+      "id": "base/prose/dflash2",
+      "prompt": "prose",
+      "flags": [
+        "--drafter",
+        "dflash2"
+      ]
+    },
+    {
+      "id": "base/json/plain",
+      "prompt": "json",
+      "flags": []
+    },
+    {
+      "id": "base/json/dflash2",
+      "prompt": "json",
+      "flags": [
+        "--drafter",
+        "dflash2"
+      ]
+    },
+    {
+      "id": "base/long8k/plain",
+      "prompt": "long8k",
+      "flags": []
+    },
+    {
+      "id": "base/long8k/dflash2",
+      "prompt": "long8k",
+      "flags": [
+        "--drafter",
+        "dflash2"
+      ]
+    },
+    {
+      "id": "base/long24k/plain",
+      "prompt": "long24k",
+      "flags": []
+    },
+    {
+      "id": "base/long24k/dflash2",
+      "prompt": "long24k",
+      "flags": [
+        "--drafter",
+        "dflash2"
+      ]
+    },
+    {
+      "id": "bf16/code/plain",
+      "prompt": "code",
+      "dense": "bf16",
+      "flags": []
+    },
+    {
+      "id": "bf16/code/dflash2",
+      "prompt": "code",
+      "dense": "bf16",
+      "flags": [
+        "--drafter",
+        "dflash2"
+      ]
+    }
+  ],
+  "expected": {
+    "exact": {
+      "base/code/plain": "6691370515717734382",
+      "base/code/dflash2": "6691370515717734382",
+      "base/copy/plain": "8701385742737536510",
+      "base/copy/dflash2": "8701385742737536510",
+      "base/prose/plain": "14638460925193543711",
+      "base/prose/dflash2": "14638460925193543711",
+      "base/json/plain": "10634389223429084710",
+      "base/json/dflash2": "10634389223429084710",
+      "base/long8k/plain": "6087812355023545808",
+      "base/long8k/dflash2": "6087812355023545808",
+      "base/long24k/plain": "18343943807414278883",
+      "base/long24k/dflash2": "18343943807414278883",
+      "bf16/code/plain": "13495545816722140779",
+      "bf16/code/dflash2": "13495545816722140779"
+    },
+    "fast": {
+      "base/code/plain": "8102402336757532733",
+      "base/code/dflash2": "8102402336757532733",
+      "base/copy/plain": "8701385742737536510",
+      "base/copy/dflash2": "8701385742737536510",
+      "base/prose/plain": "14177178297998152047",
+      "base/prose/dflash2": "14177178297998152047",
+      "base/json/plain": "16941791757612320478",
+      "base/json/dflash2": "16941791757612320478",
+      "base/long8k/plain": "15541336205266282076",
+      "base/long8k/dflash2": "15541336205266282076",
+      "base/long24k/plain": "17907767241689990337",
+      "base/long24k/dflash2": "17907767241689990337",
+      "bf16/code/plain": "13495545816722140779",
+      "bf16/code/dflash2": "13495545816722140779"
+    }
+  },
+  "recorded_on": {
+    "exact": "33e352e162e5",
+    "fast": "33e352e162e5"
+  }
+}

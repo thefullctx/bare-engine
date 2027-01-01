@@ -1,0 +1,181 @@
+{
+  "about": "Live checkpoint reference manifest for NemoChonk-Nano-95B-A7B-Preview. EXACT and FAST pins are recorded separately on GB10 via scripts/bare_reference.py record; expected.exact and expected.fast stay empty until that recording. Dense labels match bare bench execution.dense from crates/bare-cli/src/nemochonk_cli.rs dense_label: fp8-trunk+fp8-gdp when --fp8-trunk and --fp8-gdp are set, and bf16 otherwise. fp8_flag is empty so cases pass --fp8-trunk/--fp8-gdp themselves and --fp8-dense is never appended. Lanes checks use reasoning_effort none. Plain cases pass --drafter none, because bare bench loads the MTP drafter by default.",
+  "model": "NemoChonk-Nano-95B-A7B-Preview",
+  "default_dense": "fp8-trunk+fp8-gdp",
+  "fp8_flag": "",
+  "lanes_reasoning_effort": "none",
+  "base_flags": [
+    "--chat",
+    "--reasoning-effort",
+    "none",
+    "--vmm-kv",
+    "--max-seq-len",
+    "32768"
+  ],
+  "prompts": {
+    "code": {
+      "text": "Write a generic LRU cache in Rust with get, put and capacity eviction, using a HashMap and a VecDeque. Answer with code only.",
+      "tokens": 128
+    },
+    "copy": {
+      "file": "benchmarks/v0.9-qwen4/copy_prompt.txt",
+      "tokens": 128
+    },
+    "prose": {
+      "text": "Write a technical essay about how unified memory changes LLM inference on small desktop machines.",
+      "tokens": 128
+    },
+    "json": {
+      "text": "Return 8 European cities with their country, population and a one-sentence description.",
+      "tokens": 128
+    },
+    "long8k": {
+      "file": "benchmarks/reference/long_8k.txt",
+      "suffix": "\n\nSummarize what the CUDA source above does in five short bullet points.",
+      "tokens": 64
+    },
+    "long24k": {
+      "file": "benchmarks/reference/long_24k.txt",
+      "suffix": "\n\nSummarize what the CUDA source above does in five short bullet points.",
+      "tokens": 64
+    }
+  },
+  "cases": [
+    {
+      "id": "fp8/code/plain",
+      "prompt": "code",
+      "dense": "fp8-trunk+fp8-gdp",
+      "flags": [
+        "--fp8-trunk",
+        "--fp8-gdp",
+        "--drafter",
+        "none"
+      ]
+    },
+    {
+      "id": "fp8/code/mtp",
+      "prompt": "code",
+      "dense": "fp8-trunk+fp8-gdp",
+      "flags": [
+        "--fp8-trunk",
+        "--fp8-gdp",
+        "--drafter",
+        "mtp"
+      ]
+    },
+    {
+      "id": "fp8/prose/plain",
+      "prompt": "prose",
+      "dense": "fp8-trunk+fp8-gdp",
+      "flags": [
+        "--fp8-trunk",
+        "--fp8-gdp",
+        "--drafter",
+        "none"
+      ]
+    },
+    {
+      "id": "fp8/prose/mtp",
+      "prompt": "prose",
+      "dense": "fp8-trunk+fp8-gdp",
+      "flags": [
+        "--fp8-trunk",
+        "--fp8-gdp",
+        "--drafter",
+        "mtp"
+      ]
+    },
+    {
+      "id": "fp8/long8k/plain",
+      "prompt": "long8k",
+      "dense": "fp8-trunk+fp8-gdp",
+      "flags": [
+        "--fp8-trunk",
+        "--fp8-gdp",
+        "--drafter",
+        "none"
+      ]
+    },
+    {
+      "id": "fp8/long8k/mtp",
+      "prompt": "long8k",
+      "dense": "fp8-trunk+fp8-gdp",
+      "flags": [
+        "--fp8-trunk",
+        "--fp8-gdp",
+        "--drafter",
+        "mtp"
+      ]
+    },
+    {
+      "id": "fp8/long24k/plain",
+      "prompt": "long24k",
+      "dense": "fp8-trunk+fp8-gdp",
+      "flags": [
+        "--fp8-trunk",
+        "--fp8-gdp",
+        "--drafter",
+        "none"
+      ]
+    },
+    {
+      "id": "fp8/long24k/mtp",
+      "prompt": "long24k",
+      "dense": "fp8-trunk+fp8-gdp",
+      "flags": [
+        "--fp8-trunk",
+        "--fp8-gdp",
+        "--drafter",
+        "mtp"
+      ]
+    },
+    {
+      "id": "bf16/code/plain",
+      "prompt": "code",
+      "dense": "bf16",
+      "flags": [
+        "--drafter",
+        "none"
+      ]
+    },
+    {
+      "id": "bf16/code/mtp",
+      "prompt": "code",
+      "dense": "bf16",
+      "flags": [
+        "--drafter",
+        "mtp"
+      ]
+    }
+  ],
+  "expected": {
+    "exact": {
+      "fp8/code/plain": "0575a6f7cf8b7b9f695a37efed0f2da66778ebfaf52f72eeda98e592b17f6d5f",
+      "fp8/code/mtp": "0575a6f7cf8b7b9f695a37efed0f2da66778ebfaf52f72eeda98e592b17f6d5f",
+      "fp8/prose/plain": "a88beba467b76ad837498df3cb9344dc7a097ee2ba14f2f676dd9bf9b5ad0aaf",
+      "fp8/prose/mtp": "a88beba467b76ad837498df3cb9344dc7a097ee2ba14f2f676dd9bf9b5ad0aaf",
+      "fp8/long8k/plain": "441cca639a93c79c702f10e1d71ae1a88e70255d396628679f561e4981762ee1",
+      "fp8/long8k/mtp": "441cca639a93c79c702f10e1d71ae1a88e70255d396628679f561e4981762ee1",
+      "fp8/long24k/plain": "4a4cfe2085ec9bd72b63e4ae92c3196408f5fe3d4cfd170f9d28b6e3a8ae7e1f",
+      "fp8/long24k/mtp": "4a4cfe2085ec9bd72b63e4ae92c3196408f5fe3d4cfd170f9d28b6e3a8ae7e1f",
+      "bf16/code/plain": "0575a6f7cf8b7b9f695a37efed0f2da66778ebfaf52f72eeda98e592b17f6d5f",
+      "bf16/code/mtp": "0575a6f7cf8b7b9f695a37efed0f2da66778ebfaf52f72eeda98e592b17f6d5f"
+    },
+    "fast": {
+      "fp8/code/plain": "0575a6f7cf8b7b9f695a37efed0f2da66778ebfaf52f72eeda98e592b17f6d5f",
+      "fp8/code/mtp": "0575a6f7cf8b7b9f695a37efed0f2da66778ebfaf52f72eeda98e592b17f6d5f",
+      "fp8/prose/plain": "445ad0a53c1f7925b62e97102ebd1a6512cb76e7f730ae9415716c9d70dfaf02",
+      "fp8/prose/mtp": "445ad0a53c1f7925b62e97102ebd1a6512cb76e7f730ae9415716c9d70dfaf02",
+      "fp8/long8k/plain": "35e7613f761e84624e5b85bbcc687d02e98996db94301a7cbf41984e5e039992",
+      "fp8/long8k/mtp": "35e7613f761e84624e5b85bbcc687d02e98996db94301a7cbf41984e5e039992",
+      "fp8/long24k/plain": "8d983b0c8966d033ce59bd12f5b19c7fddd4e1e5abab0b98124271d0ec7fe951",
+      "fp8/long24k/mtp": "8d983b0c8966d033ce59bd12f5b19c7fddd4e1e5abab0b98124271d0ec7fe951",
+      "bf16/code/plain": "0575a6f7cf8b7b9f695a37efed0f2da66778ebfaf52f72eeda98e592b17f6d5f",
+      "bf16/code/mtp": "0575a6f7cf8b7b9f695a37efed0f2da66778ebfaf52f72eeda98e592b17f6d5f"
+    }
+  },
+  "recorded_on": {
+    "exact": "33e352e162e5",
+    "fast": "33e352e162e5"
+  }
+}

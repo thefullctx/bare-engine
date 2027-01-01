@@ -35,6 +35,17 @@ pub const GDP_CONV: usize = 4;
 pub const GEMV_ROWS: usize = 8;
 /// Bytes of [`NemoChonkKernels::argmax`]'s scratch, which must start zeroed.
 pub const ARGMAX_SCRATCH_BYTES: usize = 16;
+/// Bytes per row written by [`NemoChonkKernels::row_nll_top1`].
+pub const ROW_NLL_BYTES: usize = 16;
+
+/// Output of one row of [`NemoChonkKernels::row_nll_top1`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowNllTop1 {
+    pub nll: f32,
+    pub top1_id: u32,
+    pub max_logit: f32,
+    pub target_logit: f32,
+}
 /// Entries of [`NemoChonkKernels::topk16_mapped`]'s output, and its bytes.
 pub const TOPK16: usize = 16;
 pub const TOPK16_OUT_BYTES: usize = TOPK16 * 8;
@@ -509,6 +520,7 @@ pub struct NemoChonkKernels {
     quantize_act_mxfp8: *mut c_void,
     mxfp8_gemm_w8a8: *mut c_void,
     argmax: *mut c_void,
+    row_nll_top1: *mut c_void,
     topk16: [*mut c_void; 2],
     gdp_conv: *mut c_void,
     gdp_conv_snap: *mut c_void,
@@ -589,6 +601,7 @@ impl NemoChonkKernels {
             quantize_act_mxfp8: get("quantize_act_mxfp8_bf16")?,
             mxfp8_gemm_w8a8: get("mxfp8_gemm_w8a8_mma")?,
             argmax: get("argmax_f32")?,
+            row_nll_top1: get("row_nll_top1_f32")?,
             topk16: [get("topk16_mapped_stage1")?, get("topk16_mapped_stage2")?],
             gdp_conv: get("gdp_conv1d_silu_bf16")?,
             gdp_conv_snap: get("gdp_conv1d_silu_snap_bf16")?,
@@ -1064,6 +1077,36 @@ impl NemoChonkKernels {
         out: u64,
     ) -> Result<(), CudaError> {
         self.argmax_mapped(stream, logits, vocab, 0, scratch, out)
+    }
+
+    /// Computes per-row FP64 log-sum-exp teacher-forced NLL and greedy argmax (lowest id wins ties).
+    /// `logits [rows, vocab]` FP32, `targets [rows]` u32, `out [rows]` of [`ROW_NLL_BYTES`].
+    pub fn row_nll_top1(
+        &self,
+        stream: &CudaStream,
+        logits: u64,
+        targets: u64,
+        out: u64,
+        rows: usize,
+        vocab: usize,
+    ) -> Result<(), CudaError> {
+        ensure(rows > 0 && vocab > 0, || {
+            format!("row_nll_top1: rows {rows} and vocab {vocab} must be positive")
+        })?;
+        self.launch(
+            stream,
+            self.row_nll_top1,
+            (rows as u32, 1),
+            256,
+            0,
+            [
+                Arg::P(logits),
+                Arg::P(targets),
+                Arg::P(out),
+                int(rows),
+                int(vocab),
+            ],
+        )
     }
 
     /// [`Self::argmax`] over the logits of a shortlist: writes `ids[index]` instead of the
@@ -4459,5 +4502,65 @@ mod tests {
         eprintln!("mqa_fast bf16(max={wb:.5}, cos={cb:.8}) fp8(max={wf:.5}, cos={cf:.8})");
         assert!(cb > 0.99999 && wb < 1e-2, "mqa_fast bf16 max={wb} cos={cb}");
         assert!(cf > 0.99999 && wf < 1e-2, "mqa_fast fp8 max={wf} cos={cf}");
+    }
+
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_row_nll_top1_matches_cpu() {
+        let g = Gpu::new();
+        let mut next = random(0x4E4C_4C00_0007);
+        let (rows, vocab) = (65usize, 4100usize);
+        let mut logits = vec![0.0f32; rows * vocab];
+        let mut targets = vec![0u32; rows];
+        for r in 0..rows {
+            for v in 0..vocab {
+                let raw = ((next() >> 40) as f32 / (1u64 << 23) as f32) - 1.0;
+                logits[r * vocab + v] = raw * if r == 1 { 40.0 } else { 6.0 };
+            }
+            if r == 0 {
+                // Force an exact tie: lowest index (17) must win.
+                logits[17] = 12.5;
+                logits[3011] = 12.5;
+                targets[r] = 3011;
+            } else if r == 2 {
+                // Shift every logit by -500 to verify log-sum-exp shift stability.
+                for v in 0..vocab {
+                    logits[r * vocab + v] -= 500.0;
+                }
+                targets[r] = (vocab - 1) as u32;
+            } else {
+                targets[r] = (next() as usize % vocab) as u32;
+            }
+        }
+        let log_buf = g.upload(logits.iter().map(|v| v.to_le_bytes()));
+        let tgt_buf = g.upload(targets.iter().map(|v| v.to_le_bytes()));
+        let out_buf = DeviceBuffer::alloc(rows * ROW_NLL_BYTES).unwrap();
+        g.k.row_nll_top1(&g.st, ptr(&log_buf), ptr(&tgt_buf), ptr(&out_buf), rows, vocab)
+            .unwrap();
+        g.st.synchronize().unwrap();
+        let got = g.download::<16>(&out_buf);
+        for (r, raw) in got.iter().enumerate() {
+            let nll = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            let top1 = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+            let max_l = f32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+            let tgt_l = f32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+            let row = &logits[r * vocab..(r + 1) * vocab];
+            let mut want_top1 = 0u32;
+            let mut want_max = f32::NEG_INFINITY;
+            for (v, &x) in row.iter().enumerate() {
+                if x > want_max {
+                    want_max = x;
+                    want_top1 = v as u32;
+                }
+            }
+            let sum: f64 = row.iter().map(|&x| (x as f64 - want_max as f64).exp()).sum();
+            let want_tgt = row[targets[r] as usize];
+            let want_nll = (want_max as f64 + sum.ln() - want_tgt as f64) as f32;
+            assert_eq!(top1, want_top1, "row {r} top1");
+            assert_eq!(max_l, want_max, "row {r} max_logit");
+            assert_eq!(tgt_l, want_tgt, "row {r} target_logit");
+            let diff = (nll - want_nll).abs();
+            assert!(diff < 1e-5, "row {r}: got nll={nll}, want={want_nll}, diff={diff}");
+        }
     }
 }

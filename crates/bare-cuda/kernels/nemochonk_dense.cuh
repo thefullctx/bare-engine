@@ -275,3 +275,73 @@ extern "C" __global__ void nemochonk_argmax_f32(const float* __restrict__ logits
     scratch->best = 0;
     scratch->done = 0;
 }
+
+// Per-row teacher-forced negative log-likelihood (FP64 log-sum-exp) and greedy argmax (lowest
+// index wins ties). `logits [rows, V]` FP32, `targets [rows]` u32, `out [rows]` NcRowNll.
+// grid (rows, 1), block 256.
+struct NcRowNll {
+    float nll;
+    unsigned int top1_id;
+    float max_logit;
+    float target_logit;
+};
+
+extern "C" __global__ void __launch_bounds__(256) nemochonk_row_nll_top1_f32(
+    const float* __restrict__ logits, const unsigned int* __restrict__ targets, NcRowNll* __restrict__ out, int rows,
+    int V) {
+    __shared__ unsigned long long red_best[8];
+    __shared__ double red_sum[8];
+    __shared__ unsigned int s_top1;
+    __shared__ float s_max;
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const float* rlog = logits + (long long)row * V;
+
+    unsigned long long best = 0;
+    for (int i = tid; i < V; i += 256) {
+        const float v = rlog[i];
+        if (isnan(v)) continue;
+        const unsigned long long key = ((unsigned long long)order_key(v) << 32) | (uint32_t)~i;
+        best = key > best ? key : best;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const unsigned long long other = __shfl_xor_sync(0xFFFFFFFFu, best, o);
+        best = other > best ? other : best;
+    }
+    if (lane == 0) red_best[warp] = best;
+    __syncthreads();
+    if (tid == 0) {
+        unsigned long long b = red_best[0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) b = red_best[w] > b ? red_best[w] : b;
+        const unsigned int id = b ? ~(uint32_t)b : 0u;
+        s_top1 = id;
+        s_max = rlog[id];
+    }
+    __syncthreads();
+
+    const float max_f = s_max;
+    const double max_d = (double)max_f;
+    double sum = 0.0;
+    for (int i = tid; i < V; i += 256) {
+        const float v = rlog[i];
+        if (!isnan(v)) sum += exp((double)v - max_d);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, o);
+    if (lane == 0) red_sum[warp] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        double total = 0.0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) total += red_sum[w];
+        const unsigned int tgt = targets[row];
+        const float tgt_logit = tgt < (unsigned int)V ? rlog[tgt] : -INFINITY;
+        const float nll = (total > 0.0 && isfinite(tgt_logit) && isfinite(max_f))
+                              ? (float)(max_d + log(total) - (double)tgt_logit)
+                              : INFINITY;
+        out[row] = {nll, s_top1, max_f, tgt_logit};
+    }
+}

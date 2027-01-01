@@ -82,11 +82,18 @@ def select(manifest: dict, ids: list[str] | None) -> list[dict]:
     return [known[i] for i in ids]
 
 
+def case_dense(manifest: dict, case: dict) -> str:
+    return case.get("dense", manifest.get("default_dense", "fp8"))
+
+
 def bench_cmd(bare: str, model: str, manifest: dict, case: dict, mode: str, iters: int) -> list[str]:
     prompt = manifest["prompts"][case["prompt"]]
     cmd = ["flock", GPU_LOCK, bare, "bench", model, *manifest["base_flags"]]
-    if case.get("dense", "fp8") == "fp8":
-        cmd.append("--fp8-dense")
+    dense = case_dense(manifest, case)
+    fp8_flag = manifest.get("fp8_flag", "--fp8-dense")
+    # Empty fp8_flag lets NemoChonk cases pass their own --fp8-trunk/--fp8-gdp.
+    if dense == "fp8" and fp8_flag:
+        cmd.append(fp8_flag)
     cmd += case.get("flags", [])
     cmd += adapter_flags(manifest, case.get("adapter"))
     if mode != "exact":
@@ -111,12 +118,12 @@ def run_case(bare: str, model: str, manifest: dict, case: dict, mode: str, iters
     raise RuntimeError(f"{case['id']}: no BARE_BENCH_JSON (exit {proc.returncode})\n{out[-2000:]}")
 
 
-def execution_problem(data: dict, mode: str, case: dict) -> str | None:
+def execution_problem(data: dict, mode: str, case: dict, manifest: dict | None = None) -> str | None:
     """The binary must report the mode and dense precision that were asked for."""
     ex = data.get("execution")
     if not isinstance(ex, dict):
         return "binary does not report its execution mode"
-    dense = case.get("dense", "fp8")
+    dense = case.get("dense", (manifest or {}).get("default_dense", "fp8"))
     if ex.get("mode") != mode or ex.get("dense") != dense:
         return f"asked for mode={mode} dense={dense}, binary reports {ex}"
     return None
@@ -134,8 +141,8 @@ def expected_for(manifest: dict, mode: str, data: dict, case_id: str) -> tuple[s
     return None, "fast"
 
 
-def group_key(case: dict) -> tuple:
-    return (case["prompt"], case.get("adapter"), case.get("dense", "fp8"))
+def group_key(case: dict, manifest: dict | None = None) -> tuple:
+    return (case["prompt"], case.get("adapter"), case.get("dense", (manifest or {}).get("default_dense", "fp8")))
 
 
 def cmd_check(args: argparse.Namespace) -> int:
@@ -146,7 +153,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     for case in cases:
         log(f"run {case['id']} ({args.mode})")
         data = run_case(args.bare, args.model, manifest, case, args.mode)
-        problem = execution_problem(data, args.mode, case)
+        problem = execution_problem(data, args.mode, case, manifest)
         got = str(data.get("output_hash"))
         want, source = expected_for(manifest, args.mode, data, case["id"])
         if problem:
@@ -159,7 +166,7 @@ def cmd_check(args: argparse.Namespace) -> int:
             status = "ok"
         if status != "ok":
             failures.append(case["id"])
-        by_group.setdefault(group_key(case), {})[case["id"]] = got
+        by_group.setdefault(group_key(case, manifest), {})[case["id"]] = got
         rows.append(dict(case=case["id"], status=status, hash=got, pinned=want, against=source,
                          tokens=data.get("completion_tokens"), decode_tok_s=data.get("decode_tok_s"),
                          prefill_tok_s=data.get("prefill_tok_s"), execution=data.get("execution")))
@@ -186,7 +193,7 @@ def cmd_record(args: argparse.Namespace) -> int:
     for case in select(manifest, args.case):
         log(f"run {case['id']} ({args.mode})")
         data = run_case(args.bare, args.model, manifest, case, args.mode)
-        problem = execution_problem(data, args.mode, case)
+        problem = execution_problem(data, args.mode, case, manifest)
         legacy = args.legacy_binary and args.mode == "exact" and "execution" not in data
         if problem and not legacy:
             raise SystemExit(f"{case['id']}: {problem}")
@@ -252,9 +259,9 @@ def free_port() -> int:
         return sock.getsockname()[1]
 
 
-def chat(url: str, prompt: str, tokens: int) -> str:
+def chat(url: str, prompt: str, tokens: int, reasoning_effort: str = "off") -> str:
     body = json.dumps({"model": "bare", "messages": [{"role": "user", "content": prompt}],
-                       "max_tokens": tokens, "temperature": 0, "reasoning_effort": "off",
+                       "max_tokens": tokens, "temperature": 0, "reasoning_effort": reasoning_effort,
                        "stream": False}).encode()
     req = urllib.request.Request(url + "/v1/chat/completions", data=body,
                                  headers={"Content-Type": "application/json"})
@@ -287,9 +294,10 @@ def cmd_lanes(args: argparse.Namespace) -> int:
                 time.sleep(1)
         names = args.prompt or list(manifest["prompts"])
         prompts = [(n, prompt_text(manifest, n), manifest["prompts"][n]["tokens"]) for n in names]
-        alone = {n: chat(url, p, t) for n, p, t in prompts}
+        reasoning_effort = manifest.get("lanes_reasoning_effort", "off")
+        alone = {n: chat(url, p, t, reasoning_effort) for n, p, t in prompts}
         with concurrent.futures.ThreadPoolExecutor(len(prompts)) as pool:
-            together = dict(zip(names, pool.map(lambda x: chat(url, x[1], x[2]), prompts)))
+            together = dict(zip(names, pool.map(lambda x: chat(url, x[1], x[2], reasoning_effort), prompts)))
     finally:
         os.killpg(proc.pid, signal.SIGINT)
         try:

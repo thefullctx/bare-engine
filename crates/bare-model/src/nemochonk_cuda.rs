@@ -36,10 +36,10 @@ use bare_cuda::ffi::memory::RegisteredStagingBuffer;
 use bare_cuda::kernels::InklingKernels;
 use bare_cuda::nemochonk_kernels::{
     fp8_kv_row_bytes, indexer_block_max_cols, indexer_row_bytes, max_moe_jobs, DenseOut, GdpIn,
-    GdpShape, IndexerQuery, MoeJobs, MoeShape, MqaIn, MxExperts, NemoChonkKernels, WideRead,
-    WideWrite, ARGMAX_SCRATCH_BYTES, GDP_CONV, GEMV_ROWS, INDEX_TC_MIN_ROWS, MAX_EXPERTS,
+    GdpShape, IndexerQuery, MoeJobs, MoeShape, MqaIn, MxExperts, NemoChonkKernels, RowNllTop1,
+    WideRead, WideWrite, ARGMAX_SCRATCH_BYTES, GDP_CONV, GEMV_ROWS, INDEX_TC_MIN_ROWS, MAX_EXPERTS,
     MAX_GDP_K_DIM, MAX_GDP_V_DIM, MAX_HEAD_DIM, MAX_INDEX_DIM, MAX_INDEX_HEADS, MAX_STREAMS,
-    MOE_JOB_BYTES,
+    MOE_JOB_BYTES, ROW_NLL_BYTES,
 };
 use bare_cuda::vmm::{
     vmm_disabled_by_env, vmm_shrink_enabled_by_env, VmmSlabStats, DEFAULT_VMM_GRANULARITY_BYTES,
@@ -70,6 +70,20 @@ pub const FAST_PREFILL_ROWS: usize = 4096;
 /// Most rows per indexer launch, and most bytes of its `[rows, max_seq_len]` score scratch.
 const INDEX_ROWS: usize = 64;
 const INDEX_SCORE_BYTES: usize = 64 << 20;
+/// Per-token teacher-forced prefill NLL and greedy top-1 diagnostics.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrefillNllStats {
+    pub evaluated_tokens: usize,
+    pub mean_nll: f64,
+    pub perplexity: f64,
+    pub target_top1_matches: usize,
+    pub target_top1_acc: f64,
+    pub top1_ids: Vec<u32>,
+    pub token_nlls: Vec<f32>,
+}
+
+const NLL_HEAD_BATCH: usize = 64;
+
 /// Most tokens per verify pass.
 pub const MAX_VERIFY_ROWS: usize = 16;
 /// Verify passes of up to this many tokens equal decoding bit for bit. Longer ones leave the
@@ -3155,6 +3169,91 @@ impl NemoChonkCudaEngine {
         self.begin(tokens)?;
         self.run(tokens, Readout::Hiddens { predict })?;
         predict.then(|| self.download_argmax()).transpose()
+    }
+
+    /// Evaluates teacher-forced next-token NLL and greedy top-1 predictions over `tokens` using
+    /// the engine's exact configured prefill path (`EXACT` or `FAST`). Resets sequence state first.
+    pub fn eval_prefill_nll(&mut self, tokens: &[u32]) -> Result<PrefillNllStats, String> {
+        if tokens.len() < 2 {
+            return Err("eval_prefill_nll requires at least 2 tokens".into());
+        }
+        self.reset_caches()?;
+        self.begin(tokens)?;
+        let (vocab, dim) = (self.net.layers.cfg.vocab, self.net.layers.cfg.dim);
+        let max_batch = NLL_HEAD_BATCH.min(tokens.len() - 1);
+        let tmp_logits = DeviceBuffer::alloc(max_batch * vocab * 4).map_err(cuda)?;
+        let mut tmp_targets = DeviceBuffer::alloc(max_batch * 4).map_err(cuda)?;
+        let tmp_out = DeviceBuffer::alloc(max_batch * ROW_NLL_BYTES).map_err(cuda)?;
+
+        let chunk_size = self.prefill_rows();
+        let eval_total = tokens.len() - 1;
+        let mut top1_ids = Vec::with_capacity(eval_total);
+        let mut token_nlls = Vec::with_capacity(eval_total);
+        let mut target_top1_matches = 0usize;
+        let mut nll_sum = 0.0f64;
+        let mut offset = 0usize;
+
+        for chunk in tokens.chunks(chunk_size) {
+            self.run(chunk, Readout::Hiddens { predict: false })?;
+            let eval_rows = chunk.len().min(eval_total.saturating_sub(offset));
+            for r0 in (0..eval_rows).step_by(max_batch) {
+                let b = max_batch.min(eval_rows - r0);
+                let tgt_bytes: Vec<u8> = tokens[offset + r0 + 1..offset + r0 + 1 + b]
+                    .iter()
+                    .flat_map(|t| t.to_le_bytes())
+                    .collect();
+                let mut out_bytes = vec![0u8; b * ROW_NLL_BYTES];
+                {
+                    let (k, st) = (&self.net.layers.kernels, &self.net.layers.stream);
+                    let h = bf16_at(self.net.layers.s.hiddens, r0 * dim);
+                    self.net
+                        .layers
+                        .dense(b, h, self.net.output, (vocab, dim), tmp_logits.as_device_ptr(), DenseOut::F32)
+                        .map_err(cuda)?;
+                    tmp_targets.copy_from_host(&tgt_bytes, st).map_err(cuda)?;
+                    k.row_nll_top1(
+                        st,
+                        tmp_logits.as_device_ptr(),
+                        tmp_targets.as_device_ptr(),
+                        tmp_out.as_device_ptr(),
+                        b,
+                        vocab,
+                    )
+                    .map_err(cuda)?;
+                    copy_from_device_on_stream(&mut out_bytes, tmp_out.as_device_ptr(), st)
+                        .map_err(cuda)?;
+                    st.synchronize().map_err(cuda)?;
+                }
+                for (j, raw) in out_bytes.as_chunks::<ROW_NLL_BYTES>().0.iter().enumerate() {
+                    let row = RowNllTop1 {
+                        nll: f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+                        top1_id: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+                        max_logit: f32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+                        target_logit: f32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
+                    };
+                    if row.top1_id == tokens[offset + r0 + 1 + j] {
+                        target_top1_matches += 1;
+                    }
+                    nll_sum += row.nll as f64;
+                    top1_ids.push(row.top1_id);
+                    token_nlls.push(row.nll);
+                }
+            }
+            offset += chunk.len();
+        }
+        let evaluated_tokens = token_nlls.len();
+        let mean_nll = nll_sum / evaluated_tokens as f64;
+        let perplexity = mean_nll.exp();
+        let target_top1_acc = target_top1_matches as f64 / evaluated_tokens as f64;
+        Ok(PrefillNllStats {
+            evaluated_tokens,
+            mean_nll,
+            perplexity,
+            target_top1_matches,
+            target_top1_acc,
+            top1_ids,
+            token_nlls,
+        })
     }
 
     /// Runs `tokens` after the sequence without appending them and returns the FP32 logits

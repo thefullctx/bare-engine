@@ -952,6 +952,18 @@ impl NemoChonkEngine {
         &mut self.target
     }
 
+    /// Evaluates teacher-forced prefill NLL and greedy top-1 predictions over `tokens`.
+    pub fn eval_prefill_nll(
+        &mut self,
+        tokens: &[u32],
+    ) -> Result<crate::nemochonk_cuda::PrefillNllStats, String> {
+        self.settle()?;
+        self.prefix.clear();
+        self.boundary = None;
+        self.pages.reset_all();
+        self.target.eval_prefill_nll(tokens)
+    }
+
     /// Whether `tokens` can be appended now, without changing anything.
     pub(crate) fn check(&self, tokens: &[u32]) -> Result<(), String> {
         if self.broken {
@@ -1295,6 +1307,21 @@ impl NemoChonkEngine {
             ));
         }
         drafter.sync_without_hiddens(missed)
+    }
+
+    /// Makes the MTP drafter, whatever it followed before, follow this sequence from its first
+    /// token on, as [`Self::resync_mtp`] does from `synced` on. A plain step has to come next here
+    /// too. Expects a settled state.
+    pub(crate) fn sync_mtp_cold(&mut self) -> Result<(), String> {
+        let drafter = self.drafter.as_mut().ok_or("no MTP drafter")?;
+        drafter.reset()?;
+        // All tokens, though the first gets no row: the drafter leaves it out itself.
+        drafter.sync_without_hiddens(&self.prefix)?;
+        let (rows, pos) = (drafter.synced_pos(), self.target.pos());
+        if rows + 1 != pos {
+            return Err(format!("the MTP drafter has {rows} rows for {pos} tokens"));
+        }
+        Ok(())
     }
 
     /// Feeds one token without drafting. Expects a settled state.
