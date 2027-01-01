@@ -4913,6 +4913,8 @@ pub(crate) mod tests {
         for (i, (bl, ol)) in b_v.iter().zip(o_v.iter()).enumerate() {
             assert!(bl == ol, "verify row {i} logits must be bit-exact");
         }
+        baseline.commit_verified(0).unwrap();
+        opt.commit_verified(0).unwrap();
         // Quick warmed timing comparison (baseline vs sparse K32+overlap, single-pass).
         let steps = 40usize;
         let time_decode = |e: &mut NemoChonkCudaEngine, label: &str| -> f64 {
