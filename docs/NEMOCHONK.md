@@ -72,13 +72,17 @@ sharing the target embeddings and LM head. Single residual stream, DSA
 attention with BF16 KV and FP8 indexer, Shortcut-MoE FFN. It is a
 speculative drafter, not a second model.
 
-By default, the drafter builds a GPU-quantized symmetric group-32 Q4 copy of
-the full 262,144-token LM head (~432 MiB, quantized on the GPU at load time)
-while the target still verifies with untouched BF16 `output.weight` (**100%
-lossless**). Overrides: `--shortlist-len <N>` (BF16 shortlist),
-`BARE_NEMOCHONK_Q4_MTP_HEAD=0` (65,536 BF16 shortlist fallback),
-`BARE_NEMOCHONK_FULL_MTP_HEAD=1` or `--no-shortlist` (full BF16 head), and
-`--drafter none` (plain decode).
+By default, the drafter builds a GPU two-stage `PCA-256 -> Top-2048` head:
+the MTP hidden state is projected into a 256-dimensional PCA space, the
+top 2048 tokens are gathered, and those rows are rescored in BF16 against
+the target's `output.weight`. The PCA basis is cached on disk as a
+`BAREPCA1` `.bpca` file under `BARE_PCA_CACHE_DIR`, or under
+`$HOME/.cache/bare/pca` when that variable is unset. The target still
+verifies with its own LM head. Overrides: `BARE_NEMOCHONK_PCA_MTP_HEAD=0`
+(packed Q4 head), `BARE_NEMOCHONK_Q4_MTP_HEAD=1` (force the Q4 head),
+`BARE_NEMOCHONK_FULL_MTP_HEAD=1` or `--no-shortlist` (full BF16 head),
+`--shortlist-len <N>` (static BF16 shortlist), and `--drafter none`
+(plain decode).
 
 ### Checkpoint quirks
 
@@ -275,10 +279,14 @@ bare serve /home/spark/NemoChonk-Nano-95B-A7B-Preview --batch-lanes 4 --fp8-trun
 
 When a single request is active (`C=1`), the server automatically runs the
 single-lane speculative fast path (MTP-3 / DFlash-2 / Co-Drafter). When 2–4
-requests overlap (`C=2..=4`), it switches to weight-shared batched decode with
-no new CUDA kernels: all linear, MoE, and LM-head reads happen once across the
-active lanes while each lane runs its own GDP recurrence and DSA attention
-inside a cached `(lane_mask, sparse_mask)` CUDA graph.
+requests overlap (`C=2..=4`), Wave 8 keeps MTP drafting on every ready lane:
+each lane owns an `MtpLane` (demand-paged MTP KV cache and position), swapped
+on the host with no device copy, and `multi_lane_spec_step` verifies the
+shared drafts in one pass of at most `EXACT_VERIFY_ROWS = 8`. Only DFlash-2
+still has a single drafter owner. If fewer than two lanes can draft, the
+server falls back to weight-shared batched decode: all linear, MoE, and
+LM-head reads happen once across the active lanes while each lane runs its
+own GDP recurrence and DSA attention inside a cached CUDA graph.
 
 Per additional lane on the 95B shapes: `28.4 MB` recurrent state, `1 MiB`
 logits row, and `32 MiB` initial 2 MiB VMM KV pages (all counted in the
@@ -307,12 +315,14 @@ prefill so outputs match single-lane serving byte-for-byte.
 | `3` | `5.897` | `563.9 / 922.9` | `25.20` | **`65.12`** | **`OK`** |
 | `4` | `6.862` | `577.0 / 1,248.1` | `21.98` | **`74.61`** | **`OK`** |
 
-At `C=2`, the engine trades single-lane MTP-3 speculation for plain 2-lane
-weight-shared decode (serving 2 users in parallel in ~half the wall time of 4
-sequential requests while keeping exact output). At `C=3` and `C=4`, aggregate
-throughput pulls clearly ahead of solo MTP-3 (`+37.6%` BF16 / `+36.8%` FP8 at
-`C=4`). GB10 GPU verification also passed `nemochonk_batch::tests` (`2/2`,
-bitwise parity + lossless spec) and single-lane regression (`17/17`).
+Those Wave 3 rows were measured when `C=2..=4` dropped MTP and used plain
+weight-shared decode. Wave 8 keeps per-lane MTP drafting under the same
+concurrency; the Wave 8 `concurrent_c2` / `concurrent_c4` cells below stay
+`pending` until a `d381` run fills them. At `C=3` and `C=4` in the Wave 3
+table, aggregate throughput pulled ahead of solo MTP-3 (`+37.6%` BF16 /
+`+36.8%` FP8 at `C=4`). GB10 GPU verification also passed
+`nemochonk_batch::tests` (`2/2`, bitwise parity + lossless spec) and
+single-lane regression (`17/17`).
 
 ### Wave 4: Long-Context TTFT, Prompt-Boundary Rewind & Tiled Indexer
 
@@ -359,6 +369,9 @@ scripts/bench_nemochonk_longctx.sh --suite prose --prose-tokens 256
 | Cold 110K-token prompt, 91.2 s before | not measured | 48.6 s |
 | Greedy output of the fixed 55K-token prompt | `2609935a`, as at `40f8d4c` | `64eccfd4` |
 | `X-Bare-Execution` | `mode=exact; dense=…; reordered-ops=none` | `mode=fast; dense=…; reordered-ops=dsa-indexer-tc,mxfp8-w8a8-mma,mxfp4-w4a4-moe,dsa-mqa-fast` |
+
+Wave 8 adds `mxfp8-lm-head` to the FAST `reordered-ops` list when the FP8 LM
+head is on.
 
 Wave 4 introduced `nemochonk_indexer_score_tc` (reordered FP32 sums at the
 same precision); Waves 6–7 added `W8A8` dense, `W4A4` MoE, 8-warp Flash-MQA,
@@ -435,10 +448,13 @@ Wave 5 speeds up chat at `temperature > 0`, such as Hermes at 1.0:
    the drafter's 16 best tokens under the request's sampling parameters, and
    speculative rejection sampling verifies it, so output still follows the
    target's distribution. Greedy decoding is unchanged.
-2. **Lane sharing.** A new request takes the idle lane that holds the least. A
-   small request in another lane leaves the drafters with a long idle chat, and
-   then decodes without them itself. After a two-lane batch, a chat gets its
-   MTP rows back when it rewinds to its prompt boundary.
+2. **Lane sharing.** A new request takes the idle lane that holds the least.
+   In Wave 5 a small request in another lane left the drafters with a long
+   idle chat, and then decoded without them itself. After a two-lane batch, a
+   chat got its MTP rows back when it rewound to its prompt boundary. Wave 8
+   replaces that MTP hand-over: every lane keeps its own `MtpLane`, so
+   overlapping lanes all keep drafting. Only DFlash-2 still has a single
+   drafter owner.
 3. **Suffix co-drafter.** `--codrafter` in `serve` now needs a 5-token match and
    at least 3 drafted tokens, and asks for longer matches after poor acceptance.
 
@@ -633,20 +649,28 @@ Measured on `d381` (GB10) on 2027-01-01 with `--drafter mtp --fp8-trunk --fp8-gd
 - In both builds the MTP drafter can stay with the other lane after unrelated
   long requests. `chat_temp1` run after the other suites on the same server
   decoded at 33.0 tok/s before Wave 6 and 33.4 tok/s with it, with only the
-  co-drafter drafting (`Mean K` 7.00). Wave 6 does not fix this; Wave 7 does.
+  co-drafter drafting (`Mean K` 7.00). Wave 6 does not fix this; Wave 7
+  handed the single MTP owner over, and Wave 8 gives every lane its own
+  `MtpLane`.
 
 ### Wave 7: MTP Drafter Hand-Over, NLL Gate & Reference Pins
 
 #### MTP drafter across lanes
 
 Before Wave 7, an idle conversation kept the MTP drafter from every prompt under
-a quarter of its length, for as long as it idled. Now:
+a quarter of its length, for as long as it idled. Wave 7 then:
 
-- It keeps the drafter only from prompts under `SHORT_INTERLEAVED_PROMPT_MAX =
+- Kept the drafter only from prompts under `SHORT_INTERLEAVED_PROMPT_MAX =
   2048` tokens, and for `MAX_CONSECUTIVE_SHIELDS = 1` request in a row.
-- A lane that started without the drafter gets it in the middle of its answer,
-  once all other lanes are idle and if it holds at most 32,768 tokens. The drafter
-  reads the earlier tokens without their hidden states.
+- Gave a lane that started without the drafter the MTP state in the middle of
+  its answer, once all other lanes were idle and if it held at most 32,768
+  tokens. The drafter read the earlier tokens without their hidden states.
+
+Wave 8 retires that single MTP owner. Each lane now owns its own demand-paged
+MTP KV cache and position (`MtpLane`), swapped on the host with zero device
+copy, so concurrent lanes (`C=2..=4`) all keep drafting. Only DFlash-2 still
+has a single drafter owner. The Wave 7 numbers below remain the measured
+hand-over results from 2027-01-01.
 
 All numbers in this section are from `d381` (GB10), 2027-01-01, `--drafter mtp
 --mode fast --fp8-trunk --fp8-gdp --codrafter --batch-lanes 2 --vmm-kv
@@ -765,24 +789,40 @@ not measured yet, so every result cell is `pending` until a run on `d381`
 fills it in. Do not copy numbers from other waves or other hosts into
 this table.
 
-- **Sparse `ReLU²` MoE `W2`:** the MoE second projection (`W2`) is
-  evaluated only for the routed experts selected for a token, with the
-  squared-ReLU activation applied on the sparse path. The point is to
-  avoid dense work over experts that a token did not route to.
-- **Two-stage `PCA-256` MTP head:** the MTP draft head projects its
-  hidden state into a 256-dimensional PCA space in a first stage, then a
-  second stage expands that projection back to draft logits. The PCA
-  basis and projections are cached on disk under `BARE_PCA_CACHE_DIR`
-  so repeated runs reuse the same basis instead of rebuilding it.
-- **Cooled-draft rejection:** draft sampling temperature is scaled by
-  `BARE_DRAFT_TEMP_SCALE` before rejection sampling against the target
-  distribution. The default is `0.85` for unseeded requests at
-  `T > 0`, and `1.0` for seeded requests, where reproducibility matters
-  more than draft cooling. Set `BARE_DRAFT_TEMP_SCALE` explicitly to
-  override the default.
-- **Multi-lane batched MTP:** concurrent streams are verified in
-  batched MTP passes across lanes instead of one stream at a time, so
-  `C=2` and `C=4` load share draft verification work. The
+- **Sparse `ReLU²` MoE `W2`:** on the K32 decode path, `W2` skips
+  hidden lanes whose squared-ReLU activations are zero, using a
+  non-zero mask. `BARE_NEMOCHONK_SPARSE_W2=0` turns the mask off;
+  any other value, including unset, leaves it on. Dual-stream MoE
+  overlap runs routed experts on a second stream while the shared
+  expert MLP runs on the main stream. `BARE_NEMOCHONK_MOE_OVERLAP=0`
+  keeps both on the main stream.
+- **Two-stage `PCA-256` MTP head:** this is the default MTP head.
+  Stage 1 projects the hidden state into PCA-256 and keeps the top
+  2048 tokens; stage 2 rescores those rows in BF16 against the
+  target LM head. The basis is cached as `BAREPCA1` `.bpca` under
+  `BARE_PCA_CACHE_DIR` (default `$HOME/.cache/bare/pca`). Disable
+  with `BARE_NEMOCHONK_PCA_MTP_HEAD=0` (Q4 fallback), force Q4 with
+  `BARE_NEMOCHONK_Q4_MTP_HEAD=1`, or take the full BF16 head with
+  `BARE_NEMOCHONK_FULL_MTP_HEAD=1`.
+- **FP8 LM head:** `--fp8-lm-head` / `--no-fp8-lm-head` select an
+  MXFP8 copy of the target LM head. `BARE_NEMOCHONK_FP8_LM_HEAD=1`
+  or `0` overrides the default, which is on in `--mode fast` with
+  `--fp8-trunk` and otherwise BF16. The MTP drafter still reads the
+  BF16 `output.weight`. FP8 changes the target's own tokens.
+- **Cooled-draft rejection:** `--draft-temp-scale` and
+  `BARE_DRAFT_TEMP_SCALE` scale the draft proposal temperature
+  before rejection sampling. The default is `0.85` for unseeded
+  requests at `T > 0`, and `1.0` for seeded requests. Target
+  verification still uses the request temperature.
+- **Multi-lane batched MTP:** every lane owns its own demand-paged
+  MTP KV cache and position (`MtpLane`), swapped on the host with
+  zero device copy, so concurrent lanes (`C=2..=4`) all keep
+  drafting. Only DFlash-2 still has a single drafter owner.
+  Shared verify (`multi_lane_spec_step`) is capped at
+  `EXACT_VERIFY_ROWS = 8` (`GEMV_ROWS = 8`), so every row stays on
+  the bit-exact decode GEMV kernels: `3+3` drafts (`8` rows
+  including anchors) for `2` lanes, `2+2+1` (`8` rows) for `3`
+  lanes, and `1+1+1+1` (`8` rows) for `4` lanes. The
   `concurrent_c2` and `concurrent_c4` suites in
   `scripts/bench_nemochonk_longctx.sh` measure this directly.
 
