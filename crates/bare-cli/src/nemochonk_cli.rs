@@ -215,6 +215,7 @@ fn dense_label(fp8_trunk: bool, fp8_gdp: bool) -> &'static str {
 
 /// The `X-Bare-Execution` value.
 fn execution_label(mode: ExecMode, fp8_trunk: bool, fp8_gdp: bool) -> String {
+    // W8-C2: include fp8-lm-head in dense_label / reordered_ops once W8-A0 merges.
     mode.execution_label_with_ops(dense_label(fp8_trunk, fp8_gdp), reordered_ops(mode))
 }
 
@@ -418,6 +419,7 @@ fn nemochonk_codrafter_config(
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NemoChonkFlags {
     pub fp8_gdp: bool,
+    pub fp8_lm_head: Option<bool>,
     pub drafter_dir: Option<PathBuf>,
 }
 
@@ -425,6 +427,8 @@ impl NemoChonkFlags {
     pub fn parse_flag(&mut self, args: &[String], i: &mut usize) -> Result<bool, String> {
         match args[*i].as_str() {
             "--fp8-gdp" => self.fp8_gdp = true,
+            "--fp8-lm-head" => self.fp8_lm_head = Some(true),
+            "--no-fp8-lm-head" => self.fp8_lm_head = Some(false),
             "--drafter-dir" => {
                 self.drafter_dir = Some(crate::parse_str_flag(args, i, "--drafter-dir")?.into());
             }
@@ -437,10 +441,35 @@ impl NemoChonkFlags {
         if !nemochonk && self.fp8_gdp {
             return Err("--fp8-gdp requires NemoChonk".into());
         }
+        if !nemochonk {
+            match self.fp8_lm_head {
+                Some(true) => return Err("--fp8-lm-head requires NemoChonk".into()),
+                Some(false) => return Err("--no-fp8-lm-head requires NemoChonk".into()),
+                None => {}
+            }
+        }
         if !nemochonk && self.drafter_dir.is_some() {
             return Err("--drafter-dir requires NemoChonk".into());
         }
         Ok(())
+    }
+}
+
+/// Resolve NemoChonk FP8 LM head: explicit flag, then `BARE_NEMOCHONK_FP8_LM_HEAD`,
+/// then auto-on in FAST with `--fp8-trunk`, else off.
+pub fn resolve_fp8_lm_head(
+    flag: Option<bool>,
+    exec_mode: ExecMode,
+    fp8_trunk: bool,
+    env: Option<&str>,
+) -> bool {
+    if let Some(value) = flag {
+        return value;
+    }
+    match env.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => exec_mode == ExecMode::Fast && fp8_trunk,
     }
 }
 
@@ -450,6 +479,7 @@ pub struct NemoChonkModes {
     pub exec_mode: ExecMode,
     pub fp8_trunk: bool,
     pub fp8_gdp: bool,
+    pub fp8_lm_head: bool,
     pub use_mtp: bool,
     pub codrafter: bool,
     pub dflash2_dir: Option<PathBuf>,
@@ -508,10 +538,18 @@ impl NemoChonkModes {
             }
             (None, _) => None,
         };
+        let fp8_lm_head_env = env("BARE_NEMOCHONK_FP8_LM_HEAD");
         Ok(Self {
             exec_mode: ExecMode::default(),
             fp8_trunk,
             fp8_gdp: flags.fp8_gdp,
+            // Caller re-resolves with the real exec_mode; see `nemochonk_modes`.
+            fp8_lm_head: resolve_fp8_lm_head(
+                flags.fp8_lm_head,
+                ExecMode::default(),
+                fp8_trunk,
+                fp8_lm_head_env.as_deref(),
+            ),
             use_mtp,
             codrafter,
             dflash2_dir,
@@ -545,6 +583,7 @@ pub struct NemoChonkCliOptions {
     pub exec_mode: ExecMode,
     pub fp8_trunk: bool,
     pub fp8_gdp: bool,
+    pub fp8_lm_head: bool,
     pub use_mtp: bool,
     pub codrafter: bool,
     pub dflash2_dir: Option<PathBuf>,
@@ -571,6 +610,7 @@ impl Default for NemoChonkCliOptions {
             exec_mode: ExecMode::default(),
             fp8_trunk: false,
             fp8_gdp: false,
+            fp8_lm_head: false,
             use_mtp: true,
             codrafter: false,
             dflash2_dir: None,
@@ -606,6 +646,7 @@ impl NemoChonkCliOptions {
         self.exec_mode = modes.exec_mode;
         self.fp8_trunk = modes.fp8_trunk;
         self.fp8_gdp = modes.fp8_gdp;
+        self.fp8_lm_head = modes.fp8_lm_head;
         self.use_mtp = modes.use_mtp;
         self.codrafter = modes.codrafter;
         self.dflash2_dir = modes.dflash2_dir;
@@ -631,6 +672,8 @@ impl NemoChonkCliOptions {
                 max_mem_gb: self.max_mem_gb,
                 fp8_trunk: self.fp8_trunk,
                 fp8_gdp: self.fp8_gdp,
+                // W8-C2: wire self.fp8_lm_head into NemoChonkCudaOptions::fp8_lm_head
+                // and nemochonk_fast_ops(fp8_lm_head) after W8-A0 merges.
                 fast_indexer: self.exec_mode == ExecMode::Fast,
                 fast_prefill: self.exec_mode == ExecMode::Fast,
                 ..NemoChonkCudaOptions::default()
@@ -3095,12 +3138,85 @@ pub(crate) mod tests {
         assert_eq!(i, 2);
         i += 1;
         assert!(!flags.parse_flag(&list, &mut i).unwrap());
-        assert_eq!(flags, NemoChonkFlags { fp8_gdp: true, drafter_dir: Some("/d".into()) });
+        assert_eq!(
+            flags,
+            NemoChonkFlags {
+                fp8_gdp: true,
+                fp8_lm_head: None,
+                drafter_dir: Some("/d".into())
+            }
+        );
         assert!(flags.check_model(true).is_ok());
         assert_eq!(flags.check_model(false).unwrap_err(), "--fp8-gdp requires NemoChonk");
         flags.fp8_gdp = false;
         assert_eq!(flags.check_model(false).unwrap_err(), "--drafter-dir requires NemoChonk");
         assert!(NemoChonkFlags::default().check_model(false).is_ok());
+    }
+
+    #[test]
+    fn fp8_lm_head_flags_parse_reject_and_resolve() {
+        let mut flags = NemoChonkFlags::default();
+        let on = args(&["--fp8-lm-head", "--other"]);
+        let mut i = 0;
+        assert!(flags.parse_flag(&on, &mut i).unwrap());
+        assert_eq!(flags.fp8_lm_head, Some(true));
+        i += 1;
+        assert!(!flags.parse_flag(&on, &mut i).unwrap());
+        assert!(flags.check_model(true).is_ok());
+        assert_eq!(flags.check_model(false).unwrap_err(), "--fp8-lm-head requires NemoChonk");
+
+        let mut flags = NemoChonkFlags::default();
+        let off = args(&["--no-fp8-lm-head"]);
+        let mut i = 0;
+        assert!(flags.parse_flag(&off, &mut i).unwrap());
+        assert_eq!(flags.fp8_lm_head, Some(false));
+        assert_eq!(
+            flags.check_model(false).unwrap_err(),
+            "--no-fp8-lm-head requires NemoChonk"
+        );
+
+        // Last flag wins when both are given.
+        let both = args(&["--fp8-lm-head", "--no-fp8-lm-head"]);
+        let mut flags = NemoChonkFlags::default();
+        let mut i = 0;
+        assert!(flags.parse_flag(&both, &mut i).unwrap());
+        i += 1;
+        assert!(flags.parse_flag(&both, &mut i).unwrap());
+        assert_eq!(flags.fp8_lm_head, Some(false));
+
+        assert!(resolve_fp8_lm_head(Some(true), ExecMode::Exact, false, Some("0")));
+        assert!(!resolve_fp8_lm_head(Some(false), ExecMode::Fast, true, Some("1")));
+        assert!(resolve_fp8_lm_head(None, ExecMode::Exact, false, Some("1")));
+        assert!(!resolve_fp8_lm_head(None, ExecMode::Fast, true, Some("0")));
+        assert!(resolve_fp8_lm_head(None, ExecMode::Fast, true, None));
+        assert!(!resolve_fp8_lm_head(None, ExecMode::Fast, false, None));
+        assert!(!resolve_fp8_lm_head(None, ExecMode::Exact, true, None));
+        assert!(!resolve_fp8_lm_head(None, ExecMode::Exact, false, None));
+        // Explicit flag beats env; env beats auto.
+        assert!(!resolve_fp8_lm_head(Some(false), ExecMode::Fast, true, Some("1")));
+        assert!(resolve_fp8_lm_head(None, ExecMode::Exact, false, Some("1")));
+
+        let modes = resolve(
+            &NemoChonkFlags { fp8_lm_head: Some(true), ..Default::default() },
+            crate::DrafterChoice::Auto,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(modes.fp8_lm_head);
+        let modes = resolve(
+            &NemoChonkFlags::default(),
+            crate::DrafterChoice::Auto,
+            None,
+            &[("BARE_NEMOCHONK_FP8_LM_HEAD", "1")],
+        )
+        .unwrap();
+        assert!(modes.fp8_lm_head);
+
+        let error = crate::nemochonk_chat(&args(&["other", "--fp8-lm-head"])).unwrap_err();
+        assert!(error.starts_with("--fp8-lm-head requires NemoChonk"), "{error}");
+        let error = crate::nemochonk_chat(&args(&["other", "--no-fp8-lm-head"])).unwrap_err();
+        assert!(error.starts_with("--no-fp8-lm-head requires NemoChonk"), "{error}");
     }
 
     #[test]
@@ -3312,6 +3428,7 @@ pub(crate) mod tests {
                 exec_mode: ExecMode::Exact,
                 fp8_trunk: true,
                 fp8_gdp: true,
+                fp8_lm_head: false,
                 use_mtp: false,
                 codrafter: true,
                 dflash2_dir: Some(drafter.clone()),
