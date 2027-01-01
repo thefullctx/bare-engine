@@ -84,6 +84,11 @@ pub const fn indexer_row_bytes(index_dim: usize) -> usize {
     index_dim + 4
 }
 
+/// Number of `u32` block-max entries per row for `indexer_score_topk_fast`.
+pub const fn indexer_block_max_cols(ld_scores: usize) -> usize {
+    ld_scores.div_ceil(INDEX_TC_BLOCK_KEYS)
+}
+
 /// Bytes of a Q4 LM head's `(packed, scales)`: a nibble per weight, and a BF16 scale per 32.
 pub const fn q4_head_bytes(vocab: usize, dim: usize) -> (usize, usize) {
     (vocab * (dim / 2), vocab * (dim / Q4_GROUP) * 2)
@@ -417,6 +422,8 @@ pub struct NemoChonkKernels {
     mxfp8_gemm: *mut c_void,
     quantize_mxfp8_scaled: *mut c_void,
     quantize_mxfp8_dynamic: *mut c_void,
+    quantize_act_mxfp8: *mut c_void,
+    mxfp8_gemm_w8a8: *mut c_void,
     argmax: *mut c_void,
     topk16: [*mut c_void; 2],
     gdp_conv: *mut c_void,
@@ -430,18 +437,25 @@ pub struct NemoChonkKernels {
     indexer_k_write: *mut c_void,
     indexer_score: *mut c_void,
     indexer_score_tc: *mut c_void,
+    indexer_score_tc_fast: *mut c_void,
     indexer_topk: *mut c_void,
+    indexer_topk_fast: *mut c_void,
     attn_fp8: *mut c_void,
     attn_fp8_tc: *mut c_void,
+    attn_fp8_tc_fast: *mut c_void,
     attn_bf16: *mut c_void,
     attn_bf16_tc: *mut c_void,
+    attn_bf16_tc_fast: *mut c_void,
     router: *mut c_void,
     moe_align: *mut c_void,
     moe_align_n: *mut c_void,
     moe_w1: [*mut c_void; 3],
     moe_w1_tc: *mut c_void,
+    moe_w1_w4a4: *mut c_void,
     moe_w2: [*mut c_void; 3],
     moe_w2_tc: *mut c_void,
+    moe_w2_w4a4: *mut c_void,
+    quantize_act_mxfp4: *mut c_void,
     moe_reduce: *mut c_void,
     mtp_concat_norm: *mut c_void,
     mtp_single_add: *mut c_void,
@@ -485,6 +499,8 @@ impl NemoChonkKernels {
             mxfp8_gemm: get("mxfp8_gemm_mma")?,
             quantize_mxfp8_scaled: get("quantize_bf16_to_mxfp8_scaled")?,
             quantize_mxfp8_dynamic: get("quantize_bf16_to_mxfp8_dynamic")?,
+            quantize_act_mxfp8: get("quantize_act_mxfp8_bf16")?,
+            mxfp8_gemm_w8a8: get("mxfp8_gemm_w8a8_mma")?,
             argmax: get("argmax_f32")?,
             topk16: [get("topk16_mapped_stage1")?, get("topk16_mapped_stage2")?],
             gdp_conv: get("gdp_conv1d_silu_bf16")?,
@@ -498,18 +514,25 @@ impl NemoChonkKernels {
             indexer_k_write: get("indexer_k_write_fp8")?,
             indexer_score: get("indexer_score")?,
             indexer_score_tc: get("indexer_score_tc")?,
+            indexer_score_tc_fast: get("indexer_score_tc_fast")?,
             indexer_topk: get("indexer_topk")?,
+            indexer_topk_fast: get("indexer_topk_fast")?,
             attn_fp8: get("dsa_mqa_attn_fp8")?,
             attn_fp8_tc: get("dsa_mqa_attn_fp8_tc")?,
+            attn_fp8_tc_fast: get("dsa_mqa_attn_fp8_tc_fast")?,
             attn_bf16: get("dsa_mqa_attn_bf16")?,
             attn_bf16_tc: get("dsa_mqa_attn_bf16_tc")?,
+            attn_bf16_tc_fast: get("dsa_mqa_attn_bf16_tc_fast")?,
             router: get("router_topk_sigmoid_bias")?,
             moe_align: get("moe_align")?,
             moe_align_n: get("moe_align_n")?,
             moe_w1: sizes("mxfp4_moe_w1_act")?,
             moe_w1_tc: get("mxfp4_moe_w1_act_tc")?,
+            moe_w1_w4a4: get("mxfp4_moe_w1_act_w4a4_tc")?,
             moe_w2: sizes("mxfp4_moe_w2")?,
             moe_w2_tc: get("mxfp4_moe_w2_tc")?,
+            moe_w2_w4a4: get("mxfp4_moe_w2_w4a4_tc")?,
+            quantize_act_mxfp4: get("quantize_act_mxfp4_bf16")?,
             moe_reduce: get("moe_reduce_bf16")?,
             mtp_concat_norm: get("mtp_concat_norm_bf16")?,
             mtp_single_add: get("mtp_single_add_rmsnorm_bf16")?,
@@ -869,6 +892,74 @@ impl NemoChonkKernels {
                 Arg::P(dst_ue8m0),
                 int(n),
                 int(k),
+            ],
+        )
+    }
+
+    /// Vectorized dynamic 1x32 MXFP8 activation quantizer supporting arbitrary `ldx % 8 == 0`.
+    pub fn quantize_act_mxfp8(
+        &self,
+        stream: &CudaStream,
+        (src_bf16, ldx): (u64, usize),
+        (dst_e4m3, dst_ue8m0): (u64, u64),
+        rows: usize,
+        k: usize,
+    ) -> Result<(), CudaError> {
+        ensure(k.is_multiple_of(MX_BLOCK) && ldx.is_multiple_of(8), || {
+            format!("quantize_act_mxfp8: K {k} % {MX_BLOCK} and stride {ldx} % 8 must be 0")
+        })?;
+        self.launch(
+            stream,
+            self.quantize_act_mxfp8,
+            (rows as u32, 1),
+            256,
+            0,
+            [
+                Arg::P(src_bf16),
+                long(ldx),
+                Arg::P(dst_e4m3),
+                Arg::P(dst_ue8m0),
+                int(rows),
+                int(k),
+            ],
+        )
+    }
+
+    /// Opt-in BARE FAST native `sm_121a` W8A8 MXFP8 GEMM (`m16n8k32`, `128x128x64` tiles).
+    /// Requires `k % 64 == 0`.
+    pub fn dense_mxfp8_w8a8(
+        &self,
+        stream: &CudaStream,
+        (aq, a_s): (u64, u64),
+        (w_e4m3, w_s): (u64, u64),
+        (y, ldy): (u64, usize),
+        rows: usize,
+        n: usize,
+        k: usize,
+        out: DenseOut,
+    ) -> Result<(), CudaError> {
+        ensure(k.is_multiple_of(64), || {
+            format!("dense_mxfp8_w8a8: K {k} must be a multiple of 64")
+        })?;
+        let (mode, clamp) = out.args();
+        self.launch(
+            stream,
+            self.mxfp8_gemm_w8a8,
+            (blocks(n, 128), blocks(rows, 128)),
+            256,
+            0,
+            [
+                Arg::P(aq),
+                Arg::P(a_s),
+                Arg::P(w_e4m3),
+                Arg::P(w_s),
+                Arg::P(y),
+                long(ldy),
+                int(rows),
+                int(n),
+                int(k),
+                Arg::I(mode),
+                Arg::F(clamp),
             ],
         )
     }
@@ -1326,6 +1417,143 @@ impl NemoChonkKernels {
         )
     }
 
+    /// Opt-in BARE FAST block-max pruned tensor-core indexer scoring + exact radix top-k.
+    /// Produces bit-identical `selected` indices to `indexer_score_topk` with `fast_indexer: true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn indexer_score_topk_fast(
+        &self,
+        stream: &CudaStream,
+        query: IndexerQuery,
+        pos: u64,
+        topk: usize,
+        (scores, ld_scores): (u64, usize),
+        (block_max, ld_bmax): (u64, usize),
+        max_keys: usize,
+        selected: u64,
+        rows: usize,
+    ) -> Result<(), CudaError> {
+        let IndexerQuery { heads, dim, .. } = query;
+        ensure(
+            indexer_on_tensor_cores(rows, &query)
+                && heads == 4
+                && dim == 128
+                && ld_scores.is_multiple_of(4)
+                && max_keys <= ld_scores
+                && ld_bmax >= indexer_block_max_cols(max_keys),
+            || format!("indexer_score_topk_fast: {query:?}, {max_keys} keys, ld_scores {ld_scores}, ld_bmax {ld_bmax}"),
+        )?;
+        let gain = ((dim as f64).powf(-0.5) * (heads as f64).powf(-0.5)) as f32;
+        let grid = indexer_grid(rows, max_keys, true);
+        self.launch(
+            stream,
+            self.indexer_score_tc_fast,
+            grid,
+            256,
+            0,
+            [
+                Arg::P(query.q),
+                long(query.ld_q),
+                Arg::P(query.weights),
+                long(query.ld_w),
+                Arg::P(query.keys),
+                Arg::P(pos),
+                int(query.row0),
+                int(topk),
+                Arg::F(gain),
+                Arg::P(scores),
+                long(ld_scores),
+                Arg::P(block_max),
+                long(ld_bmax),
+                int(rows),
+            ],
+        )?;
+        self.launch(
+            stream,
+            self.indexer_topk_fast,
+            (rows as u32, 1),
+            1024,
+            0,
+            [
+                Arg::P(scores),
+                long(ld_scores),
+                Arg::P(block_max),
+                long(ld_bmax),
+                Arg::P(pos),
+                int(query.row0),
+                int(topk),
+                Arg::P(selected),
+            ],
+        )
+    }
+
+    /// Opt-in BARE FAST 8-warp `ldmatrix` Flash-MQA over FP8 cache (falls back unless `rows > 8 && heads == 16 && head_dim == 256`).
+    pub fn attn_fp8_fast(
+        &self,
+        stream: &CudaStream,
+        input: MqaIn,
+        pos: u64,
+        y: u64,
+        rows: usize,
+    ) -> Result<(), CudaError> {
+        let fast = rows > GEMV_ROWS && input.heads == 16 && input.head_dim == 256;
+        if fast {
+            self.attn_fast_launch(stream, self.attn_fp8_tc_fast, input, pos, y, rows)
+        } else {
+            self.attn_fp8(stream, input, pos, y, rows)
+        }
+    }
+
+    /// Opt-in BARE FAST 8-warp `ldmatrix` Flash-MQA over BF16 cache (falls back unless `rows > 8 && heads == 16 && head_dim == 256`).
+    pub fn attn_bf16_fast(
+        &self,
+        stream: &CudaStream,
+        input: MqaIn,
+        pos: u64,
+        y: u64,
+        rows: usize,
+    ) -> Result<(), CudaError> {
+        let fast = rows > GEMV_ROWS && input.heads == 16 && input.head_dim == 256;
+        if fast {
+            self.attn_fast_launch(stream, self.attn_bf16_tc_fast, input, pos, y, rows)
+        } else {
+            self.attn_bf16(stream, input, pos, y, rows)
+        }
+    }
+
+    fn attn_fast_launch(
+        &self,
+        stream: &CudaStream,
+        func: *mut c_void,
+        input: MqaIn,
+        pos: u64,
+        y: u64,
+        rows: usize,
+    ) -> Result<(), CudaError> {
+        ensure(input.ld_q.is_multiple_of(8), || {
+            format!("attn_fast: stride {} must be a multiple of 8", input.ld_q)
+        })?;
+        self.launch(
+            stream,
+            func,
+            (rows as u32, 1),
+            256,
+            0,
+            [
+                Arg::P(input.q),
+                long(input.ld_q),
+                Arg::P(input.cache),
+                Arg::P(input.selected),
+                int(input.topk),
+                Arg::P(pos),
+                Arg::P(y),
+                int(rows),
+                int(input.heads),
+                int(input.head_dim),
+                Arg::F((input.head_dim as f64).powf(-0.5) as f32),
+            ],
+        )
+    }
+
     /// Multi-query attention over an FP8 cache, `y [rows, heads, head_dim]`.
     pub fn attn_fp8(
         &self,
@@ -1599,6 +1827,121 @@ impl NemoChonkKernels {
             0,
             [
                 Arg::P(h),
+                Arg::P(ids),
+                Arg::P(jobs.jobs),
+                Arg::P(jobs.n_jobs),
+                Arg::P(jobs.order),
+                Arg::P(w2.packed),
+                Arg::P(w2.scales),
+                Arg::P(y),
+                int(shape.latent),
+                int(shape.hidden),
+            ],
+        )
+    }
+
+    /// Dynamic 1x32 MXFP4 quantizer for BF16 `[rows, k]` (`k % 32 == 0, ldx % 8 == 0`).
+    pub fn quantize_act_mxfp4(
+        &self,
+        stream: &CudaStream,
+        (src_bf16, ldx): (u64, usize),
+        (dst_e2m1, dst_ue8m0): (u64, u64),
+        rows: usize,
+        k: usize,
+    ) -> Result<(), CudaError> {
+        ensure(k.is_multiple_of(MX_BLOCK) && ldx.is_multiple_of(8), || {
+            format!("quantize_act_mxfp4: K {k} % {MX_BLOCK} and stride {ldx} % 8 must be 0")
+        })?;
+        self.launch(
+            stream,
+            self.quantize_act_mxfp4,
+            (rows as u32, 1),
+            256,
+            0,
+            [
+                Arg::P(src_bf16),
+                long(ldx),
+                Arg::P(dst_e2m1),
+                Arg::P(dst_ue8m0),
+                int(rows),
+                int(k),
+            ],
+        )
+    }
+
+    /// Opt-in BARE FAST native `sm_121a` W4A4 MXFP4 `w1_act` fusing MXFP4 quantization of `pair_hidden`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_w1_w4a4(
+        &self,
+        stream: &CudaStream,
+        (x_q, x_s): (u64, u64),
+        ids: u64,
+        jobs: MoeJobs,
+        w1: MxExperts,
+        (h_q, h_s): (u64, u64),
+        rows: usize,
+        shape: MoeShape,
+        clamp: f32,
+    ) -> Result<(), CudaError> {
+        ensure(
+            shape.latent.is_multiple_of(128) && shape.hidden.is_multiple_of(128) && clamp > 0.0,
+            || format!("moe_w1_w4a4: {shape:?}, clamp {clamp}"),
+        )?;
+        let pairs = rows * shape.topk;
+        let grid_jobs = pairs.min(shape.experts + pairs / MOE_PREFILL_JOB_PAIRS) as u32;
+        self.launch(
+            stream,
+            self.moe_w1_w4a4,
+            (blocks(shape.hidden, 128), grid_jobs),
+            256,
+            0,
+            [
+                Arg::P(x_q),
+                Arg::P(x_s),
+                Arg::P(ids),
+                Arg::P(jobs.jobs),
+                Arg::P(jobs.n_jobs),
+                Arg::P(jobs.order),
+                Arg::P(w1.packed),
+                Arg::P(w1.scales),
+                Arg::P(h_q),
+                Arg::P(h_s),
+                int(shape.topk),
+                int(shape.hidden),
+                int(shape.latent),
+                Arg::F(clamp),
+            ],
+        )
+    }
+
+    /// Opt-in BARE FAST native `sm_121a` W4A4 MXFP4 `w2` reading fused MXFP4 `pair_hidden`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_w2_w4a4(
+        &self,
+        stream: &CudaStream,
+        (h_q, h_s): (u64, u64),
+        ids: u64,
+        jobs: MoeJobs,
+        w2: MxExperts,
+        y: u64,
+        rows: usize,
+        shape: MoeShape,
+    ) -> Result<(), CudaError> {
+        ensure(
+            shape.latent.is_multiple_of(128) && shape.hidden.is_multiple_of(128),
+            || format!("moe_w2_w4a4: {shape:?}"),
+        )?;
+        let pairs = rows * shape.topk;
+        let grid_jobs = pairs.min(shape.experts + pairs / MOE_PREFILL_JOB_PAIRS) as u32;
+        self.launch(
+            stream,
+            self.moe_w2_w4a4,
+            (blocks(shape.latent, 128), grid_jobs),
+            256,
+            0,
+            [
+                Arg::P(h_q),
+                Arg::P(h_s),
                 Arg::P(ids),
                 Arg::P(jobs.jobs),
                 Arg::P(jobs.n_jobs),
@@ -3401,5 +3744,417 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn ptr(buf: &DeviceBuffer) -> u64 {
+        buf.as_device_ptr()
+    }
+
+    fn download_f32(g: &Gpu, buf: &DeviceBuffer) -> Vec<f32> {
+        g.download::<4>(buf)
+            .into_iter()
+            .map(f32::from_le_bytes)
+            .collect()
+    }
+
+    fn e2m1_decode(code: u8) -> f32 {
+        const LUT: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+        let v = LUT[(code & 7) as usize];
+        if (code & 8) != 0 { -v } else { v }
+    }
+
+    fn ue8m0_f32(e: u8) -> f32 {
+        if e == 0 { 2f32.powi(-127) } else { f32::from_bits((e as u32) << 23) }
+    }
+
+    fn e4m3_decode(byte: u8) -> f32 {
+        let sign = if (byte & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+        let exp = (byte >> 3) & 0x0f;
+        let mant = byte & 0x07;
+        if exp == 0 {
+            sign * (mant as f32) * 2f32.powi(-9)
+        } else if exp == 15 && mant == 7 {
+            f32::NAN
+        } else {
+            sign * (1.0 + (mant as f32) / 8.0) * 2f32.powi(exp as i32 - 7)
+        }
+    }
+
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_w8a8_mxfp8_matches_ref() {
+        let g = Gpu::new();
+        let mut next = random(0x5738_4138_0001);
+        let rf = |n: &mut dyn FnMut() -> u64| ((n() >> 40) as f32 / (1u64 << 23) as f32) - 1.0;
+        let (rows, n, k) = (137usize, 130usize, 256usize);
+        let x: Vec<f32> = (0..rows * k)
+            .map(|i| {
+                // Asymmetric scale magnitudes across 32-col blocks so scale_vec::1X indexing errors fail loudly.
+                let blk = (i % k) / 32;
+                let r = i / k;
+                rf(&mut next) * if blk.is_multiple_of(2) { 2.0 } else { 0.25 } * if (r % 16) < 8 { 1.0 } else { 4.0 }
+            })
+            .collect();
+        let w: Vec<f32> = (0..n * k)
+            .map(|i| {
+                let blk = (i % k) / 32;
+                rf(&mut next) * if blk.is_multiple_of(3) { 3.0 } else { 0.5 }
+            })
+            .collect();
+        let (wq, ws) = mxfp8(&w, None);
+        let x_buf = g.upload_bf16(&x);
+        let mut wq_buf = DeviceBuffer::alloc(wq.len()).unwrap();
+        wq_buf.copy_from_host(&wq, &g.st).unwrap();
+        let mut ws_buf = DeviceBuffer::alloc(ws.len()).unwrap();
+        ws_buf.copy_from_host(&ws, &g.st).unwrap();
+        let aq_buf = DeviceBuffer::alloc(rows * k).unwrap();
+        let as_buf = DeviceBuffer::alloc(rows * (k / 32)).unwrap();
+        let y_f32_buf = DeviceBuffer::alloc(rows * n * 4).unwrap();
+        let y_bf16_buf = DeviceBuffer::alloc(rows * n * 2).unwrap();
+        let y_relu_buf = DeviceBuffer::alloc(rows * n * 2).unwrap();
+
+        g.k.quantize_act_mxfp8(
+            &g.st,
+            (ptr(&x_buf), k),
+            (ptr(&aq_buf), ptr(&as_buf)),
+            rows,
+            k,
+        )
+        .unwrap();
+        g.k.dense_mxfp8_w8a8(
+            &g.st,
+            (ptr(&aq_buf), ptr(&as_buf)),
+            (ptr(&wq_buf), ptr(&ws_buf)),
+            (ptr(&y_f32_buf), n),
+            rows,
+            n,
+            k,
+            DenseOut::F32,
+        )
+        .unwrap();
+        g.k.dense_mxfp8_w8a8(
+            &g.st,
+            (ptr(&aq_buf), ptr(&as_buf)),
+            (ptr(&wq_buf), ptr(&ws_buf)),
+            (ptr(&y_bf16_buf), n),
+            rows,
+            n,
+            k,
+            DenseOut::Bf16,
+        )
+        .unwrap();
+        g.k.dense_mxfp8_w8a8(
+            &g.st,
+            (ptr(&aq_buf), ptr(&as_buf)),
+            (ptr(&wq_buf), ptr(&ws_buf)),
+            (ptr(&y_relu_buf), n),
+            rows,
+            n,
+            k,
+            DenseOut::ClampedRelu2(10.0),
+        )
+        .unwrap();
+        g.st.synchronize().unwrap();
+
+        let aq = g.download::<1>(&aq_buf).into_iter().map(|b| b[0]).collect::<Vec<_>>();
+        let a_s = g.download::<1>(&as_buf).into_iter().map(|b| b[0]).collect::<Vec<_>>();
+        let got_f32 = download_f32(&g, &y_f32_buf);
+        let got_bf16 = g.download_bf16(&y_bf16_buf);
+        let got_relu = g.download_bf16(&y_relu_buf);
+
+        let mut want = vec![0.0f32; rows * n];
+        for r in 0..rows {
+            for col in 0..n {
+                let mut acc = 0.0f64;
+                for kk in 0..k {
+                    let av = e4m3_decode(aq[r * k + kk]) as f64 * ue8m0_f32(a_s[r * (k / 32) + kk / 32]) as f64;
+                    let wv = e4m3_decode(wq[col * k + kk]) as f64 * ue8m0_f32(ws[col * (k / 32) + kk / 32]) as f64;
+                    acc += av * wv;
+                }
+                want[r * n + col] = acc as f32;
+            }
+        }
+        let (w_f32, c_f32) = difference(&got_f32, &want);
+        let (w_bf16, c_bf16) = difference(&got_bf16, &want);
+        let want_relu: Vec<f32> = want
+            .iter()
+            .map(|&v| {
+                let c = f32::from_bits(((10.0 * (v / 10.0).tanh()).to_bits() + 0x8000) & 0xFFFF_0000);
+                c.max(0.0).powi(2)
+            })
+            .collect();
+        let (w_relu, c_relu) = difference(&got_relu, &want_relu);
+        eprintln!(
+            "w8a8 mxfp8: f32(max={w_f32:.5}, cos={c_f32:.7}) bf16(max={w_bf16:.5}, cos={c_bf16:.7}) relu(max={w_relu:.5}, cos={c_relu:.7})"
+        );
+        assert!(c_f32 > 0.99999, "w8a8 f32 cosine {c_f32}");
+        assert!(c_bf16 > 0.9999, "w8a8 bf16 cosine {c_bf16}");
+        assert!(c_relu > 0.999, "w8a8 relu cosine {c_relu}");
+    }
+
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_w4a4_mxfp4_matches_ref() {
+        let g = Gpu::new();
+        let mut next = random(0x5734_4134_0002);
+        let rf = |n: &mut dyn FnMut() -> u64| ((n() >> 40) as f32 / (1u64 << 23) as f32) - 1.0;
+        let shape = MoeShape {
+            experts: 4,
+            topk: 2,
+            latent: 256,
+            hidden: 256,
+        };
+        let rows = 32usize;
+        let pairs = rows * shape.topk;
+        let clamp = 7.0f32;
+        let x: Vec<f32> = (0..rows * shape.latent)
+            .map(|i| {
+                let blk = (i % shape.latent) / 32;
+                let r = i / shape.latent;
+                // Distinct scales in blk 0 vs blk 1 and rows 0..7 vs 8..15 catch scale_vec::2X swaps.
+                rf(&mut next) * if blk.is_multiple_of(2) { 4.0 } else { 0.5 } * if (r % 16) < 8 { 1.0 } else { 2.0 }
+            })
+            .collect();
+        let make_exp = |out_r: usize, in_k: usize, n: &mut dyn FnMut() -> u64| {
+            let packed: Vec<u8> = (0..shape.experts * out_r * (in_k / 2))
+                .map(|_| (n() & 0xff) as u8)
+                .collect();
+            let scales: Vec<u8> = (0..shape.experts * out_r * (in_k / 32))
+                .map(|i| {
+                    let blk = i % (in_k / 32);
+                    if blk.is_multiple_of(2) { 126 } else { 128 } // 0.5 vs 2.0
+                })
+                .collect();
+            (packed, scales)
+        };
+        let (w1p, w1s) = make_exp(shape.hidden, shape.latent, &mut next);
+        let (w2p, w2s) = make_exp(shape.latent, shape.hidden, &mut next);
+        let ids: Vec<i32> = (0..rows)
+            .flat_map(|r| {
+                let a = (r % shape.experts) as i32;
+                let b = ((r + 1) % shape.experts) as i32;
+                [a, b]
+            })
+            .collect();
+
+        let x_buf = g.upload_bf16(&x);
+        let xq_buf = DeviceBuffer::alloc(rows * (shape.latent / 2)).unwrap();
+        let xs_buf = DeviceBuffer::alloc(rows * (shape.latent / 32)).unwrap();
+        let ids_buf = g.upload(ids.iter().map(|v| v.to_le_bytes()));
+        let order_buf = DeviceBuffer::alloc(pairs * 4).unwrap();
+        let jobs_buf = DeviceBuffer::alloc(max_moe_jobs(pairs, shape.experts) * MOE_JOB_BYTES).unwrap();
+        let n_jobs_buf = DeviceBuffer::alloc(4).unwrap();
+        let jobs = MoeJobs {
+            order: ptr(&order_buf),
+            jobs: ptr(&jobs_buf),
+            n_jobs: ptr(&n_jobs_buf),
+        };
+        let upload_u8 = |v: &[u8]| {
+            let mut b = DeviceBuffer::alloc(v.len()).unwrap();
+            b.copy_from_host(v, &g.st).unwrap();
+            b
+        };
+        let (w1p_b, w1s_b, w2p_b, w2s_b) = (
+            upload_u8(&w1p),
+            upload_u8(&w1s),
+            upload_u8(&w2p),
+            upload_u8(&w2s),
+        );
+        let hq_buf = DeviceBuffer::alloc(pairs * (shape.hidden / 2)).unwrap();
+        let hs_buf = DeviceBuffer::alloc(pairs * (shape.hidden / 32)).unwrap();
+        let y_buf = DeviceBuffer::alloc(pairs * shape.latent * 2).unwrap();
+
+        g.k.moe_align(&g.st, ptr(&ids_buf), jobs, rows, shape).unwrap();
+        g.k.quantize_act_mxfp4(
+            &g.st,
+            (ptr(&x_buf), shape.latent),
+            (ptr(&xq_buf), ptr(&xs_buf)),
+            rows,
+            shape.latent,
+        )
+        .unwrap();
+        g.k.moe_w1_w4a4(
+            &g.st,
+            (ptr(&xq_buf), ptr(&xs_buf)),
+            ptr(&ids_buf),
+            jobs,
+            MxExperts { packed: ptr(&w1p_b), scales: ptr(&w1s_b) },
+            (ptr(&hq_buf), ptr(&hs_buf)),
+            rows,
+            shape,
+            clamp,
+        )
+        .unwrap();
+        g.k.moe_w2_w4a4(
+            &g.st,
+            (ptr(&hq_buf), ptr(&hs_buf)),
+            ptr(&ids_buf),
+            jobs,
+            MxExperts { packed: ptr(&w2p_b), scales: ptr(&w2s_b) },
+            ptr(&y_buf),
+            rows,
+            shape,
+        )
+        .unwrap();
+        g.st.synchronize().unwrap();
+
+        let xq = g.download::<1>(&xq_buf).into_iter().map(|b| b[0]).collect::<Vec<_>>();
+        let xs = g.download::<1>(&xs_buf).into_iter().map(|b| b[0]).collect::<Vec<_>>();
+        let hq = g.download::<1>(&hq_buf).into_iter().map(|b| b[0]).collect::<Vec<_>>();
+        let hs = g.download::<1>(&hs_buf).into_iter().map(|b| b[0]).collect::<Vec<_>>();
+        let got_y = g.download_bf16(&y_buf);
+
+        let mut want_y = vec![0.0f32; pairs * shape.latent];
+        let mut h_ref_q = vec![0.0f32; pairs * shape.hidden];
+        for r in 0..rows {
+            for rk in 0..shape.topk {
+                let p = r * shape.topk + rk;
+                let e = ids[p] as usize;
+                for h in 0..shape.hidden {
+                    let mut acc = 0.0f64;
+                    for d in 0..shape.latent {
+                        let xb = xq[r * (shape.latent / 2) + d / 2];
+                        let xn = if d.is_multiple_of(2) { xb & 0xf } else { xb >> 4 };
+                        let xv = e2m1_decode(xn) * ue8m0_f32(xs[r * (shape.latent / 32) + d / 32]);
+                        let wb = w1p[(e * shape.hidden + h) * (shape.latent / 2) + d / 2];
+                        let wn = if d.is_multiple_of(2) { wb & 0xf } else { wb >> 4 };
+                        let wv = e2m1_decode(wn) * ue8m0_f32(w1s[(e * shape.hidden + h) * (shape.latent / 32) + d / 32]);
+                        acc += xv as f64 * wv as f64;
+                    }
+                    let c = (clamp * ((acc as f32) / clamp).tanh()).max(0.0);
+                    h_ref_q[p * shape.hidden + h] = c * c;
+                }
+                for d in 0..shape.latent {
+                    let mut acc = 0.0f64;
+                    for h in 0..shape.hidden {
+                        let hb = hq[p * (shape.hidden / 2) + h / 2];
+                        let hn = if h.is_multiple_of(2) { hb & 0xf } else { hb >> 4 };
+                        let hv = e2m1_decode(hn) * ue8m0_f32(hs[p * (shape.hidden / 32) + h / 32]);
+                        let wb = w2p[(e * shape.latent + d) * (shape.hidden / 2) + h / 2];
+                        let wn = if h.is_multiple_of(2) { wb & 0xf } else { wb >> 4 };
+                        let wv = e2m1_decode(wn) * ue8m0_f32(w2s[(e * shape.latent + d) * (shape.hidden / 32) + h / 32]);
+                        acc += hv as f64 * wv as f64;
+                    }
+                    want_y[p * shape.latent + d] = acc as f32;
+                }
+            }
+        }
+        let h_got_deq: Vec<f32> = (0..pairs * shape.hidden)
+            .map(|i| {
+                let p = i / shape.hidden;
+                let h = i % shape.hidden;
+                let hb = hq[p * (shape.hidden / 2) + h / 2];
+                let hn = if h.is_multiple_of(2) { hb & 0xf } else { hb >> 4 };
+                e2m1_decode(hn) * ue8m0_f32(hs[p * (shape.hidden / 32) + h / 32])
+            })
+            .collect();
+        let (hw, hc) = difference(&h_got_deq, &h_ref_q);
+        let (yw, yc) = difference(&got_y, &want_y);
+        eprintln!("w4a4 mxfp4: h_deq(max={hw:.4}, cos={hc:.6}) w2(max={yw:.4}, cos={yc:.7})");
+        assert!(hc > 0.90, "w4a4 fused W1 MXFP4 cosine {hc}");
+        assert!(yc > 0.9999, "w4a4 W2 vs exact dequantized h_q cosine {yc}");
+    }
+
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_fast_topk_and_mqa_match_ref() {
+        let g = Gpu::new();
+        let mut next = random(0xF457_70F0_0003);
+        let rf = |n: &mut dyn FnMut() -> u64| ((n() >> 40) as f32 / (1u64 << 23) as f32) - 1.0;
+
+        // 1. Pruned indexer score_tc_fast + topk_fast exact bit parity vs score_tc + topk.
+        let (rows, heads, dim, topk, max_keys) = (17usize, 4usize, 128usize, 2048usize, 4500usize);
+        let ld_scores = max_keys.next_multiple_of(4);
+        let ld_bmax = indexer_block_max_cols(max_keys);
+        let q: Vec<f32> = (0..rows * heads * dim).map(|_| rf(&mut next)).collect();
+        let w: Vec<f32> = (0..rows * heads).map(|_| rf(&mut next)).collect();
+        let k_row = indexer_row_bytes(dim);
+        let mut keys = vec![0u8; max_keys * k_row];
+        for r in 0..max_keys {
+            for c in 0..dim {
+                keys[r * k_row + c] = e4m3(rf(&mut next));
+            }
+            let sc = 0.05f32 + ((r % 17) as f32) * 0.02;
+            keys[r * k_row + dim..r * k_row + dim + 4].copy_from_slice(&sc.to_le_bytes());
+        }
+        let q_buf = g.upload_bf16(&q);
+        let w_buf = g.upload_bf16(&w);
+        let mut k_buf = DeviceBuffer::alloc(keys.len()).unwrap();
+        k_buf.copy_from_host(&keys, &g.st).unwrap();
+        let sc_ref = DeviceBuffer::alloc(rows * ld_scores * 4).unwrap();
+        let sc_fast = DeviceBuffer::alloc(rows * ld_scores * 4).unwrap();
+        let bmax_buf = DeviceBuffer::alloc(rows * ld_bmax * 4).unwrap();
+        let sel_ref = DeviceBuffer::alloc(rows * topk * 4).unwrap();
+        let sel_fast = DeviceBuffer::alloc(rows * topk * 4).unwrap();
+        for pos in [1500i32, 2048, max_keys as i32 - rows as i32] {
+            let pos_buf = g.upload(std::iter::once(pos.to_le_bytes()));
+            let query = IndexerQuery {
+                q: ptr(&q_buf),
+                ld_q: heads * dim,
+                weights: ptr(&w_buf),
+                ld_w: heads,
+                keys: ptr(&k_buf),
+                heads,
+                dim,
+                row0: 0,
+                fast_indexer: true,
+            };
+            g.k.indexer_score_topk(&g.st, query, ptr(&pos_buf), topk, (ptr(&sc_ref), ld_scores), max_keys, ptr(&sel_ref), rows).unwrap();
+            g.k.indexer_score_topk_fast(&g.st, query, ptr(&pos_buf), topk, (ptr(&sc_fast), ld_scores), (ptr(&bmax_buf), ld_bmax), max_keys, ptr(&sel_fast), rows).unwrap();
+            g.st.synchronize().unwrap();
+            let got_ref = g.download::<4>(&sel_ref);
+            let got_fast = g.download::<4>(&sel_fast);
+            for r in 0..rows {
+                let n = ((pos as usize) + r + 1).min(topk);
+                assert_eq!(&got_fast[r * topk..r * topk + n], &got_ref[r * topk..r * topk + n], "topk_fast mismatch at pos={pos}, row={r}");
+            }
+        }
+
+        // 2. 8-warp ldmatrix Flash-MQA (FP8 and BF16) vs existing mqa_attn_tc.
+        let (mqa_rows, mqa_heads, hd, mqa_n) = (17usize, 16usize, 256usize, 2500usize);
+        let mq_q: Vec<f32> = (0..mqa_rows * mqa_heads * hd).map(|_| rf(&mut next)).collect();
+        let mq_q_buf = g.upload_bf16(&mq_q);
+        let sel_ids: Vec<i32> = (0..mqa_rows * topk)
+            .map(|i| ((i * 7 + 13) % mqa_n) as i32)
+            .collect();
+        let sel_buf = g.upload(sel_ids.iter().map(|v| v.to_le_bytes()));
+        let pos_mqa = g.upload(std::iter::once(((mqa_n - mqa_rows) as i32).to_le_bytes()));
+
+        // BF16 cache
+        let kv_bf16_vals: Vec<f32> = (0..mqa_n * 2 * hd).map(|_| rf(&mut next)).collect();
+        let kv_bf16 = g.upload_bf16(&kv_bf16_vals);
+        let y_bf16_ref = DeviceBuffer::alloc(mqa_rows * mqa_heads * hd * 2).unwrap();
+        let y_bf16_fast = DeviceBuffer::alloc(mqa_rows * mqa_heads * hd * 2).unwrap();
+        let inp_bf16 = MqaIn { q: ptr(&mq_q_buf), ld_q: mqa_heads * hd, cache: ptr(&kv_bf16), selected: ptr(&sel_buf), topk, heads: mqa_heads, head_dim: hd };
+        g.k.attn_bf16(&g.st, inp_bf16, ptr(&pos_mqa), ptr(&y_bf16_ref), mqa_rows).unwrap();
+        g.k.attn_bf16_fast(&g.st, inp_bf16, ptr(&pos_mqa), ptr(&y_bf16_fast), mqa_rows).unwrap();
+
+        // FP8 cache
+        let row_b = fp8_kv_row_bytes(hd);
+        let mut kv_fp8_bytes = vec![0u8; mqa_n * row_b];
+        for r in 0..mqa_n {
+            for c in 0..2 * hd {
+                kv_fp8_bytes[r * row_b + c] = e4m3(rf(&mut next));
+            }
+            for g_i in 0..4 {
+                let sc = 0.25f32 + g_i as f32 * 0.1;
+                let off = r * row_b + 2 * hd + g_i * 4;
+                kv_fp8_bytes[off..off + 4].copy_from_slice(&sc.to_le_bytes());
+            }
+        }
+        let mut kv_fp8 = DeviceBuffer::alloc(kv_fp8_bytes.len()).unwrap();
+        kv_fp8.copy_from_host(&kv_fp8_bytes, &g.st).unwrap();
+        let y_fp8_ref = DeviceBuffer::alloc(mqa_rows * mqa_heads * hd * 2).unwrap();
+        let y_fp8_fast = DeviceBuffer::alloc(mqa_rows * mqa_heads * hd * 2).unwrap();
+        let inp_fp8 = MqaIn { q: ptr(&mq_q_buf), ld_q: mqa_heads * hd, cache: ptr(&kv_fp8), selected: ptr(&sel_buf), topk, heads: mqa_heads, head_dim: hd };
+        g.k.attn_fp8(&g.st, inp_fp8, ptr(&pos_mqa), ptr(&y_fp8_ref), mqa_rows).unwrap();
+        g.k.attn_fp8_fast(&g.st, inp_fp8, ptr(&pos_mqa), ptr(&y_fp8_fast), mqa_rows).unwrap();
+        g.st.synchronize().unwrap();
+
+        let (wb, cb) = difference(&g.download_bf16(&y_bf16_fast), &g.download_bf16(&y_bf16_ref));
+        let (wf, cf) = difference(&g.download_bf16(&y_fp8_fast), &g.download_bf16(&y_fp8_ref));
+        eprintln!("mqa_fast bf16(max={wb:.5}, cos={cb:.8}) fp8(max={wf:.5}, cos={cf:.8})");
+        assert!(cb > 0.99999 && wb < 1e-2, "mqa_fast bf16 max={wb} cos={cb}");
+        assert!(cf > 0.99999 && wf < 1e-2, "mqa_fast fp8 max={wf} cos={cf}");
     }
 }

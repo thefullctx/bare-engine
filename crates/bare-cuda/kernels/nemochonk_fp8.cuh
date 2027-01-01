@@ -258,3 +258,176 @@ extern "C" __global__ void __launch_bounds__(256) nemochonk_quantize_bf16_to_mxf
         if (lane == 0) scale_row[b] = e8m0;
     }
 }
+
+// =======================================================================================
+// Opt-in BARE FAST native sm_121a W8A8 MXFP8 prefill (m16n8k32, UE8M0 block_scale 1X).
+// Kept separate from nemochonk_mxfp8_gemm_mma so EXACT and decode/verify stay untouched.
+// =======================================================================================
+#define NC_F8_BM 128
+#define NC_F8_BN 128
+#define NC_F8_ROWB 64 // 64 E4M3 bytes = two m16n8k32 steps per stage
+#define NC_F8_STAGES 2
+
+// Byte offset of 16-byte chunk c (0..3) of row r in a [rows][64 B] tile (bank-conflict free).
+__device__ __forceinline__ int nc_f8_off(int r, int c) { return r * NC_F8_ROWB + ((c ^ ((r >> 1) & 3)) << 4); }
+
+__device__ __forceinline__ void nc_mma_mxfp8(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1,
+                                             uint32_t sa, uint32_t sb) {
+#if defined(__CUDA_ARCH_FEAT_SM121_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL)
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {0, 0}, %11, {0, 0};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sa), "r"(sb));
+#else
+    __trap();
+#endif
+}
+
+// Vectorized dynamic 1x32 MXFP8 activation quantizer supporting arbitrary ldx % 8 == 0.
+// 4 consecutive lanes quantize one 32-element block using uint4 (8 BF16) loads.
+// grid (M, 1), block 256. K % 32 == 0, ldx % 8 == 0.
+extern "C" __global__ void __launch_bounds__(256) nemochonk_quantize_act_mxfp8_bf16(
+    const bf16* __restrict__ src, long long ldx, uint8_t* __restrict__ dst_e4m3,
+    uint8_t* __restrict__ dst_ue8m0, int M, int K) {
+    const int row = blockIdx.x;
+    if (row >= M) return;
+    const int tid = threadIdx.x;
+    const int nblocks = K >> 5;
+    const int block_idx_base = tid >> 2;
+    const int sub = tid & 3; // 0..3 -> 8 BF16 values within a 32-element block
+    const bf16* src_row = src + (long long)row * ldx;
+    uint8_t* dst_row = dst_e4m3 + (long long)row * K;
+    uint8_t* scale_row = dst_ue8m0 + (long long)row * nblocks;
+    for (int b = block_idx_base; b < nblocks; b += 64) {
+        float f[8];
+        load8(src_row + (b << 5) + (sub << 3), f);
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(f[i]));
+        const unsigned mask = 0xFu << (tid & 28);
+        amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 2));
+        const uint8_t e8m0 = mxfp8_e8m0_from_amax(amax);
+        const float scale = ue8m0_to_f32(e8m0);
+        const float inv = scale == 0.0f ? 0.0f : 1.0f / scale;
+        uint32_t out_w[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const float v0 = fminf(fmaxf(f[4 * i] * inv, -448.0f), 448.0f);
+            const float v1 = fminf(fmaxf(f[4 * i + 1] * inv, -448.0f), 448.0f);
+            const float v2 = fminf(fmaxf(f[4 * i + 2] * inv, -448.0f), 448.0f);
+            const float v3 = fminf(fmaxf(f[4 * i + 3] * inv, -448.0f), 448.0f);
+            const uint32_t lo = (uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(v0, v1), __NV_SATFINITE, __NV_E4M3);
+            const uint32_t hi = (uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(v2, v3), __NV_SATFINITE, __NV_E4M3);
+            out_w[i] = (lo & 0xFFFFu) | (hi << 16);
+        }
+        *reinterpret_cast<uint2*>(dst_row + (b << 5) + (sub << 3)) = make_uint2(out_w[0], out_w[1]);
+        if (sub == 0) scale_row[b] = e8m0;
+    }
+}
+
+// Native sm_121a W8A8 MXFP8 prefill GEMM: 128 x 128 tile, K in stages of 64 (2 x m16n8k32).
+// Static shared memory: 2 * (128*64 + 128*64 + 256*2) = 33,792 B (fits 2 CTAs/SM on GB10).
+// K % 64 == 0. grid (ceil(N / 128), ceil(B / 128)), block 256.
+extern "C" __global__ void __launch_bounds__(256, 2) nemochonk_mxfp8_gemm_w8a8_mma(
+    const uint8_t* __restrict__ aq, const uint8_t* __restrict__ as, const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ ws, void* y, long long ldy, int B, int N, int K, int mode, float clamp) {
+    __shared__ __align__(16) uint8_t As[NC_F8_STAGES][NC_F8_BM * NC_F8_ROWB];
+    __shared__ __align__(16) uint8_t Ws[NC_F8_STAGES][NC_F8_BN * NC_F8_ROWB];
+    __shared__ __align__(16) uint8_t Ss[NC_F8_STAGES][(NC_F8_BM + NC_F8_BN) * 2];
+
+    // Row tiles sharing a weight tile run consecutively for L2 reuse.
+    const int cta = blockIdx.y * gridDim.x + blockIdx.x;
+    const int m0 = (cta % (int)gridDim.y) * NC_F8_BM;
+    const int n0 = (cta / (int)gridDim.y) * NC_F8_BN;
+    const int live_m = B - m0;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = (warp & 1) * 64;
+    const int wn = (warp >> 1) * 32;
+    const int spr = K >> 5;
+    const int nk = K / NC_F8_ROWB;
+
+    auto issue = [&](int stage, int kb) {
+        const int k0 = kb * NC_F8_ROWB;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int idx = tid + i * 256;
+            const int r = idx >> 2, c = idx & 3;
+            const bool a_in = (m0 + r) < B;
+            const uint8_t* a_src = a_in ? aq + (long long)(m0 + r) * K + k0 + (c << 4) : aq;
+            nc_cp_async16(&As[stage][nc_f8_off(r, c)], a_src, a_in ? 16 : 0);
+            const bool b_in = (n0 + r) < N;
+            const uint8_t* b_src = b_in ? W + (long long)(n0 + r) * K + k0 + (c << 4) : W;
+            nc_cp_async16(&Ws[stage][nc_f8_off(r, c)], b_src, b_in ? 16 : 0);
+        }
+        // Two UE8M0 scale bytes per row per 64-column stage (256 threads cover 128 A + 128 B rows).
+        const uint16_t a_sc = (m0 + (tid & 127) < B && tid < 128)
+                                  ? __ldg(reinterpret_cast<const uint16_t*>(as + (long long)(m0 + tid) * spr + kb * 2))
+                                  : 0;
+        const uint16_t b_sc = (tid >= 128 && n0 + (tid - 128) < N)
+                                  ? __ldg(reinterpret_cast<const uint16_t*>(
+                                        ws + (long long)(n0 + (tid - 128)) * spr + kb * 2))
+                                  : 0;
+        *reinterpret_cast<uint16_t*>(&Ss[stage][tid * 2]) = tid < 128 ? a_sc : b_sc;
+    };
+
+    float acc[4][4][4] = {};
+    issue(0, 0);
+    nc_cp_async_commit();
+
+    const int ld_row = lane & 15;
+    const int ld_chk = lane >> 4;
+    const int gid = lane >> 2;
+    const int tq = lane & 3;
+    const int sa_row = gid + (tq & 1) * 8;
+    const int my_mi = min(max((live_m - wm + 15) / 16, 0), 4);
+
+    for (int kb = 0; kb < nk; ++kb) {
+        nc_cp_async_wait<0>();
+        __syncthreads();
+        const int next = kb + 1;
+        if (next < nk) issue(next & 1, next);
+        nc_cp_async_commit();
+
+        const int st = kb & 1;
+        if (my_mi == 0) continue;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            uint32_t bf[2][4];
+            ldmatrix_x4(bf[0], &Ws[st][nc_f8_off(wn + ld_row, 2 * j + ld_chk)]);
+            ldmatrix_x4(bf[1], &Ws[st][nc_f8_off(wn + 16 + ld_row, 2 * j + ld_chk)]);
+            uint32_t sb[4];
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni) sb[ni] = Ss[st][(NC_F8_BM + wn + ni * 8 + gid) * 2 + j];
+#pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+                if (mi >= my_mi) continue;
+                const int arow0 = wm + mi * 16;
+                uint32_t af[4];
+                ldmatrix_x4(af, &As[st][nc_f8_off(arow0 + ld_row, 2 * j + ld_chk)]);
+                const uint32_t sa = Ss[st][(arow0 + sa_row) * 2 + j];
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni)
+                    nc_mma_mxfp8(acc[mi][ni], af, bf[ni >> 1][ni & 1], bf[ni >> 1][2 + (ni & 1)], sa, sb[ni]);
+            }
+        }
+    }
+    nc_cp_async_wait<0>();
+
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+        if (mi >= my_mi) continue;
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            const int r = m0 + wm + mi * 16 + gid + hh * 8;
+            if (r >= B) continue;
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const int n = n0 + wn + ni * 8 + tq * 2;
+                if (n < N) dense_store(y, (long long)r * ldy + n, acc[mi][ni][2 * hh], mode, clamp);
+                if (n + 1 < N) dense_store(y, (long long)r * ldy + n + 1, acc[mi][ni][2 * hh + 1], mode, clamp);
+            }
+        }
+    }
+}

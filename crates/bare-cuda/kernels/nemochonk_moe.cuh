@@ -10,6 +10,7 @@
 // to 64 on tensor cores, which sum in another order.
 #pragma once
 
+#include <cuda_fp4.h>
 #include "nemochonk_common.cuh"
 #include "nemochonk_dense.cuh"
 
@@ -382,4 +383,257 @@ extern "C" __global__ void nemochonk_moe_reduce_bf16(const bf16* __restrict__ y,
         }
         store8(out + (long long)t * D + c, sum);
     }
+}
+
+// =======================================================================================
+// Opt-in BARE FAST native sm_121a W4A4 MXFP4 MoE prefill (m16n8k64, UE8M0 block_scale 2X).
+// W1 fuses the MXFP4 quantization of pair_hidden directly in registers across the 4 lanes
+// holding each 32-column block, cutting pair_hidden DRAM traffic from 64 B to 17 B per 32 vals.
+// Kept separate from nemochonk_mxfp4_moe_w1_act_tc / w2_tc so EXACT stays untouched.
+// =======================================================================================
+#define NC_W4_BM 64
+#define NC_W4_BN 128
+#define NC_W4_ROWB 64 // 64 bytes = 128 E2M1 nibbles = two m16n8k64 steps per stage
+#define NC_W4_STAGES 2
+
+__device__ __forceinline__ int nc_w4_off(int r, int c) { return r * NC_W4_ROWB + ((c ^ ((r >> 1) & 3)) << 4); }
+
+__device__ __forceinline__ void nc_mma_mxfp4(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1,
+                                             uint32_t sa, uint32_t sb) {
+#if defined(__CUDA_ARCH_FEAT_SM121_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL)
+    asm volatile(
+        "mma.sync.aligned.m16n8k64.row.col.kind::mxf4.block_scale.scale_vec::2X.f32.e2m1.e2m1.f32.ue8m0 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {0, 0}, %11, {0, 0};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sa), "r"(sb));
+#else
+    __trap();
+#endif
+}
+
+// Smallest power-of-two UE8M0 scale >= amax / 6.0 (0 for 0), capped at 254 (2^127).
+__device__ __forceinline__ uint8_t mxfp4_e8m0_from_amax(float amax) {
+    const uint32_t bits = __float_as_uint(amax / 6.0f);
+    const uint32_t mant = bits & 0x007FFFFFu;
+    const uint32_t exp = (bits >> 23) & 0xFFu;
+    const uint32_t round_up = (mant != 0u && (exp != 0u || mant > 0x00400000u)) ? 1u : 0u;
+    const uint32_t e = exp + round_up;
+    return (uint8_t)(e < 254u ? e : 254u);
+}
+
+// Dynamic 1x32 MXFP4 quantizer for BF16 [M, K]. K % 32 == 0, ldx % 8 == 0.
+// grid (M, 1), block 256.
+extern "C" __global__ void __launch_bounds__(256) nemochonk_quantize_act_mxfp4_bf16(
+    const bf16* __restrict__ src, long long ldx, uint8_t* __restrict__ dst_e2m1,
+    uint8_t* __restrict__ dst_ue8m0, int M, int K) {
+    const int row = blockIdx.x;
+    if (row >= M) return;
+    const int tid = threadIdx.x;
+    const int nblocks = K >> 5;
+    const int sub = tid & 3;
+    const unsigned mask = 0xFu << (tid & 28);
+    const bf16* src_row = src + (long long)row * ldx;
+    uint8_t* dst_row = dst_e2m1 + (long long)row * (K >> 1);
+    uint8_t* scale_row = dst_ue8m0 + (long long)row * nblocks;
+    for (int b = tid >> 2; b < nblocks; b += 64) {
+        float f[8];
+        load8(src_row + (b << 5) + (sub << 3), f);
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(f[i]));
+        amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 2));
+        const uint8_t e8m0 = mxfp4_e8m0_from_amax(amax);
+        const float scale = ue8m0_to_f32(e8m0);
+        const float inv = scale == 0.0f ? 0.0f : 1.0f / scale;
+        uint32_t word = 0u;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 v = make_float2(f[2 * i] * inv, f[2 * i + 1] * inv);
+            const uint8_t q = (uint8_t)__nv_cvt_float2_to_fp4x2(v, __NV_E2M1, cudaRoundNearest);
+            word |= (uint32_t)q << (8 * i);
+        }
+        *reinterpret_cast<uint32_t*>(dst_row + (b << 4) + (sub << 2)) = word;
+        if (sub == 0) scale_row[b] = e8m0;
+    }
+}
+
+// K % 128 == 0. grid (ceil(rows / 128), jobs), block 256.
+// Static smem: 2 * (64*64 + 128*64 + 192*4) = 26,112 B (<= 48 KiB).
+template <bool FUSE_MXFP4>
+__device__ __forceinline__ void mxfp4_job_w4a4_tc(
+    const uint8_t* __restrict__ x_q, const uint8_t* __restrict__ x_s, int x_div,
+    const NcJob* __restrict__ jobs, const int* __restrict__ n_jobs, const int* __restrict__ order,
+    const uint8_t* __restrict__ packed, const uint8_t* __restrict__ scales,
+    uint8_t* __restrict__ y_q_or_bf16, uint8_t* __restrict__ y_s, int rows, int K, float clamp) {
+    __shared__ __align__(16) uint8_t As[NC_W4_STAGES][NC_W4_BM * NC_W4_ROWB];
+    __shared__ __align__(16) uint8_t Ws[NC_W4_STAGES][NC_W4_BN * NC_W4_ROWB];
+    __shared__ __align__(16) uint8_t Ss[NC_W4_STAGES][(NC_W4_BM + NC_W4_BN) * 4];
+    const int j = blockIdx.y, n0 = blockIdx.x * NC_W4_BN;
+    if (n0 >= rows || j >= *n_jobs) return;
+    const NcJob job = jobs[j];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = (warp & 1) * 32;
+    const int wn = (warp >> 1) * 32;
+    const int row_bytes = K >> 1;
+    const int spr = K >> 5;
+    const int nk = row_bytes / NC_W4_ROWB;
+
+    auto issue = [&](int stage, int kb) {
+        const int k0_b = kb * NC_W4_ROWB;
+        {
+            const int r = tid >> 2, c = tid & 3;
+            const bool a_in = r < job.count;
+            const uint8_t* a_src =
+                a_in ? x_q + (long long)(order[job.start + r] / x_div) * row_bytes + k0_b + (c << 4) : x_q;
+            nc_cp_async16(&As[stage][nc_w4_off(r, c)], a_src, a_in ? 16 : 0);
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int idx = tid + i * 256;
+            const int r = idx >> 2, c = idx & 3;
+            const bool b_in = n0 + r < rows;
+            const uint8_t* b_src =
+                b_in ? packed + ((long long)job.expert * rows + n0 + r) * row_bytes + k0_b + (c << 4) : packed;
+            nc_cp_async16(&Ws[stage][nc_w4_off(r, c)], b_src, b_in ? 16 : 0);
+        }
+        if (tid < NC_W4_BM) {
+            const uint32_t s =
+                tid < job.count
+                    ? __ldg(reinterpret_cast<const uint32_t*>(
+                          x_s + (long long)(order[job.start + tid] / x_div) * spr + kb * 4))
+                    : 0u;
+            *reinterpret_cast<uint32_t*>(&Ss[stage][tid * 4]) = s;
+        } else if (tid < NC_W4_BM + NC_W4_BN) {
+            const int br = tid - NC_W4_BM;
+            const uint32_t s =
+                (n0 + br < rows)
+                    ? __ldg(reinterpret_cast<const uint32_t*>(
+                          scales + ((long long)job.expert * rows + n0 + br) * spr + kb * 4))
+                    : 0u;
+            *reinterpret_cast<uint32_t*>(&Ss[stage][tid * 4]) = s;
+        }
+    };
+
+    float acc[2][4][4] = {};
+    issue(0, 0);
+    nc_cp_async_commit();
+
+    const int ld_row = lane & 15;
+    const int ld_chk = lane >> 4;
+    const int gid = lane >> 2;
+    const int tq = lane & 3;
+    const int sa_row = gid + (tq & 1) * 8;
+    const int my_mi = min(max((job.count - wm + 15) / 16, 0), 2);
+
+    for (int kb = 0; kb < nk; ++kb) {
+        nc_cp_async_wait<0>();
+        __syncthreads();
+        const int next = kb + 1;
+        if (next < nk) issue(next & 1, next);
+        nc_cp_async_commit();
+
+        const int st = kb & 1;
+        if (my_mi == 0) continue;
+#pragma unroll
+        for (int j2 = 0; j2 < 2; ++j2) {
+            uint32_t bf[2][4];
+            ldmatrix_x4(bf[0], &Ws[st][nc_w4_off(wn + ld_row, 2 * j2 + ld_chk)]);
+            ldmatrix_x4(bf[1], &Ws[st][nc_w4_off(wn + 16 + ld_row, 2 * j2 + ld_chk)]);
+            uint32_t sb[4];
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni)
+                sb[ni] = *reinterpret_cast<const uint16_t*>(&Ss[st][(NC_W4_BM + wn + ni * 8 + gid) * 4 + j2 * 2]);
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                if (mi >= my_mi) continue;
+                const int arow0 = wm + mi * 16;
+                uint32_t af[4];
+                ldmatrix_x4(af, &As[st][nc_w4_off(arow0 + ld_row, 2 * j2 + ld_chk)]);
+                const uint32_t sa = *reinterpret_cast<const uint16_t*>(&Ss[st][(arow0 + sa_row) * 4 + j2 * 2]);
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni)
+                    nc_mma_mxfp4(acc[mi][ni], af, bf[ni >> 1][ni & 1], bf[ni >> 1][2 + (ni & 1)], sa, sb[ni]);
+            }
+        }
+    }
+    nc_cp_async_wait<0>();
+
+    if (my_mi == 0) return;
+    if constexpr (FUSE_MXFP4) {
+        const unsigned mask4 = 0xFu << (lane & 28);
+        const int out_rb = rows >> 1;
+        const int out_sb = rows >> 5;
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+            for (int hh = 0; hh < 2; ++hh) {
+                const int r = wm + mi * 16 + gid + hh * 8;
+                const bool live_r = r < job.count;
+                float v[8];
+                float amax = 0.0f;
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    v[2 * ni] = bf(clamped_relu2(rbf(acc[mi][ni][2 * hh]), clamp));
+                    v[2 * ni + 1] = bf(clamped_relu2(rbf(acc[mi][ni][2 * hh + 1]), clamp));
+                    amax = fmaxf(amax, fmaxf(fabsf(v[2 * ni]), fabsf(v[2 * ni + 1])));
+                }
+                // All 4 lanes sharing `gid` hold 32 contiguous columns [n0 + wn, n0 + wn + 32).
+                amax = fmaxf(amax, __shfl_xor_sync(mask4, amax, 1));
+                amax = fmaxf(amax, __shfl_xor_sync(mask4, amax, 2));
+                if (!live_r) continue;
+                const int pair = order[job.start + r];
+                const uint8_t e8m0 = mxfp4_e8m0_from_amax(amax);
+                const float scale = ue8m0_to_f32(e8m0);
+                const float inv = scale == 0.0f ? 0.0f : 1.0f / scale;
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    const int col = n0 + wn + ni * 8 + tq * 2;
+                    if (col < rows) {
+                        const uint8_t q =
+                            (uint8_t)__nv_cvt_float2_to_fp4x2(make_float2(v[2 * ni] * inv, v[2 * ni + 1] * inv),
+                                                              __NV_E2M1, cudaRoundNearest);
+                        y_q_or_bf16[(long long)pair * out_rb + (col >> 1)] = q;
+                    }
+                }
+                if (tq == 0 && n0 + wn < rows) y_s[(long long)pair * out_sb + ((n0 + wn) >> 5)] = e8m0;
+            }
+        }
+    } else {
+        (void)y_s;
+        (void)clamp;
+        bf16* y = reinterpret_cast<bf16*>(y_q_or_bf16);
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+            if (mi >= my_mi) continue;
+#pragma unroll
+            for (int hh = 0; hh < 2; ++hh) {
+                const int r = wm + mi * 16 + gid + hh * 8;
+                if (r >= job.count) continue;
+                bf16* yr = y + (long long)order[job.start + r] * rows;
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    const int col = n0 + wn + ni * 8 + tq * 2;
+                    if (col < rows)
+                        *reinterpret_cast<uint32_t*>(yr + col) =
+                            (uint32_t)f2bf(acc[mi][ni][2 * hh]) | ((uint32_t)f2bf(acc[mi][ni][2 * hh + 1]) << 16);
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) nemochonk_mxfp4_moe_w1_act_w4a4_tc(
+    const uint8_t* x_q, const uint8_t* x_s, const int* ids, const NcJob* jobs, const int* n_jobs, const int* order,
+    const uint8_t* packed, const uint8_t* scales, uint8_t* h_q, uint8_t* h_s, int topk, int H, int D, float clamp) {
+    (void)ids;
+    mxfp4_job_w4a4_tc<true>(x_q, x_s, topk, jobs, n_jobs, order, packed, scales, h_q, h_s, H, D, clamp);
+}
+
+extern "C" __global__ void __launch_bounds__(256) nemochonk_mxfp4_moe_w2_w4a4_tc(
+    const uint8_t* h_q, const uint8_t* h_s, const int* ids, const NcJob* jobs, const int* n_jobs, const int* order,
+    const uint8_t* packed, const uint8_t* scales, bf16* y, int D, int H) {
+    (void)ids;
+    mxfp4_job_w4a4_tc<false>(h_q, h_s, 1, jobs, n_jobs, order, packed, scales, reinterpret_cast<uint8_t*>(y), nullptr,
+                             D, H, 0.0f);
 }

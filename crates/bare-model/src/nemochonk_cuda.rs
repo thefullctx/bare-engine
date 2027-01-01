@@ -35,10 +35,11 @@ use std::sync::{Arc, OnceLock};
 use bare_cuda::ffi::memory::RegisteredStagingBuffer;
 use bare_cuda::kernels::InklingKernels;
 use bare_cuda::nemochonk_kernels::{
-    fp8_kv_row_bytes, indexer_row_bytes, max_moe_jobs, DenseOut, GdpIn, GdpShape, IndexerQuery,
-    MoeJobs, MoeShape, MqaIn, MxExperts, NemoChonkKernels, WideRead, WideWrite,
-    ARGMAX_SCRATCH_BYTES, GDP_CONV, GEMV_ROWS, MAX_EXPERTS, MAX_GDP_K_DIM, MAX_GDP_V_DIM,
-    MAX_HEAD_DIM, MAX_INDEX_DIM, MAX_INDEX_HEADS, MAX_STREAMS, MOE_JOB_BYTES,
+    fp8_kv_row_bytes, indexer_block_max_cols, indexer_row_bytes, max_moe_jobs, DenseOut, GdpIn,
+    GdpShape, IndexerQuery, MoeJobs, MoeShape, MqaIn, MxExperts, NemoChonkKernels, WideRead,
+    WideWrite, ARGMAX_SCRATCH_BYTES, GDP_CONV, GEMV_ROWS, INDEX_TC_MIN_ROWS, MAX_EXPERTS,
+    MAX_GDP_K_DIM, MAX_GDP_V_DIM, MAX_HEAD_DIM, MAX_INDEX_DIM, MAX_INDEX_HEADS, MAX_STREAMS,
+    MOE_JOB_BYTES,
 };
 use bare_cuda::vmm::{
     vmm_disabled_by_env, vmm_shrink_enabled_by_env, VmmSlabStats, DEFAULT_VMM_GRANULARITY_BYTES,
@@ -64,6 +65,8 @@ use crate::safetensors::{DType, SafetensorsArchive, TensorView};
 /// smaller. At 512 tokens a pass already uses nearly every expert of a layer, so one of 2048
 /// reads hardly more expert weights and spreads them over 4 times the tokens.
 pub const PREFILL_ROWS: usize = 2048;
+/// Most tokens per prefill pass under opt-in BARE FAST (`--mode fast`).
+pub const FAST_PREFILL_ROWS: usize = 4096;
 /// Most rows per indexer launch, and most bytes of its `[rows, max_seq_len]` score scratch.
 const INDEX_ROWS: usize = 64;
 const INDEX_SCORE_BYTES: usize = 64 << 20;
@@ -115,6 +118,11 @@ pub struct NemoChonkCudaOptions {
     /// BARE FAST: prefill scores the DSA indexer on tensor cores, at the same precision but in
     /// another order. Past `topk` cached tokens this can change the output.
     pub fast_indexer: bool,
+    /// BARE FAST: enable native `sm_121a` W8A8 MXFP8 dense prefill, W4A4 MXFP4 MoE prefill with
+    /// fused `pair_hidden`, 8-warp Flash-MQA, block-max pruned indexer top-k, and
+    /// [`FAST_PREFILL_ROWS`] chunks. Env kill-switches `BARE_NEMOCHONK_FAST_{W8A8,W4A4,MQA,TOPK}=0`
+    /// allow per-kernel ablation. Default `false` (`EXACT`).
+    pub fast_prefill: bool,
     /// Sublayers whose features every pass keeps for a drafter
     /// ([`NemoChonkCudaEngine::taps_device_ptr`]), ascending. A mixer's index taps its
     /// normalized input; the number of sublayers taps the final hidden state. Empty costs
@@ -135,6 +143,7 @@ impl Default for NemoChonkCudaOptions {
             fp8_trunk: false,
             fp8_gdp: false,
             fast_indexer: false,
+            fast_prefill: false,
             tap_layers: Vec::new(),
         }
     }
@@ -1317,8 +1326,41 @@ struct Block {
     ffn: Ffn,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FastPrefillFlags {
+    pub(crate) enabled: bool,
+    pub(crate) w8a8: bool,
+    pub(crate) w4a4: bool,
+    pub(crate) mqa: bool,
+    pub(crate) topk: bool,
+}
+
+impl FastPrefillFlags {
+    fn from_option(enabled: bool) -> Self {
+        if !enabled {
+            return Self::default();
+        }
+        let on = |key: &str| std::env::var(key).as_deref() != Ok("0");
+        Self {
+            enabled: true,
+            w8a8: on("BARE_NEMOCHONK_FAST_W8A8"),
+            w4a4: on("BARE_NEMOCHONK_FAST_W4A4"),
+            mqa: on("BARE_NEMOCHONK_FAST_MQA"),
+            topk: on("BARE_NEMOCHONK_FAST_TOPK"),
+        }
+    }
+}
+
 /// Activations of one pass, `[rows, ..]` BF16 unless noted.
 pub(crate) struct Scratch {
+    prefill_rows: usize,
+    fast_prefill: FastPrefillFlags,
+    fast_act_q: u64,
+    fast_act_s: u64,
+    fast_act_max_k: usize,
+    fast_idx_bmax: u64,
+    ld_idx_bmax: usize,
+    pair_hidden_bytes: usize,
     streams: u64,
     pub(crate) mixer_in: u64,
     pub(crate) shortcut_in: u64,
@@ -1386,8 +1428,17 @@ impl Scratch {
         let ld_scores = max_seq_len.next_multiple_of(4);
         let index_rows = index_rows(rows, ld_scores);
         let pairs = rows * c.moe.topk;
+        let pair_hidden_bytes = pairs * c.moe.hidden * 2;
         let mut bf16 = |n: usize| a.alloc(n * 2);
         Ok(Self {
+            prefill_rows: rows,
+            fast_prefill: FastPrefillFlags::default(),
+            fast_act_q: 0,
+            fast_act_s: 0,
+            fast_act_max_k: 0,
+            fast_idx_bmax: 0,
+            ld_idx_bmax: 0,
+            pair_hidden_bytes,
             streams: bf16(rows * c.streams * c.dim)?,
             mixer_in: bf16(rows * c.dim)?,
             shortcut_in: bf16(rows * c.dim)?,
@@ -1426,6 +1477,33 @@ impl Scratch {
             logits: a.alloc(c.vocab * 4)?,
             argmax: a.alloc(8)?,
         })
+    }
+
+    pub(crate) fn enable_fast_prefill(
+        &mut self,
+        a: &mut Arena,
+        c: &Config,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let flags = FastPrefillFlags::from_option(enabled);
+        self.fast_prefill = flags;
+        if !flags.enabled {
+            return Ok(());
+        }
+        let rows = self.prefill_rows;
+        let max_k = c
+            .dim
+            .max(c.gdp.out_dim())
+            .max(c.heads * c.head_dim)
+            .max(c.shared_hidden.max(c.dense_hidden))
+            .max(c.moe.latent);
+        self.fast_act_max_k = max_k;
+        self.fast_act_q = a.alloc(rows * max_k)?;
+        self.fast_act_s = a.alloc(rows * (max_k / MX_BLOCK))?;
+        let ld_bmax = indexer_block_max_cols(self.ld_scores);
+        self.ld_idx_bmax = ld_bmax;
+        self.fast_idx_bmax = a.alloc(self.index_rows * ld_bmax * 4)?;
+        Ok(())
     }
 }
 
@@ -1713,7 +1791,21 @@ impl Layers {
             LinearWeight::Bf16(w) => self.kernels.dense(st, x, w, y, rows, n, k, out),
             LinearWeight::MxFp8 { data, scales } => {
                 let w = (data, scales);
-                self.kernels.dense_mxfp8(st, x, w, y, rows, n, k, out)
+                let s = &self.s;
+                if s.fast_prefill.w8a8
+                    && s.fast_act_q != 0
+                    && rows > GEMV_ROWS
+                    && rows <= s.prefill_rows
+                    && k.is_multiple_of(64)
+                    && k <= s.fast_act_max_k
+                {
+                    let a_buf = (s.fast_act_q, s.fast_act_s);
+                    self.kernels.quantize_act_mxfp8(st, x, a_buf, rows, k)?;
+                    self.kernels
+                        .dense_mxfp8_w8a8(st, a_buf, w, y, rows, n, k, out)
+                } else {
+                    self.kernels.dense_mxfp8(st, x, w, y, rows, n, k, out)
+                }
             }
         }
     }
@@ -1946,26 +2038,50 @@ impl Layers {
                 DenseOut::Bf16,
             )?;
             for row0 in (0..rows).step_by(s.index_rows) {
-                k.indexer_score_topk(
-                    st,
-                    IndexerQuery {
-                        q: bf16_at(index_q, row0 * query_width),
-                        ld_q: query_width,
-                        weights: bf16_at(index_weights, row0 * ld),
-                        ld_w: ld,
-                        keys: index,
-                        heads: c.index_heads,
-                        dim: c.index_dim,
-                        row0,
-                        fast_indexer: self.fast_indexer,
-                    },
-                    pass.pos,
-                    c.topk,
-                    (s.scores, s.ld_scores),
-                    pass.keys,
-                    selected + (row0 * c.topk * 4) as u64,
-                    s.index_rows.min(rows - row0),
-                )?;
+                let chunk_rows = s.index_rows.min(rows - row0);
+                let query = IndexerQuery {
+                    q: bf16_at(index_q, row0 * query_width),
+                    ld_q: query_width,
+                    weights: bf16_at(index_weights, row0 * ld),
+                    ld_w: ld,
+                    keys: index,
+                    heads: c.index_heads,
+                    dim: c.index_dim,
+                    row0,
+                    fast_indexer: self.fast_indexer,
+                };
+                let dst = selected + (row0 * c.topk * 4) as u64;
+                if s.fast_prefill.topk
+                    && s.fast_idx_bmax != 0
+                    && self.fast_indexer
+                    && chunk_rows >= INDEX_TC_MIN_ROWS
+                    && c.index_heads == 4
+                    && c.index_dim == 128
+                    && index.is_multiple_of(16)
+                {
+                    k.indexer_score_topk_fast(
+                        st,
+                        query,
+                        pass.pos,
+                        c.topk,
+                        (s.scores, s.ld_scores),
+                        (s.fast_idx_bmax, s.ld_idx_bmax),
+                        pass.keys,
+                        dst,
+                        chunk_rows,
+                    )?;
+                } else {
+                    k.indexer_score_topk(
+                        st,
+                        query,
+                        pass.pos,
+                        c.topk,
+                        (s.scores, s.ld_scores),
+                        pass.keys,
+                        dst,
+                        chunk_rows,
+                    )?;
+                }
             }
         }
         let input = MqaIn {
@@ -1979,7 +2095,13 @@ impl Layers {
         };
         let mixed = bf16_at(s.mixed, first * width);
         if c.fp8_kv {
-            k.attn_fp8(st, input, pass.pos, mixed, rows)
+            if s.fast_prefill.mqa {
+                k.attn_fp8_fast(st, input, pass.pos, mixed, rows)
+            } else {
+                k.attn_fp8(st, input, pass.pos, mixed, rows)
+            }
+        } else if s.fast_prefill.mqa {
+            k.attn_bf16_fast(st, input, pass.pos, mixed, rows)
         } else {
             k.attn_bf16(st, input, pass.pos, mixed, rows)
         }
@@ -2046,8 +2168,28 @@ impl Layers {
             k.moe_align(st, ids, s.jobs, rows, m)?;
         }
         let h = s.pair_hidden;
-        k.moe_w1(st, s.latent_in, ids, jobs, w.w1, h, rows, m, c.clamp)?;
-        k.moe_w2(st, h, ids, jobs, w.w2, s.pair_out, rows, m)?;
+        let pairs = rows * m.topk;
+        let h_q_bytes = pairs * (m.hidden / 2);
+        let h_s_off = h_q_bytes.next_multiple_of(256);
+        let h_s_bytes = pairs * (m.hidden / MX_BLOCK);
+        let use_w4a4 = s.fast_prefill.w4a4
+            && s.fast_act_q != 0
+            && rows > GEMV_ROWS
+            && rows <= s.prefill_rows
+            && m.latent.is_multiple_of(128)
+            && m.hidden.is_multiple_of(128)
+            && m.latent / 2 <= s.fast_act_max_k
+            && h_s_off + h_s_bytes <= s.pair_hidden_bytes;
+        if let (true, Some(jobs)) = (use_w4a4, jobs) {
+            let x_buf = (s.fast_act_q, s.fast_act_s);
+            let h_buf = (h, h + h_s_off as u64);
+            k.quantize_act_mxfp4(st, (s.latent_in, m.latent), x_buf, rows, m.latent)?;
+            k.moe_w1_w4a4(st, x_buf, ids, jobs, w.w1, h_buf, rows, m, c.clamp)?;
+            k.moe_w2_w4a4(st, h_buf, ids, jobs, w.w2, s.pair_out, rows, m)?;
+        } else {
+            k.moe_w1(st, s.latent_in, ids, jobs, w.w1, h, rows, m, c.clamp)?;
+            k.moe_w2(st, h, ids, jobs, w.w2, s.pair_out, rows, m)?;
+        }
         k.moe_reduce(st, s.pair_out, weights, s.latent_out, rows, m)?;
         let packed = |ptr| (ptr, m.latent);
         k.rmsnorm(
@@ -2140,7 +2282,14 @@ impl Parts {
             });
         }
         let top = [String::new()];
-        let rows = PREFILL_ROWS.min(max_seq_len);
+        let prefill_cap = if opts.fast_prefill {
+            FAST_PREFILL_ROWS
+        } else {
+            PREFILL_ROWS
+        };
+        let rows = prefill_cap.min(max_seq_len);
+        let mut s = Scratch::new(&mut scratch, c, rows, max_seq_len)?;
+        s.enable_fast_prefill(&mut scratch, c, opts.fast_prefill)?;
         Ok(Self {
             embeddings: l.matrix(&top, c.dim, &[("tok_embeddings", c.vocab)])?,
             output: l.matrix(&top, c.dim, &[("output", c.vocab)])?,
@@ -2151,7 +2300,7 @@ impl Parts {
                 "norm.weight",
                 c,
             )?,
-            s: Scratch::new(&mut scratch, c, rows, max_seq_len)?,
+            s,
             verify: VerifyOut {
                 logits: scratch.alloc(verify_rows * c.vocab * 4)?,
                 argmax: scratch.alloc(verify_rows * 8)?,
@@ -2667,6 +2816,7 @@ impl NemoChonkCudaEngine {
             .transpose()?;
         let planes = CachePlanes::new(planes, tracker.clone())?;
         let caches = planes.ptrs().as_chunks().0.to_vec();
+        let d_tokens_bytes = parts.s.prefill_rows.max(PREFILL_ROWS) * 4;
         let engine = Self {
             graphs: Graphs::new(),
             verify_graphs: (0..verify_rows).map(|_| Graphs::new()).collect(),
@@ -2684,7 +2834,7 @@ impl NemoChonkCudaEngine {
                 readout: parts.readout,
                 blocks: parts.blocks,
                 verify: parts.verify,
-                d_tokens: DeviceBuffer::alloc(PREFILL_ROWS * 4).map_err(cuda)?,
+                d_tokens: DeviceBuffer::alloc(d_tokens_bytes).map_err(cuda)?,
                 d_pos: DeviceBuffer::alloc(POS_BYTES).map_err(cuda)?,
                 router_error: DeviceBuffer::alloc_managed(size_of::<i32>()).map_err(cuda)?,
                 argmax_scratch: parts.argmax_scratch,
@@ -2868,6 +3018,16 @@ impl NemoChonkCudaEngine {
         self.net.layers.fast_indexer
     }
 
+    /// Whether opt-in BARE FAST prefill kernels (`W8A8`, `W4A4`, `MQA`, pruned `topk`, 4096 rows) are enabled.
+    pub fn fast_prefill(&self) -> bool {
+        self.net.layers.s.fast_prefill.enabled
+    }
+
+    /// Maximum tokens per prefill chunk for this engine (`FAST_PREFILL_ROWS` or `PREFILL_ROWS`).
+    pub fn prefill_rows(&self) -> usize {
+        self.net.layers.s.prefill_rows
+    }
+
     /// Features of the last pass for a drafter, `[tokens, taps, dim]` BF16, in the order of
     /// [`NemoChonkCudaOptions::tap_layers`]; 0 without taps. [`Self::prefill`] leaves those of
     /// its last chunk of [`PREFILL_ROWS`] tokens.
@@ -2961,7 +3121,8 @@ impl NemoChonkCudaEngine {
         // Only those passes compute the final hidden state of every token.
         let tapped = self.num_taps() > 0;
         let mut left = tokens.len();
-        for chunk in tokens.chunks(PREFILL_ROWS) {
+        let chunk_size = self.prefill_rows();
+        for chunk in tokens.chunks(chunk_size) {
             left -= chunk.len();
             let readout = match (tapped, left == 0) {
                 (true, predict) => Readout::Hiddens { predict },
@@ -2980,13 +3141,14 @@ impl NemoChonkCudaEngine {
         self.download_argmax()
     }
 
-    /// [`Self::prefill`] for at most [`PREFILL_ROWS`] tokens, which also keeps the hidden
+    /// [`Self::prefill`] for at most [`Self::prefill_rows`] tokens, which also keeps the hidden
     /// state of each ([`Self::hiddens_device_ptr`]). Returns the greedy next token if
     /// `predict`, without which [`Self::logits`] is empty.
     pub fn prefill_chunk(&mut self, tokens: &[u32], predict: bool) -> Result<Option<u32>, String> {
-        if tokens.is_empty() || tokens.len() > PREFILL_ROWS {
+        let cap = self.prefill_rows();
+        if tokens.is_empty() || tokens.len() > cap {
             return Err(format!(
-                "a prefill chunk has 1..={PREFILL_ROWS} tokens, not {}",
+                "a prefill chunk has 1..={cap} tokens, not {}",
                 tokens.len()
             ));
         }
@@ -3732,6 +3894,8 @@ pub(crate) mod tests {
     #[test]
     fn nemochonk_fast_indexer_is_opt_in() {
         assert!(!NemoChonkCudaOptions::default().fast_indexer);
+        assert!(!NemoChonkCudaOptions::default().fast_prefill);
+        assert_eq!(FAST_PREFILL_ROWS, 4096);
     }
 
     /// FP8 is off by default, takes a byte per weight and one per 32 when on, and needs the
