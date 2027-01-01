@@ -586,3 +586,230 @@ DEFINE_LINEAR_SEG_FP8(linear_seg_fp8_m5, 5)
 DEFINE_LINEAR_SEG_FP8(linear_seg_fp8_m6, 6)
 DEFINE_LINEAR_SEG_FP8(linear_seg_fp8_m7, 7)
 DEFINE_LINEAR_SEG_FP8(linear_seg_fp8_m8, 8)
+
+// =======================================================================================
+// Opt-in FAST W8A8 prefill linear: dynamically quantized E4M3 activations against the same
+// rowwise E4M3 weights. Lower activation precision than the BF16 kernels above, so nothing
+// launches it unless the caller asks for `Fp8GemmMode::FastW8A8`.
+// =======================================================================================
+
+__device__ __forceinline__ void w8a8_load8(const uint16_t* p, float (&f)[8]) {
+    bf16x8_to_f32(*reinterpret_cast<const uint4*>(p), f);
+}
+__device__ __forceinline__ void w8a8_load8(const float* p, float (&f)[8]) {
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float4 v = reinterpret_cast<const float4*>(p)[i];
+        f[4 * i] = v.x;
+        f[4 * i + 1] = v.y;
+        f[4 * i + 2] = v.z;
+        f[4 * i + 3] = v.w;
+    }
+}
+
+// Per-row dynamic activation quantizer: scale = absmax / 448, code = e4m3_rn(x / scale).
+// A row whose absmax is below 1e-30 (448 / absmax would overflow) quantizes to zero codes.
+// A row holding NaN or Inf gets zero codes and a NaN scale, so its outputs are NaN instead of
+// silently finite. Rows are independent. K % 64 == 0, rows 16-byte aligned.
+// grid (M), block 128.
+template <typename InT>
+__device__ __forceinline__ void w8a8_quantize_rows(const InT* __restrict__ x, long long ldx, int k,
+                                                   uint8_t* __restrict__ q, float* __restrict__ scales) {
+    __shared__ float red[4];
+    const int row = blockIdx.x, tid = threadIdx.x;
+    const InT* src = x + (long long)row * ldx;
+    uint8_t* dst = q + (long long)row * k;
+    float amax = 0.0f;
+    for (int j = tid * 8; j < k; j += 128 * 8) {
+        float v[8];
+        w8a8_load8(src + j, v);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float a = fabsf(v[i]);
+            amax = fmaxf(amax, a <= 3.402823466e38f ? a : INFINITY);  // NaN compares false
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, o));
+    if ((tid & 31) == 0) red[tid >> 5] = amax;
+    __syncthreads();
+    amax = fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
+    const bool finite = amax <= 3.402823466e38f, live = finite && amax >= 1e-30f;
+    const float inv = live ? 448.0f / amax : 0.0f;
+    if (tid == 0) scales[row] = live ? amax / 448.0f : (finite ? 1.0f : NAN);
+    for (int j = tid * 8; j < k; j += 128 * 8) {
+        uint32_t w[2] = {0, 0};
+        if (live) {
+            float v[8];
+            w8a8_load8(src + j, v);
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                w[i >> 2] |= (uint32_t)(uint8_t)__nv_cvt_float_to_fp8(v[i] * inv, __NV_SATFINITE, __NV_E4M3)
+                             << (8 * (i & 3));
+        }
+        *reinterpret_cast<uint2*>(dst + j) = make_uint2(w[0], w[1]);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128) fp8_quantize_activations_bf16(
+    const uint16_t* __restrict__ x, long long ldx, int k, uint8_t* __restrict__ q, float* __restrict__ scales) {
+    w8a8_quantize_rows(x, ldx, k, q, scales);
+}
+
+extern "C" __global__ void __launch_bounds__(128) fp8_quantize_activations_f32(
+    const float* __restrict__ x, long long ldx, int k, uint8_t* __restrict__ q, float* __restrict__ scales) {
+    w8a8_quantize_rows(x, ldx, k, q, scales);
+}
+
+__device__ __forceinline__ void mma_e4m3_16832(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+        "{%0, %1, %2, %3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+#define W8_BM 128
+#define W8_BN 128
+#define W8_BK 64
+#define W8_STAGES 4
+#define W8_TILE_BYTES (W8_BM * W8_BK)
+// Both operands, every stage: 64 KiB of dynamic shared memory (`W8A8_SMEM` on the host).
+#define W8_SMEM_BYTES (W8_STAGES * 2 * W8_TILE_BYTES)
+
+// Byte offset of 16-byte chunk c of 64-byte row r, XOR-swizzled by (row >> 1) & 3:
+// conflict-free for both the cp.async stores and the ldmatrix reads.
+__device__ __forceinline__ int w8a8_swz(int r, int c) { return r * W8_BK + ((c ^ ((r >> 1) & 3)) << 4); }
+
+// One 128 x 128 output tile at (m0, n0) of
+//   y[r, n] = xs[r] * ws[n] * sum_k xq[r, k] w[n, k]
+// on E4M3 tensor cores (mma.sync m16n8k32, FP32 accumulation, fixed K order, so a row does not
+// depend on M). 8 warps of 64 x 32 and a W8_STAGES-deep cp.async pipeline. Out-of-range rows
+// are zero-filled and never stored. K % 64 == 0, xq / w 16-byte aligned, block 256.
+template <typename Store>
+__device__ __forceinline__ void w8a8_tile(const uint8_t* __restrict__ xq, const float* __restrict__ xs,
+                                          const uint8_t* __restrict__ w, const float* __restrict__ ws, int M, int K,
+                                          int N, int m0, int n0, Store store) {
+    extern __shared__ __align__(128) uint8_t w8_smem[];
+    uint8_t* As = w8_smem;                              // [STAGES][BM * BK]
+    uint8_t* Bs = w8_smem + W8_STAGES * W8_TILE_BYTES;  // [STAGES][BN * BK]
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int wm = (warp & 1) * 64, wn = (warp >> 1) * 32;
+
+    // 128 rows x 4 chunks per operand: two chunks of each per thread.
+    const uint8_t *asrc[2], *bsrc[2];
+    int asz[2], bsz[2], off[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int idx = tid + i * 256, r = idx >> 2, c = idx & 3;
+        const bool av = m0 + r < M, bv = n0 + r < N;
+        asrc[i] = av ? xq + (long long)(m0 + r) * K + c * 16 : xq;
+        bsrc[i] = bv ? w + (long long)(n0 + r) * K + c * 16 : w;
+        asz[i] = av ? 16 : 0;
+        bsz[i] = bv ? 16 : 0;
+        off[i] = w8a8_swz(r, c);
+    }
+    auto issue = [&](int stage, int kt) {
+        const int k0 = kt * W8_BK;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            cp_async16(As + stage * W8_TILE_BYTES + off[i], asrc[i] + (asz[i] ? k0 : 0), asz[i]);
+            cp_async16(Bs + stage * W8_TILE_BYTES + off[i], bsrc[i] + (bsz[i] ? k0 : 0), bsz[i]);
+        }
+    };
+
+    float acc[4][4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
+
+    const int nk = K / W8_BK;
+#pragma unroll
+    for (int s = 0; s < W8_STAGES - 1; ++s) {
+        if (s < nk) issue(s, s);
+        cp_async_commit();
+    }
+    const int a_row = wm + (lane & 15), a_chk = lane >> 4;
+    const int b_row = wn + ((lane >> 4) << 3) + (lane & 7), b_chk = (lane >> 3) & 1;
+    for (int kt = 0; kt < nk; ++kt) {
+        // Stage kt has landed for every thread once all of them pass the barrier, and slot
+        // (kt - 1) % STAGES was fully read before it, so it can be refilled.
+        cp_async_wait<W8_STAGES - 2>();
+        __syncthreads();
+        const int nt = kt + W8_STAGES - 1;
+        if (nt < nk) issue(nt % W8_STAGES, nt);
+        cp_async_commit();
+
+        const uint8_t* a = As + (kt % W8_STAGES) * W8_TILE_BYTES;
+        const uint8_t* b = Bs + (kt % W8_STAGES) * W8_TILE_BYTES;
+#pragma unroll
+        for (int j = 0; j < W8_BK / 32; ++j) {
+            uint32_t bf[4][2];
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                uint32_t r[4];
+                ldmatrix_x4(r, b + w8a8_swz(b_row + p * 16, 2 * j + b_chk));
+                bf[2 * p][0] = r[0];
+                bf[2 * p][1] = r[1];
+                bf[2 * p + 1][0] = r[2];
+                bf[2 * p + 1][1] = r[3];
+            }
+#pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+                uint32_t af[4];
+                ldmatrix_x4(af, a + w8a8_swz(a_row + mi * 16, 2 * j + a_chk));
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) mma_e4m3_16832(acc[mi][ni], af, bf[ni][0], bf[ni][1]);
+            }
+        }
+    }
+    cp_async_wait<0>();
+
+    const int gid = lane >> 2, tq = lane & 3;
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int r = m0 + wm + mi * 16 + gid + h * 8;
+            if (r >= M) continue;
+            const float as = __ldg(xs + r);
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+#pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    const int n = n0 + wn + ni * 8 + tq * 2 + c;
+                    if (n < N) store(r, n, acc[mi][ni][2 * h + c] * __ldg(ws + n) * as);
+                }
+            }
+        }
+    }
+}
+
+// ceil(M / 128) * ceil(N / 128) CTAs on a 1-D grid, in the L2-friendly order of `fp8_gemm_mma_impl`.
+template <typename OutT>
+__device__ __forceinline__ void fp8_gemm_w8a8_impl(const uint8_t* __restrict__ xq, const float* __restrict__ xs,
+                                                   const uint8_t* __restrict__ w, const float* __restrict__ row_scales,
+                                                   int M, int K, int N, OutT* __restrict__ out) {
+    const int num_m = (M + W8_BM - 1) / W8_BM, num_n = (N + W8_BN - 1) / W8_BN;
+    const int per_group = FG2_GROUP_M * num_n;
+    const int first_m = (blockIdx.x / per_group) * FG2_GROUP_M;
+    const int gsz = min(num_m - first_m, FG2_GROUP_M);
+    const int in_group = blockIdx.x % per_group;
+    w8a8_tile(xq, xs, w, row_scales, M, K, N, (first_m + in_group % gsz) * W8_BM, (in_group / gsz) * W8_BN,
+              [=](int r, int n, float v) { store_out<OutT>(out, (long long)r * N + n, v); });
+}
+
+extern "C" __global__ void __launch_bounds__(256) fp8_gemm_w8a8_mma_bf16(
+    const uint8_t* __restrict__ xq, const float* __restrict__ xs, const uint8_t* __restrict__ w,
+    const float* __restrict__ row_scales, int m_tokens, int k, int n, uint16_t* __restrict__ out) {
+    fp8_gemm_w8a8_impl<uint16_t>(xq, xs, w, row_scales, m_tokens, k, n, out);
+}
+
+extern "C" __global__ void __launch_bounds__(256) fp8_gemm_w8a8_mma_f32(
+    const uint8_t* __restrict__ xq, const float* __restrict__ xs, const uint8_t* __restrict__ w,
+    const float* __restrict__ row_scales, int m_tokens, int k, int n, float* __restrict__ out) {
+    fp8_gemm_w8a8_impl<float>(xq, xs, w, row_scales, m_tokens, k, n, out);
+}

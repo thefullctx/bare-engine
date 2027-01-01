@@ -61,7 +61,49 @@ impl GemmSegsFp8Desc {
     }
 }
 
+/// Arithmetic of a rowwise-FP8 prefill linear (`M > 8`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Fp8GemmMode {
+    /// BF16 activations against exactly widened E4M3 weights.
+    #[default]
+    Exact,
+    /// Opt-in FAST: activations are quantized per row to E4M3 (absmax / 448) into `scratch`
+    /// (16-byte aligned, at least [`w8a8_scratch_bytes`]), then multiplied on E4M3 tensor
+    /// cores. This lowers activation precision. Launches outside [`w8a8_eligible`] run EXACT.
+    FastW8A8 { scratch: u64, scratch_bytes: usize },
+}
+
+/// Dynamic shared memory of the W8A8 kernels (`W8_SMEM_BYTES` in `fp8_dense.cu` / `qwen4.cu`).
+pub(crate) const W8A8_SMEM: u32 = 4 * 2 * 128 * 64;
+/// W8A8 output tile, both dimensions (`W8_BM`, `W8_BN`).
+pub(crate) const W8A8_TILE: u32 = 128;
+
+/// Bytes of row scales ahead of the quantized codes, padded so the codes stay aligned.
+pub(crate) fn w8a8_scale_bytes(m: usize) -> usize {
+    (m * 4).next_multiple_of(128)
+}
+
+/// Scratch a W8A8 launch needs for `m` activation rows of width `k`.
+pub fn w8a8_scratch_bytes(m: usize, k: usize) -> usize {
+    w8a8_scale_bytes(m) + m * k
+}
+
+/// Whether the W8A8 kernels take this launch: prefill rows, rowwise FP8 weights (a row-scale
+/// pointer), K in whole 64-wide tiles, 16-byte aligned activation rows and weights.
+pub fn w8a8_eligible(m: usize, k: usize, x: u64, ldx: usize, w: u64, row_scales: u64) -> bool {
+    m > 8
+        && k > 0
+        && k.is_multiple_of(64)
+        && ldx.is_multiple_of(8)
+        && row_scales != 0
+        && (x | w).is_multiple_of(16)
+}
+
 pub struct Fp8DenseKernels {
+    quantize_activations_bf16: *mut c_void,
+    quantize_activations_f32: *mut c_void,
+    fp8_gemm_w8a8_mma_bf16: *mut c_void,
+    fp8_gemm_w8a8_mma_f32: *mut c_void,
     _module: CudaModule,
     quantize_bf16_to_fp8_rowwise: *mut c_void,
     linear_fp8_batched_bf16: *mut c_void,
@@ -171,7 +213,12 @@ impl Fp8DenseKernels {
                 })
             }
         };
+        const _: () = assert!(W8A8_SMEM == MMA_SMEM); // `get_mma` opts in to MMA_SMEM
         Ok(Self {
+            quantize_activations_bf16: get("fp8_quantize_activations_bf16")?,
+            quantize_activations_f32: get("fp8_quantize_activations_f32")?,
+            fp8_gemm_w8a8_mma_bf16: get_mma("fp8_gemm_w8a8_mma_bf16")?,
+            fp8_gemm_w8a8_mma_f32: get_mma("fp8_gemm_w8a8_mma_f32")?,
             quantize_bf16_to_fp8_rowwise: get("quantize_bf16_to_fp8_rowwise")?,
             linear_fp8_batched_bf16: get("linear_fp8_batched_bf16")?,
             linear_fp8_batched_f32: get("linear_fp8_batched_f32")?,
@@ -291,6 +338,99 @@ impl Fp8DenseKernels {
             &mut out as *mut _ as *mut c_void,
         ];
         launch_raw_smem(func, (grid.0, grid.1, 1), (256, 1, 1), smem, stream, &mut p)
+    }
+
+    /// Quantizes activation rows `x [m, k]` (stride `ldx` elements; BF16, or f32 when `x_f32`)
+    /// to E4M3 codes `q [m, k]` with one f32 scale per row: `x ~= scales[r] * q`. Zero rows
+    /// give zero codes; rows with NaN / Inf give zero codes and a NaN scale.
+    #[allow(clippy::too_many_arguments)]
+    pub fn quantize_activations(
+        &self,
+        stream: &CudaStream,
+        mut x: u64,
+        x_f32: bool,
+        ldx: usize,
+        m: usize,
+        k: usize,
+        mut q: u64,
+        mut scales: u64,
+    ) -> Result<(), CudaError> {
+        assert!(
+            k.is_multiple_of(64)
+                && ldx.is_multiple_of(if x_f32 { 4 } else { 8 })
+                && (x | q).is_multiple_of(16),
+            "activation quantizer geometry: k {k} ldx {ldx}"
+        );
+        if m == 0 || k == 0 {
+            return Ok(());
+        }
+        let func = if x_f32 {
+            self.quantize_activations_f32
+        } else {
+            self.quantize_activations_bf16
+        };
+        let (mut ldx, mut k) = (ldx as i64, k as i32);
+        let mut p = [
+            &mut x as *mut _ as *mut c_void,
+            &mut ldx as *mut _ as *mut c_void,
+            &mut k as *mut _ as *mut c_void,
+            &mut q as *mut _ as *mut c_void,
+            &mut scales as *mut _ as *mut c_void,
+        ];
+        launch_raw(func, (m as u32, 1, 1), (128, 1, 1), stream, &mut p)
+    }
+
+    /// [`Self::linear_fp8_batched_bf16`] (or `_f32` when `out_f32`) in the given mode.
+    /// [`Fp8GemmMode::Exact`] and every launch outside [`w8a8_eligible`] call it unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_fp8_batched_mode(
+        &self,
+        stream: &CudaStream,
+        mode: Fp8GemmMode,
+        x: u64,
+        mut w: u64,
+        mut row_scales: u64,
+        mut m_tokens: i32,
+        mut k: i32,
+        mut n: i32,
+        mut out: u64,
+        out_f32: bool,
+    ) -> Result<(), CudaError> {
+        let (m, ku) = (m_tokens.max(0) as usize, k.max(0) as usize);
+        let scratch = match mode {
+            Fp8GemmMode::FastW8A8 { scratch, scratch_bytes }
+                if n > 0 && w8a8_eligible(m, ku, x, ku, w, row_scales) =>
+            {
+                assert!(
+                    scratch.is_multiple_of(16) && scratch_bytes >= w8a8_scratch_bytes(m, ku),
+                    "W8A8 scratch of {scratch_bytes} bytes for m {m} k {ku}"
+                );
+                scratch
+            }
+            _ if out_f32 => {
+                return self.linear_fp8_batched_f32(stream, x, w, row_scales, m_tokens, k, n, out)
+            }
+            _ => return self.linear_fp8_batched_bf16(stream, x, w, row_scales, m_tokens, k, n, out),
+        };
+        let (mut xs, mut xq) = (scratch, scratch + w8a8_scale_bytes(m) as u64);
+        self.quantize_activations(stream, x, false, ku, m, ku, xq, xs)?;
+        let func = if out_f32 {
+            self.fp8_gemm_w8a8_mma_f32
+        } else {
+            self.fp8_gemm_w8a8_mma_bf16
+        };
+        let tiles = (m as u32).div_ceil(W8A8_TILE) * (n as u32).div_ceil(W8A8_TILE);
+        let mut p = [
+            &mut xq as *mut _ as *mut c_void,
+            &mut xs as *mut _ as *mut c_void,
+            &mut w as *mut _ as *mut c_void,
+            &mut row_scales as *mut _ as *mut c_void,
+            &mut m_tokens as *mut _ as *mut c_void,
+            &mut k as *mut _ as *mut c_void,
+            &mut n as *mut _ as *mut c_void,
+            &mut out as *mut _ as *mut c_void,
+        ];
+        launch_raw_smem(func, (tiles, 1, 1), (256, 1, 1), W8A8_SMEM, stream, &mut p)
     }
 
     pub fn linear_seg_fp8_for_m(
@@ -780,6 +920,226 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn w8a8_dispatch_rule_and_scratch_size() {
+        assert_eq!(Fp8GemmMode::default(), Fp8GemmMode::Exact);
+        assert!(w8a8_eligible(9, 2048, 0, 2048, 0, 16));
+        for (m, k, x, ldx, w, s) in [
+            (8usize, 2048usize, 0u64, 2048usize, 0u64, 16u64), // decode / verify widths
+            (9, 2048 + 32, 0, 2048 + 32, 0, 16),               // K % 64 != 0
+            (9, 0, 0, 0, 0, 16),
+            (9, 2048, 0, 2048, 0, 0), // BF16 weights
+            (9, 2048, 8, 2048, 0, 16),
+            (9, 2048, 0, 2048, 8, 16),
+            (9, 2048, 0, 2052, 0, 16),
+        ] {
+            assert!(!w8a8_eligible(m, k, x, ldx, w, s), "m={m} k={k} x={x} ldx={ldx} w={w} s={s}");
+        }
+        assert_eq!(w8a8_scratch_bytes(9, 64), 128 + 9 * 64);
+        assert_eq!(w8a8_scratch_bytes(33, 2048), 256 + 33 * 2048);
+    }
+
+    fn fast(scratch: &DeviceBuffer) -> Fp8GemmMode {
+        Fp8GemmMode::FastW8A8 {
+            scratch: scratch.as_device_ptr(),
+            scratch_bytes: scratch.len_bytes(),
+        }
+    }
+
+    /// Activation quantizer against a host reference, for BF16 and f32 inputs, including
+    /// zero, tiny, NaN and Inf rows.
+    #[test]
+    #[ignore = "GB10: run with --ignored under the GPU lock"]
+    fn gb10_w8a8_activation_quantizer_matches_host() {
+        let dev = crate::test_device().expect("needs a GPU");
+        let _ctx = CudaContext::primary(&dev).unwrap();
+        let fp8k = Fp8DenseKernels::load().unwrap();
+        let stream = CudaStream::new().unwrap();
+        let (m, k) = (12usize, 2048usize);
+        for x_f32 in [false, true] {
+            let mut host = vec![0f32; m * k];
+            for (i, v) in host.iter_mut().enumerate() {
+                let t = ((i * 7919 + 13) % 2003) as f32 / 1001.0 - 1.0;
+                // Truncated to BF16 precision so both input types hold the same values.
+                let raw = t * t * t * 10f32.powi((i / k) as i32 - 4);
+                *v = f32::from_bits(raw.to_bits() & 0xffff_0000);
+            }
+            host[2 * k..3 * k].fill(0.0);
+            host[3 * k..4 * k].fill(1e-36);
+            host[4 * k + 77] = f32::NAN;
+            host[5 * k + 1234] = f32::NEG_INFINITY;
+            let mut x = DeviceBuffer::alloc_managed(m * k * 4).unwrap();
+            unsafe {
+                if x_f32 {
+                    x.as_host_slice_mut::<f32>().copy_from_slice(&host);
+                } else {
+                    for (d, s) in x.as_host_slice_mut::<u16>().iter_mut().zip(&host) {
+                        *d = (s.to_bits() >> 16) as u16;
+                    }
+                }
+            }
+            let q = DeviceBuffer::alloc_managed(m * k).unwrap();
+            let s = DeviceBuffer::alloc_managed(m * 4).unwrap();
+            fp8k.quantize_activations(
+                &stream, x.as_device_ptr(), x_f32, k, m, k, q.as_device_ptr(), s.as_device_ptr(),
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+            let (q, s) = unsafe { (q.as_host_slice::<u8>(), s.as_host_slice::<f32>()) };
+            for r in 0..m {
+                let (row, codes) = (&host[r * k..(r + 1) * k], &q[r * k..(r + 1) * k]);
+                match r {
+                    2 | 3 => assert!(s[r] == 1.0 && codes.iter().all(|&c| c == 0), "row {r}"),
+                    4 | 5 => assert!(s[r].is_nan() && codes.iter().all(|&c| c == 0), "row {r}"),
+                    _ => {
+                        let amax = row.iter().fold(0f32, |a, v| a.max(v.abs()));
+                        assert_eq!(s[r], amax / 448.0, "row {r}");
+                        for (i, (&v, &c)) in row.iter().zip(codes).enumerate() {
+                            // Half an ULP of E4M3: 2^-4 relative, 2^-10 in the subnormals.
+                            let (want, got) = (v / s[r], e4m3_to_f32(c));
+                            let tol = (want.abs() / 16.0).max(2f32.powi(-10)) * 1.0001;
+                            assert!((want - got).abs() <= tol, "row {r} col {i}: {want} -> {got}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// FAST W8A8 against EXACT: cosine, max relative error, row independence, guard rows, a
+    /// host check of the tensor-core dot on the codes actually used, and EXACT fallbacks.
+    #[test]
+    #[ignore = "GB10: run with --ignored under the GPU lock"]
+    fn gb10_fp8_w8a8_gemm_parity() {
+        let dev = crate::test_device().expect("needs a GPU");
+        let _ctx = CudaContext::primary(&dev).unwrap();
+        let fp8k = Fp8DenseKernels::load().unwrap();
+        let stream = CudaStream::new().unwrap();
+        let widen = |u: u16| f32::from_bits((u as u32) << 16);
+        for &(m, n, k) in &[
+            (9usize, 1usize, 64usize),
+            (17, 37, 128),
+            (64, 128, 2048),
+            (129, 255, 2048),
+            (513, 2048, 4096),
+            (1024, 3072, 2304),
+        ] {
+            let f = fixture(&fp8k, &stream, m, n, k, (m * 7919 + n * 31 + k) as u64);
+            let (x, w, s) = (f.x.as_device_ptr(), f.w.as_device_ptr(), f.s.as_device_ptr());
+            let (mi, ni, ki) = (m as i32, n as i32, k as i32);
+            let scratch = DeviceBuffer::alloc_managed(w8a8_scratch_bytes(m, k)).unwrap();
+            let exact = DeviceBuffer::alloc_managed(m * n * 4).unwrap();
+            let got = DeviceBuffer::alloc_managed(m * n * 4).unwrap();
+            let mut got_bf = DeviceBuffer::alloc_managed((m + 1) * n * 2).unwrap();
+            let nine = DeviceBuffer::alloc_managed(9 * n * 4).unwrap();
+            unsafe { got_bf.as_host_slice_mut::<u16>()[m * n..].fill(0xabcd) };
+            fp8k.linear_fp8_batched_f32(&stream, x, w, s, mi, ki, ni, exact.as_device_ptr()).unwrap();
+            let mode = fast(&scratch);
+            // The 9-row launch goes first: the scratch must end up holding all m rows.
+            for (rows, out, as_f32) in [(9, &nine, true), (mi, &got_bf, false), (mi, &got, true)] {
+                fp8k.linear_fp8_batched_mode(
+                    &stream, mode, x, w, s, rows, ki, ni, out.as_device_ptr(), as_f32,
+                )
+                .unwrap();
+            }
+            stream.synchronize().unwrap();
+            let (e, g, b, r9) = unsafe {
+                (
+                    exact.as_host_slice::<f32>(), got.as_host_slice::<f32>(),
+                    got_bf.as_host_slice::<u16>(), nine.as_host_slice::<f32>(),
+                )
+            };
+            assert!(b[m * n..].iter().all(|&v| v == 0xabcd), "OOB store m={m} n={n} k={k}");
+            for i in 0..9 * n {
+                assert_eq!(r9[i].to_bits(), g[i].to_bits(), "row depends on M: m={m} n={n} k={k} i={i}");
+            }
+            let (mut dot, mut ne, mut ng, mut max_err) = (0f64, 0f64, 0f64, 0f64);
+            for i in 0..m * n {
+                let (ev, gv) = (e[i] as f64, g[i] as f64);
+                dot += ev * gv;
+                ne += ev * ev;
+                ng += gv * gv;
+                max_err = max_err.max((ev - gv).abs());
+                assert_eq!(b[i], half_rne_bf16(g[i]), "bf16 rounding m={m} n={n} k={k} i={i}");
+                assert!(widen(b[i]).is_finite());
+            }
+            let cos = dot / (ne.sqrt() * ng.sqrt());
+            let rel = max_err / (ne / (m * n) as f64).sqrt();
+            println!("W8A8 fp8_dense M={m} N={n} K={k}: cosine {cos:.7}, max |err| / rms {rel:.5}");
+            assert!(cos >= 0.998, "cosine {cos} m={m} n={n} k={k}");
+            let codes = unsafe { &scratch.as_host_slice::<u8>()[w8a8_scale_bytes(m)..] };
+            let (xs, ws, wc) = unsafe {
+                (
+                    scratch.as_host_slice::<f32>(), f.s.as_host_slice::<f32>(),
+                    f.w.as_host_slice::<u8>(),
+                )
+            };
+            for j in 0..64usize {
+                let (row, col) = ((j * 977 + 3) % m, (j * 131 + 5) % n);
+                let (mut acc, mut mag) = (0f64, 0f64);
+                for kk in 0..k {
+                    let t = e4m3_to_f32(codes[row * k + kk]) as f64 * e4m3_to_f32(wc[col * k + kk]) as f64;
+                    acc += t;
+                    mag += t.abs();
+                }
+                let scale = xs[row] as f64 * ws[col] as f64;
+                let (want, gv) = (acc * scale, g[row * n + col] as f64);
+                assert!((want - gv).abs() <= 1e-5 * mag * scale, "m={m} n={n} k={k} ({row},{col}): {want} vs {gv}");
+            }
+        }
+        // Everything outside the W8A8 domain is the EXACT kernel, bit for bit.
+        for &(m, n, k, mode_exact) in &[(8usize, 64usize, 2048usize, false), (33, 64, 96, false), (33, 64, 2048, true)] {
+            let f = fixture(&fp8k, &stream, m, n, k, 5);
+            let (x, w, s) = (f.x.as_device_ptr(), f.w.as_device_ptr(), f.s.as_device_ptr());
+            let scratch = DeviceBuffer::alloc_managed(w8a8_scratch_bytes(m, k)).unwrap();
+            let a = DeviceBuffer::alloc_managed(m * n * 4).unwrap();
+            let b = DeviceBuffer::alloc_managed(m * n * 4).unwrap();
+            let mode = if mode_exact { Fp8GemmMode::Exact } else { fast(&scratch) };
+            let (mi, ki, ni) = (m as i32, k as i32, n as i32);
+            fp8k.linear_fp8_batched_f32(&stream, x, w, s, mi, ki, ni, a.as_device_ptr()).unwrap();
+            fp8k.linear_fp8_batched_mode(&stream, mode, x, w, s, mi, ki, ni, b.as_device_ptr(), true).unwrap();
+            stream.synchronize().unwrap();
+            unsafe { assert_eq!(a.as_host_slice::<u32>(), b.as_host_slice::<u32>(), "fallback m={m} k={k}") };
+        }
+    }
+
+    /// Warmed A B B A timing of EXACT (A) and FAST W8A8 (B, quantizer included).
+    #[test]
+    #[ignore = "GB10: run with --ignored --nocapture under the GPU lock"]
+    fn gb10_fp8_w8a8_gemm_abba_bench() {
+        use crate::CudaEvent;
+        let dev = crate::test_device().expect("needs a GPU");
+        let _ctx = CudaContext::primary(&dev).unwrap();
+        let fp8k = Fp8DenseKernels::load().unwrap();
+        let stream = CudaStream::new().unwrap();
+        let (e0, e1) = (CudaEvent::new().unwrap(), CudaEvent::new().unwrap());
+        for &(m, n, k) in &[(64usize, 2048usize, 2048usize), (512, 2048, 4096), (1024, 3072, 2304), (2048, 2304, 3072)] {
+            let f = fixture(&fp8k, &stream, m, n, k, 11);
+            let scratch = DeviceBuffer::alloc(w8a8_scratch_bytes(m, k)).unwrap();
+            let out = DeviceBuffer::alloc(m * n * 2).unwrap();
+            let run = |mode: Fp8GemmMode| {
+                fp8k.linear_fp8_batched_mode(
+                    &stream, mode, f.x.as_device_ptr(), f.w.as_device_ptr(), f.s.as_device_ptr(),
+                    m as i32, k as i32, n as i32, out.as_device_ptr(), false,
+                )
+                .unwrap()
+            };
+            let (a, b) = (Fp8GemmMode::Exact, fast(&scratch));
+            let time = |mode: Fp8GemmMode| {
+                e0.record(&stream).unwrap();
+                (0..50).for_each(|_| run(mode));
+                e1.record(&stream).unwrap();
+                stream.synchronize().unwrap();
+                e1.elapsed_ms(&e0).unwrap() * 1e3 / 50.0
+            };
+            time(a);
+            time(b);
+            let t = [a, b, b, a].map(time);
+            let (ta, tb) = ((t[0] + t[3]) / 2.0, (t[1] + t[2]) / 2.0);
+            println!("ABBA fp8_dense M={m} N={n} K={k}: {t:.1?} us, EXACT {ta:.1} FAST {tb:.1} speedup {:.3}x", ta / tb);
         }
     }
 

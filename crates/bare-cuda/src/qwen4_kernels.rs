@@ -13,6 +13,9 @@
 
 use std::ffi::{c_int, c_void};
 
+use crate::fp8_kernels::{
+    w8a8_eligible, w8a8_scale_bytes, w8a8_scratch_bytes, Fp8GemmMode, W8A8_SMEM, W8A8_TILE,
+};
 use crate::{CudaError, CudaModule, CudaStream};
 
 pub const QWEN4_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4.cubin"));
@@ -55,6 +58,28 @@ const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 
 extern "C" {
     fn cuFuncSetAttribute(hfunc: *mut c_void, attrib: c_int, value: c_int) -> c_int;
+}
+
+/// Most survivors [`Qwen4Kernels::verify_survivors`] reports per row (`SURV_CAP` in qwen4.cu).
+pub const VERIFY_SURVIVOR_CAP: usize = 128;
+/// Largest `top_k` the survivor kernel serves; leaves room for ties under the cap.
+pub const VERIFY_SURVIVOR_MAX_TOP_K: usize = 64;
+/// Rows one survivor output block describes.
+pub const VERIFY_SURVIVOR_ROWS: usize = 8;
+
+/// Bytes of a survivor output block for `m` rows: eight u32 counts, then `m` rows of
+/// [`VERIFY_SURVIVOR_CAP`] `(u32 id, f32 logit)` pairs.
+pub const fn verify_survivor_bytes(m: usize) -> usize {
+    VERIFY_SURVIVOR_ROWS * 4 + m * VERIFY_SURVIVOR_CAP * 8
+}
+
+/// Which logits of a verify row survive.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SurvivorCut {
+    /// At least the `k`-th largest logit, ties included; `1..=VERIFY_SURVIVOR_MAX_TOP_K`.
+    TopK(u32),
+    /// `(logit - max) * inv_t >= log_cut` in FP32.
+    MinP { inv_t: f32, log_cut: f32 },
 }
 
 /// Number of rows to commit: a host scalar, or a device `*const i32` read at run time.
@@ -320,7 +345,34 @@ fn cdiv(a: usize, b: usize) -> u32 {
     a.div_ceil(b) as u32
 }
 
+/// Kernel descriptor of up to four `(weights, destination, row stride, columns)` projections
+/// tiled `cols` wide, and the total number of column tiles.
+fn dense_group(
+    projections: &[(Dense, u64, usize, usize)],
+    cols: usize,
+) -> Result<([DenseSlice; 4], u32), CudaError> {
+    let mut group = [DenseSlice::default(); 4];
+    let mut end = 0;
+    for (d, &(w, y, ldy, n)) in group.iter_mut().zip(projections) {
+        ensure(ldy >= n, || String::from("invalid grouped dense stride"))?;
+        end += cdiv(n, cols);
+        *d = DenseSlice {
+            w: w.w,
+            scale: w.scale,
+            y,
+            ldy: ldy as i64,
+            n: n as i32,
+            end,
+        };
+    }
+    Ok((group, end))
+}
+
 pub struct Qwen4Kernels {
+    quantize_activations: *mut c_void,
+    dense_w8a8: *mut c_void,
+    dense_w8a8_grouped: *mut c_void,
+    verify_survivors: *mut c_void,
     qwen4_dense_gemv_grouped: *mut c_void,
     qwen4_dense_gemm_mma_grouped: *mut c_void,
     _module: CudaModule,
@@ -414,6 +466,10 @@ impl Qwen4Kernels {
         let module = CudaModule::from_cubin(QWEN4_CUBIN)?;
         let get = |name: &str| module.function(name).map(|f| f.raw());
         let k = Self {
+            quantize_activations: get("qwen4_quantize_activations_bf16")?,
+            dense_w8a8: get("qwen4_dense_gemm_w8a8_mma")?,
+            dense_w8a8_grouped: get("qwen4_dense_gemm_w8a8_mma_grouped")?,
+            verify_survivors: get("qwen4_verify_survivors")?,
             embed: get("qwen4_embed_repeat4_bf16")?,
             rms_grouped: get("qwen4_rmsnorm_1pw_grouped_bf16")?,
             rms_gated: get("qwen4_rmsnorm_gated_sigmoid_bf16")?,
@@ -494,13 +550,18 @@ impl Qwen4Kernels {
             qwen4_dense_gemm_mma_grouped: get("qwen4_dense_gemm_mma_grouped")?,
             _module: module,
         };
-        for kernel in [k.dn_prefill, k.dn_fast] {
+        for (kernel, smem) in [
+            (k.dn_prefill, DNP_SMEM),
+            (k.dn_fast, DNP_SMEM),
+            (k.dense_w8a8, W8A8_SMEM),
+            (k.dense_w8a8_grouped, W8A8_SMEM),
+        ] {
             // SAFETY: kernel is a live function handle of the module owned by `k`.
             let code = unsafe {
                 cuFuncSetAttribute(
                     kernel,
                     CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                    DNP_SMEM as c_int,
+                    smem as c_int,
                 )
             };
             if code != crate::ffi::CUDA_SUCCESS {
@@ -2298,7 +2359,7 @@ impl Qwen4Kernels {
         scratch: &MoeScratch,
         m: usize,
     ) -> Result<(), CudaError> {
-        self.shared_expert_with(stream, x, sh, scratch, m, 0, &|_, _| Ok(()))
+        self.shared_expert_with(stream, Fp8GemmMode::Exact, x, sh, scratch, m, 0, &|_, _| Ok(()))
     }
 
     /// [`Self::shared_expert`] with LoRA pre-activation deltas: for `M <= 8`, `delta_gu`
@@ -2306,9 +2367,12 @@ impl Qwen4Kernels {
     /// the fused kernel before `silu(gate) * up`; for prefill, `gu_hook(gate, up)` runs on the
     /// `[M, I]` BF16 gate / up projections before the silu-mul.
     /// Decode may pass a null gate_logit when scratch.sh_gate is already populated.
+    /// `mode` applies to the prefill (`M > 8`) gate / up / down projections only.
+    #[allow(clippy::too_many_arguments)]
     pub fn shared_expert_with(
         &self,
         stream: &CudaStream,
+        mode: Fp8GemmMode,
         x: u64,
         sh: &SharedExpert,
         scratch: &MoeScratch,
@@ -2323,8 +2387,9 @@ impl Qwen4Kernels {
         };
         if m > 8 {
             let (g, u) = (scratch.h, scratch.h + (m * it * 2) as u64);
-            self.dense_linear_grouped(
+            self.dense_linear_grouped_mode(
                 stream,
+                mode,
                 x,
                 HIDDEN,
                 m,
@@ -2373,8 +2438,9 @@ impl Qwen4Kernels {
                 stream,
                 [Arg::P(g), Arg::P(u), Arg::P(scratch.sh_h), Arg::L(n as i64)],
             )?;
-            return self.dense_linear(
+            return self.dense_linear_mode(
                 stream,
+                mode,
                 scratch.sh_h,
                 it,
                 down,
@@ -2611,20 +2677,7 @@ impl Qwen4Kernels {
         } else {
             (self.qwen4_dense_gemv_grouped, 16, 8, 128)
         };
-        let mut group = [DenseSlice::default(); 4];
-        let mut end = 0;
-        for (d, &(w, y, ldy, n)) in group.iter_mut().zip(projections) {
-            ensure(ldy >= n, || String::from("invalid grouped dense stride"))?;
-            end += cdiv(n, cols);
-            *d = DenseSlice {
-                w: w.w,
-                scale: w.scale,
-                y,
-                ldy: ldy as i64,
-                n: n as i32,
-                end,
-            };
-        }
+        let (mut group, end) = dense_group(projections, cols)?;
         self.launch(
             func,
             (end, cdiv(m, rows), 1),
@@ -2663,6 +2716,173 @@ impl Qwen4Kernels {
         } else {
             self.dense_gemm_mma(stream, x, ldx, w, y, ldy, m, n, k, out_f32)
         }
+    }
+
+    /// Quantizes `x [m, k]` into the W8A8 scratch of `mode` when that mode applies to every
+    /// weight of the launch. Returns the device `(codes, row scales)`, or `None` for EXACT.
+    #[allow(clippy::too_many_arguments)]
+    fn quantize_for_w8a8(
+        &self,
+        stream: &CudaStream,
+        mode: Fp8GemmMode,
+        x: u64,
+        ldx: usize,
+        m: usize,
+        k: usize,
+        mut weights: impl Iterator<Item = Dense>,
+    ) -> Result<Option<(u64, u64)>, CudaError> {
+        let Fp8GemmMode::FastW8A8 { scratch, scratch_bytes } = mode else {
+            return Ok(None);
+        };
+        if !weights.all(|w| w8a8_eligible(m, k, x, ldx, w.w, w.scale)) {
+            return Ok(None);
+        }
+        ensure(
+            ldx >= k && scratch.is_multiple_of(16) && scratch_bytes >= w8a8_scratch_bytes(m, k),
+            || format!("W8A8 scratch of {scratch_bytes} bytes for M {m} K {k} ldx {ldx}"),
+        )?;
+        let (scales, codes) = (scratch, scratch + w8a8_scale_bytes(m) as u64);
+        self.launch(
+            self.quantize_activations,
+            (m as u32, 1, 1),
+            128,
+            0,
+            stream,
+            [
+                Arg::P(x),
+                Arg::L(ldx as i64),
+                Arg::I(k as i32),
+                Arg::P(codes),
+                Arg::P(scales),
+            ],
+        )?;
+        Ok(Some((codes, scales)))
+    }
+
+    /// [`Self::dense_linear_grouped`] in the given mode. FAST W8A8 needs `M > 8`, `K % 64 == 0`
+    /// and rowwise FP8 weights in every projection; anything else runs the EXACT launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dense_linear_grouped_mode(
+        &self,
+        stream: &CudaStream,
+        mode: Fp8GemmMode,
+        x: u64,
+        ldx: usize,
+        m: usize,
+        k: usize,
+        projections: &[(Dense, u64, usize, usize)],
+        out_f32: bool,
+    ) -> Result<(), CudaError> {
+        ensure((1..=4).contains(&projections.len()), || {
+            String::from("invalid grouped dense geometry")
+        })?;
+        let weights = projections.iter().map(|p| p.0);
+        let Some((codes, scales)) = self.quantize_for_w8a8(stream, mode, x, ldx, m, k, weights)?
+        else {
+            return self.dense_linear_grouped(stream, x, ldx, m, k, projections, out_f32);
+        };
+        let (mut group, end) = dense_group(projections, W8A8_TILE as usize)?;
+        self.launch(
+            self.dense_w8a8_grouped,
+            (end, cdiv(m, W8A8_TILE as usize), 1),
+            256,
+            W8A8_SMEM,
+            stream,
+            [
+                Arg::Group(group.as_mut_ptr().cast()),
+                Arg::P(codes),
+                Arg::P(scales),
+                Arg::I(m as i32),
+                Arg::I(k as i32),
+                Arg::I(out_f32 as i32),
+            ],
+        )
+    }
+
+    /// [`Self::dense_linear`] in the given mode, with the FAST conditions of
+    /// [`Self::dense_linear_grouped_mode`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn dense_linear_mode(
+        &self,
+        stream: &CudaStream,
+        mode: Fp8GemmMode,
+        x: u64,
+        ldx: usize,
+        w: Dense,
+        y: u64,
+        ldy: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        out_f32: bool,
+    ) -> Result<(), CudaError> {
+        let Some((codes, scales)) =
+            self.quantize_for_w8a8(stream, mode, x, ldx, m, k, std::iter::once(w))?
+        else {
+            return self.dense_linear(stream, x, ldx, w, y, ldy, m, n, k, out_f32);
+        };
+        self.launch(
+            self.dense_w8a8,
+            (cdiv(n, W8A8_TILE as usize), cdiv(m, W8A8_TILE as usize), 1),
+            256,
+            W8A8_SMEM,
+            stream,
+            [
+                Arg::P(codes),
+                Arg::P(scales),
+                Arg::P(w.w),
+                Arg::P(w.scale),
+                Arg::P(y),
+                Arg::L(ldy as i64),
+                Arg::I(m as i32),
+                Arg::I(n as i32),
+                Arg::I(k as i32),
+                Arg::I(out_f32 as i32),
+            ],
+        )
+    }
+
+    /// Sparse view of `m <= 8` sampled verify rows: every finite logit that passes `cut`, into
+    /// `out` ([`verify_survivor_bytes`]). A count above [`VERIFY_SURVIVOR_CAP`] means the row
+    /// overflowed (`u32::MAX`: it holds NaN or +Inf) and needs its full logits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_survivors(
+        &self,
+        stream: &CudaStream,
+        logits: u64,
+        ld: usize,
+        v: usize,
+        m: usize,
+        cut: SurvivorCut,
+        out: u64,
+    ) -> Result<(), CudaError> {
+        ensure((1..=VERIFY_SURVIVOR_ROWS).contains(&m), || format!("survivor rows {m}"))?;
+        let (top_k, inv_t, log_cut) = match cut {
+            SurvivorCut::TopK(k) => {
+                ensure((1..=VERIFY_SURVIVOR_MAX_TOP_K).contains(&(k as usize)), || {
+                    format!("survivor top_k {k}")
+                })?;
+                (k as i32, 0.0, 0.0)
+            }
+            SurvivorCut::MinP { inv_t, log_cut } => (0, inv_t, log_cut),
+        };
+        self.launch(
+            self.verify_survivors,
+            (m as u32, 1, 1),
+            1024,
+            0,
+            stream,
+            [
+                Arg::P(logits),
+                Arg::L(ld as i64),
+                Arg::I(v as i32),
+                Arg::I(top_k),
+                Arg::F(inv_t),
+                Arg::F(log_cut),
+                Arg::P(out),
+                Arg::P(out + (VERIFY_SURVIVOR_ROWS * 4) as u64),
+            ],
+        )
     }
 
     /// Copy `M` rows of `H` BF16 (`mean4`: the mean of 4 residual streams) into a strided
@@ -3343,5 +3563,239 @@ impl Qwen4Kernels {
                 Arg::P(d_pos),
             ],
         )
+    }
+}
+
+#[cfg(test)]
+mod fast_tests {
+    use super::*;
+    use crate::{CudaContext, CudaEvent, DeviceBuffer};
+
+    fn rng(seed: u64) -> impl FnMut() -> f32 {
+        let mut st = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        move || {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            ((st >> 11) as f64 / (1u64 << 53) as f64) as f32 * 2.0 - 1.0
+        }
+    }
+
+    fn managed<T: Copy + 'static>(values: &[T]) -> DeviceBuffer {
+        let mut b = DeviceBuffer::alloc_managed(std::mem::size_of_val(values)).unwrap();
+        // SAFETY: fresh managed buffer of exactly this size, not yet visible to the GPU.
+        unsafe { b.as_host_slice_mut::<T>()[..values.len()].copy_from_slice(values) };
+        b
+    }
+
+    /// Heavy-tailed BF16 activations `[m, k]` and random finite E4M3 weights with row scales.
+    fn inputs(m: usize, n: usize, k: usize) -> (DeviceBuffer, DeviceBuffer, DeviceBuffer) {
+        let mut r = rng((m * 31 + n * 7 + k) as u64);
+        let x: Vec<u16> = (0..m * k).map(|_| ((r().powi(3) * 4.0).to_bits() >> 16) as u16).collect();
+        // Clearing mantissa bit 3 (0xf7) excludes the NaN codes 0x7f / 0xff.
+        let w: Vec<u8> = (0..n * k).map(|_| ((r() + 1.0) * 127.5) as u8 & 0xf7).collect();
+        let s: Vec<f32> = (0..n).map(|i| 1e-4 * (1 + i % 7) as f32).collect();
+        (managed(&x), managed(&w), managed(&s))
+    }
+
+    /// FAST W8A8 grouped and single launches against EXACT.
+    #[test]
+    #[ignore = "GB10: run with --ignored under the GPU lock"]
+    fn gb10_qwen4_dense_w8a8_parity() {
+        let dev = crate::test_device().expect("needs a GPU");
+        let _ctx = CudaContext::primary(&dev).unwrap();
+        let (kn, stream) = (Qwen4Kernels::load().unwrap(), CudaStream::new().unwrap());
+        let widen = |u: u16| f32::from_bits((u as u32) << 16) as f64;
+        for &(m, k) in &[(9usize, 64usize), (65, 2048), (129, 4096), (512, 2048), (2049, 2048)] {
+            // Partial, odd and multi-tile slices, like DeltaNet's qkv | z | a | b group.
+            let ns = [300usize, 128, 32, 1];
+            let total: usize = ns.iter().sum();
+            let (x, w, s) = inputs(m, total, k);
+            let (xp, wp, sp) = (x.as_device_ptr(), w.as_device_ptr(), s.as_device_ptr());
+            let scratch = DeviceBuffer::alloc_managed(w8a8_scratch_bytes(m, k)).unwrap();
+            let fast = Fp8GemmMode::FastW8A8 {
+                scratch: scratch.as_device_ptr(),
+                scratch_bytes: scratch.len_bytes(),
+            };
+            let guard = vec![0xabcdu16; m * total + 64];
+            let run = |mode: Fp8GemmMode, grouped: bool| -> Vec<u16> {
+                let y = managed(&guard);
+                let (mut row, mut slices) = (0usize, Vec::new());
+                for &n in &ns {
+                    let d = Dense { w: wp + (row * k) as u64, scale: sp + (row * 4) as u64 };
+                    slices.push((d, y.as_device_ptr() + (row * 2) as u64, total, n));
+                    row += n;
+                }
+                if grouped {
+                    kn.dense_linear_grouped_mode(&stream, mode, xp, k, m, k, &slices, false).unwrap();
+                } else {
+                    for &(d, out, ldy, n) in &slices {
+                        kn.dense_linear_mode(&stream, mode, xp, k, d, out, ldy, m, n, k, false).unwrap();
+                    }
+                }
+                stream.synchronize().unwrap();
+                // SAFETY: managed, and the stream is idle.
+                unsafe { y.as_host_slice::<u16>().to_vec() }
+            };
+            let (exact, fast_g, fast_s) =
+                (run(Fp8GemmMode::Exact, true), run(fast, true), run(fast, false));
+            assert_eq!(fast_g, fast_s, "grouped vs single m={m} k={k}");
+            assert_eq!(&fast_g[m * total..], &guard[m * total..], "OOB store m={m} k={k}");
+            let (mut dot, mut ne, mut nf, mut max_err) = (0f64, 0f64, 0f64, 0f64);
+            for (&a, &b) in exact[..m * total].iter().zip(&fast_g) {
+                let (a, b) = (widen(a), widen(b));
+                dot += a * b;
+                ne += a * a;
+                nf += b * b;
+                max_err = max_err.max((a - b).abs());
+            }
+            let cos = dot / (ne.sqrt() * nf.sqrt());
+            let rel = max_err / (ne / (m * total) as f64).sqrt();
+            println!("W8A8 qwen4 M={m} K={k}: cosine {cos:.7}, max |err| / rms {rel:.5}");
+            assert!(cos >= 0.998, "cosine {cos} m={m} k={k}");
+            assert_ne!(exact, fast_g, "FAST W8A8 was not launched m={m} k={k}");
+        }
+        // EXACT fallbacks: M <= 8, K % 64 != 0, and a BF16 slice in the group.
+        for (m, k, bf16) in [(8usize, 2048usize, false), (33, 96, false), (33, 2048, true)] {
+            let (x, w, s) = inputs(m, 64, k * 2);
+            let scratch = DeviceBuffer::alloc_managed(w8a8_scratch_bytes(m, k)).unwrap();
+            let fast = Fp8GemmMode::FastW8A8 {
+                scratch: scratch.as_device_ptr(),
+                scratch_bytes: scratch.len_bytes(),
+            };
+            let out = [Fp8GemmMode::Exact, fast].map(|mode| {
+                let y = managed(&vec![0u16; m * 64]);
+                let (wp, sp) = (w.as_device_ptr(), s.as_device_ptr());
+                let second = if bf16 { Dense::bf16(x.as_device_ptr()) } else { Dense { w: wp, scale: sp } };
+                let slices = [
+                    (Dense { w: wp, scale: sp }, y.as_device_ptr(), 64, 32),
+                    (second, y.as_device_ptr() + 64, 64, 32),
+                ];
+                kn.dense_linear_grouped_mode(&stream, mode, x.as_device_ptr(), k, m, k, &slices, false)
+                    .unwrap();
+                stream.synchronize().unwrap();
+                // SAFETY: managed, and the stream is idle.
+                unsafe { y.as_host_slice::<u16>().to_vec() }
+            });
+            assert_eq!(out[0], out[1], "fallback m={m} k={k} bf16={bf16}");
+        }
+    }
+
+    /// Warmed A B B A timing of EXACT (A) and FAST W8A8 (B, quantizer included) on the
+    /// DeltaNet input group and its output projection.
+    #[test]
+    #[ignore = "GB10: run with --ignored --nocapture under the GPU lock"]
+    fn gb10_qwen4_dense_w8a8_abba_bench() {
+        let dev = crate::test_device().expect("needs a GPU");
+        let _ctx = CudaContext::primary(&dev).unwrap();
+        let (kn, stream) = (Qwen4Kernels::load().unwrap(), CudaStream::new().unwrap());
+        let (e0, e1) = (CudaEvent::new().unwrap(), CudaEvent::new().unwrap());
+        for &(label, k, ns) in
+            &[("dn_in", 2048usize, &[8192usize, 4096, 32, 32][..]), ("dn_out", 4096, &[2048][..])]
+        {
+            for m in [64usize, 512, 1024, 2048] {
+                let total: usize = ns.iter().sum();
+                let (x, w, s) = inputs(m, total, k);
+                let y = DeviceBuffer::alloc(m * total * 2).unwrap();
+                let scratch = DeviceBuffer::alloc(w8a8_scratch_bytes(m, k)).unwrap();
+                let fast = Fp8GemmMode::FastW8A8 {
+                    scratch: scratch.as_device_ptr(),
+                    scratch_bytes: scratch.len_bytes(),
+                };
+                let (mut row, mut slices) = (0usize, Vec::new());
+                for &n in ns {
+                    let d = Dense {
+                        w: w.as_device_ptr() + (row * k) as u64,
+                        scale: s.as_device_ptr() + (row * 4) as u64,
+                    };
+                    slices.push((d, y.as_device_ptr() + (m * row * 2) as u64, n, n));
+                    row += n;
+                }
+                let time = |mode: Fp8GemmMode| {
+                    e0.record(&stream).unwrap();
+                    for _ in 0..50 {
+                        kn.dense_linear_grouped_mode(
+                            &stream, mode, x.as_device_ptr(), k, m, k, &slices, false,
+                        )
+                        .unwrap();
+                    }
+                    e1.record(&stream).unwrap();
+                    stream.synchronize().unwrap();
+                    e1.elapsed_ms(&e0).unwrap() * 1e3 / 50.0
+                };
+                time(Fp8GemmMode::Exact);
+                time(fast);
+                let t = [Fp8GemmMode::Exact, fast, fast, Fp8GemmMode::Exact].map(time);
+                let (a, b) = ((t[0] + t[3]) / 2.0, (t[1] + t[2]) / 2.0);
+                println!(
+                    "ABBA qwen4 {label} M={m}: {t:.1?} us, EXACT {a:.1} FAST {b:.1} speedup {:.3}x",
+                    a / b
+                );
+            }
+        }
+    }
+
+    /// The survivor kernel against a host reference: ties, signed zeros, overflow, NaN / Inf,
+    /// and rows with fewer finite logits than `top_k`.
+    #[test]
+    #[ignore = "GB10: run with --ignored under the GPU lock"]
+    fn gb10_qwen4_verify_survivors_match_host() {
+        let dev = crate::test_device().expect("needs a GPU");
+        let _ctx = CudaContext::primary(&dev).unwrap();
+        let (kn, stream) = (Qwen4Kernels::load().unwrap(), CudaStream::new().unwrap());
+        for v in [5usize, 1000, 248_320] {
+            let m = 8usize;
+            let mut r = rng(v as u64);
+            let mut logits: Vec<f32> = (0..m * v).map(|_| r() * 12.0).collect();
+            logits[v..2 * v].iter_mut().for_each(|x| *x = x.round()); // ties
+            logits[2 * v..3 * v].fill(f32::NEG_INFINITY);
+            logits[2 * v + 3] = -4.0;
+            logits[3 * v + 1] = f32::NAN;
+            logits[4 * v + 2] = f32::INFINITY;
+            logits[5 * v..6 * v].iter_mut().enumerate().for_each(|(i, x)| *x = [0.0, -0.0][i % 2]);
+            logits[6 * v..7 * v].iter_mut().for_each(|x| *x -= 100.0); // all negative
+            logits[7 * v..].fill(f32::NEG_INFINITY);
+            let dl = managed(&logits);
+            let out = DeviceBuffer::alloc_managed(verify_survivor_bytes(m)).unwrap();
+            let min_p = |t: f32, p: f32| SurvivorCut::MinP { inv_t: 1.0 / t, log_cut: p.ln() };
+            for cut in [
+                SurvivorCut::TopK(1), SurvivorCut::TopK(20), SurvivorCut::TopK(64),
+                min_p(0.6, 0.05), min_p(1.0, 1.0), min_p(2.0, 0.5),
+            ] {
+                kn.verify_survivors(&stream, dl.as_device_ptr(), v, v, m, cut, out.as_device_ptr()).unwrap();
+                stream.synchronize().unwrap();
+                // SAFETY: managed, and the stream is idle.
+                let words = unsafe { out.as_host_slice::<u32>() };
+                for row in 0..m {
+                    let l = &logits[row * v..(row + 1) * v];
+                    let count = words[row];
+                    if l.iter().any(|x| x.is_nan() || *x == f32::INFINITY) {
+                        assert_eq!(count, u32::MAX, "v={v} row={row} {cut:?}");
+                        continue;
+                    }
+                    let mut sorted = l.to_vec();
+                    sorted.sort_by(|a, b| b.total_cmp(a));
+                    let want: Vec<(u32, u32)> = l
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, &x)| {
+                            x.is_finite() && match cut {
+                                SurvivorCut::TopK(k) => x >= sorted[(k as usize).min(v) - 1],
+                                SurvivorCut::MinP { inv_t, log_cut } => (x - sorted[0]) * inv_t >= log_cut,
+                            }
+                        })
+                        .map(|(i, x)| (i as u32, x.to_bits()))
+                        .collect();
+                    assert_eq!(count as usize, want.len(), "v={v} row={row} {cut:?}");
+                    if want.len() <= VERIFY_SURVIVOR_CAP {
+                        let base = VERIFY_SURVIVOR_ROWS + row * VERIFY_SURVIVOR_CAP * 2;
+                        let mut got: Vec<(u32, u32)> =
+                            (0..want.len()).map(|i| (words[base + 2 * i], words[base + 2 * i + 1])).collect();
+                        got.sort_unstable();
+                        assert_eq!(got, want, "v={v} row={row} {cut:?}");
+                    }
+                }
+            }
+        }
     }
 }

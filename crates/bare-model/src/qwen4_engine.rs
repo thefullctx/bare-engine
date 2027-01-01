@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use bare_cuda::fp8_kernels::Fp8DenseKernels;
 use bare_cuda::kernels::InklingKernels;
+use bare_cuda::qwen4_kernels::SurvivorCut;
 use bare_cuda::{CudaContext, CudaDevice, CudaStream, DeviceBuffer};
 
 use bare_runtime::mem_guard::MemoryGuard;
@@ -22,6 +23,7 @@ use crate::qwen4_config::{Qwen4Config, Qwen4LayerKind, TEXT_PREFIX};
 use crate::qwen4_cuda_backend::{
     configured_prefill_rows_from_env, validate_prefill_rows, CudaQwen4Backend, LaneReservations,
 };
+use crate::qwen4_spec::{Qwen4SpecTarget, SurvivorRows};
 use crate::safetensors::{DType, TensorView};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -164,6 +166,12 @@ pub trait Qwen4Backend: Send {
         verify: bool,
     ) -> Result<Qwen4Batch, String>;
     fn commit(&mut self, count: usize) -> Result<(), String>;
+
+    /// Sparse view of the last verified block's logits (see [`Qwen4SpecTarget`]); `None` when
+    /// the backend keeps its logits on the host. Does not disturb the tentative state.
+    fn verify_survivors(&mut self, _cut: SurvivorCut) -> Result<Option<SurvivorRows>, String> {
+        Ok(None)
+    }
 
     /// True when the backend implements [`Self::forward_device`]; the engine then keeps
     /// activations, taps, logits and argmax on the GPU.
@@ -657,7 +665,9 @@ impl Qwen4Engine {
         self.full_prefill_logits = on;
     }
 
-    /// Select numerics before computing any prefix.
+    /// Select numerics before computing any prefix; [`crate::ExecMode::Exact`] is the default.
+    /// On `--fp8-dense` weights, FAST also runs the prefill (`M > 8`) projections with E4M3
+    /// activations (W8A8). Unlike the reordered FAST kernels, that lowers activation precision.
     pub fn set_exec_mode(&mut self, mode: crate::ExecMode) -> Result<(), String> {
         if !self.prefix.is_empty() || !self.pending.is_empty() {
             return Err("reset Qwen4 state before switching execution mode".into());
@@ -1203,6 +1213,15 @@ impl BareModelEngine for Qwen4Engine {
 
     fn sync_logits(&mut self) -> Result<(), String> {
         self.logits_result().map(|_| ())
+    }
+}
+
+impl Qwen4SpecTarget for Qwen4Engine {
+    fn verify_survivors(&mut self, cut: SurvivorCut) -> Result<Option<SurvivorRows>, String> {
+        if self.pending.is_empty() {
+            return Err("Qwen4 survivors need a verified block".into());
+        }
+        self.backend.verify_survivors(cut)
     }
 }
 
