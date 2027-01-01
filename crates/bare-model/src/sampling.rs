@@ -96,6 +96,192 @@ impl SamplingParams {
     pub fn sample(&self, logits: &[f32], unpadded_vocab: usize, history: &TokenHistory, rng: &mut Rng) -> u32 {
         sample_from_probs(&self.probs(logits, unpadded_vocab, history, &[]), rng)
     }
+
+    /// Temperature used to draw a speculative draft proposal.
+    ///
+    /// Greedy and non-finite temperatures stay unchanged so `T = 0` EXACT pins
+    /// keep the argmax path. Positive temperatures are scaled by
+    /// [`configured_draft_temp_scale`] and floored at `1e-5`. Target verification
+    /// still uses the unmodified [`SamplingParams::temperature`].
+    pub fn draft_proposal_temperature(&self) -> f32 {
+        if self.temperature <= 0.0 || !self.temperature.is_finite() {
+            self.temperature
+        } else {
+            (self.temperature * configured_draft_temp_scale(self.seed.is_some())).max(1e-5)
+        }
+    }
+
+    /// Sampling parameters for a speculative draft proposal.
+    ///
+    /// Only [`SamplingParams::temperature`] may change; `top_p`, `top_k`, `min_p`,
+    /// penalties, `seed`, and `stop` stay identical so the reported proposal `q`
+    /// is the exact cooled distribution used for the draw.
+    pub fn draft_proposal_params(&self) -> SamplingParams {
+        let mut params = self.clone();
+        params.temperature = self.draft_proposal_temperature();
+        params
+    }
+}
+
+/// Default unseeded draft-proposal temperature scale (`alpha = 0.85`).
+pub const DEFAULT_DRAFT_TEMP_SCALE: f32 = 0.85;
+/// Environment override for the draft-proposal temperature scale.
+pub const DRAFT_TEMP_SCALE_ENV: &str = "BARE_DRAFT_TEMP_SCALE";
+
+/// Parses a draft temperature scale. Accepts finite values in `(0.0, 2.0]`.
+pub fn parse_draft_temp_scale(raw: &str) -> Result<f32, String> {
+    let trimmed = raw.trim();
+    let value: f32 = trimmed.parse().map_err(|_| {
+        format!("{DRAFT_TEMP_SCALE_ENV} must be a finite number in (0.0, 2.0], got {raw:?}")
+    })?;
+    if !value.is_finite() || value <= 0.0 || value > 2.0 {
+        return Err(format!(
+            "{DRAFT_TEMP_SCALE_ENV} must be a finite number in (0.0, 2.0], got {raw:?}"
+        ));
+    }
+    Ok(value)
+}
+
+/// Reads [`DRAFT_TEMP_SCALE_ENV`]. Unset or empty values yield `Ok(None)`.
+pub fn validate_draft_temp_scale_env() -> Result<Option<f32>, String> {
+    match std::env::var(DRAFT_TEMP_SCALE_ENV) {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(format!("{DRAFT_TEMP_SCALE_ENV} must be valid UTF-8"))
+        }
+        Ok(raw) if raw.trim().is_empty() => Ok(None),
+        Ok(raw) => parse_draft_temp_scale(&raw).map(Some),
+    }
+}
+
+/// Configured draft temperature scale.
+///
+/// A valid [`DRAFT_TEMP_SCALE_ENV`] wins. Otherwise seeded requests keep `1.0`
+/// so deterministic `--seed` pins stay unchanged, and unseeded requests use
+/// [`DEFAULT_DRAFT_TEMP_SCALE`].
+pub fn configured_draft_temp_scale(seeded: bool) -> f32 {
+    match validate_draft_temp_scale_env() {
+        Ok(Some(scale)) => scale,
+        _ => {
+            if seeded {
+                1.0
+            } else {
+                DEFAULT_DRAFT_TEMP_SCALE
+            }
+        }
+    }
+}
+
+/// Serializes tests that read or mutate [`DRAFT_TEMP_SCALE_ENV`].
+#[cfg(test)]
+pub(crate) static DRAFT_TEMP_SCALE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn draft_temp_scale_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    DRAFT_TEMP_SCALE_TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Restores [`DRAFT_TEMP_SCALE_ENV`] when dropped.
+#[cfg(test)]
+pub(crate) struct DraftTempScaleEnvGuard {
+    previous: Option<String>,
+}
+
+#[cfg(test)]
+impl DraftTempScaleEnvGuard {
+    pub(crate) fn set(value: Option<&str>) -> Self {
+        let previous = std::env::var(DRAFT_TEMP_SCALE_ENV).ok();
+        match value {
+            Some(v) => std::env::set_var(DRAFT_TEMP_SCALE_ENV, v),
+            None => std::env::remove_var(DRAFT_TEMP_SCALE_ENV),
+        }
+        Self { previous }
+    }
+}
+
+#[cfg(test)]
+impl Drop for DraftTempScaleEnvGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(v) => std::env::set_var(DRAFT_TEMP_SCALE_ENV, v),
+            None => std::env::remove_var(DRAFT_TEMP_SCALE_ENV),
+        }
+    }
+}
+
+/// Monte Carlo stats for cooled-draft speculative rejection sampling.
+#[cfg(test)]
+pub(crate) struct CooledDraftMcStats {
+    pub tv: f64,
+    pub accept_rate: f64,
+}
+
+/// Draws `trials` speculative rejection samples with a cooled draft proposal.
+///
+/// Target verification uses the unmodified `temperature`. The draft proposal
+/// uses [`SamplingParams::draft_proposal_params`] after installing `scale` in
+/// [`DRAFT_TEMP_SCALE_ENV`]. The caller must hold [`draft_temp_scale_test_lock`].
+#[cfg(test)]
+pub(crate) fn measure_cooled_draft_rejection(
+    target_logits: &[f32],
+    draft_logits: &[f32],
+    temperature: f32,
+    scale: f32,
+    trials: usize,
+    seed: u64,
+) -> CooledDraftMcStats {
+    let _env = DraftTempScaleEnvGuard::set(Some(&format!("{scale:.2}")));
+    let n = target_logits.len().min(draft_logits.len());
+    let target = SamplingParams { temperature, seed: None, ..Default::default() };
+    let p = target.probs(target_logits, n, &TokenHistory::default(), &[]);
+    let draft = target.draft_proposal_params();
+    let q = draft.probs(draft_logits, n, &TokenHistory::default(), &[]);
+    let mut rng = Rng::from_seed(Some(seed));
+    let mut counts = vec![0usize; n];
+    let mut accepted = 0usize;
+    for _ in 0..trials {
+        let candidate = sample_from_probs(&q, &mut rng);
+        let idx = candidate as usize;
+        let token = if q[idx] > 0.0 && rng.next_f32() * q[idx] < p[idx] {
+            accepted += 1;
+            candidate
+        } else {
+            sample_residual(&p, &q, &mut rng)
+        };
+        counts[token as usize] += 1;
+    }
+    let mut tv = 0.0f64;
+    for i in 0..n {
+        tv += (counts[i] as f64 / trials as f64 - f64::from(p[i])).abs();
+    }
+    CooledDraftMcStats { tv: 0.5 * tv, accept_rate: accepted as f64 / trials as f64 }
+}
+
+/// Shared synthetic logits and assertions for cooled-draft exactness tests.
+#[cfg(test)]
+pub(crate) fn assert_cooled_draft_rejection_exactness(label: &str) {
+    let target_logits = [3.2f32, 2.4, 1.6, 0.9, 0.2, -0.4, -1.1, -1.8];
+    let draft_logits = [1.4f32, 1.1, 0.8, 0.5, 0.15, -0.15, -0.45, -0.8];
+    let trials = 200_000;
+    let baseline = measure_cooled_draft_rejection(&target_logits, &draft_logits, 1.0, 1.0, trials, 42);
+    for scale in [0.85f32, 0.60] {
+        let stats = measure_cooled_draft_rejection(&target_logits, &draft_logits, 1.0, scale, trials, 42);
+        eprintln!(
+            "{label} scale={scale:.2} TV={:.6} accept={:.6} baseline_accept={:.6}",
+            stats.tv, stats.accept_rate, baseline.accept_rate
+        );
+        assert!(
+            stats.tv < 0.008,
+            "{label} scale={scale:.2} TV={} exceeds 0.008",
+            stats.tv
+        );
+        assert!(
+            stats.accept_rate > baseline.accept_rate,
+            "{label} scale={scale:.2} accept={} is not higher than scale=1.0 accept={}",
+            stats.accept_rate,
+            baseline.accept_rate
+        );
+    }
 }
 
 /// Tokens seen so far, for repetition (prompt + output) and presence (output) penalties.
@@ -1896,5 +2082,105 @@ mod tests {
             &logits, 3, &history, &[],
         );
         assert_eq!(target.to_dense(), [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn draft_temp_scale_env_parsing() {
+        assert_eq!(parse_draft_temp_scale("0.85").unwrap(), 0.85);
+        assert_eq!(parse_draft_temp_scale(" 1.0 ").unwrap(), 1.0);
+        assert_eq!(parse_draft_temp_scale("2.0").unwrap(), 2.0);
+        assert_eq!(parse_draft_temp_scale("2").unwrap(), 2.0);
+        assert!(parse_draft_temp_scale("0.0001").unwrap() > 0.0);
+        for bad in ["0.0", "0", "-0.1", "-1", "2.01", "2.1", "NaN", "nan", "inf", "Inf", "+inf", "-inf", "", "abc", "1.0x"] {
+            let err = parse_draft_temp_scale(bad).unwrap_err();
+            assert!(err.contains(DRAFT_TEMP_SCALE_ENV), "missing env name in {err}");
+            assert!(err.contains("finite number"), "unclear error for {bad:?}: {err}");
+        }
+
+        let _lock = draft_temp_scale_test_lock();
+        {
+            let _env = DraftTempScaleEnvGuard::set(None);
+            assert_eq!(validate_draft_temp_scale_env().unwrap(), None);
+        }
+        {
+            let _env = DraftTempScaleEnvGuard::set(Some(""));
+            assert_eq!(validate_draft_temp_scale_env().unwrap(), None);
+        }
+        {
+            let _env = DraftTempScaleEnvGuard::set(Some("   "));
+            assert_eq!(validate_draft_temp_scale_env().unwrap(), None);
+        }
+        {
+            let _env = DraftTempScaleEnvGuard::set(Some("0.85"));
+            assert_eq!(validate_draft_temp_scale_env().unwrap(), Some(0.85));
+        }
+        {
+            let _env = DraftTempScaleEnvGuard::set(Some("2.0"));
+            assert_eq!(validate_draft_temp_scale_env().unwrap(), Some(2.0));
+        }
+        for bad in ["0.0", "-1", "2.01", "NaN", "inf"] {
+            let _env = DraftTempScaleEnvGuard::set(Some(bad));
+            assert!(validate_draft_temp_scale_env().is_err(), "expected error for {bad}");
+        }
+    }
+
+    #[test]
+    fn draft_proposal_temperature_seeded_unseeded_and_greedy() {
+        let _lock = draft_temp_scale_test_lock();
+        let _env = DraftTempScaleEnvGuard::set(None);
+
+        assert_eq!(configured_draft_temp_scale(false), DEFAULT_DRAFT_TEMP_SCALE);
+        assert_eq!(configured_draft_temp_scale(true), 1.0);
+
+        let unseeded = SamplingParams { temperature: 1.0, seed: None, ..Default::default() };
+        assert!((unseeded.draft_proposal_temperature() - 0.85).abs() < 1e-6);
+        let cooled = unseeded.draft_proposal_params();
+        assert!((cooled.temperature - 0.85).abs() < 1e-6);
+        assert_eq!(cooled.top_p, unseeded.top_p);
+        assert_eq!(cooled.top_k, unseeded.top_k);
+        assert_eq!(cooled.min_p, unseeded.min_p);
+        assert_eq!(cooled.presence_penalty, unseeded.presence_penalty);
+        assert_eq!(cooled.repetition_penalty, unseeded.repetition_penalty);
+        assert_eq!(cooled.seed, unseeded.seed);
+        assert_eq!(cooled.stop, unseeded.stop);
+
+        let seeded = SamplingParams { temperature: 1.0, seed: Some(42), top_p: 0.9, top_k: 20, min_p: 0.05, presence_penalty: 0.5, repetition_penalty: 1.05, stop: vec!["END".into()] };
+        assert_eq!(seeded.draft_proposal_temperature(), 1.0);
+        let seeded_draft = seeded.draft_proposal_params();
+        assert_eq!(seeded_draft.temperature, 1.0);
+        assert_eq!(seeded_draft.top_p, 0.9);
+        assert_eq!(seeded_draft.top_k, 20);
+        assert_eq!(seeded_draft.min_p, 0.05);
+        assert_eq!(seeded_draft.presence_penalty, 0.5);
+        assert_eq!(seeded_draft.repetition_penalty, 1.05);
+        assert_eq!(seeded_draft.seed, Some(42));
+        assert_eq!(seeded_draft.stop, vec!["END".to_string()]);
+
+        let greedy = SamplingParams { temperature: 0.0, seed: None, ..Default::default() };
+        assert_eq!(greedy.draft_proposal_temperature(), 0.0);
+        assert_eq!(greedy.draft_proposal_params().temperature, 0.0);
+        let greedy_seeded = SamplingParams { temperature: 0.0, seed: Some(42), ..Default::default() };
+        assert_eq!(greedy_seeded.draft_proposal_temperature(), 0.0);
+
+        let tiny = SamplingParams { temperature: 1e-6, seed: None, ..Default::default() };
+        assert_eq!(tiny.draft_proposal_temperature(), 1e-5);
+
+        let nan = SamplingParams { temperature: f32::NAN, seed: None, ..Default::default() };
+        assert!(nan.draft_proposal_temperature().is_nan());
+        let inf = SamplingParams { temperature: f32::INFINITY, seed: None, ..Default::default() };
+        assert_eq!(inf.draft_proposal_temperature(), f32::INFINITY);
+
+        let _override = DraftTempScaleEnvGuard::set(Some("0.60"));
+        assert_eq!(configured_draft_temp_scale(false), 0.60);
+        assert_eq!(configured_draft_temp_scale(true), 0.60);
+        assert!((unseeded.draft_proposal_temperature() - 0.60).abs() < 1e-6);
+        assert!((seeded.draft_proposal_temperature() - 0.60).abs() < 1e-6);
+        assert_eq!(greedy.draft_proposal_temperature(), 0.0);
+    }
+
+    #[test]
+    fn cooled_draft_rejection_sampling_matches_target_distribution() {
+        let _lock = draft_temp_scale_test_lock();
+        assert_cooled_draft_rejection_exactness("sampling");
     }
 }

@@ -2285,7 +2285,7 @@ impl DFlash2Engine {
             }
         }
         let params = SampledSelectParams {
-            temperature: sampling.temperature,
+            temperature: sampling.draft_proposal_temperature(),
             top_p: sampling.top_p,
             top_k: sampling.top_k.min(width) as i32,
             presence: sampling.presence_penalty,
@@ -2373,6 +2373,50 @@ fn sampled_selector_outputs_become_exact_sparse_proposals() {
             assert_eq!(TargetProbs::Dense(&p).sample_residual(proposal, &mut a), sample_residual(&p, &dense, &mut b));
         }
     }
+}
+
+#[test]
+fn dflash2_draft_temp_scale_env_and_proposal_temperature() {
+    use crate::sampling::{
+        configured_draft_temp_scale, draft_temp_scale_test_lock, parse_draft_temp_scale,
+        validate_draft_temp_scale_env, DraftTempScaleEnvGuard, SamplingParams, DEFAULT_DRAFT_TEMP_SCALE,
+        DRAFT_TEMP_SCALE_ENV,
+    };
+
+    assert_eq!(parse_draft_temp_scale("0.85").unwrap(), 0.85);
+    assert_eq!(parse_draft_temp_scale("2.0").unwrap(), 2.0);
+    for bad in ["0.0", "-0.5", "2.01", "NaN", "inf", ""] {
+        assert!(parse_draft_temp_scale(bad).is_err(), "expected parse error for {bad:?}");
+    }
+
+    let _lock = draft_temp_scale_test_lock();
+    {
+        let _env = DraftTempScaleEnvGuard::set(None);
+        assert_eq!(validate_draft_temp_scale_env().unwrap(), None);
+        assert_eq!(configured_draft_temp_scale(false), DEFAULT_DRAFT_TEMP_SCALE);
+        assert_eq!(configured_draft_temp_scale(true), 1.0);
+        let unseeded = SamplingParams { temperature: 1.0, seed: None, ..Default::default() };
+        assert!((unseeded.draft_proposal_temperature() - 0.85).abs() < 1e-6);
+        let seeded = SamplingParams { temperature: 1.0, seed: Some(42), ..Default::default() };
+        assert_eq!(seeded.draft_proposal_temperature(), 1.0);
+        let greedy = SamplingParams { temperature: 0.0, seed: None, ..Default::default() };
+        assert_eq!(greedy.draft_proposal_temperature(), 0.0);
+    }
+    {
+        let _env = DraftTempScaleEnvGuard::set(Some(""));
+        assert_eq!(validate_draft_temp_scale_env().unwrap(), None);
+    }
+    for bad in ["0.0", "-1", "2.01", "NaN", "inf"] {
+        let _env = DraftTempScaleEnvGuard::set(Some(bad));
+        assert!(validate_draft_temp_scale_env().is_err(), "{DRAFT_TEMP_SCALE_ENV}={bad}");
+    }
+}
+
+#[test]
+fn dflash2_cooled_draft_rejection_sampling_is_lossless() {
+    use crate::sampling::{assert_cooled_draft_rejection_exactness, draft_temp_scale_test_lock};
+    let _lock = draft_temp_scale_test_lock();
+    assert_cooled_draft_rejection_exactness("dflash2");
 }
 
 pub enum SpecSnapshot {
