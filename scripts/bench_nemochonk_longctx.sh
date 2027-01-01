@@ -29,6 +29,7 @@ CHAT_TEMP="1.0"
 CHAT_EFFORT="low"
 CHAT_SEED="42"
 CHAT_SYS_WORDS="8200"
+MIN_ARITHMETIC="10"
 API_KEY="${BARE_API_KEY:-}"
 
 usage() {
@@ -43,6 +44,7 @@ USAGE
                                      [--chat-effort <low|high|none>]
                                      [--chat-seed <42>]
                                      [--chat-sys-words <8200>]
+                                     [--min-arithmetic <10>]
                                      [--json-out <path>] [--api-key <key>] [--dry-run]
 
 FLAGS
@@ -68,6 +70,9 @@ FLAGS
   --chat-sys-words <n>  Word count of the chat_temp1 and shared_sys system prompt
                         (default: 8200, about 14K tokens, matching
                         Hermes's live system prompt). Positive integer.
+  --min-arithmetic <n>  Multiplications of 10 that fast_quality needs right to
+                        pass (default: 10; 0..=10). To compare builds, run the
+                        baselines with 0 and give their best score here.
   --json-out <path>     Write a structured JSON report to this path.
   --api-key <key>       Bearer token for /metrics and /v1/* requests.
                         Default: $BARE_API_KEY. Empty means no
@@ -156,8 +161,10 @@ SUITES
             needle      ZEBRA-QUARTZ-7391 hidden halfway through about
                         16,000 words of filler (about 27K tokens); the
                         answer must contain it
-            arithmetic  347 * 829; the answer must contain 287663, ignoring
-                        commas and whitespace
+            arithmetic  10 three-digit multiplications, one request each; an
+                        answer must contain the product, ignoring commas,
+                        whitespace and LaTeX braces. Passes with at least
+                        --min-arithmetic right
             code        Rust `pub fn is_palindrome(s: &str) -> bool`; the
                         answer must hold that signature and a complete,
                         non-empty { } body
@@ -288,6 +295,15 @@ while [[ $# -gt 0 ]]; do
       CHAT_SYS_WORDS="$2"
       shift
       ;;
+    --min-arithmetic)
+      need_value --min-arithmetic "${2-}"
+      MIN_ARITHMETIC="$2"
+      shift
+      ;;
+    --min-arithmetic=*)
+      MIN_ARITHMETIC="${1#--min-arithmetic=}"
+      [[ -n "$MIN_ARITHMETIC" ]] || die "--min-arithmetic needs a non-empty value"
+      ;;
     --chat-sys-words=*)
       CHAT_SYS_WORDS="${1#--chat-sys-words=}"
       [[ -n "$CHAT_SYS_WORDS" ]] || die "--chat-sys-words needs a non-empty value"
@@ -332,6 +348,8 @@ case "$CHAT_EFFORT" in
 esac
 is_nonneg_int "$CHAT_SEED" || die "--chat-seed must be a non-negative integer (got: $CHAT_SEED)"
 is_positive_int "$CHAT_SYS_WORDS" || die "--chat-sys-words must be a positive integer (got: $CHAT_SYS_WORDS)"
+is_nonneg_int "$MIN_ARITHMETIC" && [[ $((10#$MIN_ARITHMETIC)) -le 10 ]] || die "--min-arithmetic must be 0..=10 (got: $MIN_ARITHMETIC)"
+MIN_ARITHMETIC="$((10#$MIN_ARITHMETIC))"
 CHAT_SEED="$((10#$CHAT_SEED))"
 CHAT_SYS_WORDS="$((10#$CHAT_SYS_WORDS))"
 
@@ -447,7 +465,7 @@ if [[ "$DRY_RUN" == "1" ]]; then
     echo "  suite fast_quality:"
     echo "    sampling: temperature=0 reasoning_effort=none stream=false"
     echo "    needle: POST ~16000 filler words hiding ZEBRA-QUARTZ-7391; answer must contain it"
-    echo "    arithmetic: POST 347 * 829; answer must contain 287663 (commas and whitespace ignored)"
+    echo "    arithmetic: POST 10 three-digit multiplications; at least $MIN_ARITHMETIC answers must contain the product (commas, whitespace and LaTeX braces ignored)"
     echo "    code: POST Rust is_palindrome request; answer must hold the fn signature and a complete body"
     echo "    tool_call: POST get_weather tool + Tokyo question; response must call get_weather with Tokyo"
     echo "    table: Check | Result | Prompt Tok | TTFT (ms) | Total (ms) | Detail"
@@ -485,7 +503,7 @@ if [[ $run_shared_sys -eq 1 ]]; then
   echo "chat-sys-words: $CHAT_SYS_WORDS"
 fi
 
-python3 - "$URL" "$MODEL" "$LENGTHS" "$PROSE_TOKENS" "$SUITE" "$JSON_OUT" "$CHAT_TEMP" "$CHAT_EFFORT" "$CHAT_SEED" "$CHAT_SYS_WORDS" "$API_KEY" <<'PYEOF'
+python3 - "$URL" "$MODEL" "$LENGTHS" "$PROSE_TOKENS" "$SUITE" "$JSON_OUT" "$CHAT_TEMP" "$CHAT_EFFORT" "$CHAT_SEED" "$CHAT_SYS_WORDS" "$API_KEY" "$MIN_ARITHMETIC" <<'PYEOF'
 import hashlib
 import json
 import os
@@ -510,10 +528,19 @@ SHARED_QUESTION_A = "What is the capital of France?"
 SHARED_QUESTION_B = "Name three primary colors."
 NEEDLE = "ZEBRA-QUARTZ-7391"
 NEEDLE_WORDS = 16000
-ARITHMETIC_PROMPT = (
-    "What is 347 * 829? Work it out step by step, then state the final number."
+ARITHMETIC_PROMPT = "What is %d * %d? Work it out and give the final number."
+ARITHMETIC_PAIRS = (
+    (347, 829),
+    (412, 763),
+    (589, 274),
+    (638, 915),
+    (721, 346),
+    (853, 492),
+    (964, 187),
+    (275, 638),
+    (498, 573),
+    (816, 429),
 )
-ARITHMETIC_ANSWER = "287663"
 CODE_PROMPT = (
     "Write a Rust function with the signature "
     "`pub fn is_palindrome(s: &str) -> bool` that returns whether s reads the "
@@ -897,8 +924,36 @@ def check_needle(row):
     return NEEDLE in row["content"]
 
 
-def check_arithmetic(row):
-    return ARITHMETIC_ANSWER in re.sub(r"[\s,]", "", row["content"])
+def check_arithmetic(row, product):
+    """Takes 287,663 and the LaTeX 287{,}663 as well."""
+    return str(product) in re.sub(r"[\s,{}]", "", row["content"])
+
+
+def run_arithmetic(base, model, minimum):
+    """One record for all of ARITHMETIC_PAIRS, with the timing of the first."""
+    record = {"check": "arithmetic", "minimum": minimum, "of": len(ARITHMETIC_PAIRS), "cases": []}
+    for a, b in ARITHMETIC_PAIRS:
+        case = {"case": "%d * %d" % (a, b), "passed": False}
+        try:
+            row = chat(
+                base,
+                model,
+                [{"role": "user", "content": ARITHMETIC_PROMPT % (a, b)}],
+                max_tokens=512,
+                temperature=0,
+                reasoning_effort="none",
+            )
+        except (RuntimeError, OSError) as exc:
+            case["error"] = str(exc)
+        else:
+            case["passed"] = check_arithmetic(row, a * b)
+            case["content"] = row["content"]
+            if not record["cases"]:
+                record.update(timing_fields(row))
+        record["cases"].append(case)
+    record["score"] = sum(case["passed"] for case in record["cases"])
+    record["passed"] = record["score"] >= minimum
+    return record
 
 
 def check_code(row):
@@ -993,18 +1048,36 @@ def run_shared_sys_suite(base, model, sys_words, nonce):
     return result
 
 
-def run_fast_quality_suite(base, model, nonce):
+def run_fast_quality_suite(base, model, nonce, min_arithmetic):
     print()
     print("suite fast_quality")
     print("Check | Result | Prompt Tok | TTFT (ms) | Total (ms) | Detail")
     checks = (
         ("needle", needle_prompt(nonce), 64, None, check_needle),
-        ("arithmetic", ARITHMETIC_PROMPT, 512, None, check_arithmetic),
+        ("arithmetic", None, 0, None, None),
         ("code", CODE_PROMPT, 512, None, check_code),
         ("tool_call", WEATHER_PROMPT, 256, [WEATHER_TOOL], check_tool_call),
     )
     records = []
     for name, prompt, max_tokens, tools, check in checks:
+        if name == "arithmetic":
+            record = run_arithmetic(base, model, min_arithmetic)
+            records.append(record)
+            wrong = [case["case"] for case in record["cases"] if not case["passed"]]
+            print(
+                "arithmetic | %s | %s | %s | %s | %d/%d right, needs %d%s"
+                % (
+                    "PASS" if record["passed"] else "FAIL",
+                    fmt_int(record.get("prompt_tokens")),
+                    fmt_num(record.get("ttft_ms")),
+                    fmt_num(record.get("total_ms")),
+                    record["score"],
+                    record["of"],
+                    min_arithmetic,
+                    "; wrong: " + ", ".join(wrong) if wrong else "",
+                )
+            )
+            continue
         record = {"check": name, "passed": False}
         try:
             row = chat(
@@ -1049,7 +1122,7 @@ def run_fast_quality_suite(base, model, nonce):
 
 
 def main():
-    if len(sys.argv) < 12:
+    if len(sys.argv) < 13:
         die("internal: missing benchmark arguments", 2)
     base = sys.argv[1]
     model = sys.argv[2]
@@ -1063,6 +1136,7 @@ def main():
     chat_sys_words = int(sys.argv[10])
     global API_KEY
     API_KEY = sys.argv[11]
+    min_arithmetic = int(sys.argv[12])
     nonce = uuid.uuid4().hex
     report = {
         "config": {
@@ -1371,7 +1445,9 @@ def main():
             report["shared_sys"] = run_shared_sys_suite(base, model, chat_sys_words, nonce)
 
         if suite == "fast_quality":
-            report["fast_quality"] = run_fast_quality_suite(base, model, nonce)
+            report["fast_quality"] = run_fast_quality_suite(
+                base, model, nonce, min_arithmetic
+            )
     except RuntimeError as exc:
         die(str(exc))
 

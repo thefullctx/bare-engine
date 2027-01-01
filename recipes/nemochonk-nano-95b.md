@@ -121,10 +121,11 @@ coherent math/Rust completions.
 | `fp8-gdp` | `--fp8-trunk --fp8-gdp` | `WARN` | `3/3` | `17/20` | `1.134` | `0/3` | `True` | `1.432×` | `0.948×` |
 | `fp8-gdp-only` | `--fp8-gdp` | `WARN` | `3/3` | `17/20` | `1.154` | `1/3` | `True` | `1.231×` | `0.973×` |
 
-Wave 6 plans further opt-in prefill and speculation improvements under
-`--mode fast`. They are not measured yet, and `--mode exact` stays the default.
-See "Wave 6 (GB10 `--mode fast`)" in [`docs/NEMOCHONK.md`](../docs/NEMOCHONK.md)
-for the list and the `shared_sys` and `fast_quality` bench suites.
+Wave 6 adds opt-in W8A8 and W4A4 prefill kernels under `--mode fast`, which cut
+the TTFT of a cold 55K-token prompt from 23.7 s to 14.5 s, and shares system+tools
+prefixes between conversations. `--mode exact` stays the default. See "Wave 6
+(GB10 `--mode fast`)" in [`docs/NEMOCHONK.md`](../docs/NEMOCHONK.md) for the
+measurements and the `shared_sys` and `fast_quality` bench suites.
 
 ### Optional native causal DFlash-2
 

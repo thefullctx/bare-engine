@@ -557,17 +557,18 @@ Real 95B on `d381` with `--drafter mtp --codrafter`. Before is master `2be09ad`
 
 ### Wave 6 (GB10 `--mode fast`)
 
-**Planned, not yet measured.** This section lists what Wave 6 sets out to add.
-Everything in it is opt-in through `--mode fast`. `--mode exact` remains the
-default, and its output stays bit-identical to the build before Wave 6.
+The reduced-precision prefill kernels below are opt-in through `--mode fast`.
+`--mode exact` remains the default; its greedy output equalled that of the build
+before Wave 6 on four fixed prompts (31 to 5,580 tokens) on the real 95B. Prefix
+reuse, sampling, drafting, and SSD changes apply to both modes.
 
-| Area | Planned change in `--mode fast` |
+| Area | Change |
 |---|---|
 | FP8 dense | Native `sm_121a` W8A8 MXFP8 tensor-core kernels (`m16n8k32`) |
 | Routed experts | W4A4 MXFP4 tensor-core kernels (`m16n8k64`) with a fused `pair_hidden` |
 | DSA attention | 8-warp Flash-MQA |
 | DSA indexer | Top-k that prunes blocks by their maximum score |
-| Prefill chunk | `FAST_PREFILL_ROWS = 4096`, against `PREFILL_ROWS = 2048` today |
+| Prefill chunk | `FAST_PREFILL_ROWS = 4096`, against `PREFILL_ROWS = 2048` in `--mode exact` |
 | Prefix reuse | Snapshot of the shared system+tools prefix, reusable by other conversations |
 | Sampling | Sparse `min_p` |
 | SSD restore | Parallel `O_DIRECT` reads |
@@ -585,27 +586,52 @@ Neither is part of `--suite all`:
 - `shared_sys` sends two distinct conversations behind the same 8,200-word system
   prompt and `get_weather` tool definition, and reports TTFT, cached tokens, and
   total latency for each.
-- `fast_quality` checks needle recall in 16,000 words, `347 * 829`, a Rust
-  function, and a `get_weather` tool call. It exits 1 if any check fails.
+- `fast_quality` checks needle recall in 16,000 words, ten three-digit
+  multiplications, a Rust function, and a `get_weather` tool call. It exits 1 if
+  any check fails. `--min-arithmetic` sets how many products must be right; take
+  the best score of the builds you compare against.
 
 ```sh
 scripts/bench_nemochonk_longctx.sh --suite shared_sys --json-out /tmp/nemochonk-shared-sys.json
 scripts/bench_nemochonk_longctx.sh --suite fast_quality --json-out /tmp/nemochonk-fast-quality.json
 ```
 
+Measured on `d381` (GB10) on 2027-01-01 with `--drafter mtp --fp8-trunk --fp8-gdp
+--codrafter --batch-lanes 2 --vmm-kv --max-seq-len 262144` and an empty
+`--ssd-cache-dir`, one run per row unless noted. Before is master `1b59b50`:
+
 | Measurement | Command | Before Wave 6, `--mode fast` | Wave 6, `--mode fast` |
 |---|---|---:|---:|
-| Cold 55K-token prompt, TTFT | `--suite cold --lengths 32768` | (pending GB10 measurement) | (pending GB10 measurement) |
-| Cold 110K-token prompt, TTFT | `--suite cold --lengths 65536` | (pending GB10 measurement) | (pending GB10 measurement) |
-| Shared system prompt, Conversation A TTFT | `--suite shared_sys` | (pending GB10 measurement) | (pending GB10 measurement) |
-| Shared system prompt, Conversation B TTFT | `--suite shared_sys` | (pending GB10 measurement) | (pending GB10 measurement) |
-| Shared system prompt, Conversation B cached tokens | `--suite shared_sys` | (pending GB10 measurement) | (pending GB10 measurement) |
-| Reasoning strip, Turn 2 TTFT after a server restart | `--suite strip`, Turn 2 resent | (pending GB10 measurement) | (pending GB10 measurement) |
-| Chat at `temperature=1.0`, Turns 2–4 mean latency | `--suite chat_temp1` | (pending GB10 measurement) | (pending GB10 measurement) |
-| Chat at `temperature=1.0`, Turns 2–4 mean decode | `--suite chat_temp1` | (pending GB10 measurement) | (pending GB10 measurement) |
-| Chat at `temperature=1.0`, Turns 2–4 mean acceptance | `--suite chat_temp1` | (pending GB10 measurement) | (pending GB10 measurement) |
-| Prose decode after a 55K-token context | `--suite prose` | (pending GB10 measurement) | (pending GB10 measurement) |
-| Quality checks passed, of 4 | `--suite fast_quality` | (pending GB10 measurement) | (pending GB10 measurement) |
+| Cold 7.0K-token prompt, TTFT | `--suite cold --lengths 4096` | 3.02 s (2,304 tok/s) | **1.72 s** (4,042 tok/s) |
+| Cold 27.7K-token prompt, TTFT | `--suite cold --lengths 16384` | 11.68 s (2,370 tok/s) | **6.98 s** (3,968 tok/s) |
+| Cold 55.3K-token prompt, TTFT | `--suite cold --lengths 32768` | 23.71 s (2,334 tok/s) | **14.46 s** (3,826 tok/s) |
+| Cold 110.6K-token prompt, TTFT | `--suite cold --lengths 65536` | 48.99 s (2,259 tok/s) | **31.61 s** (3,500 tok/s) |
+| Shared system+tools prefix, Conversation A TTFT | `--suite shared_sys` | 6.04 s | 3.77 s |
+| Shared system+tools prefix, Conversation B TTFT | `--suite shared_sys` | 6.03 s | **0.12 s** |
+| Shared system+tools prefix, Conversation B cached tokens | `--suite shared_sys` | 0 of 13,948 | 13,888 of 13,950 |
+| Reasoning strip, Turn 2 TTFT | `--suite strip` | 0.10 s | 0.07 s |
+| Turn 2 of an 18.2K-token chat, resent after a server restart, TTFT | own client | 0.10 s | 0.08 s |
+| Chat at `temperature=1.0`, Turns 2–4 mean latency, 3 runs | `--suite chat_temp1`, seeds 42–44 | 4.85 s | **3.73 s** |
+| Chat at `temperature=1.0`, Turns 2–4 mean TTFT, 3 runs | `--suite chat_temp1`, seeds 42–44 | 175 ms | 109 ms |
+| Chat at `temperature=1.0`, Turns 2–4 mean decode, 3 runs | `--suite chat_temp1`, seeds 42–44 | 47.8 tok/s | **51.5 tok/s** |
+| Chat at `temperature=1.0`, Turns 2–4 mean acceptance, 3 runs | `--suite chat_temp1`, seeds 42–44 | 48.3% | 47.2% |
+| Prose decode after a 55K-token context | `--suite prose` | 36.8 tok/s | 38.1 tok/s |
+| Products right, of 10 | `--suite fast_quality` | 10 (`--mode exact`, Wave 6: 10) | 10 |
+| Needle, Rust function, and tool call | `--suite fast_quality` | all pass | all pass |
+
+- Before this gate, `fast_quality` asked one differently worded question,
+  `347 * 829`. The build before Wave 6, Wave 6 EXACT, and Wave 6 FAST all
+  answered it wrongly with `2,786,063`, so it could not tell a regression. Ten
+  products and three checks are still a small sample, not a quality benchmark.
+- The prose texts differ between the builds, so that decode difference also holds
+  a difference in draft acceptance.
+- The chat rows are from freshly started servers. Replies are sampled, and those
+  of Wave 6 were shorter (172 against 205 tokens per turn), which explains part of
+  the lower latency. Pooled decode is 50.1 against 46.6 tok/s.
+- In both builds the MTP drafter can stay with the other lane after unrelated
+  long requests. `chat_temp1` run after the other suites on the same server
+  decoded at 33.0 tok/s before Wave 6 and 33.4 tok/s with it, with only the
+  co-drafter drafting (`Mean K` 7.00). Wave 6 does not fix this.
 
 ## Invariants
 
