@@ -164,18 +164,58 @@
     "fast": {
       "fp8/code/plain": "0575a6f7cf8b7b9f695a37efed0f2da66778ebfaf52f72eeda98e592b17f6d5f",
       "fp8/code/mtp": "0575a6f7cf8b7b9f695a37efed0f2da66778ebfaf52f72eeda98e592b17f6d5f",
-      "fp8/prose/plain": "445ad0a53c1f7925b62e97102ebd1a6512cb76e7f730ae9415716c9d70dfaf02",
-      "fp8/prose/mtp": "445ad0a53c1f7925b62e97102ebd1a6512cb76e7f730ae9415716c9d70dfaf02",
-      "fp8/long8k/plain": "35e7613f761e84624e5b85bbcc687d02e98996db94301a7cbf41984e5e039992",
-      "fp8/long8k/mtp": "35e7613f761e84624e5b85bbcc687d02e98996db94301a7cbf41984e5e039992",
-      "fp8/long24k/plain": "8d983b0c8966d033ce59bd12f5b19c7fddd4e1e5abab0b98124271d0ec7fe951",
-      "fp8/long24k/mtp": "8d983b0c8966d033ce59bd12f5b19c7fddd4e1e5abab0b98124271d0ec7fe951",
+      "fp8/prose/plain": "beba0c6724b4808dea5b9973a148cdfff082a06617b7bad4be0ab6be994346d0",
+      "fp8/prose/mtp": "beba0c6724b4808dea5b9973a148cdfff082a06617b7bad4be0ab6be994346d0",
+      "fp8/long8k/plain": "61d960385d98db70a7c23f9dd653daaf3ae4a3eb76fe596db7b1b65991fa1be6",
+      "fp8/long8k/mtp": "61d960385d98db70a7c23f9dd653daaf3ae4a3eb76fe596db7b1b65991fa1be6",
+      "fp8/long24k/plain": "05fe674da665d1c037c78110a4dc9a1b3ac388f3bfa7cd7c888857db3efbcefe",
+      "fp8/long24k/mtp": "05fe674da665d1c037c78110a4dc9a1b3ac388f3bfa7cd7c888857db3efbcefe",
       "bf16/code/plain": "0575a6f7cf8b7b9f695a37efed0f2da66778ebfaf52f72eeda98e592b17f6d5f",
       "bf16/code/mtp": "0575a6f7cf8b7b9f695a37efed0f2da66778ebfaf52f72eeda98e592b17f6d5f"
     }
   },
   "recorded_on": {
     "exact": "33e352e162e5",
-    "fast": "33e352e162e5"
-  }
+    "fast": "bed4c5f195bf4cfff7c8b1be4bdfa072927f8719"
+  },
+  "history": [
+    {
+      "date": "2027-01-01",
+      "mode": "fast",
+      "reason": "Wave 8 MXFP8 LM head in FAST with --fp8-trunk",
+      "recorded_on": "bed4c5f195bf4cfff7c8b1be4bdfa072927f8719",
+      "changed": [
+        {
+          "case": "fp8/prose/plain",
+          "old": "445ad0a53c1f7925b62e97102ebd1a6512cb76e7f730ae9415716c9d70dfaf02",
+          "new": "beba0c6724b4808dea5b9973a148cdfff082a06617b7bad4be0ab6be994346d0"
+        },
+        {
+          "case": "fp8/prose/mtp",
+          "old": "445ad0a53c1f7925b62e97102ebd1a6512cb76e7f730ae9415716c9d70dfaf02",
+          "new": "beba0c6724b4808dea5b9973a148cdfff082a06617b7bad4be0ab6be994346d0"
+        },
+        {
+          "case": "fp8/long8k/plain",
+          "old": "35e7613f761e84624e5b85bbcc687d02e98996db94301a7cbf41984e5e039992",
+          "new": "61d960385d98db70a7c23f9dd653daaf3ae4a3eb76fe596db7b1b65991fa1be6"
+        },
+        {
+          "case": "fp8/long8k/mtp",
+          "old": "35e7613f761e84624e5b85bbcc687d02e98996db94301a7cbf41984e5e039992",
+          "new": "61d960385d98db70a7c23f9dd653daaf3ae4a3eb76fe596db7b1b65991fa1be6"
+        },
+        {
+          "case": "fp8/long24k/plain",
+          "old": "8d983b0c8966d033ce59bd12f5b19c7fddd4e1e5abab0b98124271d0ec7fe951",
+          "new": "05fe674da665d1c037c78110a4dc9a1b3ac388f3bfa7cd7c888857db3efbcefe"
+        },
+        {
+          "case": "fp8/long24k/mtp",
+          "old": "8d983b0c8966d033ce59bd12f5b19c7fddd4e1e5abab0b98124271d0ec7fe951",
+          "new": "05fe674da665d1c037c78110a4dc9a1b3ac388f3bfa7cd7c888857db3efbcefe"
+        }
+      ]
+    }
+  ]
 }
