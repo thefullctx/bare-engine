@@ -3190,6 +3190,36 @@ impl NemoChonkCudaEngine {
         self.download_floats(self.net.verify.logits + bytes as u64)
     }
 
+    /// [`Self::forward_verify_batch`] that downloads only the `(token, logit)` pairs that `rule`
+    /// keeps of each row, by token. A row with too many of them is `None`, and
+    /// [`Self::verify_logits`] still has all of it. `scratch` and `out` take
+    /// `SURVIVOR_ROW_SCRATCH_BYTES` and `SURVIVOR_ROW_BYTES` per token.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn forward_verify_sparse(
+        &mut self,
+        tokens: &[u32],
+        rule: bare_cuda::nemochonk_kernels::SurvivorRule,
+        (scratch, out): (&DeviceBuffer, &DeviceBuffer),
+    ) -> Result<Vec<Option<Vec<(u32, f32)>>>, String> {
+        use bare_cuda::nemochonk_kernels as k;
+        let rows = tokens.len();
+        if scratch.len_bytes() < rows * k::SURVIVOR_ROW_SCRATCH_BYTES
+            || out.len_bytes() < rows * k::SURVIVOR_ROW_BYTES
+        {
+            return Err(format!("no room for the survivors of {rows} verify rows"));
+        }
+        self.verify(tokens)?;
+        let (l, logits) = (&self.net.layers, self.net.verify.logits);
+        let (scratch, out) = (scratch.as_device_ptr(), out.as_device_ptr());
+        let shape = (rows, l.cfg.vocab);
+        l.kernels
+            .survivors(&l.stream, logits, shape, rule, scratch, out)
+            .map_err(cuda)?;
+        let mut bytes = vec![0u8; rows * k::SURVIVOR_ROW_BYTES];
+        copy_from_device_on_stream(&mut bytes, out, &l.stream).map_err(cuda)?;
+        Ok(k::read_survivors(&bytes))
+    }
+
     /// Appends the first `accepted` tokens of the last verify pass to the sequence and drops
     /// the others. The logits and the hidden state then describe the last accepted token; if
     /// there is none, everything is as before the pass.

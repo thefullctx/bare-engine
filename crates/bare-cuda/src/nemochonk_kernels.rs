@@ -42,6 +42,17 @@ pub const TOPK16_OUT_BYTES: usize = TOPK16 * 8;
 pub const TOPK16_MAX_LOGITS: usize = TOPK16_MAX_BLOCKS * TOPK16_CHUNK;
 /// Bytes of its scratch, which need not be initialized: 16 u64 keys per block of stage 1.
 pub const TOPK16_SCRATCH_BYTES: usize = TOPK16_MAX_BLOCKS * TOPK16 * 8;
+/// Bytes of [`DraftSampler::to_bytes`].
+pub const DRAFT_SAMPLER_BYTES: usize = 24;
+/// Most survivors [`NemoChonkKernels::survivors`] reports per row; more overflow.
+pub const MAX_SURVIVORS: usize = 256;
+/// Largest `k` of [`SurvivorRule::TopK`].
+pub const MAX_SURVIVOR_TOPK: usize = 64;
+/// Most logits per row it takes.
+pub const MAX_SURVIVOR_LOGITS: usize = SURVIVOR_BLOCKS * TOPK16_CHUNK;
+/// Bytes of its output per row, and of its scratch, which need not be initialized.
+pub const SURVIVOR_ROW_BYTES: usize = 8 + MAX_SURVIVORS * 8;
+pub const SURVIVOR_ROW_SCRATCH_BYTES: usize = SURVIVOR_BLOCKS * MAX_SURVIVOR_TOPK * 8;
 /// Bytes of [`MoeJobs::jobs`] per job.
 pub const MOE_JOB_BYTES: usize = 16;
 
@@ -58,6 +69,8 @@ const GDP_BLOCK_V: usize = 32;
 /// (`NC_TOPK16_*` in `nemochonk_mtp.cuh`).
 const TOPK16_CHUNK: usize = 4096;
 const TOPK16_MAX_BLOCKS: usize = 256;
+/// Most blocks per row of the survivor kernels (`NC_SURVIVOR_BLOCKS`).
+const SURVIVOR_BLOCKS: usize = 64;
 /// Columns that share a scale in the Q4 LM head.
 const Q4_GROUP: usize = 32;
 /// Columns that share a UE8M0 scale in an MXFP8 matrix.
@@ -392,6 +405,77 @@ fn check_topk16(n: usize) -> Result<(), CudaError> {
     })
 }
 
+fn check_survivors(n: usize, rule: SurvivorRule) -> Result<(), CudaError> {
+    ensure((1..=MAX_SURVIVOR_LOGITS).contains(&n), || {
+        format!("survivors: {n} logits, not 1..={MAX_SURVIVOR_LOGITS}")
+    })?;
+    match rule {
+        SurvivorRule::TopK(k) => ensure((1..=MAX_SURVIVOR_TOPK).contains(&k), || {
+            format!("survivors: top {k} is outside 1..={MAX_SURVIVOR_TOPK}")
+        }),
+        SurvivorRule::Near(span) => ensure(span.is_finite() && span >= 0.0, || {
+            format!("survivors: span {span} is not finite and positive")
+        }),
+    }
+}
+
+/// Sampling parameters of a drafted chain, which the device reads at launch
+/// (`NcDraftSampler` in `nemochonk_mtp.cuh`). All are finite, and `min_p` is at most 1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DraftSampler {
+    /// State of the SplitMix64 generator of the chain. Step `i` draws with its output `i`.
+    pub seed: u64,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub min_p: f32,
+    /// 0 keeps all.
+    pub top_k: usize,
+}
+
+impl DraftSampler {
+    pub fn to_bytes(&self) -> [u8; DRAFT_SAMPLER_BYTES] {
+        let top_k = self.top_k.min(TOPK16) as i32;
+        let mut bytes = [0; DRAFT_SAMPLER_BYTES];
+        bytes[..8].copy_from_slice(&self.seed.to_le_bytes());
+        for (at, word) in bytes[8..].as_chunks_mut::<4>().0.iter_mut().zip([
+            self.temperature.to_le_bytes(),
+            self.top_p.to_le_bytes(),
+            self.min_p.to_le_bytes(),
+            top_k.to_le_bytes(),
+        ]) {
+            *at = word;
+        }
+        bytes
+    }
+}
+
+/// Which logits of a row [`NemoChonkKernels::survivors`] reports.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SurvivorRule {
+    /// Exactly the `k` largest, the lowest tokens among equals. NaN ranks and reads as `-inf`.
+    /// Never overflows.
+    TopK(usize),
+    /// All that are at most this much below the largest finite one, and `+inf`.
+    Near(f32),
+}
+
+/// The `(token, logit)` pairs of each row that [`NemoChonkKernels::survivors`] wrote, by token.
+/// `None` for a row with more than [`MAX_SURVIVORS`].
+pub fn read_survivors(bytes: &[u8]) -> Vec<Option<Vec<(u32, f32)>>> {
+    let word = |b: &[u8; 4]| u32::from_le_bytes(*b);
+    let row = |row: &[u8; SURVIVOR_ROW_BYTES]| {
+        let words = row.as_chunks::<4>().0;
+        let count = word(&words[0]) as usize;
+        let entries = words[2..].as_chunks::<2>().0.get(..count)?.iter();
+        let mut entries: Vec<(u32, f32)> = entries
+            .map(|[id, logit]| (word(id), f32::from_bits(word(logit))))
+            .collect();
+        entries.sort_unstable_by_key(|e| e.0);
+        Some(entries)
+    };
+    bytes.as_chunks().0.iter().map(row).collect()
+}
+
 fn check_q4_head(what: &str, vocab: usize, dim: usize) -> Result<(), CudaError> {
     ensure(vocab > 0 && dim > 0 && dim.is_multiple_of(Q4_GROUP), || {
         format!("{what}: needs a vocabulary ({vocab}) and a dim ({dim}) in steps of {Q4_GROUP}")
@@ -462,6 +546,9 @@ pub struct NemoChonkKernels {
     lm_head_shortlist: *mut c_void,
     quantize_lm_head_q4: *mut c_void,
     lm_head_q4: *mut c_void,
+    mtp_sample: *mut c_void,
+    survivors_topk: [*mut c_void; 2],
+    survivors_near: [*mut c_void; 2],
     _module: CudaModule,
 }
 
@@ -539,6 +626,9 @@ impl NemoChonkKernels {
             lm_head_shortlist: get("lm_head_shortlist_f32")?,
             quantize_lm_head_q4: get("quantize_lm_head_q4")?,
             lm_head_q4: get("lm_head_q4_f32")?,
+            mtp_sample: get("mtp_sample_topk16")?,
+            survivors_topk: [get("survivors_topk_stage1")?, get("survivors_topk_stage2")?],
+            survivors_near: [get("survivors_near_stage1")?, get("survivors_near_stage2")?],
             _module: module,
         })
     }
@@ -2126,6 +2216,74 @@ impl NemoChonkKernels {
         let grid = (blocks(vocab, 32), 1);
         self.launch(stream, self.lm_head_q4, grid, 256, dim * 4, args)
     }
+
+    /// Draws a token from the candidates at `best`, [`Self::topk16_mapped`]'s output, under the
+    /// [`DraftSampler`] at `sampler`, with its generator's output `step`. `proposal` gets the
+    /// distribution, 16 `{ u32 id, f32 p }` with the most likely first and `{ 0, 0 }` at the end,
+    /// and `draft` the drawn `{ u32 id, f32 p }`.
+    pub fn mtp_sample(
+        &self,
+        stream: &CudaStream,
+        best: u64,
+        sampler: u64,
+        step: usize,
+        proposal: u64,
+        draft: u64,
+    ) -> Result<(), CudaError> {
+        let args = [
+            Arg::P(best),
+            Arg::P(sampler),
+            int(step),
+            Arg::P(proposal),
+            Arg::P(draft),
+        ];
+        self.launch(stream, self.mtp_sample, (1, 1), 1, 0, args)
+    }
+
+    /// Reports the logits of each row of `logits [rows, n]` FP32 that `rule` keeps, for
+    /// [`read_survivors`]. `scratch` takes [`SURVIVOR_ROW_SCRATCH_BYTES`] per row, `out`
+    /// [`SURVIVOR_ROW_BYTES`].
+    pub fn survivors(
+        &self,
+        stream: &CudaStream,
+        logits: u64,
+        (rows, n): (usize, usize),
+        rule: SurvivorRule,
+        scratch: u64,
+        out: u64,
+    ) -> Result<(), CudaError> {
+        check_survivors(n, rule)?;
+        let blocks = blocks(n, TOPK16_CHUNK);
+        let grid = (blocks, rows as u32);
+        match rule {
+            SurvivorRule::TopK(k) => {
+                let [stage1, stage2] = self.survivors_topk;
+                let args = [Arg::P(logits), int(n), int(k), Arg::P(scratch)];
+                self.launch(stream, stage1, grid, 256, 0, args)?;
+                let args = [
+                    Arg::P(scratch),
+                    Arg::I(blocks as i32),
+                    int(n),
+                    int(k),
+                    Arg::P(out),
+                ];
+                self.launch(stream, stage2, (rows as u32, 1), 256, 0, args)
+            }
+            SurvivorRule::Near(span) => {
+                let [stage1, stage2] = self.survivors_near;
+                let args = [Arg::P(logits), int(n), Arg::P(scratch), Arg::P(out)];
+                self.launch(stream, stage1, grid, 256, 0, args)?;
+                let args = [
+                    Arg::P(logits),
+                    int(n),
+                    Arg::F(span),
+                    Arg::P(scratch),
+                    Arg::P(out),
+                ];
+                self.launch(stream, stage2, grid, 256, 0, args)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2328,6 +2486,63 @@ mod tests {
     }
 
     #[test]
+    fn nemochonk_survivor_requests_are_checked() {
+        let (top, near) = (SurvivorRule::TopK(64), SurvivorRule::Near(5.0));
+        for rule in [top, near, SurvivorRule::TopK(1), SurvivorRule::Near(0.0)] {
+            assert!(check_survivors(MAX_SURVIVOR_LOGITS, rule).is_ok());
+            assert!(check_survivors(0, rule).is_err());
+            assert!(check_survivors(MAX_SURVIVOR_LOGITS + 1, rule).is_err());
+        }
+        for rule in [
+            SurvivorRule::TopK(0),
+            SurvivorRule::TopK(65),
+            SurvivorRule::Near(f32::NAN),
+            SurvivorRule::Near(f32::INFINITY),
+            SurvivorRule::Near(-1.0),
+        ] {
+            assert!(check_survivors(100, rule).is_err(), "{rule:?}");
+        }
+        assert_eq!(MAX_SURVIVOR_LOGITS, 262_144);
+    }
+
+    #[test]
+    fn nemochonk_survivors_are_read_by_token_and_overflow() {
+        let mut bytes = vec![0u8; 3 * SURVIVOR_ROW_BYTES];
+        let mut put = |row: usize, word: usize, value: u32| {
+            let at = row * SURVIVOR_ROW_BYTES + 4 * word;
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        for (i, (id, logit)) in [(9, 1.5f32), (2, -3.0)].into_iter().enumerate() {
+            put(0, 2 + 2 * i, id);
+            put(0, 3 + 2 * i, logit.to_bits());
+        }
+        put(0, 0, 2);
+        put(1, 0, MAX_SURVIVORS as u32 + 1);
+        let rows = read_survivors(&bytes);
+        assert_eq!(rows, [Some(vec![(2, -3.0), (9, 1.5)]), None, Some(vec![])]);
+        bytes[SURVIVOR_ROW_BYTES..][..4].copy_from_slice(&(MAX_SURVIVORS as u32).to_le_bytes());
+        let full = read_survivors(&bytes)[1].as_ref().map(Vec::len);
+        assert_eq!(full, Some(MAX_SURVIVORS));
+    }
+
+    #[test]
+    fn nemochonk_draft_sampler_has_the_layout_of_the_kernel() {
+        let sampler = DraftSampler {
+            seed: 0x0102_0304_0506_0708,
+            temperature: 0.5,
+            top_p: 0.9,
+            min_p: 0.05,
+            top_k: usize::MAX,
+        };
+        let bytes = sampler.to_bytes();
+        assert_eq!(bytes[..8], 0x0102_0304_0506_0708u64.to_le_bytes());
+        for (at, value) in [(8, 0.5f32), (12, 0.9), (16, 0.05)] {
+            assert_eq!(bytes[at..at + 4], value.to_le_bytes());
+        }
+        assert_eq!(bytes[20..], 16i32.to_le_bytes());
+    }
+
+    #[test]
     fn nemochonk_bucket_grids_drop_only_invisible_tiles() {
         for tc in [false, true] {
             let tile = if tc { INDEX_TC_BLOCK_KEYS } else { INDEX_BLOCK_KEYS };
@@ -2482,6 +2697,94 @@ mod tests {
         all.resize(all.len().max(TOPK16), (0, f32::NEG_INFINITY));
         all.truncate(TOPK16);
         all
+    }
+
+    /// What [`NemoChonkKernels::survivors`] defines, by a full scan.
+    fn survivors_reference(logits: &[f32], rule: SurvivorRule) -> Option<Vec<(u32, f32)>> {
+        let clean = |v: f32| {
+            if v.is_nan() {
+                f32::NEG_INFINITY
+            } else {
+                v + 0.0
+            }
+        };
+        let all = (0..).zip(logits.iter().copied());
+        let mut kept: Vec<(u32, f32)> = match rule {
+            SurvivorRule::TopK(k) => {
+                let mut all: Vec<(u32, f32)> = all.map(|(i, v)| (i, clean(v))).collect();
+                all.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                all.truncate(k);
+                all
+            }
+            SurvivorRule::Near(span) => {
+                let finite = logits.iter().copied().filter(|v| v.is_finite());
+                let max = finite.fold(f32::NEG_INFINITY, f32::max);
+                all.filter(|&(_, v)| v > f32::NEG_INFINITY && max - v <= span)
+                    .collect()
+            }
+        };
+        kept.sort_by_key(|e| e.0);
+        (kept.len() <= MAX_SURVIVORS).then_some(kept)
+    }
+
+    /// Both rules over several rows of any length, with ties, non-finite logits, a row without
+    /// a finite one, and rows that overflow, from memory that holds garbage.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_survivors_match_cpu() {
+        let g = Gpu::new();
+        const ROWS: usize = 8;
+        let scratch = g.upload([[0xFFu8; ROWS * SURVIVOR_ROW_SCRATCH_BYTES]].into_iter());
+        let out = g.upload([[0xFFu8; ROWS * SURVIVOR_ROW_BYTES]].into_iter());
+        let mut next = random(21);
+        let (mut fits, mut overflows) = (0, 0);
+        for n in [
+            1,
+            7,
+            63,
+            65,
+            4095,
+            4096,
+            4097,
+            131_072,
+            262_143,
+            MAX_SURVIVOR_LOGITS,
+        ] {
+            for steps in [1 << 24, 300, 1] {
+                let mut logits: Vec<f32> = (0..ROWS * n)
+                    .map(|_| 40.0 * (next() % steps) as f32 / steps as f32 - 20.0)
+                    .collect();
+                for (i, v) in logits[n..2 * n].iter_mut().enumerate() {
+                    match i % 7 {
+                        0 => *v = f32::NAN,
+                        2 => *v = f32::NEG_INFINITY,
+                        3 => *v = -0.0,
+                        4 => *v = 0.0,
+                        _ => {}
+                    }
+                }
+                logits[2 * n..3 * n].fill(f32::NEG_INFINITY);
+                logits[3 * n + n / 2] = f32::INFINITY;
+                let x = g.upload(logits.iter().map(|v| v.to_le_bytes()));
+                let rules = [1, 2, 40, 64].map(SurvivorRule::TopK);
+                let near = [0.0, 1e-3, 0.02, 5.0].map(SurvivorRule::Near);
+                for rule in rules.into_iter().chain(near) {
+                    let [x, s, o] = [&x, &scratch, &out].map(DeviceBuffer::as_device_ptr);
+                    g.k.survivors(&g.st, x, (ROWS, n), rule, s, o).unwrap();
+                    let bytes: Vec<u8> = g.download::<1>(&out).concat();
+                    for (r, got) in read_survivors(&bytes).into_iter().enumerate() {
+                        let want = survivors_reference(&logits[r * n..][..n], rule);
+                        assert_eq!(got, want, "{rule:?}, n = {n}, {steps} steps, row {r}");
+                        *(if got.is_some() {
+                            &mut fits
+                        } else {
+                            &mut overflows
+                        }) += 1;
+                    }
+                }
+            }
+        }
+        assert!(fits > 0 && overflows > 0);
     }
 
     #[test]

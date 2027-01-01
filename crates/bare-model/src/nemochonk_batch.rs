@@ -15,7 +15,9 @@
 //!
 //! What the drafters know of an owner that a batch took from them stays valid up to that batch,
 //! until they follow another sequence. If the lane returns to a prompt boundary before it, it is
-//! the owner again.
+//! the owner again. So it is if it decodes alone within [`MAX_RESYNC_TOKENS`] of it: the MTP drafter
+//! then gets rows for the tokens in between, without the hidden states, which batches do not keep.
+//! DFlash-2 cannot do that and rests until it has seen its window again.
 //!
 //! The recurrent state only moves forward. A lane can return to the end of its last prompt, whose
 //! recurrent state it keeps on the host; to any other point only a reset or a restore leads.
@@ -55,6 +57,10 @@ const MAX_BATCH_GRAPHS: usize = 32;
 /// Shortest time between two looks for the end of a spill, each of which goes through the files of
 /// the store. Whoever needs the end waits for it instead.
 const SPILL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Most tokens that the MTP drafter may have missed in batches and still go on with the lane. Rows
+/// without hidden states draft worse, and nothing mends them.
+const MAX_RESYNC_TOKENS: usize = 64;
 
 pub struct NemoChonkMultiLaneOptions {
     /// `cuda.max_seq_len` holds for each lane. The lanes share the prefix cache and its store.
@@ -177,6 +183,19 @@ fn detached_rows(
     let (of, synced) = detached.filter(|_| owner.is_none())?;
     let covered = boundary.is_some_and(|tokens| (1..=synced).contains(&tokens));
     (of == lane && covered).then_some(synced)
+}
+
+/// How many tokens the drafters, which follow no lane, know of `lanes`, if that is one lane with
+/// `pos` tokens, decoded alone, of which they missed few enough to catch up.
+fn resync_from(
+    owner: Option<usize>,
+    detached: Option<(usize, usize)>,
+    lanes: &[usize],
+    pos: usize,
+) -> Option<usize> {
+    let (of, synced) = detached.filter(|_| owner.is_none())?;
+    let missed = pos.checked_sub(synced)?;
+    (lanes == [of] && synced > 0 && (1..=MAX_RESYNC_TOKENS).contains(&missed)).then_some(synced)
 }
 
 /// Whether a prompt chunk of `lane`, which holds `pos` tokens, goes to the drafters too.
@@ -534,6 +553,31 @@ impl NemoChonkMultiLaneEngine {
         result
     }
 
+    /// Gives the drafters back to `lane`, which is active and about to decode alone, if it lost
+    /// them to a batch only [`MAX_RESYNC_TOKENS`] ago. Returns whether it did. Then the lane has to
+    /// take a plain step before it drafts: a batch leaves no hidden state to draft from.
+    fn resync_drafters(&mut self, lane: usize) -> bool {
+        let (owner, detached) = (self.drafter_owner, self.detached_owner);
+        let synced = resync_from(owner, detached, &[lane], self.engine.pos());
+        let Some(synced) = synced.filter(|_| self.has_mtp()) else {
+            return false;
+        };
+        self.detached_owner = None;
+        self.attach_drafters(true);
+        let resynced = self.engine.resync_mtp(synced);
+        if let Err(e) = &resynced {
+            // The lane itself is fine, and goes on without them.
+            eprintln!("NemoChonk lane {lane}: the drafters cannot catch up: {e}");
+            self.attach_drafters(false);
+            if let Err(e) = self.reset_drafters() {
+                eprintln!("NemoChonk: the drafters cannot be reset: {e}");
+            }
+            return false;
+        }
+        self.drafter_owner = Some(lane);
+        true
+    }
+
     /// Notes that the sequence of `lane` ends or changes, if it is one that the drafters know.
     fn drafters_lose(&mut self, lane: usize) {
         self.drafter_owner = self.drafter_owner.filter(|&owner| owner != lane);
@@ -761,7 +805,8 @@ impl NemoChonkMultiLaneEngine {
     /// error names the lane if it is only one's fault. If the pass itself fails, all of `lanes`
     /// need a reset.
     ///
-    /// The drafters stop following their owner if it is decoded together with other lanes.
+    /// The drafters stop following their owner if it is decoded together with other lanes. If it is
+    /// soon decoded alone again, they catch up.
     pub fn decode_lanes_batch(
         &mut self,
         lanes: &[usize],
@@ -790,6 +835,7 @@ impl NemoChonkMultiLaneEngine {
         if let (&[lane], &[token]) = (lanes, tokens) {
             // The lane's own decode graph, which also shows the token to the drafters.
             self.activate(lane)?;
+            self.resync_drafters(lane);
             self.step(|engine| engine.plain_step(token))?;
             return Ok(vec![self.engine.logits().to_vec()]);
         }
@@ -831,8 +877,8 @@ impl NemoChonkMultiLaneEngine {
     ///
     /// If the drafters follow this lane, it runs one speculative round of the co-drafter,
     /// DFlash-2, or the MTP drafter, whichever is ready first in this order. Otherwise only the
-    /// co-drafter drafts. Without a draft it decodes one token, as
-    /// [`Self::decode_lanes_batch`] does. Greedy output is that of plain decoding, and sampled
+    /// co-drafter drafts. Without a draft, and when the drafters just caught up with the lane after
+    /// a batch, it decodes one token, as [`Self::decode_lanes_batch`] does. Greedy output is that of plain decoding, and sampled
     /// tokens follow the target's distribution exactly.
     ///
     /// `history` must hold the prompt and every token chosen so far, `anchor` included. This
@@ -853,7 +899,10 @@ impl NemoChonkMultiLaneEngine {
         self.finish_spill_of(&[lane]);
         self.activate_for(lane, &[anchor])?;
         let most = step_limit(max_steps, self.engine.pos(), self.max_seq_len());
-        let round = self.step(|e| e.spec_round(anchor, most, sampling, history, rng))?;
+        let round = match self.resync_drafters(lane) {
+            true => None,
+            false => self.step(|e| e.spec_round(anchor, most, sampling, history, rng))?,
+        };
         if let Some(round) = round {
             self.drafter_owner = owner_after_decode(self.drafter_owner, &[lane]);
             return Ok(round);
@@ -1096,6 +1145,43 @@ mod tests {
         assert_eq!(detached_rows(None, None, 2, Some(1)), None);
         // They follow another lane now.
         assert_eq!(detached_rows(Some(0), detached, 2, Some(1)), None);
+    }
+
+    /// A lane that decodes alone soon after a batch took its drafters gets them back.
+    #[test]
+    fn nemochonk_drafters_catch_up_with_a_lane_after_a_short_batch() {
+        // Lane 1 drafts alone up to 900 tokens, then lane 0 joins for `steps` batches.
+        for (steps, want) in [(1, Some(900)), (63, Some(900)), (64, Some(900)), (65, None)] {
+            let (mut owner, mut detached) = (Some(1), None);
+            for step in 0..steps {
+                let (lanes, positions) = ([0, 1], [20 + step, 900 + step]);
+                detached = detached_after_batch(owner, detached, &lanes, &positions);
+                owner = owner_after_decode(owner, &lanes);
+                // Nobody catches up while the batch goes on.
+                assert_eq!(resync_from(owner, detached, &lanes, 901 + step), None);
+            }
+            assert_eq!((owner, detached), (None, Some((1, 900))));
+            let pos = 900 + steps;
+            assert_eq!(resync_from(owner, detached, &[1], pos), want, "{steps}");
+            // The drafters do not know the other lane.
+            assert_eq!(resync_from(owner, detached, &[0], pos), None);
+            if want.is_some() {
+                // The lane owns them as before, and can lose them again at its new position.
+                let owner = Some(1);
+                assert_eq!(owner_after_decode(owner, &[1]), owner);
+                assert_eq!(resync_from(owner, None, &[1], pos + 1), None);
+                let again = detached_after_batch(owner, None, &[0, 1], &[90, pos + 1]);
+                assert_eq!(again, Some((1, pos + 1)));
+                assert_eq!(resync_from(None, again, &[1], pos + 2), Some(pos + 1));
+            }
+        }
+        // Not once they follow another lane, know nothing, or the lane is not past their rows.
+        assert_eq!(resync_from(Some(0), Some((1, 900)), &[1], 901), None);
+        assert_eq!(resync_from(None, None, &[1], 901), None);
+        assert_eq!(resync_from(None, Some((1, 0)), &[1], 1), None);
+        for pos in [0, 899, 900] {
+            assert_eq!(resync_from(None, Some((1, 900)), &[1], pos), None, "{pos}");
+        }
     }
 
     /// Steps of any length bring a lane to its limit, with one unfed token at any time.
@@ -1482,6 +1568,66 @@ mod tests {
         }
     }
 
+    /// After up to 64 batched steps a lane that goes on alone has its drafters back and drafts at
+    /// once, after more it has not. Its tokens are those of plain decoding in any case.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_mtp_resync_after_a_batch_is_lossless_realdims() {
+        let cuda = NemoChonkCudaOptions {
+            max_seq_len: 256,
+            ..Default::default()
+        };
+        let mut single = NemoChonkCudaEngine::load(&realdims_dir(), cuda.clone()).unwrap();
+        let mut lanes = load(cuda, true, false);
+        let (long, short) = (prompt(30, 5), prompt(12, 9));
+        let greedy = SamplingParams::default();
+        for (steps, resyncs) in [(1, true), (5, true), (64, true), (65, false)] {
+            for by_batch in [false, true] {
+                let label = format!("{steps} steps, by_batch={by_batch}");
+                for lane in 0..2 {
+                    lanes.reset_lane(lane).unwrap();
+                }
+                lanes.prefill_lane_chunk(0, &long, true).unwrap();
+                lanes.prefill_lane_chunk(1, &short, true).unwrap();
+                assert_eq!(lanes.drafter_owner(), Some(0));
+                let mut out = vec![argmax(lanes.lane_logits(0))];
+                for _ in 0..steps {
+                    let tokens = [0, 1].map(|lane| argmax(lanes.lane_logits(lane)));
+                    lanes.decode_lanes_batch(&[0, 1], &tokens).unwrap();
+                    out.push(argmax(lanes.lane_logits(0)));
+                }
+                assert_eq!(lanes.detached_owner, Some((0, long.len())), "{label}");
+                if by_batch {
+                    lanes
+                        .decode_lanes_batch(&[0], &out[out.len() - 1..])
+                        .unwrap();
+                    out.push(argmax(lanes.lane_logits(0)));
+                    assert_eq!(lanes.drafter_owner(), resyncs.then_some(0), "{label}");
+                }
+                let mut history = greedy.history(&long);
+                let (mut rng, mut rounds) = (Rng::from_seed(Some(1)), 0);
+                let until = out.len() + 24;
+                while out.len() < until {
+                    let (anchor, most) = (out[out.len() - 1], until - out.len());
+                    let step = lanes
+                        .single_lane_spec_step(0, anchor, most, &greedy, &mut history, &mut rng)
+                        .unwrap();
+                    rounds += step.rounds;
+                    out.extend(step.tokens);
+                }
+                assert_eq!(lanes.drafter_owner(), resyncs.then_some(0), "{label}");
+                assert_eq!(rounds > 0, resyncs, "{label}: {rounds} rounds");
+
+                single.reset_caches().unwrap();
+                let mut want = vec![single.prefill(&long).unwrap()];
+                while want.len() < out.len() {
+                    want.push(single.decode_step(want[want.len() - 1]).unwrap());
+                }
+                assert_eq!(out, want, "{label}");
+            }
+        }
+    }
+
     /// `drafter_owner` through every way to gain and lose the drafters. An owner that idled while
     /// another lane worked still drafts losslessly.
     #[test]
@@ -1557,9 +1703,7 @@ mod tests {
         assert_eq!(lanes.detached_owner, Some((0, synced)));
         // Later steps of either lane do not touch the rows, nor does a rewind that does not apply.
         batch(&mut lanes);
-        for lane in [0, 1] {
-            lanes.decode_lanes_batch(&[lane], &[7]).unwrap();
-        }
+        lanes.decode_lanes_batch(&[1], &[7]).unwrap();
         assert!(!lanes.boundary_reclaims_drafters(1));
         assert_eq!(
             lanes.rewind_lane_to_prompt_boundary(0, &short).unwrap(),
@@ -1577,6 +1721,14 @@ mod tests {
         let (out, rounds) = run(&mut lanes, 0, &next);
         assert_eq!(out[..15], want[1..]);
         assert!(rounds > 0, "nothing was drafted after the batch");
+
+        // So does decoding alone, soon after a batch: the drafters catch up.
+        batch(&mut lanes);
+        batch(&mut lanes);
+        assert_eq!(lanes.drafter_owner(), None);
+        lanes.decode_lanes_batch(&[0], &[7]).unwrap();
+        assert_eq!(lanes.drafter_owner(), Some(0));
+        assert_eq!(lanes.detached_owner, None);
 
         // Not once they follow another lane.
         batch(&mut lanes);

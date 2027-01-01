@@ -19,9 +19,9 @@
 //! differently than in plain decoding.
 //!
 //! DFlash-2 keeps the last rows of its context by position. Every prefill, plain step and
-//! committed round extends it with the target's features. A restore cannot, because snapshots and
-//! checkpoints do not hold them; DFlash-2 then rests, and the MTP drafter or plain decoding takes
-//! over, until its window has filled again or the state is reset.
+//! committed round extends it with the target's features, and host snapshots bring it back. A
+//! restore from a checkpoint cannot, because those do not hold it; DFlash-2 then rests, and the MTP
+//! drafter or plain decoding takes over, until its window has filled again or the state is reset.
 //!
 //! The recurrent state at the end of the last prompt stays on the host, and so does the context of
 //! DFlash-2 there. A prompt that extends the last one but not the answer, as when the client strips
@@ -35,6 +35,10 @@ use std::time::Instant;
 use bare_cuda::vmm::{vmm_disabled_by_env, VmmSlabStats};
 use bare_cuda::fp8_kernels::Fp8DenseKernels;
 use bare_cuda::kernels::InklingKernels;
+use bare_cuda::nemochonk_kernels::{
+    SurvivorRule, MAX_SURVIVOR_LOGITS, MAX_SURVIVOR_TOPK, SURVIVOR_ROW_BYTES,
+    SURVIVOR_ROW_SCRATCH_BYTES,
+};
 use bare_cuda::{
     copy_from_device_on_stream, copy_to_device_sync, CudaContext, CudaStream, DeviceBuffer,
 };
@@ -247,6 +251,78 @@ pub(crate) fn verify_sampled(
         }
     }
     last
+}
+
+/// Which logits of a row the device has to report so that [`survivor_probs`] gives the target's
+/// distribution under `params`. `None` if that takes the whole row.
+fn survivor_rule(params: &SamplingParams) -> Option<SurvivorRule> {
+    let (temperature, min_p) = (params.temperature, params.min_p);
+    let finite = temperature.is_finite() && min_p.is_finite();
+    if temperature <= 0.0 || !finite || params.has_penalties() {
+        return None;
+    }
+    // `min_p` cuts what `top_k` leaves, so this is enough with both.
+    if (1..=MAX_SURVIVOR_TOPK).contains(&params.top_k) {
+        return Some(SurvivorRule::TopK(params.top_k));
+    }
+    // `p >= min_p * max_p` is `max - v <= -ln(min_p) * temperature`. The exact comparison, of
+    // rounded probabilities, follows on the host; the margin is far above their error.
+    let cut = -f64::from(min_p).ln() * (1.0 + 1e-5) + 1e-5;
+    let span = (cut * f64::from(temperature.max(1e-6))) as f32;
+    (min_p > 0.0 && min_p <= 1.0 && span.is_finite()).then_some(SurvivorRule::Near(span))
+}
+
+/// The target's distribution over `vocab` tokens from the `survivors` of a row, by token, that
+/// [`survivor_rule`] asked for: `params` applied to them as to a vocabulary of their own. No other
+/// token has a chance, so the two are equal: bit for bit after a top-k, and otherwise up to the
+/// rounding of the softmax, whose sum lacks the tokens that `min_p` drops anyway.
+fn survivor_probs<'s>(
+    params: &SamplingParams,
+    vocab: usize,
+    survivors: &[(u32, f32)],
+    scratch: &mut SamplingScratch,
+    entries: &'s mut Vec<(u32, f32)>,
+) -> TargetProbs<'s> {
+    entries.clear();
+    if survivors.iter().any(|e| e.1.is_finite()) {
+        let logits: Vec<f32> = survivors.iter().map(|e| e.1).collect();
+        let history = TokenHistory::default();
+        let probs = scratch.target_probs(params, &logits, logits.len(), &history, &[]);
+        let all = (0..).zip(survivors).map(|(i, e)| (e.0, probs.prob(i)));
+        entries.extend(all.filter(|e| e.1 > 0.0));
+    } else {
+        // As in `SamplingParams::probs` without a finite logit.
+        entries.push((0, 1.0));
+    }
+    TargetProbs::Sparse { n: vocab, entries }
+}
+
+/// Device memory for the survivors of every row of a verify pass.
+struct SurvivorBuffers {
+    scratch: DeviceBuffer,
+    out: DeviceBuffer,
+}
+
+impl SurvivorBuffers {
+    /// `None` if there are no verify passes, or the kernels do not take the vocabulary.
+    fn alloc(target: &NemoChonkCudaEngine, rows: usize) -> Result<Option<Self>, String> {
+        if rows == 0 || target.vocab_size() > MAX_SURVIVOR_LOGITS {
+            return Ok(None);
+        }
+        target.ctx().set_current().map_err(|e| e.to_string())?;
+        let alloc = |bytes| DeviceBuffer::alloc(rows * bytes).map_err(|e| e.to_string());
+        Ok(Some(Self {
+            scratch: alloc(SURVIVOR_ROW_SCRATCH_BYTES)?,
+            out: alloc(SURVIVOR_ROW_BYTES)?,
+        }))
+    }
+}
+
+/// What the host has of the logits of a verify pass.
+enum VerifiedRows {
+    Full(Vec<Vec<f32>>),
+    /// What sampling needs of each row, or `None` for a row that has to be copied whole.
+    Survivors(Vec<Option<Vec<(u32, f32)>>>),
 }
 
 /// The target as DFlash-2 sees it: weights, kernels and a stream. DFlash-2 never steps it.
@@ -675,6 +751,7 @@ impl Drafters {
 pub struct NemoChonkEngine {
     /// First, because its graphs and buffers live in the target's context.
     dflash2: Option<DflashDrafter>,
+    survivors: Option<SurvivorBuffers>,
     target: NemoChonkCudaEngine,
     drafter: Option<NemoChonkMtpDrafter>,
     tokenizer: TekkenTokenizer,
@@ -817,6 +894,7 @@ impl NemoChonkEngine {
         let engine = Self {
             layout: NemoChonkKvLayout::from_config(&config, max_seq_len, with_mtp)?,
             dflash2,
+            survivors: SurvivorBuffers::alloc(&target, verify_rows)?,
             target,
             drafter,
             tokenizer,
@@ -1198,6 +1276,22 @@ impl NemoChonkEngine {
             .draft_chain_sampled_with_head(anchor, hidden, depth, head, s.params, s.history, s.rng)
     }
 
+    /// Brings the MTP drafter, which has followed the first `synced` tokens of the sequence, up to
+    /// its end, though the hidden states of the other tokens are gone. The target's own last one
+    /// may be too, so a [`Self::plain_step`] has to come before the next draft. DFlash-2 stays
+    /// behind until it has seen its window again.
+    pub(crate) fn resync_mtp(&mut self, synced: usize) -> Result<(), String> {
+        let drafter = self.drafter.as_mut().ok_or("no MTP drafter")?;
+        let missed = self.prefix.get(synced..).unwrap_or_default();
+        if synced == 0 || drafter.synced_pos() + 1 != synced {
+            return Err(format!(
+                "the MTP drafter has {} rows, not those of {synced} tokens",
+                drafter.synced_pos()
+            ));
+        }
+        drafter.sync_without_hiddens(missed)
+    }
+
     /// Feeds one token without drafting. Expects a settled state.
     pub(crate) fn plain_step(&mut self, token: u32) -> Result<u32, String> {
         self.target.check(&[token])?;
@@ -1410,6 +1504,7 @@ impl NemoChonkEngine {
         emit: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(usize, usize), String> {
         let vocab = self.target.vocab_size();
+        let rule = survivor_rule(sampling);
         let (drafted, rows) = self.guarded(|e| {
             let with = DraftSampling {
                 params: sampling,
@@ -1417,15 +1512,39 @@ impl NemoChonkEngine {
                 rng,
             };
             let drafted = e.draft_tokens(anchor, draft, Some(with))?;
-            let rows = e.target.forward_verify_batch(&drafted.tokens)?;
+            let rows = match (rule, &e.survivors) {
+                (Some(rule), Some(SurvivorBuffers { scratch, out })) => {
+                    let tokens = &drafted.tokens;
+                    let rows = e.target.forward_verify_sparse(tokens, rule, (scratch, out))?;
+                    VerifiedRows::Survivors(rows)
+                }
+                _ => VerifiedRows::Full(e.target.forward_verify_batch(&drafted.tokens)?),
+            };
             Ok((drafted, rows))
         })?;
         let tokens = &drafted.tokens;
         let (mut used, mut accepted) = (0, 0);
-        for logits in &rows {
+        let mut entries = Vec::new();
+        for row in 0..tokens.len() {
             used += 1;
             let draft = tokens.get(used).copied();
-            let probs = scratch.target_probs(sampling, logits, vocab, history, &[]);
+            let overflowed;
+            let logits = match &rows {
+                VerifiedRows::Full(rows) => Ok(&rows[row]),
+                VerifiedRows::Survivors(rows) => match &rows[row] {
+                    Some(survivors) => Err(survivors),
+                    None => {
+                        overflowed = self.guarded(|e| e.target.verify_logits(row))?;
+                        Ok(&overflowed)
+                    }
+                },
+            };
+            let probs = match logits {
+                Ok(logits) => scratch.target_probs(sampling, logits, vocab, history, &[]),
+                Err(survivors) => {
+                    survivor_probs(sampling, vocab, survivors, scratch, &mut entries)
+                }
+            };
             let next = match (draft, drafted.proposals.get(used - 1)) {
                 (Some(draft), Some(q)) => verify_sampled(probs, draft, q, rng),
                 (draft, _) => verify_row(probs, draft, rng),
@@ -1504,19 +1623,23 @@ impl NemoChonkEngine {
         let old = self.boundary.take().and_then(|b| b.dflash2);
         self.settle_for_reading()?;
         let mut boundary = NemoChonkPromptBoundary::capture(&self.target, &self.prefix)?;
-        if let Some(dflash2) = &self.dflash2 {
-            let ring = dflash2.snapshot(&self.target, self.prefix.len(), old);
-            // Without it, DFlash-2 only has to see its window again after a rewind.
-            boundary.dflash2 = ring.unwrap_or_else(|e| {
-                eprintln!("NemoChonk: no DFlash-2 context at the prompt boundary: {e}");
-                None
-            });
-        }
+        boundary.dflash2 = self.dflash2_ring(old);
         // The host copy must be complete before a step changes the state.
         let settled = self.target.stream().synchronize();
         settled.map_err(|e| e.to_string())?;
         self.boundary = Some(boundary);
         Ok(())
+    }
+
+    /// Copies the context of DFlash-2, if it follows the sequence, for a return to this state.
+    /// Without it, DFlash-2 only has to see its window again then. `reuse` is an older copy.
+    fn dflash2_ring(&self, reuse: Option<NemoChonkDflash2Ring>) -> Option<NemoChonkDflash2Ring> {
+        let dflash2 = self.dflash2.as_ref()?;
+        let ring = dflash2.snapshot(&self.target, self.prefix.len(), reuse);
+        ring.unwrap_or_else(|e| {
+            eprintln!("NemoChonk: no copy of the DFlash-2 context: {e}");
+            None
+        })
     }
 
     /// The tokens of the last prompt whose end can be returned to.
@@ -1743,7 +1866,8 @@ impl NemoChonkEngine {
         };
         let fingerprint = device.fingerprint;
         let device = PromptBoundaryDevice::new(device, boundary)?;
-        let snapshot = NemoChonkSnapshot::capture(&device, &boundary.tokens, fingerprint)?;
+        let (tokens, ring) = (&boundary.tokens, boundary.dflash2.clone());
+        let snapshot = NemoChonkSnapshot::capture(&device, tokens, fingerprint, ring)?;
         cache.put_with_pages(snapshot, pages)
     }
 
@@ -1751,15 +1875,18 @@ impl NemoChonkEngine {
     /// larger than all the memory for them.
     pub fn store_prefix(&mut self) -> Result<(), String> {
         self.settle_for_reading()?;
-        let pages = stored_pages(&self.pages, self.prefix.len());
-        let (mut device, cache, prefix) = self.device();
-        let cache = cache.ok_or("the NemoChonk prefix cache is off")?;
-        if !cache.has_room(device.layout, prefix.len()) {
+        const OFF: &str = "the NemoChonk prefix cache is off";
+        let cache = self.cache.as_ref().ok_or(OFF)?;
+        if !cache.has_room(&self.layout, self.prefix.len()) {
             return Ok(());
         }
+        let ring = self.dflash2_ring(None);
+        let pages = stored_pages(&self.pages, self.prefix.len());
+        let (mut device, cache, prefix) = self.device();
+        let cache = cache.ok_or(OFF)?;
         let fingerprint = device.fingerprint;
         device.prepare_save(prefix.len())?;
-        let snapshot = NemoChonkSnapshot::capture(&device, prefix, fingerprint)?;
+        let snapshot = NemoChonkSnapshot::capture(&device, prefix, fingerprint, ring)?;
         cache.put_with_pages(snapshot, pages)
     }
 
@@ -1772,6 +1899,13 @@ impl NemoChonkEngine {
             .and_then(|cache| cache.restore(index, &mut device));
         let restored = restored.map(|(tokens, _)| tokens);
         self.end_restore(restored)?;
+        let ring = self.cache.as_ref().and_then(|cache| cache.latest_dflash2());
+        if let (Some(dflash2), Some(ring)) = (&mut self.dflash2, ring) {
+            // If this fails, DFlash-2 rests as after any other restore.
+            dflash2
+                .restore(&self.target, self.prefix.len(), ring)
+                .unwrap_or_else(|e| eprintln!("NemoChonk: DFlash-2 context not restored: {e}"));
+        }
         // The store may still have the pages, which then need not be written again.
         for (slot, page) in (0..).zip(pages.unwrap_or_default()) {
             if let PageBackingState::Backed {
@@ -2366,6 +2500,135 @@ pub(crate) mod tests {
 
     /// A draft that the target rules out never comes through, also if a sparse `p` does not list
     /// it, if it is past the vocabulary, or if nothing else was proposed.
+    /// What the device reports for `rule`, by its definition.
+    fn survivors(logits: &[f32], rule: SurvivorRule) -> Vec<(u32, f32)> {
+        let mut all: Vec<(u32, f32)> = (0..).zip(logits.iter().copied()).collect();
+        match rule {
+            SurvivorRule::TopK(k) => {
+                let rank = |v: f32| if v.is_nan() { f32::NEG_INFINITY } else { v + 0.0 };
+                all.iter_mut().for_each(|e| e.1 = rank(e.1));
+                all.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                all.truncate(k);
+                all.sort_by_key(|e| e.0);
+            }
+            SurvivorRule::Near(span) => {
+                let finite = logits.iter().copied().filter(|v| v.is_finite());
+                let max = finite.fold(f32::NEG_INFINITY, f32::max);
+                all.retain(|e| e.1 > f32::NEG_INFINITY && max - e.1 <= span);
+            }
+        }
+        all
+    }
+
+    /// Compares [`survivor_probs`] with the distribution over the whole row: bit for bit after a
+    /// top-k, and else within rounding.
+    fn check_survivor_probs(
+        params: &SamplingParams,
+        logits: &[f32],
+        survivors: &[(u32, f32)],
+        label: &str,
+    ) {
+        let (mut scratch, mut entries) = (SamplingScratch::default(), Vec::new());
+        let n = logits.len();
+        let got = survivor_probs(params, n, survivors, &mut scratch, &mut entries);
+        let TargetProbs::Sparse { n: len, entries } = got else {
+            panic!("dense");
+        };
+        assert_eq!(len, n);
+        assert!(entries.is_sorted_by(|a, b| a.0 < b.0), "{label}");
+        let want = params.probs(logits, n, &TokenHistory::default(), &[]);
+        let exact = matches!(survivor_rule(params), Some(SurvivorRule::TopK(_)));
+        for (token, want) in (0..).zip(want) {
+            let got = got.prob(token);
+            // The whole row adds up hundreds of ties in FP32.
+            let close = (got - want).abs() <= 2e-5 * want && (got > 0.0) == (want > 0.0);
+            let equal = if exact { got == want } else { close };
+            assert!(equal, "{label}: {params:?}, token {token}: {got} for {want}");
+        }
+    }
+
+    /// Parameters for which verify rows need only their survivors.
+    fn sparse_params() -> Vec<SamplingParams> {
+        let params = |temperature, min_p, top_k, top_p| SamplingParams {
+            temperature,
+            min_p,
+            top_k,
+            top_p,
+            ..Default::default()
+        };
+        vec![
+            params(1.0, 0.005, 0, 1.0),
+            params(0.6, 0.05, 0, 0.9),
+            params(1.3, 1.0, 0, 1.0),
+            params(1.0, 0.02, 100, 0.95),
+            params(1.0, 0.0, 1, 1.0),
+            params(0.8, 0.0, 40, 0.9),
+            params(1.0, 0.01, 20, 1.0),
+            params(1.5, 0.0, 64, 0.0),
+        ]
+    }
+
+    #[test]
+    fn nemochonk_survivors_have_the_distribution_of_the_row() {
+        let mut rng = Rng::from_seed(Some(5));
+        for steps in [1 << 20, 60, 2] {
+            for case in 0..20 {
+                let mut logits: Vec<f32> = (0..1000)
+                    .map(|_| 30.0 * (rng.next_u64() % steps) as f32 / steps as f32 - 12.0)
+                    .collect();
+                match case % 4 {
+                    1 => logits.iter_mut().step_by(3).for_each(|v| *v = f32::NAN),
+                    2 => logits.iter_mut().step_by(2).for_each(|v| *v = f32::NEG_INFINITY),
+                    3 => logits[500..].fill(f32::NEG_INFINITY),
+                    _ => {}
+                }
+                for params in sparse_params() {
+                    let found = survivors(&logits, survivor_rule(&params).unwrap());
+                    check_survivor_probs(&params, &logits, &found, &format!("{steps} {case}"));
+                }
+            }
+        }
+        // Nothing to choose from is token 0, as over the whole row.
+        for params in sparse_params() {
+            for logits in [[f32::NEG_INFINITY; 9], [f32::NAN; 9]] {
+                let found = survivors(&logits, survivor_rule(&params).unwrap());
+                check_survivor_probs(&params, &logits, &found, "nothing");
+            }
+        }
+    }
+
+    #[test]
+    fn nemochonk_survivor_rules_are_for_sampling_without_penalties() {
+        assert_eq!(survivor_rule(&SamplingParams::default()), None);
+        let base = SamplingParams {
+            temperature: 1.0,
+            min_p: 0.005,
+            ..Default::default()
+        };
+        let Some(SurvivorRule::Near(span)) = survivor_rule(&base) else {
+            panic!("min_p");
+        };
+        let exact = -(0.005f32.ln());
+        assert!(span > exact && span < exact + 1e-3, "{span}");
+        for (set, want) in [
+            ((|p| p.top_k = 64) as fn(&mut SamplingParams), true),
+            (|p| p.top_k = 65, true),
+            (|p| p.min_p = 0.0, false),
+            (|p| (p.min_p, p.top_k) = (0.0, 64), true),
+            (|p| (p.min_p, p.top_k) = (0.0, 65), false),
+            (|p| p.min_p = 1.5, false),
+            (|p| p.min_p = f32::NAN, false),
+            (|p| p.temperature = f32::INFINITY, false),
+            (|p| p.temperature = 0.0, false),
+            (|p| p.presence_penalty = 0.1, false),
+            (|p| p.repetition_penalty = 1.1, false),
+        ] {
+            let mut params = base.clone();
+            set(&mut params);
+            assert_eq!(survivor_rule(&params).is_some(), want, "{params:?}");
+        }
+    }
+
     #[test]
     fn nemochonk_impossible_drafts_are_rejected() {
         let dense = [0.0f32, 0.25, 0.0, 0.75];
@@ -2872,6 +3135,65 @@ pub(crate) mod tests {
         assert_eq!(chain(Some(sampling)), (tokens, proposals), "{label}: again");
     }
 
+    /// The survivors of a verify pass give the distributions of its full rows, rows that overflow
+    /// say so and keep their logits, and sampling draws the same tokens from either.
+    #[test]
+    #[ignore = "requires GB10 GPU"]
+    fn nemochonk_sparse_verify_matches_full_logits_realdims() {
+        let mut engine = load(true, 0);
+        let vocab = engine.vocab_size();
+        let flat = SamplingParams {
+            temperature: 1e4,
+            min_p: 0.001,
+            ..Default::default()
+        };
+        assert!(vocab > 256, "nothing can overflow");
+        for n in [5, 60] {
+            engine.reset_caches().unwrap();
+            engine.prefill(&prompt(n)).unwrap();
+            for rows in 1..=engine.verify_rows {
+                let tokens = prompt(rows as u32 + 9)[9..].to_vec();
+                let full = engine.target.forward_verify_batch(&tokens).unwrap();
+                engine.target.commit_verified(0).unwrap();
+                for params in sparse_params().iter().chain([&flat]) {
+                    let rule = survivor_rule(params).unwrap();
+                    let SurvivorBuffers { scratch, out } = engine.survivors.as_ref().unwrap();
+                    let target = &mut engine.target;
+                    let got = target.forward_verify_sparse(&tokens, rule, (scratch, out));
+                    let got = got.unwrap();
+                    assert_eq!(got.len(), rows);
+                    for (r, (got, logits)) in got.iter().zip(&full).enumerate() {
+                        let label = format!("{n} prompt tokens, row {r} of {rows}");
+                        assert!(target.verify_logits(r).unwrap() == *logits, "{label}");
+                        let want = survivors(logits, rule);
+                        assert_eq!(got.is_none(), want.len() > 256, "{label}: {params:?}");
+                        if let Some(got) = got {
+                            assert_eq!(*got, want, "{label}: {params:?}");
+                            check_survivor_probs(params, logits, got, &label);
+                        }
+                        assert!(got.is_none() || !std::ptr::eq(params, &flat), "{label}");
+                    }
+                    target.commit_verified(0).unwrap();
+                }
+            }
+        }
+
+        for params in sparse_params().iter().chain([&flat]) {
+            for seed in 1..4 {
+                let params = SamplingParams {
+                    seed: Some(seed),
+                    ..params.clone()
+                };
+                forget_last_prompt([&mut engine]);
+                let sparse = generate(&mut engine, &prompt(60), &params);
+                let buffers = engine.survivors.take();
+                forget_last_prompt([&mut engine]);
+                assert_eq!(generate(&mut engine, &prompt(60), &params), sparse, "{params:?}");
+                engine.survivors = buffers;
+            }
+        }
+    }
+
     /// The logits and the position follow the consumed tokens, also in the middle of a round,
     /// and leaving a round for another token continues like plain decoding.
     #[test]
@@ -2903,8 +3225,8 @@ pub(crate) mod tests {
     }
 
     /// A `NEMOCHONK_DIR` target with the `BARE_DFLASH2_DIR` drafter generates what it does
-    /// without, at 7 drafts exactly and at 15 up to near-ties. A restore leaves DFlash-2 out
-    /// until its window is full.
+    /// without, at 7 drafts exactly and at 15 up to near-ties. It is ready again after a host
+    /// snapshot was restored.
     #[test]
     #[ignore = "requires GB10 GPU and the published NemoChonk and DFlash-2 checkpoints"]
     fn nemochonk_engine_dflash2_is_lossless() {
@@ -2959,8 +3281,9 @@ pub(crate) mod tests {
                 let longer = [engine.resident_tokens(), &[9]].concat();
                 engine.reset_caches().unwrap();
                 engine.prepare_prompt(&longer).unwrap();
+                assert_eq!(engine.pos(), longer.len() - 1);
                 engine.prefill(&[9]).unwrap();
-                assert!(!engine.dflash2.as_ref().unwrap().ready(engine.pos()));
+                assert!(engine.dflash2.as_ref().unwrap().ready(engine.pos()));
                 engine.greedy_step(5, 4).unwrap();
             }
         }
@@ -3012,6 +3335,50 @@ pub(crate) mod tests {
             assert_eq!(engine.rewind_to_prompt_boundary(&next).unwrap(), Some(n));
             assert!(engine.dflash2.as_ref().unwrap().ready(n));
             assert!(ring(&engine) == at_prompt, "{n} prompt tokens");
+            assert!(run(&mut engine) == want, "{n} prompt tokens");
+        }
+    }
+
+    /// A host snapshot brings back the DFlash-2 context it was made with, before and after the ring
+    /// wrapped, and DFlash-2 drafts from it at once what it did without the detour.
+    #[test]
+    #[ignore = "requires GB10 GPU and the published NemoChonk and DFlash-2 checkpoints"]
+    fn nemochonk_snapshot_restores_the_dflash2_ring() {
+        let path = |name: &str| PathBuf::from(std::env::var_os(name).expect(name));
+        let opts = NemoChonkEngineOptions {
+            cuda: NemoChonkCudaOptions {
+                max_seq_len: 16384,
+                ..Default::default()
+            },
+            load_mtp: false,
+            dflash2_dir: Some(path("BARE_DFLASH2_DIR")),
+            prefix_cache_bytes: 2 << 30,
+            ..Default::default()
+        };
+        let mut engine = NemoChonkEngine::load(&path("NEMOCHONK_DIR"), opts).unwrap();
+        let window = engine.dflash2.as_ref().unwrap().engine.ctx_ring_len();
+        let more = [11, 12, 13];
+        let run = |engine: &mut NemoChonkEngine| {
+            let token = engine.prefill(&more).unwrap();
+            let before = engine.dflash2_stats().rounds;
+            let out = continuation(engine, token);
+            assert!(engine.dflash2_stats().rounds > before, "DFlash-2 rests");
+            out
+        };
+        for n in [20, window + 300] {
+            let first = prompt(n as u32);
+            engine.reset_caches().unwrap();
+            engine.prefill(&first).unwrap();
+            let ring = engine.dflash2_ring(None).unwrap();
+            engine.store_prefix().unwrap();
+            let want = run(&mut engine);
+
+            engine.reset_caches().unwrap();
+            engine.prefill(&prompt(window as u32 + 77)[1..]).unwrap();
+            let next = [&first[..], &more].concat();
+            assert_eq!(engine.prepare_prompt(&next).unwrap(), n);
+            assert!(engine.dflash2.as_ref().unwrap().ready(n));
+            assert!(engine.dflash2_ring(None) == Some(ring), "{n} prompt tokens");
             assert!(run(&mut engine) == want, "{n} prompt tokens");
         }
     }
