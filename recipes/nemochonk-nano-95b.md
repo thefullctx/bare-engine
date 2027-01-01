@@ -121,6 +121,11 @@ coherent math/Rust completions.
 | `fp8-gdp` | `--fp8-trunk --fp8-gdp` | `WARN` | `3/3` | `17/20` | `1.134` | `0/3` | `True` | `1.432×` | `0.948×` |
 | `fp8-gdp-only` | `--fp8-gdp` | `WARN` | `3/3` | `17/20` | `1.154` | `1/3` | `True` | `1.231×` | `0.973×` |
 
+Wave 6 plans further opt-in prefill and speculation improvements under
+`--mode fast`. They are not measured yet, and `--mode exact` stays the default.
+See "Wave 6 (GB10 `--mode fast`)" in [`docs/NEMOCHONK.md`](../docs/NEMOCHONK.md)
+for the list and the `shared_sys` and `fast_quality` bench suites.
+
 ### Optional native causal DFlash-2
 
 Checkpoints: `andginja/NemoChonk-Nano-95B-A7B-DFlash2-v12` and

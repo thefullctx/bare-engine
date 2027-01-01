@@ -555,6 +555,58 @@ Real 95B on `d381` with `--drafter mtp --codrafter`. Before is master `2be09ad`
   single lane, both prompt-boundary rewinds, and the co-drafter. Ten of them run
   on the synthetic real-dimension checkpoint.
 
+### Wave 6 (GB10 `--mode fast`)
+
+**Planned, not yet measured.** This section lists what Wave 6 sets out to add.
+Everything in it is opt-in through `--mode fast`. `--mode exact` remains the
+default, and its output stays bit-identical to the build before Wave 6.
+
+| Area | Planned change in `--mode fast` |
+|---|---|
+| FP8 dense | Native `sm_121a` W8A8 MXFP8 tensor-core kernels (`m16n8k32`) |
+| Routed experts | W4A4 MXFP4 tensor-core kernels (`m16n8k64`) with a fused `pair_hidden` |
+| DSA attention | 8-warp Flash-MQA |
+| DSA indexer | Top-k that prunes blocks by their maximum score |
+| Prefill chunk | `FAST_PREFILL_ROWS = 4096`, against `PREFILL_ROWS = 2048` today |
+| Prefix reuse | Snapshot of the shared system+tools prefix, reusable by other conversations |
+| Sampling | Sparse `min_p` |
+| SSD restore | Parallel `O_DIRECT` reads |
+| MTP drafts | Fused GPU sampling |
+| Verification | Sparse verify survivors |
+| DFlash-2 | Snapshots of the drafter's ring, so that a restored chat can keep drafting |
+| MTP across lanes | Multi-lane MTP re-sync |
+
+W8A8 and W4A4 quantize activations as well as weights, so `--mode fast` output
+can differ from `--mode exact`. Run `fast_quality` before relying on it.
+
+Two opt-in suites of `scripts/bench_nemochonk_longctx.sh` cover this wave.
+Neither is part of `--suite all`:
+
+- `shared_sys` sends two distinct conversations behind the same 8,200-word system
+  prompt and reports TTFT, cached tokens, and total latency for each. The requests
+  carry no tools, so it measures the system part of the shared prefix only.
+- `fast_quality` checks needle recall in 16,000 words, `347 * 829`, a Rust
+  function, and a `get_weather` tool call. It exits 1 if any check fails.
+
+```sh
+scripts/bench_nemochonk_longctx.sh --suite shared_sys --json-out /tmp/nemochonk-shared-sys.json
+scripts/bench_nemochonk_longctx.sh --suite fast_quality --json-out /tmp/nemochonk-fast-quality.json
+```
+
+| Measurement | Command | Before Wave 6, `--mode fast` | Wave 6, `--mode fast` |
+|---|---|---:|---:|
+| Cold 55K-token prompt, TTFT | `--suite cold --lengths 32768` | (pending GB10 measurement) | (pending GB10 measurement) |
+| Cold 110K-token prompt, TTFT | `--suite cold --lengths 65536` | (pending GB10 measurement) | (pending GB10 measurement) |
+| Shared system prompt, Conversation A TTFT | `--suite shared_sys` | (pending GB10 measurement) | (pending GB10 measurement) |
+| Shared system prompt, Conversation B TTFT | `--suite shared_sys` | (pending GB10 measurement) | (pending GB10 measurement) |
+| Shared system prompt, Conversation B cached tokens | `--suite shared_sys` | (pending GB10 measurement) | (pending GB10 measurement) |
+| Reasoning strip, Turn 2 TTFT after a server restart | `--suite strip`, Turn 2 resent | (pending GB10 measurement) | (pending GB10 measurement) |
+| Chat at `temperature=1.0`, Turns 2–4 mean latency | `--suite chat_temp1` | (pending GB10 measurement) | (pending GB10 measurement) |
+| Chat at `temperature=1.0`, Turns 2–4 mean decode | `--suite chat_temp1` | (pending GB10 measurement) | (pending GB10 measurement) |
+| Chat at `temperature=1.0`, Turns 2–4 mean acceptance | `--suite chat_temp1` | (pending GB10 measurement) | (pending GB10 measurement) |
+| Prose decode after a 55K-token context | `--suite prose` | (pending GB10 measurement) | (pending GB10 measurement) |
+| Quality checks passed, of 4 | `--suite fast_quality` | (pending GB10 measurement) | (pending GB10 measurement) |
+
 ## Invariants
 
 - CPU-only builds/tests: `CUDA_VISIBLE_DEVICES=""` and
